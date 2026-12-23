@@ -140,6 +140,12 @@ impl LoadConfig {
         if self.requests < 2 {
             return Err("--requests: at least 2".into());
         }
+        let Some(sent) = self.edge.checked_mul(2).and_then(|edge| edge.checked_add(self.requests)) else {
+            return Err("--edge-requests: more requests than can be counted".into());
+        };
+        if let Some(rate) = self.rates.iter().find(|r| Duration::try_from_secs_f64(sent as f64 / **r).is_err()) {
+            return Err(format!("--rate: {sent} requests at {rate} a second take longer than a clock can count"));
+        }
         if !(0.0..=1.0).contains(&self.shared) || (self.shared > 0.0 && self.prefixes == 0) {
             return Err("--shared: a percentage, of at least one shared text (--prefixes)".into());
         }
@@ -150,8 +156,9 @@ impl LoadConfig {
         if !positive(l.ttft_ms) || !positive(l.itl_ms) || !(l.at > 0.0 && l.at < 100.0) {
             return Err("--limit-ttft-ms and --limit-itl-ms: above 0, at a percentile between 0 and 100 (--limit-at)".into());
         }
-        // Of too few requests none lies beyond the percentile, and one slow one decides.
-        let needed = (100.0 / (100.0 - l.at)).ceil() as usize;
+        // Of too few requests none lies beyond the percentile, and one slow one decides. 100 − 99.9 is a little less than 0.1
+        // here, and must not cost a request more.
+        let needed = (100.0 / (100.0 - l.at) * (1.0 - 1e-9)).ceil() as usize;
         if self.requests < needed {
             return Err(format!("--limit-at {} says nothing about {} requests: it takes {needed}", l.at, self.requests));
         }
@@ -160,7 +167,8 @@ impl LoadConfig {
 
     /// The tokens of the longest request, its answer included.
     pub fn longest(&self) -> u64 {
-        self.prompts.largest() + self.answers.largest() + if self.shared > 0.0 { self.prefix_tokens } else { 0 }
+        let shared = if self.shared > 0.0 { self.prefix_tokens } else { 0 };
+        self.prompts.largest().saturating_add(self.answers.largest()).saturating_add(shared)
     }
 }
 
@@ -267,7 +275,7 @@ impl Sent {
 }
 
 /// Sends every request when it is due. No answer is waited for before the next request, whose time comes
-/// by the clock alone.
+/// by the clock alone. One that this machine has no thread for is a failed request, and not the end of the run.
 fn send(t: &Target, cfg: &LoadConfig, plan: Vec<Request>) -> Vec<Sent> {
     let body = |r: &Request| {
         let request = DecodeConfig { max_tokens: r.max_tokens, ignore_eos: cfg.ignore_eos, extra_body: cfg.extra_body.clone(), ..DecodeConfig::protocol() };
@@ -278,8 +286,9 @@ fn send(t: &Target, cfg: &LoadConfig, plan: Vec<Request>) -> Vec<Sent> {
     let answers: Vec<(f64, Stream)> = std::thread::scope(|scope| {
         let mut open = vec![];
         for (due, body) in plan.iter().map(|r| r.due).zip(&bodies) {
-            std::thread::sleep(Duration::from_secs_f64(due).saturating_sub(epoch.elapsed()));
-            open.push(scope.spawn(move || {
+            // The search may halve a rate until its requests are due beyond what a clock can count.
+            std::thread::sleep(Duration::try_from_secs_f64(due).unwrap_or(Duration::MAX).saturating_sub(epoch.elapsed()));
+            let ask = move || {
                 let late = epoch.elapsed().as_secs_f64() - due;
                 let mut stream = Stream::default();
                 stream.ask(t.ep.connect(t.timeout), body, epoch);
@@ -287,10 +296,17 @@ fn send(t: &Target, cfg: &LoadConfig, plan: Vec<Request>) -> Vec<Sent> {
                     stream.error = Some("the answer had no text".into());
                 }
                 (late, stream)
-            }));
+            };
+            open.push((due, std::thread::Builder::new().spawn_scoped(scope, ask)));
         }
-        let gone = |_| (0.0, Stream { error: Some("the request's thread panicked".into()), ..Stream::default() });
-        open.into_iter().map(|request| request.join().unwrap_or_else(gone)).collect()
+        // Over when it was due: such a request was never open.
+        let never = |due: f64, why: String| (0.0, Stream { error: Some(why), end: due, ..Stream::default() });
+        let answer = |(due, request): (f64, std::io::Result<std::thread::ScopedJoinHandle<(f64, Stream)>>)| match request.map(|r| r.join()) {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => never(due, "the request's thread panicked".into()),
+            Err(e) => never(due, format!("no thread to send it: {e}")),
+        };
+        open.into_iter().map(answer).collect()
     });
     plan.into_iter().zip(answers).map(|(request, (late, stream))| Sent { request, late, stream }).collect()
 }
@@ -518,15 +534,15 @@ fn notes(e: &Value) -> Vec<String> {
     let f = |v: &Value| v.as_f64().unwrap_or(0.0);
     for r in rates(e) {
         let rate = plain(&r["rate"]);
-        let halves = [0, 1].map(|half| f(&r["ttft_p50_ms_by_half"][half]));
-        if f(&r["served_per_s"]) < 0.9 * f(&r["arrived_per_s"]) && halves[1] > 1.5 * halves[0] {
+        let [first, second] = [0, 1].map(|half| r["ttft_p50_ms_by_half"][half].as_f64());
+        // Where a half or all of the requests were refused, there is no TTFT to grow or to compare with.
+        let grew = first.zip(second).filter(|(first, second)| *second > 1.5 * first);
+        if let Some((first, second)) = grew.filter(|_| f(&r["served_per_s"]) < 0.9 * f(&r["arrived_per_s"])) {
             notes.push(format!(
-                "At {rate} the server fell behind: {:.2} requests a second arrived and {:.2} were answered. The TTFT p50 was {:.0} ms in the first half \
-                 of them and {:.0} ms in the second, and more requests would have made it longer still.",
+                "At {rate} the server fell behind: {:.2} requests a second arrived and {:.2} were answered. The TTFT p50 was {first:.0} ms in the first half \
+                 of them and {second:.0} ms in the second, and more requests would have made it longer still.",
                 f(&r["arrived_per_s"]),
-                f(&r["served_per_s"]),
-                halves[0],
-                halves[1]
+                f(&r["served_per_s"])
             ));
         } else if f(&r["in_flight"]["mean"]) > f(&e["config"]["edge"]) {
             notes.push(format!(
@@ -536,7 +552,7 @@ fn notes(e: &Value) -> Vec<String> {
                 e["config"]["edge"]
             ));
         }
-        if f(&r["late_ms"]["p95"]) > 0.1 * f(&r["ttft_ms"]["p50"]) {
+        if r["ttft_ms"]["p50"].as_f64().is_some_and(|ttft| f(&r["late_ms"]["p95"]) > 0.1 * ttft) {
             notes.push(format!("At {rate} the client itself was late, p95 {:.1} ms. That is part of the TTFT.", f(&r["late_ms"]["p95"])));
         }
         let own: Vec<&Value> = r["by_prompt"].as_array().into_iter().flatten().filter(|k| k["shared"] == false).collect();
@@ -988,5 +1004,33 @@ mod tests {
         let (md, warnings, _) = comparison(&a, &c);
         assert!(md.contains("| 1 | 1.00 | 0.50 | 200 / 200 | 100.0 / 100.0 | 0 / 1 | 0 / 2 |"), "{md}");
         assert!(warnings.contains(&"load: the candidate's run was cut short, at 2 a second every request failed: cannot connect: h:1".into()), "{warnings:?}");
+    }
+
+    #[test]
+    fn counts_and_rates_that_fit_no_clock_are_refused() {
+        let refused = |cfg: LoadConfig| cfg.check().expect_err("refused");
+        assert!(refused(LoadConfig { rates: vec![1.0, 1e-20], ..config() }).contains("--rate"), "its requests would take longer than a clock can count");
+        assert!(refused(LoadConfig { edge: usize::MAX / 2 + 1, ..config() }).contains("--edge-requests"));
+        assert_eq!(LoadConfig { rates: vec![1e-3, 1e6], ..config() }.check(), Ok(()));
+        let limits = Some(Limits { ttft_ms: 1000.0, itl_ms: 50.0, at: 99.9 });
+        assert_eq!(LoadConfig { limits: limits.clone(), requests: 1000, ..config() }.check(), Ok(()), "one of a thousand lies beyond p99.9");
+        assert!(refused(LoadConfig { limits, requests: 999, ..config() }).contains("it takes 1000"));
+        let endless = LoadConfig { prompts: u64::MAX.to_string().parse().unwrap(), ..config() };
+        assert_eq!(endless.longest(), u64::MAX, "longer than any context, and not wrapped round to a short one");
+    }
+
+    #[test]
+    fn nothing_is_said_of_a_ttft_that_was_not_measured() {
+        let with_refused = |which: std::ops::Range<usize>| {
+            let mut all = steady();
+            all[which].iter_mut().for_each(|s| *s = Sent { late: 0.002, ..failed(s.request.due, Some(429)) });
+            markdown(&result(&[round(all, 2)], None))
+        };
+        // All that count were refused, and only those before and after them were answered.
+        let md = with_refused(2..8);
+        assert!(md.contains("| 1 | 0.00 | ") && !md.contains("the client itself was late"), "{md}");
+        // The first half of them was: that its TTFT was 0 ms and grew from there is not known.
+        let md = with_refused(2..5);
+        assert!(md.contains("| 1 | 0.50 | ") && !md.contains("fell behind"), "{md}");
     }
 }

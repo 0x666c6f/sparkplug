@@ -12,11 +12,12 @@ fn main() {
     let sha = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=PROD_BENCH_GIT_SHA={sha}");
     println!("cargo:rerun-if-changed=build.rs");
-    // HEAD and the branch it names, wherever git keeps them: in a worktree `.git` is a file, and
-    // watching a path that does not exist would rebuild the crate every time.
-    let branch = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|r| git(&["rev-parse", "--git-path", &r]));
-    for path in [git(&["rev-parse", "--git-path", "HEAD"]), branch].into_iter().flatten() {
-        if Path::new(&path).exists() {
+    // HEAD, its log and the branch it names, wherever git keeps them: in a worktree `.git` is a file, and
+    // watching a path that does not exist would rebuild the crate every time. The log is for a branch that
+    // git has packed away: that has no file of its own, and a commit on it changes nothing else.
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", "logs/HEAD"].map(String::from).into_iter().chain(branch) {
+        if let Some(path) = git(&["rev-parse", "--git-path", &name]).filter(|p| Path::new(p).exists()) {
             println!("cargo:rerun-if-changed={path}");
         }
     }

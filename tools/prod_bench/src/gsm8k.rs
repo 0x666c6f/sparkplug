@@ -13,8 +13,8 @@
 //! Known difference from Python: digits are ASCII here, where Python's `\d` and `Decimal` also take
 //! other Unicode decimal digits; and numbers longer than 28 significant digits are not rounded as
 //! Python's default decimal context would round them.
-use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -109,11 +109,12 @@ pub struct Item {
 
 /// The first `limit` rows of a JSONL test set. A row has `question` and either `gold` (the
 /// harness's preprocessed set) or `answer` (the upstream GSM8K format, whose last `#### N` is the
-/// gold); `idx` defaults to the row's position.
+/// gold); `idx` defaults to the row's position. By its `idx` an item is paired with the baseline's, so
+/// one that names two items, or that cannot be read, is refused before the first request.
 pub fn load_dataset(path: &Path, limit: usize) -> Result<Vec<Item>, String> {
     let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut items = vec![];
-    for (n, line) in std::io::BufReader::new(f).lines().enumerate() {
+    let (mut items, mut seen) = (vec![], BTreeSet::new());
+    for (n, line) in io::BufReader::new(f).lines().enumerate() {
         if items.len() == limit {
             break;
         }
@@ -132,7 +133,13 @@ pub fn load_dataset(path: &Path, limit: usize) -> Result<Vec<Item>, String> {
         if normalize(&gold).is_none() {
             return Err(format!("{}:{}: gold {gold:?} is not a number", path.display(), n + 1));
         }
-        let idx = v["idx"].as_u64().unwrap_or(items.len() as u64);
+        let idx = match &v["idx"] {
+            Value::Null => items.len() as u64,
+            idx => idx.as_u64().ok_or_else(|| format!("{}:{}: `idx` {idx} is not a whole number from 0 on", path.display(), n + 1))?,
+        };
+        if !seen.insert(idx) {
+            return Err(format!("{}:{}: idx {idx} occurs twice", path.display(), n + 1));
+        }
         items.push(Item { idx, question, gold });
     }
     if items.len() < limit {
@@ -198,14 +205,21 @@ pub fn row_line(r: &Value) -> String {
 
 /// Every item through `concurrency` workers that each take the next item when free, as the
 /// harness's workers did. Rows are written to `out` as they finish (one line each, flushed) and
-/// returned sorted by `idx`, with the wall time of the whole run.
-pub fn run(t: &Target, items: &[Item], cfg: &GsmConfig, out: Option<&mut (dyn Write + Send)>, log: &mut (dyn FnMut(String) + Send)) -> (Vec<Value>, f64) {
+/// returned sorted by `idx`, with the wall time of the whole run and whether all of them were written.
+/// After the first that could not be, none is: a file with a gap would pass for a whole one.
+pub fn run(
+    t: &Target,
+    items: &[Item],
+    cfg: &GsmConfig,
+    out: Option<&mut (dyn Write + Send)>,
+    log: &mut (dyn FnMut(String) + Send),
+) -> (Vec<Value>, f64, io::Result<()>) {
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::with_capacity(items.len()));
-    let sink = Mutex::new((out, log, 0usize));
+    let sink = Mutex::new((out, log, 0usize, Ok(())));
     let t0 = Instant::now();
     std::thread::scope(|scope| {
-        for _ in 0..cfg.concurrency.max(1) {
+        for _ in 0..cfg.concurrency.clamp(1, items.len().max(1)) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(item) = items.get(i) else { break };
@@ -216,10 +230,10 @@ pub fn run(t: &Target, items: &[Item], cfg: &GsmConfig, out: Option<&mut (dyn Wr
                 let reply = t.chat(&body);
                 let r = row(item, reply.as_ref().map_err(String::as_str));
                 let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-                let (out, log, done) = &mut *s;
-                if let Some(w) = out.as_mut() {
-                    let _ = writeln!(w, "{}", row_line(&r));
-                    let _ = w.flush();
+                let (out, log, done, written) = &mut *s;
+                if let Some(Err(e)) = out.as_mut().map(|w| writeln!(w, "{}", row_line(&r)).and_then(|()| w.flush())) {
+                    log(format!("gsm8k: the row of idx {} could not be written ({e}), and the later ones will not be", item.idx));
+                    (*out, *written) = (None, Err(e));
                 }
                 *done += 1;
                 if *done % 25 == 0 || *done == items.len() || r.get("error").is_some() {
@@ -238,7 +252,7 @@ pub fn run(t: &Target, items: &[Item], cfg: &GsmConfig, out: Option<&mut (dyn Wr
     let wall_s = t0.elapsed().as_secs_f64();
     let mut rows = rows.into_inner().unwrap_or_else(|e| e.into_inner());
     rows.sort_by_key(|r| r["idx"].as_u64().unwrap_or(u64::MAX));
-    (rows, wall_s)
+    (rows, wall_s, sink.into_inner().unwrap_or_else(|e| e.into_inner()).3)
 }
 
 /// The harness's summary of a run's rows (`wall_s` as measured by the caller), plus `errors`. What came of a failed request
@@ -509,5 +523,22 @@ mod tests {
         std::fs::write(&f, "{\"question\": \"c?\", \"gold\": \"many\"}\n").unwrap();
         assert!(load_dataset(&f, 1).unwrap_err().contains("not a number"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_idx_names_one_item_of_a_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |idx: &[&str]| {
+            let f = dir.path().join("t.jsonl");
+            std::fs::write(&f, idx.iter().map(|idx| format!("{{{idx}\"question\": \"q?\", \"gold\": \"3\"}}\n")).collect::<String>()).unwrap();
+            load_dataset(&f, idx.len()).map(|items| items.iter().map(|i| i.idx).collect::<Vec<_>>())
+        };
+        assert_eq!(load(&["\"idx\": 4, ", "", "\"idx\": null, "]), Ok(vec![4, 1, 2]), "a row without one goes by its place");
+        for bad in ["\"idx\": \"7\", ", "\"idx\": -1, ", "\"idx\": 1.5, "] {
+            assert!(load(&["", bad]).is_err_and(|why| why.contains("t.jsonl:2: ") && why.contains("`idx`")), "{bad}: {:?}", load(&["", bad]));
+        }
+        for twice in [["\"idx\": 3, ", "\"idx\": 3, "], ["\"idx\": 1, ", ""]] {
+            assert!(load(&twice).is_err_and(|why| why.contains("t.jsonl:2: ") && why.contains("twice")), "{twice:?}: {:?}", load(&twice));
+        }
     }
 }

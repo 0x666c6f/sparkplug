@@ -10,7 +10,7 @@ each temperature or suite in it. A row needs a commit of this repository and the
 after the run. A report that lacks one of them is refused, and so is a report on a server that runs on another
 machine: the load in it is the client's. If one report is refused, nothing is written.
 
-Exit codes: 0; 1 if a report was refused or a row breaks a rule; 2 for a wrong call.
+Exit codes: 0; 1 if a report was refused, a row breaks a rule or a file cannot be read; 2 for a wrong call.
 """
 import argparse
 import datetime
@@ -61,17 +61,25 @@ class Refused(Exception):
 
 def git(*args):
     """What git prints about this repository, or None."""
-    done = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+    except OSError as why:
+        raise SystemExit(f"ledger: git does not run: {why}") from None
     return done.stdout.strip() if done.returncode == 0 else None
 
 
-def commit_of(sha):
-    """The commit a report names, shortened. One this repository does not have cannot be built again."""
+def commit_name(sha):
+    """What a report or a row names, if it can be the name of a commit."""
     if not sha or sha == "unknown":
         raise Refused("it names no commit")
     if not re.fullmatch(r"[0-9a-f]{7,40}", str(sha)):
         raise Refused(f"`{sha}` is not a commit")
-    short = git("rev-parse", "--short=7", "--verify", "--quiet", f"{sha}^{{commit}}")
+    return sha
+
+
+def commit_of(sha):
+    """The commit a report names, shortened. One this repository does not have cannot be built again."""
+    short = git("rev-parse", "--short=7", "--verify", "--quiet", f"{commit_name(sha)}^{{commit}}")
     if short is None:
         raise Refused(f"this repository has no commit {sha}")
     return short
@@ -80,14 +88,20 @@ def commit_of(sha):
 def is_here(url):
     """Whether a server behind this URL runs on the machine of its client."""
     host = urlsplit(url).hostname or ""
-    return host in ("localhost", "::1", "0.0.0.0", socket.gethostname()) or host.startswith("127.")
+    # A name may begin with 127 as well, and `hostname` is in small letters.
+    return host in ("localhost", "::1", "0.0.0.0", socket.gethostname().lower()) or bool(re.fullmatch(r"127(\.\d+){1,3}", host))
+
+
+def measured(v):
+    """Whether it is a number: null stands for what was not measured."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def load_of(report, url):
     """The one-minute load averages before and after a run."""
     of = report.get("host_load") or {}
     ends = [(of.get(when) or [None])[0] for when in ("before", "after")]
-    if None in ends:
+    if not all(measured(x) and x >= 0 for x in ends):
         raise Refused("it does not say how busy the machine was (`host_load`)")
     if url and not is_here(url):
         raise Refused(f"its server ran on another machine ({urlsplit(url).hostname}), so the load in it is the client's: measure from there")
@@ -96,7 +110,7 @@ def load_of(report, url):
 
 def number(v, digits=1):
     """A number, or None for what was not measured."""
-    return f"{v:,.{digits}f}" if isinstance(v, (int, float)) and math.isfinite(v) else None
+    return f"{v:,.{digits}f}" if measured(v) else None
 
 
 def said(form, v, digits=1):
@@ -133,6 +147,12 @@ def k_of(report, asked=None):
     return named("K", asked) if asked is not None else f"K up to {own}" if isinstance(own, int) else named("K", own)
 
 
+def streams_of(setting, prompts):
+    """What a setting is called next to the others of its row. The kinds of text all run at c1: there its key says which it is."""
+    kind = re.match(r"c\d+_t[^_]+_([a-z]+)", setting.get("key") or "") if prompts == "kinds" else None
+    return f"c{setting['concurrency']}" + (f" {kind[1]}" if kind else "")
+
+
 def decode_rows(report):
     cfg = report["config"]
     prompts = prompt_of(cfg.get("prompt_blake3_16")) if cfg["prompts"] == "same" else f"{cfg['prompts']} prompts"
@@ -143,12 +163,13 @@ def decode_rows(report):
         numbers = []
         for s in sorted(settings, key=lambda s: s["concurrency"]):
             x = s["summary"]
+            itl, ttft = x["itl_ms"] or {}, x["ttft_ms"] or {}  # null where no answer came in more than one piece, or none had text
             of = said("{} tok/s incl. TTFT", x["tok_s_incl_ttft"].get("mean")) + said("{} decode", x["decode_tok_s"].get("mean"))
-            of += said("ITL p50 {} ms", x["itl_ms"].get("p50"), 2) + said("TTFT p50 {} ms", x["ttft_ms"].get("p50"))
+            of += said("ITL p50 {} ms", itl.get("p50"), 2) + said("TTFT p50 {} ms", ttft.get("p50"))
             of += said("{} drafts a step", x.get("drafts_per_step") if k is None else None, 2)
             if of and not x["conformance"]["ok"]:
                 of.append("**not conformant**")
-            numbers += [f"c{s['concurrency']}: {', '.join(of)}"] if of else []
+            numbers += [f"{streams_of(s, cfg['prompts'])}: {', '.join(of)}"] if of else []
         method = joined("prod-bench decode", prompts, f"{cfg['max_tokens']} tokens", f"T = {t:g}", k_of(report, k), f"{cfg['warm_passes']} warm passes")
         yield method, "; ".join(numbers)
 
@@ -180,7 +201,8 @@ def load_rows(report):
 
 
 def found(cases):
-    return [f"{sum(c['passed'] for c in cases)} of {len(cases)} found", *failures(sum(bool(c.get("error")) for c in cases))]
+    """What came of the questions, and nothing if there was none: 0 of 0 are numbers that say nothing."""
+    return [f"{sum(c['passed'] for c in cases)} of {len(cases)} found", *failures(sum(bool(c.get("error")) for c in cases))] if cases else []
 
 
 def needle_rows(report):
@@ -203,12 +225,14 @@ def gsm8k_rows(report):
     numbers = [f"{x['correct']} of {x['n']} correct", *failures(x.get("errors")), *said("{} tok/s", x.get("agg_tok_s"))]
     if pair:
         numbers.append(f"McNemar p = {pair['exact_two_sided_p']:.4f} against {pair['control_correct']} ({pair['control_label']})")
-    yield joined("prod-bench gsm8k", f"T = {cfg['temperature']:g}", k_of(report), f"c{cfg['concurrency']}", f"max_tokens {cfg['max_tokens']}"), ", ".join(numbers)
+    method = joined("prod-bench gsm8k", f"T = {cfg['temperature']:g}", k_of(report), f"c{cfg['concurrency']}", f"max_tokens {cfg['max_tokens']}")
+    yield method, ", ".join(numbers) if x["n"] else ""
 
 
 def real_bench_rows(report):
     cfg, x = report["config"], report["results"]["summary"]
-    yield joined("prod-bench real-bench", f"c{cfg['concurrency']}", f"T = {cfg['temperature']:g}"), f"{x['passed']} of {x['n']} passed, {x['errors']} errors"
+    numbers = f"{x['passed']} of {x['n']} passed, {x['errors']} errors" if x["n"] else ""
+    yield joined("prod-bench real-bench", f"c{cfg['concurrency']}", f"T = {cfg['temperature']:g}"), numbers
 
 
 PROD_BENCH = {"decode": decode_rows, "load": load_rows, "needle": needle_rows, "long": long_rows, "gsm8k": gsm8k_rows, "real-bench": real_bench_rows}
@@ -342,7 +366,16 @@ def rows_of(report, source, note=None):
 
 
 def line(row):
-    return "| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |"
+    """A row as one line of the table, whatever a note or the name of a file holds: a line break would end the table there."""
+    return "| " + " | ".join(" ".join(cell.split()).replace("|", "\\|") for cell in row) + " |"
+
+
+def read(path):
+    """The text of a ledger."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as why:
+        raise SystemExit(f"ledger: {path}: {why}") from None
 
 
 def table(text):
@@ -358,18 +391,29 @@ def table(text):
 
 def add(path, rows):
     """Writes the rows below the last one."""
-    lines, begin, end = table(path.read_text(encoding="utf-8"))
+    lines, begin, end = table(read(path))
     new = [line(r) for r in rows]
     for one in new:
         if one in lines[begin:end] or new.count(one) > 1:
             raise Refused(f"it is in the ledger already: {one}")
     lines[end:end] = new
-    path.write_text("\n".join(lines), encoding="utf-8")
+    try:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    except OSError as why:
+        raise SystemExit(f"ledger: {path}: {why}") from None
 
 
 def here(text):
     """{earlier name: name in this repository's history} of the commits that have two, from the ledger's own table."""
     return dict(re.findall(r"^\| ([0-9a-f]{7,40}) \| ([0-9a-f]{7,40}) \|$", text, re.M))
+
+
+def is_day(text):
+    """Whether it is a date as the script writes it. Python reads `20261222` and `2026-W52-2` too."""
+    try:
+        return datetime.date.fromisoformat(text).isoformat() == text
+    except ValueError:
+        return False
 
 
 def faults(text, known=commit_of):
@@ -378,15 +422,16 @@ def faults(text, known=commit_of):
     names = here(text)
     seen = set()
     for at in range(begin, end):
-        cells = [c.strip() for c in re.split(r"(?<!\\)\|", lines[at])[1:-1]]
+        _, *cells, rest = [c.strip() for c in re.split(r"(?<!\\)\|", lines[at])]
         where = f"line {at + 1}"
+        if rest:
+            yield f"{where}: it does not end in a bar"
+            continue
         if len(cells) != len(COLUMNS):
             yield f"{where}: {len(cells)} cells instead of {len(COLUMNS)}"
             continue
         day, commit, load, method, numbers, source = cells
-        try:
-            datetime.date.fromisoformat(day)
-        except ValueError:
+        if not is_day(day):
             yield f"{where}: `{day}` is not a date"
         try:
             known(names.get(commit, commit))
@@ -399,6 +444,10 @@ def faults(text, known=commit_of):
         if lines[at] in seen:
             yield f"{where}: it is there twice"
         seen.add(lines[at])
+    # Whatever stands between two rows ends the table, and the rows below it are held to nothing.
+    for at, one in enumerate(lines, 1):
+        if not begin < at <= end and re.match(r"\|\s*\d{4}-\d{2}-\d{2}\s*\|", one):
+            yield f"line {at}: a row outside of the table"
 
 
 def main(argv=None):
@@ -411,10 +460,11 @@ def main(argv=None):
     if (a.what == "check") == bool(a.reports):
         ap.error("`check` takes no report" if a.reports else f"`{a.what}` needs a report")
     if a.what == "check":
-        # A shallow clone, as in CI, has the ledger and not the commits it names.
-        shallow = git("rev-parse", "--is-shallow-repository") != "false"
-        found = list(faults(a.ledger.read_text(encoding="utf-8"), known=(lambda sha: sha) if shallow else commit_of))
-        print("\n".join(found) if found else f"ledger: every row has its commit and its load{' (the commits were not looked up: a shallow clone)' if shallow else ''}")
+        # A shallow clone, as in CI, has the ledger and not the commits it names. That each row names one it can see.
+        shallow = git("rev-parse", "--is-shallow-repository")
+        blind = {"false": None, "true": "a shallow clone"}.get(shallow, "git does not know this repository")
+        found = list(faults(read(a.ledger), known=commit_name if blind else commit_of))
+        print("\n".join(found) if found else f"ledger: every row has its commit and its load{f' (the commits were not looked up: {blind})' if blind else ''}")
         return 1 if found else 0
     rows, refused = [], 0
     for path in a.reports:
@@ -423,7 +473,7 @@ def main(argv=None):
         except (OSError, ValueError, Refused) as why:
             print(f"ledger: {path}: {why}", file=sys.stderr)
             refused += 1
-        except (KeyError, TypeError, AttributeError, IndexError) as why:
+        except (KeyError, TypeError, AttributeError, IndexError, ArithmeticError) as why:
             print(f"ledger: {path}: it is not laid out as this script knows a report ({type(why).__name__}: {why})", file=sys.stderr)
             refused += 1
     if not refused:

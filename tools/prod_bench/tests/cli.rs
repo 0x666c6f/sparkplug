@@ -1344,3 +1344,194 @@ fn prompts_and_usage_errors() {
     let o = run(&["needle", "--url", &format!("http://127.0.0.1:{port}")]);
     assert_eq!(code(&o), 1, "{}", stderr(&o));
 }
+
+#[test]
+fn what_would_measure_nothing_is_refused_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("spark_real_bench")).unwrap();
+    let (here, ds) = (path(dir.path()), dataset(dir.path(), &[true]));
+    let gsm = ["gsm8k", "--dataset", path(&ds)];
+    let real = ["real-bench", "--harness", here, "--out-dir", here];
+    for (command, bad) in [
+        (&["needle"][..], &["--request-timeout", "0"][..]),
+        (&["needle"], &["--max-tokens", "0"]),
+        (&["decode"], &["--concurrency", "4,1,4"]),
+        (&["decode"], &["--temperatures", "0,0.6,0.0"]),
+        (&["suite", "--out-dir", here], &["--batch-concurrency", "4,4"]),
+        (&gsm, &["--gsm8k-limit", "0"]),
+        (&gsm, &["--gsm8k-limit", "1", "--gsm8k-concurrency", "0"]),
+        (&gsm, &["--gsm8k-limit", "1", "--gsm8k-max-tokens", "0"]),
+        (&real, &["--runs", "0"]),
+        (&real, &["--max-tokens", "0"]),
+        (&["load"], &["--rate", "1e-20"]),
+    ] {
+        let o = run(&[command, &["--url", "http://127.0.0.1:9"], bad].concat());
+        assert!(code(&o) == 2 && stderr(&o).contains(bad[bad.len() - 2]), "{command:?} {bad:?}: {} {}", code(&o), stderr(&o));
+    }
+    // Nor is a suite that has everything skipped a suite that passed.
+    let o = run(&["suite", "--out-dir", here, "--url", "http://127.0.0.1:9", "--skip-decode", "--skip-batch", "--skip-needle"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("nothing left to run"), "{} {}", code(&o), stderr(&o));
+    // A mock without a slot would let every request wait for ever, and one that reads no token a second would never answer.
+    for bad in [["--slots", "0"], ["--prefill-tok-s", "0"]] {
+        let child = command().arg("mock-serve").args(bad).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut child = Reaped(child);
+        let mut line = String::new();
+        BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.is_empty() && child.0.wait().unwrap().code() == Some(2), "{bad:?}: it serves on {line}");
+    }
+}
+
+#[test]
+fn a_url_or_a_key_that_cannot_be_used_is_a_usage_error() {
+    for (url, why) in [
+        ("https://h:1", "only http:// is spoken here"),
+        ("http://h:0", "not a port"),
+        ("http://::1", "in brackets"),
+        ("http://h:1/v1?x=1", "has no place in the URL"),
+        ("http://me:sekrit@h:1", "--api-key"),
+    ] {
+        let o = run(&["needle", "--url", url]);
+        assert!(code(&o) == 2 && stderr(&o).contains(why) && !stderr(&o).contains("sekrit"), "{url}: {} {}", code(&o), stderr(&o));
+    }
+    let o = run(&["needle", "--url", "http://127.0.0.1:9", "--api-key", "sekrit\n"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("the API key") && !stderr(&o).contains("sekrit"), "{} {}", code(&o), stderr(&o));
+}
+
+#[test]
+fn a_temperature_of_minus_zero_is_zero() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("decode.json");
+    let o = run(&short(&m.url(), &["--temperatures=-0", "--out", path(&out)]));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!((keys(&read_json(&out)), m.bodies()[0]["temperature"].to_string()), (vec!["c1_t0"], "0.0".to_string()));
+}
+
+/// An output whose reader has gone, as behind `| head`.
+#[cfg(unix)]
+fn closed() -> Stdio {
+    let (ours, _) = std::os::unix::net::UnixStream::pair().unwrap();
+    Stdio::from(std::os::fd::OwnedFd::from(ours))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_has_left_costs_neither_the_files_nor_the_exit_code() {
+    let o = command().arg("prompt").stdout(closed()).output().unwrap();
+    assert_eq!((code(&o), stderr(&o).as_str()), (0, ""));
+
+    let m = MockServer::start(MockConfig { chatty_needle: true, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let needle = |out: &Path| {
+        let mut c = command();
+        c.args(["needle", "--url", &m.url(), "--gate", "--out", path(out)]).stdout(closed());
+        c
+    };
+    let o = needle(&file("a.json")).output().unwrap();
+    assert!(code(&o) == 8 && stderr(&o).contains("G-A2 fail: 0 / 3") && file("a.json").exists(), "{} {}", code(&o), stderr(&o));
+    let o = needle(&file("b.json")).stderr(closed()).output().unwrap();
+    assert!(code(&o) == 8 && file("b.json").exists(), "nor does one that has left the progress: {}", code(&o));
+
+    let (empty, kept) = (file("empty.json"), file("kept.json"));
+    std::fs::write(&empty, r#"{"tool": "prod-bench", "kind": "decode", "config": {"prompts": "suite"}, "results": {"settings": []}}"#).unwrap();
+    let m = MockServer::start(MockConfig { chunk_ms: 0, ..quick() }, 0).unwrap();
+    let matrix = ["matrix", "--url", &m.url(), "--concurrency", "1", "--k", "2", "--reference", path(&empty), "--write-reference", path(&kept)];
+    let o = command().args(matrix).stdout(closed()).output().unwrap();
+    assert!(code(&o) == 0 && kept.exists(), "{} {}", code(&o), stderr(&o));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_costs_the_file_it_is_about_and_is_said() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (ds, out, md) = (dataset(dir.path(), &[true, true]), dir.path().join("gsm8k.json"), dir.path().join("needle.md"));
+    let o = run(&["gsm8k", "--url", &m.url(), "--dataset", path(&ds), "--gsm8k-limit", "2", "--out-jsonl", "/dev/full", "--out", path(&out)]);
+    assert!(code(&o) == 1 && stderr(&o).contains("error: /dev/full: "), "rows that are not there are no success: {} {}", code(&o), stderr(&o));
+    assert!(stdout(&o).contains("2 / 2") && read_json(&out)["results"]["summary"]["n"] == 2, "the rest is: {}", stdout(&o));
+
+    let o = run(&["needle", "--url", &m.url(), "--out", "/dev/full", "--out-md", path(&md), "--gate"]);
+    assert!(code(&o) == 1 && stderr(&o).contains("error: /dev/full: ") && stderr(&o).contains("G-A2 pass"), "{} {}", code(&o), stderr(&o));
+    assert!(stdout(&o).contains("3 / 3") && md.exists(), "{}", stdout(&o));
+    let o = command().args(["prompt"]).stdout(std::fs::File::options().write(true).open("/dev/full").unwrap()).output().unwrap();
+    assert!(code(&o) == 1 && stderr(&o).starts_with("prod-bench: error: stdout: "), "{} {}", code(&o), stderr(&o));
+
+    // One file of a suite.
+    let all = dir.path().join("suite");
+    std::fs::create_dir(&all).unwrap();
+    std::os::unix::fs::symlink("/dev/full", all.join("needle.json")).unwrap();
+    let suite = ["suite", "--skip-decode", "--skip-batch", "--gsm8k-dataset", path(&ds), "--gsm8k-limit", "2", "--out-dir", path(&all)];
+    let o = run(&[&suite[..], &["--url", &m.url()]].concat());
+    assert!(code(&o) == 1 && stderr(&o).contains("needle.json: "), "{} {}", code(&o), stderr(&o));
+    assert!(stdout(&o).contains("3 / 3") && stdout(&o).contains("2 / 2"), "{}", stdout(&o));
+    assert!(["gsm8k.jsonl", "gsm8k.json", "report.md"].iter().all(|f| all.join(f).exists()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_real_bench_run_whose_file_cannot_be_written_is_reported_all_the_same() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let python = harness(dir.path(), 22);
+    // While the first run goes on, something takes the place its result was to have.
+    let script = std::fs::read_to_string(&python).unwrap() + "if [ $(wc -l < calls) -eq 1 ]; then mkdir \"${2%.run.json}.json\"; fi\n";
+    std::fs::write(&python, script).unwrap();
+    let real = ["real-bench", "--harness", path(dir.path()), "--python", path(&python), "--out-dir", path(&out), "--runs", "2"];
+    let o = run(&[&real[..], &["--url", &m.url()]].concat());
+    assert!(code(&o) == 1 && stderr(&o).contains("real-bench-1.json: "), "{} {}", code(&o), stderr(&o));
+    assert!(stdout(&o).matches("## spark-real-bench").count() == 2 && out.join("real-bench-2.json").is_file(), "{}", stdout(&o));
+}
+
+#[test]
+fn where_a_result_cannot_go_is_said_before_the_first_request() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dataset(dir.path(), &[true]);
+    // A file where a directory would have to be, and a directory where the file would.
+    let (below, itself) = (ds.join("x.json"), dir.path().to_path_buf());
+    let below = path(&below);
+    // Nothing is there, and nothing can be: no file has so long a name.
+    let never = itself.join("x".repeat(300));
+    let (taken, harness) = (itself.join("suite"), itself.join("harness"));
+    std::fs::create_dir_all(taken.join("gsm8k.jsonl")).unwrap();
+    std::fs::create_dir_all(harness.join("spark_real_bench")).unwrap();
+    let load = ["load", "--requests", "2", "--edge-requests", "0", "--rate", "100", "--prompt-tokens", "150", "--shared", "0", "--max-tokens", "8"];
+    for args in [
+        &["needle", "--out", below][..],
+        &["needle", "--out-md", path(&itself)],
+        &["decode", "--concurrency", "1", "--max-tokens", "8", "--out", below],
+        &["gsm8k", "--dataset", path(&ds), "--gsm8k-limit", "1", "--out", below],
+        &["matrix", "--concurrency", "1", "--k", "2", "--max-tokens", "8", "--out", below],
+        &["suite", "--skip-decode", "--skip-batch", "--out-dir", below],
+        &["suite", "--skip-decode", "--skip-batch", "--gsm8k-dataset", path(&ds), "--gsm8k-limit", "1", "--out-dir", path(&taken)],
+        &["real-bench", "--harness", path(&harness), "--out-dir", below],
+        &["needle", "--out", path(&never)],
+        &[&load[..], &["--out", below]].concat(),
+    ] {
+        let o = run(&[args, &["--url", &m.url()]].concat());
+        assert!(code(&o) == 1 && stderr(&o).contains(path(&itself)), "{args:?}: {} {}", code(&o), stderr(&o));
+        assert_eq!(m.requests(), 0, "{args:?}");
+    }
+    // To ask changes nothing: no empty file is left, and one that was there holds what it held.
+    let (new, old) = (itself.join("new.json"), itself.join("old.json"));
+    std::fs::write(&old, "a result").unwrap();
+    for out in [&new, &old] {
+        let o = run(&["needle", "--url", &m.url(), "--out", path(out), "--out-md", path(&itself)]);
+        assert!(code(&o) == 1 && m.requests() == 0, "{} {}", code(&o), stderr(&o));
+    }
+    assert!(!new.exists() && std::fs::read_to_string(&old).unwrap() == "a result");
+}
+
+#[test]
+fn a_batch_larger_than_the_prompts_is_measured_and_never_kept() {
+    let m = MockServer::start(MockConfig { max_concurrency: 32, chunk_ms: 0, ..quick() }, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("kept.json");
+    let args = ["matrix", "--url", &m.url(), "--concurrency", "17", "--k", "2", "--max-tokens", "256"];
+    let o = run(&[&args[..], &["--write-reference", path(&kept)]].concat());
+    assert!(code(&o) == 2 && stderr(&o).contains("17 streams on 16 suite prompts") && m.requests() == 0, "{} {}", code(&o), stderr(&o));
+    let o = run(&[&args[..], &["--warm-passes", "1"]].concat());
+    assert!(code(&o) == 4 && stdout(&o).contains("c17_t0_suite_k2"), "{} {}", code(&o), stderr(&o));
+}

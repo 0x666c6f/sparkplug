@@ -354,11 +354,18 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
     out
 }
 
+/// Why c streams cannot have a suite prompt each, as those of a gate and of a reference do.
+pub(crate) fn off_suite(c: usize) -> Option<String> {
+    (c > prompts::SUITE_PROMPTS).then(|| format!("{c} streams on {} suite prompts: some of them share one", prompts::SUITE_PROMPTS))
+}
+
 /// What keeps a setting from being the batch its gate is defined on, at whichever K it ran.
 pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
     let mut why = vec![];
-    if setting["prompts_blake3_16"] != json!(prompts::SUITE_BLAKE3_16[..c]) {
-        why.push(format!("the gate is measured on suite prompts 0 to {}, one a stream; this run sent others", c - 1));
+    if let Some(shared) = off_suite(c) {
+        why.push(shared);
+    } else if setting["prompts_blake3_16"] != json!(prompts::SUITE_BLAKE3_16[..c]) {
+        why.push(format!("the gate is measured on suite prompts 0 to {}, one a stream; this run sent others", c.saturating_sub(1)));
     } else if setting["summary"]["conformance"]["prompt_tokens_ok"] != true {
         why.push("the server is not known to have counted the prompts' own tokens".into());
     }
@@ -572,6 +579,9 @@ fn needle_gates(e: &Value) -> Vec<Gate> {
     }
     if let Some(n) = cases.iter().filter_map(|c| c["prompt_tokens"].as_u64()).min().filter(|n| *n < G_A2_MIN_PROMPT_TOKENS) {
         why.push(format!("the server counted {n} prompt tokens: not a 32K context"));
+    } else if cases.iter().any(|c| c["prompt_tokens"].is_null() && !c["error"].is_string()) {
+        // A failed request has no usage to check.
+        why.push("the server does not say how many tokens it read: not known to be a 32K context".into());
     }
     why.extend(off_fields(e, 0.0, false));
     why.extend(off_model(e));
@@ -1652,7 +1662,14 @@ mod tests {
             gates(&with(&env(&[true, true, false]), &[("/results/cases/2/error", json!("HTTP 500"))]))[0].reason.as_deref(),
             Some("1 request(s) failed")
         );
+        // As it is written when a request fails: without a count of its prompt.
+        let gone = with(
+            &env(&[true, true, false]),
+            &[("/results/cases/2", json!({"passed": false, "error": "HTTP 500", "prompt_blake3_16": prompts::NEEDLE_BLAKE3_16[2]}))],
+        );
+        assert_eq!((gates(&gone)[0].verdict, gates(&gone)[0].reason.as_deref()), (Verdict::Fail, Some("1 request(s) failed")));
         for (changed, value, reason) in [
+            ("/results/cases/1/prompt_tokens", Value::Null, "does not say how many tokens"),
             ("/results/cases/1/prompt_blake3_16", json!("dd3d9ff2d2ea746c"), "the prompts are not the gate's"),
             ("/results/cases/0/prompt_tokens", json!(4096), "counted 4096 prompt tokens: not a 32K context"),
             ("/config/max_tokens", json!(4096), "max_tokens 4096"),

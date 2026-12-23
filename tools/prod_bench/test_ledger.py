@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ledger  # noqa: E402
@@ -89,6 +90,23 @@ class OfProdBench(unittest.TestCase):
     def test_a_run_that_was_not_conformant_says_so(self):
         self.assertIn("c4: 400.0 tok/s incl. TTFT", row(decode(setting(4, 29.25, ok=False)))[1])
         self.assertIn("**not conformant**", row(decode(setting(4, 29.25, ok=False)))[1])
+
+    def test_each_kind_of_text_is_named(self):
+        """The five of them run at c1: without its name none of five numbers says whose it is."""
+        def kind(name, itl, k):
+            return {**setting(1, itl, k=k), "key": f"c1_t0_{name}_k{k}"}
+
+        rows = ledger.rows_of(decode(kind("edit", 14.1, 2), kind("prose", 19.2, 2), kind("edit", 17.3, "auto"), prompts="kinds"), "x")
+        self.assertEqual([re.findall(r"(c1[^:]*): .*?ITL p50 ([0-9.]+)", r[4]) for r in rows], [[("c1 edit", "14.10"), ("c1 prose", "19.20")], [("c1 edit", "17.30")]])
+        self.assertTrue(rows[0][3].startswith("prod-bench decode, kinds prompts, 256 tokens, T = 0, K = 2"), rows[0][3])
+        # The keys of the other sweeps say nothing that the method does not.
+        self.assertTrue(row(decode({**setting(4, 29.25), "key": "c4_t0_suite"}))[1].startswith("c4: 400.0"))
+
+    def test_what_was_not_measured_is_left_out(self):
+        """Answers that came in one piece have no gap between their tokens, and no decode rate."""
+        whole = setting(4, None)
+        whole["summary"].update(itl_ms=None, ttft_ms=None, decode_tok_s={"mean": None, "values": []})
+        self.assertEqual(row(decode(whole))[1], "c4: 400.0 tok/s incl. TTFT, 0.50 drafts a step")
 
     def test_load(self):
         def rate(r, ttft, refused=0):
@@ -260,6 +278,9 @@ class Refused(Files):
     def test_without_the_load(self):
         for of in (None, {}, {"before": [4.1, 9, 9]}, {"before": [4.1, 9, 9], "after": None}, {"before": [], "after": []}):
             self.refused({**decode(), "host_load": of}, "how busy the machine was")
+        # What `check` would not take for a load is not written in the first place.
+        for no_load in (float("nan"), float("inf"), -1.0, True, "4.1"):
+            self.refused({**decode(), "host_load": {"before": [4.1, 9, 9], "after": [no_load, 9, 9]}}, "how busy the machine was")
         report = bench("decode", DECODE, WARM)
         del report["host_load"]
         self.refused(report, "how busy the machine was")
@@ -268,6 +289,13 @@ class Refused(Files):
         self.refused(decode(url="http://192.0.2.7:8011/v1"), "ran on another machine (192.0.2.7)")
         for host in ("127.0.0.1", "localhost", "[::1]", "0.0.0.0", socket.gethostname().lower()):
             self.assertTrue(ledger.is_here(f"http://{host}:8011/v1"), host)
+        self.assertTrue(ledger.is_here("http://127.1:8011"), "as short as the system takes it")
+        for host in ("127.example.org", "127.0.0.1.example.org", "localhost.example.org"):
+            self.assertFalse(ledger.is_here(f"http://{host}:8011/v1"), host)
+        # A URL is read in small letters, whatever the machine calls itself.
+        with mock.patch.object(ledger.socket, "gethostname", return_value="Bench-1"):
+            self.assertTrue(ledger.is_here("http://Bench-1:8011"))
+            self.assertFalse(ledger.is_here("http://bench-2:8011"))
 
     def test_another_server(self):
         self.refused(decode(server="vllm"), "its server is vllm")
@@ -281,6 +309,21 @@ class Refused(Files):
         empty = setting(1, None)
         empty["summary"].update(tok_s_incl_ttft={"mean": None}, decode_tok_s={"mean": None}, ttft_ms={}, drafts_per_step=None)
         self.refused(decode(empty), "it has no numbers")
+
+    def test_a_run_without_a_question(self):
+        """0 of 0 are numbers to look at, and say nothing."""
+        none = {"correct": 0, "n": 0, "errors": 0, "agg_tok_s": 0.0}
+        self.refused(prod("gsm8k", {"temperature": 0.0, "concurrency": 1, "max_tokens": 1024}, {"summary": none}), "it has no numbers")
+        self.refused(prod("real-bench", {"concurrency": 1, "temperature": 0.0}, {"summary": {"passed": 0, "n": 0, "errors": 0}}), "it has no numbers")
+        self.refused(prod("needle", {}, {"cases": []}), "it has no numbers")
+        self.refused(prod("long", {"window": 131072}, {"cases": [], "decode": None}), "it has no numbers")
+
+    def test_a_number_beyond_all_bounds(self):
+        for of in ({"started_unix": 1e300}, {"started_unix": 10**400}, {"host_load": {"before": [10**400], "after": [1.0]}}):
+            path = self.report({**decode(), **of})
+            status, out, err = run("add", path, "--ledger", self.ledger)
+            self.assertEqual((status, out), (1, ""), of)
+            self.assertIn("nothing was written", err)
 
     def test_what_is_not_a_report(self):
         self.refused("{", "Expecting property name")
@@ -338,6 +381,16 @@ class Add(Files):
         self.assertIn("5 warm passes, --step-batch 4 \\| alone | c1: ", self.ledger.read_text(encoding="utf-8"))
         self.assertEqual(run("check", "--ledger", self.ledger)[0], 0)
 
+    def test_a_row_is_one_line(self):
+        """A line break in it would end the table there: neither the rest of the row nor any row below it would be checked again."""
+        for note, name in (("two\nlines", "a.json"), ("three\r\nof\rthem\n", "b\nc.json")):
+            self.assertEqual(run("add", self.report(decode(), name), "--note", note, "--ledger", self.ledger)[0], 0)
+        lines = self.ledger.read_text(encoding="utf-8").split("\n")
+        self.assertEqual([len(lines), lines[-1]], [7, ""], lines)
+        self.assertIn(" two lines | c1: ", lines[4])
+        self.assertTrue(" three of them | c1: " in lines[5] and lines[5].endswith("| `b c.json` |"), lines[5])
+        self.assertEqual(run("check", "--ledger", self.ledger)[0], 0)
+
     def test_the_day_is_utc(self):
         rows = ledger.rows_of({**decode(), "started_unix": 1797895800}, "x")  # 23:30 UTC, half past midnight in Paris
         self.assertEqual(rows[0][0], "2026-12-21")
@@ -345,6 +398,14 @@ class Add(Files):
     def test_a_file_without_a_ledger(self):
         self.ledger.write_text("# Notes\n", encoding="utf-8")
         self.assertIn("no table", str(run("add", self.report(decode()), "--ledger", self.ledger)[0]))
+
+    def test_a_ledger_that_cannot_be_read_or_written(self):
+        """It is said in a line, and ends with 1, as whatever goes wrong with a ledger does."""
+        missing, report = self.folder / "no" / "LEDGER.md", self.report(decode())
+        for args in (("check",), ("add", report)):
+            self.assertIn("No such file", str(run(*args, "--ledger", missing)[0]), args)
+        with mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied")):
+            self.assertIn("Permission denied", str(run("add", report, "--ledger", self.ledger)[0]))
 
 
 class Check(unittest.TestCase):
@@ -377,10 +438,22 @@ class Check(unittest.TestCase):
             self.assertEqual(list(ledger.faults(names + EMPTY + row)), faults)
 
     def test_the_other_columns(self):
-        self.assertEqual(self.planted("Date", "yesterday"), ["line 5: `yesterday` is not a date"])
+        for day in ("yesterday", "20261222", "2026-W52-2", "2026-12-32"):
+            self.assertEqual(self.planted("Date", day), [f"line 5: `{day}` is not a date"])
         for column, value in (("Method", ""), ("Source", ""), ("Numbers", ""), ("Numbers", "faster")):
             self.assertEqual(self.planted(column, value), ["line 5: a row needs a method, numbers and a source"])
         self.assertEqual(self.faults(self.GOOD[:-1]), ["line 5: 5 cells instead of 6"])
+        # What stands behind the last bar no reader of the table is shown.
+        good = ledger.line(self.GOOD)
+        for text in (good + " and this", good + " `x.json`", good.removesuffix(" |")):
+            self.assertEqual(list(ledger.faults(EMPTY + text + "\n")), ["line 5: it does not end in a bar"], text)
+
+    def test_a_row_below_the_end_of_the_table(self):
+        """A blank line ends a table, and a mark of a merge does. The rows below it are none of it, and were held to nothing."""
+        good, bad = ledger.line(self.GOOD) + "\n", ledger.line(self.GOOD[:2] + ("busy",) + self.GOOD[3:]) + "\n"
+        for between in ("\n", "=======\n", "\n" + ledger.line(ledger.COLUMNS) + "\n|---|---|---|---|---|---|\n"):
+            at = 6 + between.count("\n")
+            self.assertEqual(list(ledger.faults(EMPTY + good + between + bad)), [f"line {at}: a row outside of the table"])
 
     def test_the_same_row_twice(self):
         self.assertEqual(self.faults(self.GOOD, self.GOOD), ["line 6: it is there twice"])
@@ -390,6 +463,23 @@ class Check(unittest.TestCase):
             path = Path(folder) / "LEDGER.md"
             path.write_text(EMPTY + ledger.line(self.GOOD[:2] + ("",) + self.GOOD[3:]) + "\n", encoding="utf-8")
             self.assertEqual(run("check", "--ledger", path), (1, "line 5: `` is not a load\n", ""))
+
+    def test_a_clone_without_the_commits(self):
+        """It cannot look a commit up. That a row names none it can see, and CI has no other clone."""
+        def check(commit, git):
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(ledger, "git", lambda *args: git):
+                path = Path(folder) / "LEDGER.md"
+                path.write_text(EMPTY + ledger.line(self.GOOD[:1] + (commit,) + self.GOOD[2:]) + "\n", encoding="utf-8")
+                return run("check", "--ledger", path)[:2]
+
+        for git, why in (("true", "a shallow clone"), (None, "git does not know this repository")):
+            self.assertEqual(check("0123456", git), (0, f"ledger: every row has its commit and its load (the commits were not looked up: {why})\n"))
+            for commit, fault in (("", "it names no commit"), ("unknown", "it names no commit"), ("the final build", "`the final build` is not a commit")):
+                self.assertEqual(check(commit, git), (1, f"line 5: {fault}\n"))
+
+    def test_without_git(self):
+        with mock.patch.object(ledger.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "git")):
+            self.assertIn("ledger: git does not run: ", str(run("check")[0]))
 
 
 class TheLedger(unittest.TestCase):
