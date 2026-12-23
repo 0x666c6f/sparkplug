@@ -1,10 +1,13 @@
 """Unit tests for files.py (stdlib only)."""
 
+import contextlib
+import errno
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -39,6 +42,34 @@ class TestAtomicWrite(_InTempDir):
                     raise error
             self.assertEqual(path.read_bytes(), b"old")
             self.assertEqual(os.listdir(self.dir), ["out.bin"])
+
+    def test_the_disk_has_the_content_before_the_name_and_then_the_name(self) -> None:
+        """A rename is only in memory until the directory is synced, and a run deletes its state after the last one."""
+        path, synced = self.dir / "out.bin", []
+
+        def fsync(fd: int) -> None:
+            of_directory = os.path.samestat(os.fstat(fd), self.dir.stat())
+            synced.append(("directory" if of_directory else os.fstat(fd).st_size, path.exists()))
+
+        with mock.patch("os.fsync", fsync), atomic_write(path) as f:
+            f.write(b"new")
+        self.assertEqual(synced, [(3, False), ("directory", True)])
+
+    def test_a_directory_that_cannot_be_synced(self) -> None:
+        """Some file systems say EINVAL to that, and have the file all the same. Any other error is one."""
+        path, fsync = self.dir / "out.bin", os.fsync
+        for code, content in ((errno.EINVAL, b"one"), (errno.EIO, b"two")):
+
+            def fail(fd: int) -> None:
+                if os.path.samestat(os.fstat(fd), self.dir.stat()):
+                    raise OSError(code, os.strerror(code))
+                fsync(fd)
+
+            with self.subTest(code=code), mock.patch("os.fsync", fail):
+                with self.assertRaises(OSError) if code == errno.EIO else contextlib.nullcontext():
+                    with atomic_write(path) as f:
+                        f.write(content)
+                self.assertEqual((path.read_bytes(), os.listdir(self.dir)), (content, ["out.bin"]))
 
     def test_it_writes_what_open_would_write(self) -> None:
         """To the target of a link, and with the permissions that the umask leaves."""
