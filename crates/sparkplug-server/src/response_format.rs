@@ -140,8 +140,19 @@ impl Wanted<'_> {
     }
 }
 
-/// What the answer to a conversation is held to: the format it is asked for, and the parameters of the
-/// strict tools the model is shown. `None`: it may say anything. Whoever reads the answer reads the
+/// Whether `tool_choice` asks for a call and leaves the model a name to write: that of the call the prompt has begun, or
+/// that of another one behind it. A model that is not held to the tools would write any name there, or a text.
+fn names_a_call(start: &Start, max_calls: usize) -> bool {
+    match start {
+        Start::ToolName | Start::AnyCall => true,
+        Start::ToolArgs { .. } => max_calls > 1,
+        Start::Content | Start::Reasoning => false,
+    }
+}
+
+/// What the answer to a conversation is held to: the format it is asked for, the parameters of the
+/// strict tools the model is shown, and the names of all of them if one is strict or if `tool_choice` asks for a
+/// call. `None`: it may say anything. Whoever reads the answer reads the
 /// arguments of a strict tool by what they are held to: that goes into the `markup` of the prompt.
 pub(crate) fn hold(
     s: &AppState,
@@ -150,22 +161,10 @@ pub(crate) fn hold(
     prompt: &mut Prompt,
     max_calls: usize,
 ) -> Result<Option<Box<dyn Constraint>>, ApiError> {
-    if Wanted::of(conversation, &prompt.start).is_nothing() {
+    let wanted = Wanted::of(conversation, &prompt.start);
+    if wanted.is_nothing() && !names_a_call(&prompt.start, max_calls) {
         return Ok(None);
     }
-    hold_always(s, common, conversation, prompt, max_calls)
-}
-
-/// [`hold`] for an answer that is held even if nothing but its form is wanted: its calls are of tools that the
-/// model is shown, also where the prompt ends just before the name of one and none of the tools is strict.
-pub(crate) fn hold_always(
-    s: &AppState,
-    common: &Common,
-    conversation: &Conversation,
-    prompt: &mut Prompt,
-    max_calls: usize,
-) -> Result<Option<Box<dyn Constraint>>, ApiError> {
-    let wanted = Wanted::of(conversation, &prompt.start);
     if common.ignore_eos {
         let message = "`ignore_eos` does not go with `response_format`, a strict tool or a call that is required: such an answer is over when it is complete";
         return Err(ApiError::invalid_value("ignore_eos", message));
@@ -313,7 +312,7 @@ pub(crate) fn is_dead_end(why: &str) -> bool {
 /// The answer cannot go on. A schema that can lead there is refused before ([`kept`]), so it is for want of
 /// a token: the model has none for a text that conforms.
 pub(crate) fn dead_end() -> ApiError {
-    let message = "the answer cannot go on: the model has no token for what the request holds it to (`response_format`, or the `parameters` of a strict tool)";
+    let message = "the answer cannot go on: the model has no token for what the request holds it to (`response_format`, the `parameters` of a strict tool, or the names of the tools)";
     ApiError { param: None, ..ApiError::invalid_value("", message) }
 }
 

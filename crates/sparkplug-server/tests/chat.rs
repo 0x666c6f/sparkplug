@@ -1762,8 +1762,8 @@ async fn a73_a_forced_call_is_begun_for_the_model() {
         assert_eq!(chunks[1]["choices"][0]["delta"]["tool_calls"][0]["function"], json!({"name": "edit", "arguments": ""}));
         assert_eq!(assemble(&chunks).tool_calls[0].2, r#"{"line": 3}"#);
     }
-    // Of several functions the model chooses one. Muse-Glimmer writes first whom it calls, so there is nothing to
-    // begin for it: its answer is held to a call of one of them.
+    // Of several functions the model chooses one, and is held to their names. Muse-Glimmer writes first whom it calls,
+    // so there is nothing to begin for it.
     let any = body(&format!(r#"{two}, "tool_choice": "required""#));
     for (grammar, end, called) in [
         (Grammar::Qwen4, "<think></think><tool_call>\n", vec!["<function=edit>\n"]),
@@ -1774,7 +1774,7 @@ async fn a73_a_forced_call_is_begun_for_the_model() {
         let v = rig.complete(&any).await;
         let request = rig.source.last();
         assert!(rig.show(&request.prompt).ends_with(end), "{}", rig.show(&request.prompt));
-        assert_eq!(request.constraint.is_some(), grammar == Grammar::MuseGlimmer);
+        assert!(request.constraint.is_some(), "{grammar:?}");
         assert_eq!((finish(&v), &message(&v)["tool_calls"][0]["function"]["name"]), ("tool_calls", &json!("edit")));
     }
 }

@@ -164,11 +164,13 @@ class Answers(unittest.TestCase):
         with Stub(forward(self.tiny)) as stub:
             for kind in CLIENTS:
                 client = kind(stub.url)
-                call(client, "chat", "Hi", max_tokens=1, prediction="Ho", reasoning_effort="low", n=2, logprobs=True, top_logprobs=1, **tools, **everything)
+                # An answer that has to be a call ends when it is complete.
+                ends = {**everything, "ignore_eos": False}
+                call(client, "chat", "Hi", max_tokens=1, prediction="Ho", reasoning_effort="low", n=2, logprobs=True, top_logprobs=1, **tools, **ends)
                 call(client, "chat_stream", [{"role": "user", "content": "Hi"}], max_completion_tokens=1, parallel_tool_calls=False, **tools)
                 call(client, "complete", [[1, 2], [3]], max_tokens=1, n=1, best_of=1, echo=True, suffix="", add_special_tokens=False, **everything)
                 call(client, "complete_stream", "Hi", logprobs=1)
-                call(client, "respond", "Hi", max_output_tokens=1, reasoning={"effort": "low"}, text={"verbosity": "low"}, **tools, **everything)
+                call(client, "respond", "Hi", max_output_tokens=1, reasoning={"effort": "low"}, text={"verbosity": "low"}, **tools, **ends)
                 call(client, "respond_stream", [{"role": "user", "content": "Hi"}], instructions="x", max_output_tokens=1, **tools)
                 call(client, "tokenize", "Hi", add_special_tokens=False)
                 call(client, "tokenize", [{"role": "user", "content": "Hi"}], **tools)

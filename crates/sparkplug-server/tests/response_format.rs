@@ -285,15 +285,11 @@ async fn a_strict_call_that_is_cut_says_so() {
     ends(&native(Grammar::MuseGlimmer, server_config()), &muse, "<|eot|>").await;
 }
 
-/// A call that is required is made, and it is one of the tools. Of several of them Muse's prompt cannot begin
-/// a call without saying which, so there the rules see to it even if none is strict.
+/// A call that is required is made, and it is one of the tools, whether or not one of them is strict.
 #[tokio::test]
 async fn a_call_that_is_required_is_made() {
     for model in models() {
         for strict in [true, false] {
-            if !strict && model.grammar != Some(Grammar::MuseGlimmer) {
-                continue;
-            }
             let tools = format!(
                 r#"[{{"type": "function", "function": {{"name": "one", "strict": {strict}}}}}, {{"type": "function", "function": {{"name": "another"}}}}]"#
             );
@@ -312,6 +308,88 @@ async fn a_call_that_is_required_is_made() {
             assert!(names.len() == 2 && names["one"] > 0 && names["another"] > 0 && names["one"] + names["another"] > 16, "{:?}: {names:?}", model.grammar);
         }
     }
+}
+
+/// Names of which one is the beginning of another, and two that part late. `strict` says which of them are.
+fn alike(strict: [bool; 4]) -> (Value, [&'static str; 4]) {
+    let names = ["get", "get_weather", "get_weather_now", "get_wealth"];
+    let tool = |(name, strict)| json!({"type": "function", "function": {"name": name, "strict": strict, "parameters": {"type": "object", "properties": {}}}});
+    (names.into_iter().zip(strict).map(tool).collect(), names)
+}
+
+/// The choices of a request with [`alike`] tools, and whether the answer has to be a call.
+fn choices() -> [(Value, bool); 3] {
+    [(json!("auto"), false), (json!("required"), true), (json!({"type": "function", "function": {"name": "get_weather"}}), true)]
+}
+
+/// §6.5: where a call is asked for, every call is of a tool of the request, strict or not, the second and the
+/// third as well, and in a stream. The model of the fixture would make names up.
+#[tokio::test]
+async fn a_call_that_was_asked_for_has_the_name_of_a_tool() {
+    for model in models() {
+        // It ends what it calls, and calls again. Muse's calls are long.
+        let (by, budget) = if model.grammar == Some(Grammar::MuseGlimmer) { ([14, 0, 0, 0], 400) } else { ([6, 8, 8, 6], 120) };
+        let eager = inclined(&model, by);
+        for strict in [[false; 4], [false, true, false, false], [true; 4]] {
+            let (tools, names) = alike(strict);
+            let (mut seen, mut several) = (HashSet::new(), 0);
+            for ((choice, _), parallel) in choices().iter().filter(|(_, must)| *must).flat_map(|choice| [(choice, true), (choice, false)]) {
+                for seed in 0..6 {
+                    let fields = format!(r#""max_tokens": {budget}, "tools": {tools}, "tool_choice": {choice}, "parallel_tool_calls": {parallel}, {eager}"#);
+                    let v = model.complete(&ask_with(seed, &fields)).await;
+                    let calls = message(&v).0["tool_calls"].as_array().cloned().unwrap_or_default();
+                    let called: Vec<&str> = calls.iter().map(|call| call["function"]["name"].as_str().unwrap()).collect();
+                    let context = format!("{:?}, strict {strict:?}, {choice}, parallel {parallel}: {called:?}", model.grammar);
+                    assert!(called.iter().all(|name| names.contains(name)), "{context}");
+                    assert!(called.len() <= 1 || parallel, "{context}");
+                    // Muse may think until its budget is gone, but where the prompt has begun the call.
+                    assert!(!called.is_empty() || model.grammar == Some(Grammar::MuseGlimmer) && choice.is_string(), "{context}");
+                    assert!(choice.is_string() || called[0] == "get_weather", "{context}");
+                    several += usize::from(called.len() > 1);
+                    seen.extend(called.iter().map(|name| name.to_string()));
+                    let a = assemble(&model.stream(&ask_with(seed, &format!(r#"{fields}, "stream": true"#))).await);
+                    assert_eq!(a.tool_calls.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>(), called, "{context}");
+                }
+            }
+            // Between Muse's tags free arguments go on for as long as the budget does.
+            let endless = model.grammar == Some(Grammar::MuseGlimmer) && strict.contains(&false);
+            assert!(seen.len() > 2 && (several > 0 || endless), "{:?}, strict {strict:?}: {seen:?}, {several} answers with several", model.grammar);
+        }
+    }
+}
+
+/// Who is held to the tools, and who is not: nothing is asked of an answer that may be a text, and nothing is left
+/// to ask where the prompt has the name of the only call there can be.
+#[tokio::test]
+async fn only_an_answer_that_has_to_be_a_call_is_held_for_its_names() {
+    async fn held<T: Tokenizer>(rig: &Rig<T>, end: &str, body: String, path: &str) -> bool {
+        rig.say(&[&[end]]);
+        rig.answer(path, &body).await;
+        rig.source.last().constraint.is_some()
+    }
+    async fn look<T: Tokenizer>(rig: &Rig<T>, end: &str, muse: bool) {
+        for strict in [[false; 4], [false, true, false, false], [true; 4]] {
+            let any = strict.contains(&true);
+            let (tools, _) = alike(strict);
+            let flat = |tool: &Value| json!({"type": "function", "name": tool["function"]["name"], "strict": tool["function"]["strict"], "parameters": {"type": "object"}});
+            let of_a_response: Value = tools.as_array().unwrap().iter().map(flat).collect();
+            for ((choice, must), parallel) in choices().iter().flat_map(|choice| [(choice, true), (choice, false)]) {
+                let own = if choice.is_string() { choice.clone() } else { json!({"type": "function", "name": "get_weather"}) };
+                let rest = format!(r#""parallel_tool_calls": {parallel}"#);
+                let asked = ask(&format!(r#""tools": {tools}, "tool_choice": {choice}, {rest}"#));
+                let response = format!(r#"{{"model": "spark", "input": "hi", "tools": {of_a_response}, "tool_choice": {own}, {rest}}}"#);
+                let expected = any || *must && (choice.is_string() || parallel);
+                for (path, body) in [(CHAT, asked), ("/v1/responses", response)] {
+                    assert_eq!(held(rig, end, body, path).await, expected, "{path}, strict {strict:?}, {choice}, parallel {parallel}, Muse {muse}");
+                }
+            }
+            // The tools of a choice of none are not there.
+            assert!(!held(rig, end, ask(&format!(r#""tools": {tools}, "tool_choice": "none""#)), CHAT).await);
+        }
+    }
+    look(&scripted(server_config()), "</s>", false).await;
+    look(&native(Grammar::Qwen4, server_config()), "<|im_end|>", false).await;
+    look(&native(Grammar::MuseGlimmer, server_config()), "<|eot|>", true).await;
 }
 
 /// The model may call a tool in place of the JSON that it is asked for, as it may think before it.
@@ -536,7 +614,7 @@ async fn what_cannot_be_enforced_is_refused_with_the_reason() {
 }
 
 /// What a request cannot have together with an answer that is held to something.
-async fn refuses_what_does_not_go_together<T: Tokenizer>(rig: &Rig<T>, grammar: Option<Grammar>) {
+async fn refuses_what_does_not_go_together<T: Tokenizer>(rig: &Rig<T>) {
     let tool = |name: &str, strict: bool| format!(r#"{{"type": "function", "function": {{"name": "{name}", "strict": {strict}}}}}"#);
     let object = r#""response_format": {"type": "json_object"}"#;
     let (strict, free) = (format!(r#""tools": [{}]"#, tool("f", true)), format!(r#""tools": [{}]"#, tool("f", false)));
@@ -574,26 +652,27 @@ async fn refuses_what_does_not_go_together<T: Tokenizer>(rig: &Rig<T>, grammar: 
     for fields in [
         format!(r#""ignore_eos": false, {object}, {strict}"#),
         format!(r#""ignore_eos": true, {free}"#),
+        format!(r#""ignore_eos": true, "tool_choice": {{"type": "function", "function": {{"name": "f"}}}}, "parallel_tool_calls": false, {free}"#),
         format!(r#""ignore_eos": true, "tool_choice": "none", {strict}"#),
         format!(r#""stop": ["END"], {strict}"#),
         format!(r#""tools": [{}, {}]"#, tool("f", false), tool("f", false)),
+        format!(r#""tool_choice": "required", "tools": [{}, {}]"#, tool("f", false), tool("f", false)),
     ] {
         rig.complete(&ask(&fields)).await;
     }
-    assert_eq!(submitted(), 5);
-    // Where a call has to be one of several, Muse's answer is held to that.
-    let required = format!(r#""ignore_eos": true, "tool_choice": "required", "tools": [{}, {}]"#, tool("f", false), tool("g", false));
-    match grammar {
-        Some(Grammar::MuseGlimmer) => refused(required, "ignore_eos", "a call that is required").await,
-        _ => assert!(rig.complete(&ask(&required)).await["choices"].is_array()),
+    assert_eq!(submitted(), 7);
+    // An answer that has to be a call of one of the tools is held to that, strict or not.
+    let two = format!(r#""tools": [{}, {}]"#, tool("f", false), tool("g", false));
+    for choice in [r#""required""#, r#"{"type": "function", "function": {"name": "f"}}"#] {
+        refused(format!(r#""ignore_eos": true, "tool_choice": {choice}, {two}"#), "ignore_eos", "a call that is required").await;
     }
 }
 
 #[tokio::test]
 async fn what_does_not_go_with_a_constraint_is_refused() {
-    refuses_what_does_not_go_together(&scripted(server_config()), None).await;
+    refuses_what_does_not_go_together(&scripted(server_config())).await;
     for grammar in FORMATS {
-        refuses_what_does_not_go_together(&native(grammar, server_config()), Some(grammar)).await;
+        refuses_what_does_not_go_together(&native(grammar, server_config())).await;
     }
 }
 
@@ -650,7 +729,7 @@ async fn a_format_is_refused_where_nobody_would_keep_it() {
 }
 
 /// Whoever asks for nothing gets what there was before, to the last bit: no rules, no checks.
-async fn makes_rules_for_a_format_or_a_strict_tool<T: Tokenizer>(rig: &Rig<T>) {
+async fn makes_rules_for_what_is_asked<T: Tokenizer>(rig: &Rig<T>) {
     let tool = |strict: &str| format!(r#""tools": [{{"type": "function", "function": {{"name": "f", "parameters": {{}}{strict}}}}}]"#);
     for (fields, held) in [
         (r#""seed": 1"#.to_owned(), false),
@@ -659,7 +738,7 @@ async fn makes_rules_for_a_format_or_a_strict_tool<T: Tokenizer>(rig: &Rig<T>) {
         (tool(""), false),
         (tool(r#", "strict": null"#), false),
         (tool(r#", "strict": true"#), true),
-        (format!(r#"{}, "tool_choice": "required""#, tool("")), false),
+        (format!(r#"{}, "tool_choice": "required""#, tool("")), true),
         (format!(r#"{}, "response_format": {{"type": "json_object"}}"#, tool("")), true),
         (r#""response_format": {"type": "json_schema", "json_schema": {"name": "anything", "schema": {}}}"#.to_owned(), true),
     ] {
@@ -669,10 +748,10 @@ async fn makes_rules_for_a_format_or_a_strict_tool<T: Tokenizer>(rig: &Rig<T>) {
 }
 
 #[tokio::test]
-async fn only_a_format_or_a_strict_tool_makes_rules() {
-    makes_rules_for_a_format_or_a_strict_tool(&scripted(server_config())).await;
+async fn only_a_format_a_strict_tool_or_a_required_call_makes_rules() {
+    makes_rules_for_what_is_asked(&scripted(server_config())).await;
     for grammar in FORMATS {
-        makes_rules_for_a_format_or_a_strict_tool(&native(grammar, server_config())).await;
+        makes_rules_for_what_is_asked(&native(grammar, server_config())).await;
     }
 }
 

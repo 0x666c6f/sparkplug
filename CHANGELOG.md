@@ -403,6 +403,9 @@ All notable changes to this project are documented in this file. The format is b
 - `/v1/completions` with `--strict-requests` takes `response_format` `{"type": "text"}` and `null` as it does without
   the option, and refuses a JSON format with the same error in both.
 - `/v1/completions`: `echo` with `logprobs` and `ignore_eos` is refused with `param: "ignore_eos"`; the error had no `param`.
+- `/v1/chat/completions` and `/v1/responses`: with `tool_choice: "required"` or a named function every call has the name of
+  a tool of the request, also if none is `strict`. `ignore_eos` with such a request is 400 `invalid_value`; only a named
+  function with `parallel_tool_calls: false` still takes it.
 
 ## [0.1.0] - 2026-12-22
 

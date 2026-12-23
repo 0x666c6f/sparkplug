@@ -57,9 +57,12 @@ async fn streamed<T: Tokenizer>(rig: &Rig<T>, fields: &Value) -> (Vec<Value>, Va
     (events.clone(), response.clone())
 }
 
-/// What the engine was asked, all of it.
+/// What the engine is asked for, but for the numbers that sessions of a constraint have of their own.
 fn asked(r: &GenerateRequest) -> String {
-    format!("{r:?}")
+    let text = format!("{r:?}");
+    let mut parts = text.split(", id: ");
+    let first = parts.next().unwrap().to_owned();
+    parts.fold(first, |all, part| all + part.trim_start_matches(|c: char| c.is_ascii_digit()))
 }
 
 #[tokio::test]

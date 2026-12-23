@@ -832,19 +832,22 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 |---|---|
 | `"auto"` (default with tools) | tools rendered; the model decides |
 | `"none"` (default without tools) | tools are not rendered; if the model begins a call all the same, the answer ends there: `finish_reason` `stop`, no `tool_calls` |
-| `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName` |
+| `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName`, and the name is held to those of the tools |
 | named function | tools rendered; `[TOOL_CALLS] T(name) [ARGS]` appended, so the output starts in `ToolArgs` of that function |
 
-Forcing is by prompt prefix: the function name is guaranteed. The arguments conform to `parameters` if the tool
-is `strict`; else not even their JSON is certain. With `parallel_tool_calls: false`, generation stops when a
+With `"required"` or a named function every call of the answer has the name of a tool of the request, `strict` or not:
+the model cannot write another one, in the first call or in those behind it. The arguments conform to `parameters` if the
+tool is `strict`; else not even their JSON is certain. With `"auto"` nothing is held unless a tool is `strict` or there
+is a `response_format`, and the model may make up a name. With `parallel_tool_calls: false`, generation stops when a
 second `[TOOL_CALLS]` is emitted.
 
 **Models with a chat format of their own.** The answers of Qwen4 and Muse-Glimmer are read by parsers of
 their own, over token ids as well, into the same reasoning, content and calls. Both write a call in tags and
 its values bare; the arguments are made a JSON object as they are generated, and the schema of the tool says
 what a value is, so `75001` is a string where one is declared. Muse-Glimmer names the function before it begins
-the call, so with `tool_choice: "required"` and several tools its answer is held to a call of one of them. What
-was decided where the references differ is in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
+the call, so with `tool_choice: "required"` and several tools it may still think before it names one of them, and a
+budget that runs out there leaves no call. What was decided where the references differ is in
+[M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
 
 **Structured output.** With `response_format` the content of an answer is JSON: an object with `json_object`, a
 value that conforms to the schema with `json_schema`. With `strict: true` in a tool, so are the arguments of its
@@ -869,7 +872,9 @@ other requests.
   asks for them.
 - **Say in a message what is wanted.** Mistral's and Muse-Glimmer's prompts show the model the schema; Qwen4's has no
   place for it.
-- The answer to `ignore_eos`, or to `stop` with a JSON format, is 400 `invalid_value`.
+- The answer to `ignore_eos` is 400 `invalid_value`, also for a call that is held to the names of the tools: with
+  `tool_choice: "required"`, and with a named function unless `parallel_tool_calls` is `false`. So is that to `stop` with a
+  JSON format.
 
 ### 6.6 `GET /v1/models`
 
@@ -1149,7 +1154,7 @@ headers are ignored.
 | blocks of the user | `text`; `tool_result` (`tool_use_id`, `content` as a string or `text` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
 | `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), with or without `"type": "custom"` |
-| `tool_choice` | `auto`, `any` (the chat's `required`, and the name is held to the tools of the request, also if none is `strict`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
+| `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
 | `thinking` | an effort, since the model has no budget of tokens to think with. Absent or `disabled`: `reasoning_effort` `none`, whatever `--default-reasoning-effort` says; Muse-Glimmer always thinks, so there it is `low`. In Mistral's format `none` only leaves the effort out of the prompt: NemoChonk-Nano may think all the same, and then the answer has the `thinking` block. `adaptive`: the default. `enabled` with `budget_tokens` (≥ 1024 and below `max_tokens`): `low` below 4,096 tokens, `high` below 32,768, else `max`. `output_config.effort` decides instead where thinking is on. An effort that the model's format does not have becomes the nearest: `medium` is `low` except with Muse-Glimmer; `xhigh` is `max` in Mistral's format, `max` is `xhigh` in the other two. `display` is ignored: the thinking is always there in full |
 | `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
 | `stop_sequences` | strings, none empty, as many as wanted |
