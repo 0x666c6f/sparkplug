@@ -22,6 +22,7 @@ FAULTS = {f"no {column}": f"typeof({column}) <> 'integer'" for column in NUMBERS
     "an end before the start": "end < start",
     "a grid or block of no size": "min(gridX, gridY, gridZ, blockX, blockY, blockZ) < 1",
 }
+NODE = "graphNodeId"  # null for a kernel that no graph launched; not every nsys has the column
 
 
 class BadExport(Exception):
@@ -58,7 +59,8 @@ class Export:
         columns = {row[1] for row in db.execute(f"pragma table_info({KERNELS})")}
         if not columns:
             raise BadExport(f"{self.path}: no {KERNELS} table; it is not an nsys export with CUDA kernels")
-        faults = " ".join(f"when {is_so} then '{fault}'" for fault, is_so in FAULTS.items())
+        may_not_be = FAULTS | ({f"no number as {NODE}": f"typeof({NODE}) not in ('integer', 'null')"} if NODE in columns else {})
+        faults = " ".join(f"when {is_so} then '{fault}'" for fault, is_so in may_not_be.items())
         if found := db.execute(f"select case {faults} else '' end as fault, count(*) from {KERNELS} where fault <> '' group by fault").fetchone():
             raise BadExport(f"{self.path}: {found[0]} in {found[1]:,} of its kernels")
         names = {}
@@ -66,9 +68,9 @@ class Export:
             if not text or not isinstance(text, str):
                 raise BadExport(f"{self.path}: a kernel without a name (StringIds has none for {i})")
             names[i] = kernel_name(text)
-        node = "graphNodeId" if "graphNodeId" in columns else "0"
-        if {"graphNodeId", "globalPid"} <= columns:
-            (launched,) = db.execute(f"select count(distinct globalPid) from {KERNELS} where graphNodeId <> 0").fetchone()
+        node = NODE if NODE in columns else "0"
+        if {NODE, "globalPid"} <= columns:
+            (launched,) = db.execute(f"select count(distinct globalPid) from {KERNELS} where {NODE} <> 0").fetchone()
             if launched > 1:
                 raise BadExport(f"{self.path}: graphs of {launched} processes, which a correlation id does not tell apart")
         rows = db.execute(
