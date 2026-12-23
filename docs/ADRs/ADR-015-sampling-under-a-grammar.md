@@ -106,7 +106,7 @@ constraint is the same at every K and beside any neighbour.
   refused. What it keeps instead is what the model would have said.
 - A model that keeps writing what the grammar refuses, say line breaks where the grammar wants a space,
   makes every such step expensive. The count of refused tokens (`EngineStats::redrawn`) belongs into
-  `/metrics`, because it shows this.
+  `/metrics`, because it shows this. (2026-12-23: it is not there yet.)
 - **On the device it stays like this.** The specification for K13 and K14 (V2_GRAMMAR_CONSTRAINED.md §8) makes the
   same two draws there: masking first would cost every constrained step about as much as a refusal does, and give
   other tokens for the same seed, except in the three cases above.
@@ -127,8 +127,8 @@ computed for a text that will not be. Verification stops at the first row whose 
 draft, so nothing they say is emitted.
 
 **4. Can the first draw be allowed and still be wrong for the text as a whole?** No. The grammar has no
-dead ends (`is_free_of_dead_ends`), except for an undecided `oneOf`, so whatever is allowed can be
-completed. Where that does not hold, the request can end with an error, and the server refuses such a
+dead ends (`is_free_of_dead_ends`), except for an undecided `oneOf` or thousands of alternatives, so whatever is
+allowed can be completed. Where that does not hold, the request can end with an error, and the server refuses such a
 schema before it starts, with the keyword and its place. What is left are models that have no token for a text
 that conforms, such as one for a digit.
 

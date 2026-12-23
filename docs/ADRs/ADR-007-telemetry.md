@@ -45,10 +45,10 @@ speculative or lossy ones.
 - **Spans:** `submitted` (a request has come in: prompt tokens, `max_new_tokens`, K, and whether it
   streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
   start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
-  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine tick: B, graph
-  batch, K), `finished` (from submit to end: how it ended, completion and cached tokens, KV bytes). `submitted` and `finished`
-  are the first and the last span of every request that got an id, one that never ran included, so
-  that a reader of the ring knows at any time which requests there are.
+  `n_acc`, head rescore candidates, who proposed the drafts, mode), `batch_step` (the decode steps of one engine
+  tick: B, graph batch, K), `finished` (from submit to end: how it ended, completion and cached tokens, KV bytes).
+  `submitted` and `finished` are the first and the last span of every request that got an id, one that never ran
+  included, so that a reader of the ring knows at any time which requests there are.
 - **Live counters** (`Telemetry::live`): tokens, prefill rows, routes and the positions the slots hold, for
   whoever turns them into rates while requests run. The engine's thread is their only writer, so an update
   is a load and a store on one cache line.
@@ -126,6 +126,9 @@ speculative or lossy ones.
     10 s, waits grow from 1 to 30 s, and a trace is given up after 5 minutes. Tests run an engine against
     a collector that hangs, one that reads nothing and one that is not there.
     `trace_export_spans_total{result}` and `trace_export_failures_total` count what became of the spans.
+    (2026-12-23: traces that wait go out together, in requests of at most 1 MiB that grow no faster than twofold
+    from one that was taken to the next. A shared request that is not taken is taken apart again, so that no trace
+    is lost for the company it was in. A collector that names a wait gets it, from 100 ms to 5 minutes.)
   - *Metrics stay on `/metrics`.* This ADR first had them sent over OTLP as well. A collector can scrape
     the Prometheus text; a second way out for the same numbers would only have to be kept equal to it.
   - *Plain HTTP only.* `https://` is refused with a pointer to a collector on the same machine.
