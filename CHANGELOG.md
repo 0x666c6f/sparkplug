@@ -103,6 +103,12 @@ All notable changes to this project are documented in this file. The format is b
 - The Python clients take `keep_alive`, the number of connections kept for the next requests, and `deadline`, the seconds
   a whole request may take, repeats and streaming included. Both are off by default. New with them: `DeadlineExceeded`,
   `close()`, and `with` for both clients ([docs/SDK.md](docs/SDK.md)).
+- `sparkplug-core` has the CPU half of a pool of KV pages that all slots would share: the allocator, and the kernels K11
+  and K12 for the CPU that read through a page table. It is a proposal. Nothing of it runs in the engine, and a slot
+  keeps its rows as before ([ADR-017](docs/ADRs/ADR-017-shared-paged-kv-pool.md)).
+- A CPU reference of NemoChonk-Nano's vision encoder and of its preprocessing, with the encoder's contract read from
+  the checkpoint. The engine does not read images yet: there is no converter change, no server change and no device
+  code ([docs/P6_PIXTRAL_VISION_SPEC.md](docs/P6_PIXTRAL_VISION_SPEC.md)).
 
 ### Changed
 
@@ -310,6 +316,11 @@ All notable changes to this project are documented in this file. The format is b
   counters, or between two readings of a server's `/metrics`. It had always been `null`.
 - `sparkplug doctor --backend shadow` fails with a `--residency` that `serve` refuses for it (`device`, `pinned`,
   `hybrid`, `pageable`). It had said nothing of it, and a `serve` with the CUDA backend then ended with exit code 2.
+- `sparkplug-exl3` refuses a recipe that does not have a rate for every routed expert of every MoE block, and a rate
+  option whose bytes are not those of its rates: such a recipe was solved for one artifact and written as another. A
+  size too large to count is the largest size and no longer what is left of it. Decoding with a code that the format
+  does not have ends with what is wrong with the code, and no longer with states of zero
+  ([ADR-010](docs/ADRs/ADR-010-exl3-trellis-quantization.md)).
 
 ## [0.1.0] - 2026-12-22
 
