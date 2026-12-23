@@ -5,9 +5,10 @@ import json
 import logging
 import random
 import ssl
-from typing import Any, Dict, List, Mapping, Optional, Type, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Type, TypeVar, Union
 from urllib.parse import quote, urlsplit
 
+from ._answers import Tokens
 from ._errors import BadRequestError, NotFoundError, SparkplugError, TransportError, error_of_reply
 from ._formats import Control, Prompt
 from ._http import Reply, request_bytes, seconds_of
@@ -16,6 +17,8 @@ from ._net import Address, AsyncConnection, BlockingConnection
 VERSION = "0.1.0"
 
 log = logging.getLogger("sparkplug_client")
+
+T = TypeVar("T")
 
 #: The server has no room for a request now, or is starting or shutting down.
 TRY_AGAIN = (429, 503)
@@ -33,6 +36,13 @@ def pause(attempt: int, retry_after: Optional[float]) -> Optional[float]:
     return wanted * random.uniform(1.0, 1.25) if wanted <= LONGEST_PAUSE else None
 
 
+def limit(name: str, seconds: Optional[float]) -> Optional[float]:
+    """A timeout as the sockets take it. They count milliseconds in 31 bits: what is longer has no limit."""
+    if seconds is not None and not seconds > 0:
+        raise ValueError(f"{name} is a number of seconds above 0, or None to wait for ever, not {seconds!r}")
+    return None if seconds is None or seconds >= 2**31 / 1000 else seconds
+
+
 class Core:
     def __init__(
         self,
@@ -48,18 +58,24 @@ class Core:
         url = urlsplit(base_url)
         if "@" in url.netloc:
             raise ValueError("base_url has a user in it, and sparkplug has none; the key goes into api_key")
-        if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
+        try:
+            host = (url.hostname or "").encode("idna").decode()
+        except UnicodeError:
+            host = ""  # A part of the name is empty or too long.
+        if url.scheme not in ("http", "https") or not host or url.query or url.fragment:
             raise ValueError(f"base_url is to look like http://127.0.0.1:8000, not {base_url!r}")
         if url.scheme == "http":
             tls = None
         elif tls is None:
             tls = ssl.create_default_context()
+        port = url.port if url.port is not None else 443 if tls else 80
         self._connection = connection
-        self._address = Address(url.hostname, url.port or (443 if tls else 80), tls, connect_timeout, timeout)
+        self._address = Address(host, port, tls, limit("connect_timeout", connect_timeout), limit("timeout", timeout))
         # OpenAI's clients want the address with `/v1`; here the paths have it.
-        self._path = url.path.rstrip("/").removesuffix("/v1")
+        self._path = quote(url.path.rstrip("/").removesuffix("/v1").rstrip("/"), safe="/%:@!$&'()*+,;=")
         self.base_url = f"{url.scheme}://{url.netloc}{self._path}"
-        self._headers = {"Host": url.netloc, "User-Agent": f"sparkplug-client/{VERSION}", "Connection": "close"}
+        netloc = url.netloc if url.netloc.isascii() else f"{host}:{port}"
+        self._headers = {"Host": netloc, "User-Agent": f"sparkplug-client/{VERSION}", "Connection": "close"}
         if api_key is not None:
             if not api_key.isascii() or not api_key.isprintable():
                 raise ValueError("api_key has characters that no HTTP header can have")
@@ -94,7 +110,7 @@ class Core:
         """The reply to a request, of which only the head is read yet. The caller closes it."""
         headers, content = dict(self._headers), b""
         if body is not None:
-            content = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            content = _utf8(json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
             headers["Content-Type"] = "application/json"
         if method == "POST":
             headers["Content-Length"] = str(len(content))
@@ -105,7 +121,8 @@ class Core:
             if reply.status in expected:
                 return reply
             try:
-                error = error_of_reply(reply.status, await reply.body(), seconds_of(reply.headers.get("retry-after")))
+                wait, location = seconds_of(reply.headers.get("retry-after")), reply.headers.get("location")
+                error = error_of_reply(reply.status, await reply.explanation(), wait, location)
             finally:
                 reply.close()
             seconds = pause(attempt, error.retry_after)
@@ -122,69 +139,61 @@ class Core:
         finally:
             reply.close()
 
-    async def ask(self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,)) -> Any:
-        return _parsed(await self.fetch(method, path, body, expected))
+    async def ask(
+        self, method: str, path: str, read: "Callable[[Any], T]", body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,)
+    ) -> T:
+        """What `read` makes of the JSON that a request is answered with."""
+        return understood(await self.fetch(method, path, body, expected), lambda reply: read(json.loads(reply)))
 
-    async def generate(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    async def generate(self, path: str, read: "Callable[[Any], T]", body: Dict[str, Any]) -> T:
         """Asks for an answer in one piece."""
         try:
-            return await self.ask("POST", path, await self._ready(body))
+            return await self.ask("POST", path, read, await self._ready(body))
         except NotFoundError:
             self._found_model = None  # The server may have been started again with another one.
             raise
-
-    # -- Models ---------------------------------------------------------------------------------------
-
-    async def models(self) -> List[Dict[str, Any]]:
-        return (await self.ask("GET", "/v1/models"))["data"]
-
-    async def model(self, id: str) -> Dict[str, Any]:
-        return await self.ask("GET", f"/v1/models/{quote(id)}")
 
     async def _ready(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """Names the model of a request that names none: the client's, else the one the server has. A prompt
         that is laid out goes there as tokens: a text could not say which of its words are control tokens."""
         if isinstance(body.get("prompt"), Prompt):
-            body = {**body, "prompt": (await self.tokenize({"prompt": body["prompt"]}))["tokens"]}
+            body = {**body, "prompt": (await self.tokenize({"prompt": body["prompt"]})).tokens}
         if "model" in body:
             return body
-        if self._model is None and self._found_model is None:
-            self._found_model = (await self.models())[0]["id"]
-        return {"model": self._model or self._found_model, **body}
+        model = self._model or self._found_model
+        if model is None:
+            # `_found_model` may be gone again before the next line: another thread has just been told that there is no such model.
+            model = self._found_model = await self.ask("GET", "/v1/models", lambda raw: raw["data"][0]["id"])
+        return {"model": model, **body}
 
     # -- Tokens ---------------------------------------------------------------------------------------
 
-    async def tokenize(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    async def tokenize(self, body: Dict[str, Any]) -> Tokens:
         """What `/tokenize` says of a text or a conversation. Of a prompt that is laid out it is asked for
         each text, since no token goes across the ends of one. The control tokens have to be where the
         format says: else the server has another model, and would read something else in the prompt."""
         prompt = body.get("prompt")
         if not isinstance(prompt, Prompt):
-            return await self.ask("POST", "/tokenize", body)
+            return await self.ask("POST", "/tokenize", Tokens.of, body)
         ids = prompt.format.control_tokens
         parts = [part for piece in prompt.pieces for part in ([piece] if isinstance(piece, Control) else prompt.format.apart(piece))]
         controls = list(dict.fromkeys(part for part in parts if isinstance(part, Control)))
         try:
-            names = (await self.ask("POST", "/detokenize", {"tokens": [ids[name] for name in controls]}))["prompt"]
+            names = await self.ask("POST", "/detokenize", lambda raw: raw["prompt"], {"tokens": [ids[name] for name in controls]})
         except BadRequestError:
             names = None  # It has fewer tokens than that.
         if names != "".join(controls):
             raise ValueError(f"this is a prompt for {prompt.format.name}, and the server has a model with other control tokens")
         # A prompt without any text is asked for as well: the reply says how long one can be.
         texts = list(dict.fromkeys(part for part in parts if not isinstance(part, Control))) or [""]
-        replies = {text: await self.ask("POST", "/tokenize", {**body, "prompt": text, "add_special_tokens": False}) for text in texts}
+        replies = {text: await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}) for text in texts}
         tokens: List[int] = []
         strings: List[str] = []
         for part in parts:
             control = isinstance(part, Control)
-            tokens += [ids[part]] if control else replies[part]["tokens"]
-            strings += [str(part)] if control else replies[part]["token_strs"] or []
-        return {
-            "count": len(tokens),
-            "max_model_len": replies[texts[0]]["max_model_len"],
-            "tokens": tokens,
-            "token_strs": strings if body.get("return_token_strs") else None,
-        }
+            tokens += [ids[part]] if control else replies[part].tokens
+            strings += [str(part)] if control else replies[part].token_strs or []
+        return Tokens(len(tokens), tokens, strings if body.get("return_token_strs") else None, replies[texts[0]].max_model_len)
 
     # -- Streams --------------------------------------------------------------------------------------
 
@@ -206,14 +215,24 @@ async def next_item(reply: Reply, reader: Any) -> Any:
         if data is None or data == "[DONE]":
             reader.over = True
             return None
-        return reader.take(_parsed(data))
+        return understood(data, lambda event: reader.take(json.loads(event)))
     except SparkplugError as e:
         e.answer = reader.answer
         raise
 
 
-def _parsed(text: "Union[str, bytes]") -> Any:
+def understood(said: Any, read: "Callable[[Any], T]") -> T:
+    """What `read` makes of something the server has said. If it makes nothing of it, that is from another one."""
     try:
-        return json.loads(text)
-    except ValueError:
-        raise TransportError(f"this is not a sparkplug server: it answers {text[:80]!r}") from None
+        return read(said)
+    except (ValueError, LookupError, TypeError, AttributeError, RecursionError) as e:
+        raise TransportError(f"this is not a sparkplug server: it answers {said[:80]!r}") from e
+
+
+def _utf8(text: str) -> bytes:
+    """Half of a surrogate pair is no character, and no JSON may have one. A model can write it into the arguments of a call
+    all the same, and what a tool makes of them goes into the next request. The server reads one as U+FFFD, and so it is sent."""
+    try:
+        return text.encode()
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode()
