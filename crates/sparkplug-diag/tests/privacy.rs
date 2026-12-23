@@ -295,6 +295,157 @@ fn the_login_in_a_url_goes_whatever_the_password_is() {
     unchanged(&["http://localhost:8080/x@v1, https://example.org/@scope/pkg?at=a@b, http://[::1]:80/a@b, http://a:80,http://b:81"]);
 }
 
+/// A text within a text has `\n` for the end of a line, and a URL within a URL has `%2F`. The letters of such an escape are not
+/// part of what stands behind it.
+#[test]
+fn what_stands_behind_an_escape_is_seen() {
+    check(&[
+        // What is known by its looks.
+        (r"said x\nsk-proj-0123456789abcdefABCDEF end", r"said x\nset end"),
+        (r"x\thf_abcdefghijklmnopqrstuvwxyz0123456789, x\\nBearer 0123abcd-ef", r"x\tset, x\\nBearer set"),
+        ("?to=a%3Dsk-proj-0123456789abcdefABCDEF&n=5", "?to=a%3Dset&n=5"),
+        (r"x\ndgx-lab7 is up, http%3A%2F%2Fdgx-lab7%3A80, \u0026dgx-lab7.example.org\u0026", r"x\nhost is up, http%3A%2F%2Fhost%3A80, \u0026host\u0026"),
+        // What has a name. In a string a line ends where that says so, however deep it is.
+        (r"x\nMY_KEY=let me in\nB=2", r"x\nMY_KEY=set\nB=2"),
+        (r"x\\nMY_KEY=let me in\\nB=2", r"x\\nMY_KEY=set\\nB=2"),
+        (r"x\nMY_KEY=let \\n me in\nB=2", r"x\nMY_KEY=set\nB=2"),
+        ("x\\nMY_KEY=let me in\nB=2", "x\\nMY_KEY=set\nB=2"),
+        (r#"{"said": "x\\nMY_KEY=let me in\\nB=2"}"#, r#"{"said": "x\\nMY_KEY=set\\nB=2"}"#),
+        (r"x\r\nauthorization: Bearer let me in\r\nAccept: b", r"x\r\nauthorization: set\r\nAccept: b"),
+        (r"x\nhf_token: let me in\nn: 5", r"x\nhf_token: set\nn: 5"),
+        (r"x\n--api-key letmein --port 80", r"x\n--api-key set --port 80"),
+        (r"/x?a=1\u0026auth=letmein", r"/x?a=1\u0026auth=set"),
+        // Quotes that are escapes do not say where they end.
+        (r"got \u0022MY_KEY=let me 2 in\u0022, b", r"got \u0022MY_KEY=set"),
+        // The separator and the end of the value are written in the same way.
+        ("/x?to=http%3A%2F%2Fy%3Fapi_key%3Dletmein%26b%3D1&c=2", "/x?to=http%3A%2F%2Fy%3Fapi_key%3Dset%26b%3D1&c=2"),
+        ("/x?env=A%3D1%0AMY_KEY=let%20me%20in&b=2", "/x?env=A%3D1%0AMY_KEY=set&b=2"),
+        (r"redis:\/\/user:letmein@db\/x", r"redis:\/\/set@db\/x"),
+        ("/x?to=http%3A%2F%2Fuser%3Aletmein%40db%2Fx%40v1&n=5", "/x?to=http%3A%2F%2Fset%40db%2Fx%40v1&n=5"),
+        ("/x?to=postgres%3a%2f%2fuser%3aa%26b%252Fc%40db%3a5432&at=a@b", "/x?to=postgres%3a%2f%2fset%40db%3a5432&at=a@b"),
+        ("/x?to=redis:%2F%2F:letmein@db%2Fx", "/x?to=redis:%2F%2Fset@db%2Fx"),
+        // These are no escapes, or none that change what the name says.
+        (r"C:\new\token=letmein, \x\nice_token=letmein", r"C:\new\token=set, \x\nice_token=set"),
+    ]);
+    unchanged(&[
+        r"\token=5, C:\new\tokens=7",
+        r"\nMY_KEY=\nB=2, a\u0026dgx-lab70\ndgx-lab70",
+        "100%25 %3D %3d5 a%3Db ?q=token%3D HTTP/1.1",
+        "/x?to=http%3A%2F%2Flocalhost%3A8080%2Fx%40v1&at=a%40b, ?q=at%20http%3A%2F%2Fdb%20or%20a%40b, http%3A%2F%2F%40, http%3A%2F%2F",
+    ]);
+}
+
+/// Of the caller, in a URL in all the ways that there are to write one, in a form, and in a string in a string.
+#[test]
+fn a_known_secret_goes_however_it_is_written() {
+    let signs: Vec<char> = "aZ0/+= \"\\&?#%é-_.~:@'\n".chars().collect();
+    let in_json = |t: &str| Value::from(t).to_string().trim_matches('"').to_string();
+    let mut random = Random(47);
+    for _ in 0..4000 {
+        let some: String = (0..4 + random.below(12)).map(|_| signs[random.below(signs.len())]).collect();
+        let key = format!("Q7{some}X9");
+        let in_url = |stays: &str, blank: &str| {
+            let of = |b: u8| match b {
+                b' ' => blank.to_string(),
+                b if b.is_ascii_alphanumeric() || stays.as_bytes().contains(&b) => char::from(b).to_string(),
+                b => format!("%{b:02X}"),
+            };
+            key.bytes().map(of).collect::<String>()
+        };
+        let json = in_json(&key);
+        let forms = [
+            key.clone(),
+            in_url("-_.~", "%20"),
+            in_url("-_.~", "%20").replace("%2F", "%2f").replace("%3D", "%3d"),
+            in_url("-_.~/", "%20"),
+            in_url("-_.~:/?#@&=+'", "%20"),
+            in_url("-_.", "+"),
+            json.replace('/', "\\/"),
+            json.replace('é', "\\u00e9"),
+            in_json(&json),
+            in_json(&in_json(&json)),
+            json,
+            format!("{key:?}").trim_matches('"').to_string(),
+        ];
+        let r = Redactor::new().secret(&key);
+        for form in forms {
+            let clean = r.clean(&[format!("GET /x/{form}/y").as_bytes()]).remove(0).into_owned();
+            assert_eq!(String::from_utf8(clean).unwrap(), "GET /x/set/y", "{key:?} as {form}");
+        }
+    }
+}
+
+/// Where a value stands beside its name, it is written in one way, and in the other parts in another.
+#[test]
+fn a_value_goes_from_the_other_parts_in_every_spelling() {
+    for (beside_its_name, elsewhere, expected) in [
+        (r#"{\"cmd\":\"serve --api-key Zq81vXw0\",\"n\":5}"#, "opened /run/Zq81vXw0/x", "opened /run/set/x"),
+        (r"serve --api-key Zq81vXw0\n--port 80", "opened /run/Zq81vXw0/x", "opened /run/set/x"),
+        (r"x\nMY_KEY=Zq81vXw0\ny", "opened /run/Zq81vXw0/x", "opened /run/set/x"),
+        (r#"{"api_key":"Zq81\/vXw0", "#, "opened /run/Zq81/vXw0/x", "opened /run/set/x"),
+        ("GET /x?api_key=Zq81%2FvXw0%2B HTTP/1.1", "opened /run/Zq81/vXw0+/x", "opened /run/set/x"),
+        ("GET /x?authorization=Bearer%20Zq81vXw0&n=5 HTTP/1.1", "opened /run/Zq81vXw0/x", "opened /run/set/x"),
+        ("MY_KEY=Zq81/vXw0+", r"GET \/x?q=Zq81%2fvXw0%2B&n=5, or Zq81\/vXw0+", r"GET \/x?q=set&n=5, or set"),
+        (r#"{"api_key": "Zq81\"vXw0"}"#, r#"got \"Zq81\\\"vXw0\" and "Zq81\u0022vXw0""#, r#"got \"set\" and "set""#),
+    ] {
+        for parts in [[beside_its_name, elsewhere], [elsewhere, beside_its_name]] {
+            let clean = redactor().clean(&parts.map(str::as_bytes)).into_iter().map(|c| String::from_utf8(c.into_owned()).unwrap()).collect::<Vec<_>>();
+            assert!(clean.iter().any(|c| c == expected), "{clean:?} from {parts:?}");
+            assert!(!clean.iter().any(|c| c.contains("Zq81") || c.contains("vXw0")), "{clean:?} from {parts:?}");
+        }
+    }
+}
+
+/// Not only `=` and `:` stand between a name and its value.
+#[test]
+fn a_setting_is_one_in_every_notation() {
+    check(&[
+        ("password => \"let me in\", n => 5", "password => \"set\", n => 5"),
+        ("HF_TOKEN := letmein", "HF_TOKEN := set"),
+        ("password == \"let me in\" or password === 'let me in'", "password == \"set\" or password === 'set'"),
+        // YAML, and what a program prints of its settings without quotes.
+        ("HF_TOKEN: let me in\nPORT: 80", "HF_TOKEN: set\nPORT: 80"),
+        ("env:\n  hf_token: let me in\n  port: 80", "env:\n  hf_token: set\n  port: 80"),
+        ("- X_TOKEN: let me in\n- port: 80", "- X_TOKEN: set\n- port: 80"),
+        ("got { hf_token: letmein, port: 80 }, TOKEN: letmein", "got { hf_token: set, port: 80 }, TOKEN: set"),
+        // A shell takes a blank behind a backslash as part of the word.
+        (r"env HF_TOKEN=let\ me\ in serve --port 80", r"env HF_TOKEN=set serve --port 80"),
+        (r"serve --hf-token let\ me\ in --port 80", r"serve --hf-token set --port 80"),
+        // Names that say it in one word.
+        ("env TS_AUTHKEY=letmein MASTERKEY=letmein", "env TS_AUTHKEY=set MASTERKEY=set"),
+        (r#"{"creds": "let me in", "hostname": "node-7", "nodename": "collector"}"#, r#"{"creds": "set", "hostname": "host", "nodename": "host"}"#),
+    ]);
+    unchanged(&[
+        "first_token: 12 ms, image_token: 5 of 7, prefill_pass: 3, invalid token: expected a string",
+        "tokens == 5, max_tokens := 5, eos_token => \"</s>\", Token: none, password => null",
+        "first_token: 12 ms\n  image_token: 5 of 7\n- draft_token: 0.5 per step\n",
+    ]);
+}
+
+/// Of another user the name goes, and of this one the whole.
+#[test]
+fn a_home_is_seen_however_its_slashes_are_written() {
+    let home = ["", "home", "somebody"].join("/");
+    for slash in ["/", "%2F", "%2f", r"\/", r"\\\/", r"\u002f"] {
+        let path = |names: [&str; 3]| names.map(|n| format!("{slash}{n}")).concat();
+        let clean = |text: String| String::from_utf8(Redactor::new().home(&home).clean(&[text.as_bytes()]).remove(0).into_owned()).unwrap();
+        for around in [("", ""), ("in ", "."), ("?file=", "&n=5"), ("\\n", "\\n"), ("x\"", "\", 5")] {
+            let of = |inner: &str| format!("{}{inner}{}", around.0, around.1);
+            assert_eq!(clean(of(&path(["home", "somebody", "x"]))), of(&format!("~{slash}x")), "{slash}");
+            assert_eq!(clean(of(&path(["home", "somebody", ""]))), of(&format!("~{slash}")), "{slash}");
+            for (above, other) in [("home", "user"), ("home", "somebody2"), ("home", "somebody.old"), ("Users", "somebody-2"), ("media", "user")] {
+                assert_eq!(clean(of(&path([above, other, "x"]))), of(&path([above, "*", "x"])), "{slash}");
+            }
+        }
+    }
+    // The name goes from other places as well.
+    let r = Redactor::new().home(&home);
+    let clean = |text: &str| String::from_utf8(r.clean(&[text.as_bytes()]).remove(0).into_owned()).unwrap();
+    assert_eq!(clean(r"x\nsomebody is in %2Fdata%2Fsomebody%2Fx, not \u0026somebody2"), r"x\n* is in %2Fdata%2F*%2Fx, not \u0026somebody2");
+    // Without the name of anybody.
+    unchanged(&["/home/ /home %2Fhome%2F \\/home\\/ /homes/x /media"]);
+}
+
 /// Their beginnings are put together with the rest here, so that nobody takes this file for a leak.
 #[test]
 fn the_keys_of_other_services_are_known_by_their_shape() {
@@ -303,6 +454,16 @@ fn the_keys_of_other_services_are_known_by_their_shape() {
         check(&[(&format!("the key {key} was refused"), "the key set was refused"), (&format!("[\"{key}\"]"), "[\"set\"]")]);
         unchanged(&[&format!("the key {begins}... was refused, x{key}")]);
     }
+    // A web token that is encrypted has five parts, and the second one may be empty.
+    let (head, part) = ("eyJhbGciOiJIUzI1NiJ9", "0A1B2C3D4E5F-6G7H8J9K_");
+    check(&[
+        (&format!("sent {head}..{part}.{part}{part}.{part} to it"), "sent set to it"),
+        (&format!("sent {head}.{part}.{part}.{part}.{part}, twice"), "sent set, twice"),
+        (&format!("It is {head}.{part}. Or a_{head}.{part}.{part}."), "It is set. Or a_set."),
+        // Of two in one word the second one is whole.
+        (&format!("{head}-{head}.{part}.{part}"), &format!("{head}-set")),
+    ]);
+    unchanged(&[&format!("{head}.json, {head}..., {head}.a.b.c.d, eyJ.{part}, x{head}.{part}")]);
 }
 
 #[test]
@@ -336,6 +497,11 @@ fn directories_and_names_of_people_and_machines_go() {
     assert_eq!(on("spark", "sparkplug_up 1\nspark_x 1\nSpark"), "sparkplug_up 1\nspark_x 1\nhost");
     assert_eq!(on("localhost", "http://localhost:8080"), "http://localhost:8080");
     assert_eq!(on("a", "a step"), "a step");
+    assert_eq!(on("4096", "4096 tokens at 4096.example.org"), "4096 tokens at 4096.example.org");
+    // A container is called by twelve digits, of which none needs to be a letter.
+    assert_eq!(on("204811072519", "4096 tokens at 204811072519:80, not 2048110725190"), "4096 tokens at host:80, not 2048110725190");
+    // Of a machine that nobody has given a name.
+    assert_eq!(on("(none)", "stop: (none)"), "stop: (none)");
     let of_a_service = Redactor::new().home("/");
     assert_eq!(&*of_a_service.clean(&[b"/etc/x"])[0], b"/etc/x");
 }
@@ -642,6 +808,17 @@ fn a_text_of_any_kind_is_taken() {
         "--host",
         "\"host\"",
         "llm-7.corp",
+        "%3D",
+        "%26",
+        "\\n",
+        "\\u0022",
+        "\\/",
+        "=>",
+        ":=",
+        "- x_token: ",
+        "eyJhbGciOiJI_",
+        "%",
+        "+",
     ]
     .iter()
     .map(|w| w.as_bytes())
@@ -673,10 +850,24 @@ fn a_text_of_any_kind_is_taken() {
 #[test]
 fn a_long_text_is_cleaned_in_a_moment() {
     let lists = ["\"key\":[", "\"host\":{", "key: Foo {", "password: Foo([\n", "messages:[\""];
-    for of in lists.into_iter().chain(["://", "://a:b", "\"prompt\":\"", "{\"value\":", "x --prompt= ", "token: Some(\"\n"]) {
+    let values =
+        ["\\nMY_KEY=", "\\nMY_KEY=a", "\\nx_token: 5n", "x_key=,", "x_host=,", "?a_token%3D5%26", "token%3D", "\"MY_KEY=\" ", "token==", "a: x_token: "];
+    // The rest of the word is no value, or no key by its looks.
+    let words = ["token:", ":\\n..MY_TOKEN", "-host,", "\\n--host", "-eyJ", "eyJhbGciOiJI.a.b.", "\\", "\\/", "%2Fhome%2F", "%2F....."];
+    let others = ["://", "://a:b", "::%2F%2Fa", "%3A%2F%2Fa%3Ab", "\"prompt\":\"", "{\"value\":", "x --prompt= ", "token: Some(\"\n"];
+    for of in lists.into_iter().chain(values).chain(words).chain(others) {
         let text = of.repeat(400_000 / of.len()) + &"]\n".repeat(50_000);
         let begin = computed_ms();
         redactor().clean(&[text.as_bytes(), format!("[{}1]", format!("{{\"value\":1,\"n\":\"{of:?}\"}},").repeat(2000)).as_bytes()]);
+        let took = computed_ms() - begin;
+        assert!(took < 1500, "{of}: {took} ms");
+    }
+    // A long value that stands somewhere else as well, but for its last sign.
+    for of in ["a", "/", "\\", "%2F"] {
+        let value = of.repeat(8000 / of.len());
+        let text = format!("password={value}b\n{}", value.repeat(50));
+        let begin = computed_ms();
+        redactor().clean(&[text.as_bytes()]);
         let took = computed_ms() - begin;
         assert!(took < 1500, "{of}: {took} ms");
     }
@@ -693,11 +884,12 @@ fn the_redactor_does_not_say_what_it_knows() {
 fn a_process_knows_itself() {
     let r = Redactor::of_this_process();
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
-    let name = host.trim().split('.').next().unwrap();
-    if name.len() >= 3 && !["localhost", "sparkplug", "host"].contains(&name) {
-        assert_eq!(&*r.clean(&[format!("on {name}:").as_bytes()])[0], b"on host:");
-    }
-    if let Some(home) = std::env::var("HOME").ok().filter(|h| h.len() > 1) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // As if somebody had told it: a machine may have a name that says nothing and stays, or the one of its user.
+    let told = Redactor::new().home(&home).host(host.trim());
+    let text = format!("on {}:", host.trim());
+    assert_eq!(r.clean(&[text.as_bytes()]), told.clean(&[text.as_bytes()]));
+    if home.len() > 1 {
         assert_eq!(&*r.clean(&[format!("{home}/x").as_bytes()])[0], b"~/x");
     }
 }

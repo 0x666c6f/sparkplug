@@ -113,6 +113,26 @@ fn tar_and_gzip_open_a_bundle_and_so_does_the_reader() {
     assert_eq!(m.files.iter().find(|f| f.path == "host/one").map(|f| (f.bytes, f.crc32)), Some((1, crc32(&[0]))));
 }
 
+/// Times that a header cannot hold, and sizes on both sides of a block.
+#[test]
+fn a_bundle_of_any_time_and_size_can_be_opened() {
+    let sizes = [("s0", 0), ("s1", 1), ("s511", 511), ("s512", 512), ("s513", 513), ("s1023", 1023), ("s1024", 1024), ("s1025", 1025)];
+    let parts = sizes.map(|(path, n)| part(path, vec![b'x'; n]));
+    let dir = tempfile::tempdir().unwrap();
+    for created_unix_ms in [0, 999, 8_589_934_592_000, u64::MAX] {
+        let (meta, mut out) = (Meta { created_unix_ms, ..meta(Reason::Asked) }, vec![]);
+        write(&parts, &meta, &Redactor::new(), &mut out).unwrap();
+        let bundle = read(&out[..]).unwrap();
+        assert_eq!(bundle.manifest.created_unix_ms, created_unix_ms);
+        assert!(bundle.parts().map(|(path, bytes)| (path, bytes.len())).eq(sizes));
+        let file = dir.path().join(meta.file_name());
+        std::fs::write(&file, &out).unwrap();
+        let tar = Command::new("tar").arg("-tzf").arg(&file).output().unwrap();
+        assert!(tar.status.success() && tar.stderr.is_empty(), "{created_unix_ms}: {}", String::from_utf8_lossy(&tar.stderr));
+        assert_eq!(String::from_utf8(tar.stdout).unwrap().lines().skip(1).collect::<Vec<_>>(), sizes.map(|(path, _)| path));
+    }
+}
+
 #[test]
 fn a_bundle_without_parts_is_one() {
     let bundle = read(&packed(&[])[..]).unwrap();
@@ -244,11 +264,16 @@ fn a_hostile_file_is_refused_within_the_limits() {
     assert!(refused(&|t| with_field(t, second, 124, b"77777777777\0")).starts_with("too large: doctor.json has 8589934591 bytes"));
     assert!(refused(&|t| with_field(t, second, 124, b"00170000000\0")).contains("ends too early"));
     assert!(refused(&|t| with_field(t, 0, 124, b"00000200001\0")).starts_with("too large: manifest.json"));
+    // A sign before the number, and the form in which GNU tar has those that are too large for eleven digits.
     assert!(refused(&|t| with_field(t, second, 124, b"-0000000001\0")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 124, b"+0000000013\0")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 124, b"\x80\0\0\0\0\0\0\0\0\0\0\x0b")).contains("wrong header"));
     // Names that lead somewhere else, links, and names that the manifest does not have.
     assert!(refused(&|t| with_field(t, second, 0, b"../../.bashrc\0")).contains("wrong header"));
     assert!(refused(&|t| with_field(t, second, 0, b"/etc/passwd\0")).contains("wrong header"));
     assert!(refused(&|t| with_field(t, second, 156, b"2")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 0, b"doctor.json\0.sh")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 0, b"doctor.js\xc3\xa9")).contains("wrong header"));
     assert!(refused(&|t| with_field(t, second, 0, b"Doctor.json\0")).contains("Doctor.json is not what the manifest says"));
     // Files more or fewer than the manifest says.
     let file = second..second + 1024;
@@ -370,6 +395,62 @@ fn a_signal_is_no_error() {
     for now in [false, true] {
         assert_eq!(read(Signals { file: &file, now }).unwrap().parts().count(), parts().len());
         assert!(matches!(read(Signals { file: &[&file[..], b"x"].concat(), now }), Err(ReadError::Damaged(m)) if m.contains("after its end")));
+    }
+}
+
+/// At the other end there may be a pipe, which takes and gives a few bytes at a time, or a disk with little room.
+#[test]
+fn a_bundle_goes_through_a_pipe_and_not_onto_a_full_disk() {
+    struct Pipe {
+        bytes: Vec<u8>,
+        room: usize,
+        calls: usize,
+    }
+    impl Pipe {
+        /// How many of them go now.
+        fn some(&mut self, most: usize) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls % 3 == 0 {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Ok(most.min(1 + self.calls % 7))
+        }
+    }
+    impl std::io::Write for Pipe {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let n = self.some(data.len())?.min(self.room - self.bytes.len());
+            self.bytes.extend(&data[..n]);
+            if n == 0 && !data.is_empty() {
+                return Err(ErrorKind::StorageFull.into());
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl std::io::Read for Pipe {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.some(out.len())?.min(self.bytes.len());
+            for (to, from) in out.iter_mut().zip(self.bytes.drain(..n)) {
+                *to = from;
+            }
+            Ok(n)
+        }
+    }
+    let parts = [part("doctor.json", r#"{"ok":true}"#), part("host/kernel", "7.0.0\n")];
+    let whole = packed(&parts);
+    let through = |room: usize| {
+        let mut pipe = Pipe { bytes: vec![], room, calls: 0 };
+        (write(&parts, &meta(Reason::Asked), &Redactor::new(), &mut pipe), pipe)
+    };
+    let (written, pipe) = through(whole.len());
+    assert!(written.is_ok() && pipe.bytes == whole);
+    assert_eq!(read(pipe).unwrap().parts().count(), 2);
+    for room in 0..whole.len() {
+        let (written, pipe) = through(room);
+        assert_eq!(written.unwrap_err().kind(), ErrorKind::StorageFull, "room for {room} bytes");
+        assert!(pipe.bytes == whole[..room], "room for {room} bytes");
     }
 }
 
