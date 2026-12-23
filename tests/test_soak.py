@@ -910,6 +910,21 @@ except soak.Signalled as e:
             self.fail("the signal was taken, and the wait for the server went on")
         self.assertEqual((waiting.returncode, *said), (128 + signal.SIGTERM, "[]\n", ""))
 
+    def test_a_child_is_seen_to_end_although_a_signal_left_its_lock_taken(self):
+        # The signal that ends a soak raises where Python happens to be. In Popen.wait that can be behind the line that takes
+        # the lock of the Popen and before the `try` that gives it back, and poll() knows nothing from then on.
+        child = program(self, ["sleep", "600"])
+        lock = getattr(child, "_waitpid_lock", None)
+        if lock is None:
+            self.skipTest("the Popen of this Python has no lock that could be left taken")
+        self.assertTrue(lock.acquire(False))
+        self.addCleanup(lock.release)
+        self.assertIsNone(child.poll())
+        with mock.patch.object(soak, "CHILDREN", [child]), mock.patch.object(soak, "KILLED", 1):
+            self.assertEqual(soak.end_children(), [], "it was killed, and it is gone")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child.pid, 0)
+
     def test_the_result_is_written_when_nobody_reads_any_more(self):
         # `soak.py | tee log`: Ctrl-C ends the `tee` as well.
         whole = self.soak()

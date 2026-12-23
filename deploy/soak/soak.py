@@ -130,11 +130,23 @@ def spawn(command, env=None, **more):
 
 def end_children():
     """Kills what is left of them, and returns the process ids of those that are there all the same."""
-    left = [child for child in CHILDREN if child.poll() is None]
+    left = [child for child in CHILDREN if not over(child)]
     for child in left:
         child.kill()
-    becomes(lambda: all(child.poll() is not None for child in left), KILLED)
-    return [child.pid for child in left if child.poll() is None]
+    becomes(lambda: all(over(child) for child in left), KILLED)
+    return [child.pid for child in left if not over(child)]
+
+
+def over(child):
+    """Whether a process has ended. The signal that ends the soak raises where Python happens to be. In Popen.wait that can
+    be behind the line that takes the lock of the Popen and before the `try` that gives it back: poll() knows nothing from
+    then on, and the system is asked instead."""
+    if child.poll() is not None:
+        return True
+    try:
+        return os.waitpid(child.pid, os.WNOHANG)[0] == child.pid
+    except ChildProcessError:  # somebody else has asked for its exit code
+        return True
 
 
 class Api:
