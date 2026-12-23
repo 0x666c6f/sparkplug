@@ -14,10 +14,10 @@ use sparkplug_format::reader::{MmapStore, OpenOptions};
 use sparkplug_format::Tekken;
 
 use crate::cli::ExportTapsArgs;
-use crate::fail::{print, Fail, Result, DEVICE_FAULT, INVALID_ARTIFACT, IO, OK};
+use crate::fail::{print, say, Fail, Result, DEVICE_FAULT, INVALID_ARTIFACT, IO, OK};
 use crate::files;
 use crate::memory;
-use crate::model::{self, Loaded, PoolArgs};
+use crate::model::{self, Loaded, ParityHandle, PoolArgs};
 
 mod trunk;
 
@@ -42,9 +42,13 @@ fn export_with(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<Vec<TapShardHea
     model::check_trace(&args.engine, [("--model", Some(args.model.as_path())), ("--input", Some(args.input.as_path()))])?;
     let made = place_for_shards(&args.output)?;
     let written = open(args, pool).and_then(|(mut loaded, mut trunk)| {
-        let shards = export(args, sequences, config, eps, &mut trunk);
+        let shards = export(args, sequences, config, eps, &mut trunk, &mut || compared(&loaded.parity));
         // The engine goes before its record is closed.
         drop(trunk);
+        // What `--backend shadow` compared, whether it ended the export or not.
+        if let Some(parity) = compared(&loaded.parity) {
+            parity.say();
+        }
         loaded.finish_trace()?;
         shards
     });
@@ -57,6 +61,69 @@ fn export_with(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<Vec<TapShardHea
 
 /// A sequence of the input, with the line it is on.
 type Sequence = (usize, Vec<u32>);
+
+/// What `--backend shadow` has compared so far, as an export judges it. The shadow backend counts a comparison that is
+/// out of tolerance and goes on with the device's result, so an export that does not look here writes that result into
+/// a shard and ends with 0.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Parity {
+    /// Launches that the shadow backend has seen.
+    launches: u64,
+    /// Comparisons out of tolerance, and the first of them in words.
+    failed: u64,
+    failures: Vec<String>,
+    /// Kernel families that the device does not run: what they wrote is the reference backend's.
+    reference_only: Vec<&'static str>,
+    /// The table of `bench --suite parity`.
+    table: String,
+}
+
+impl Parity {
+    /// Refuses what the device computed out of tolerance, and what it did not compute at all.
+    fn held(&self) -> Result<()> {
+        if self.failed > 0 {
+            let first = self.failures.first().map_or_else(String::new, |f| format!(", the first: {f}"));
+            return Err(Fail::new(DEVICE_FAULT, format!("kernel parity: {} comparisons out of tolerance{first}", self.failed)));
+        }
+        if !self.reference_only.is_empty() {
+            let families = self.reference_only.join(", ");
+            return Err(Fail::new(DEVICE_FAULT, format!("kernel parity: the device does not run {families}, so these are no taps of the device")));
+        }
+        Ok(())
+    }
+
+    /// The table and the verdict, on stderr: stdout has the shards.
+    fn say(&self) {
+        say(self.table.trim_end());
+        self.failures.iter().for_each(|f| say(format_args!("FAIL {f}")));
+        say(format_args!(
+            "kernel parity (CUDA_KERNELS.md §6.1): {} · {} launches · {} comparisons out of tolerance · families on the reference only: {:?}",
+            if self.held().is_ok() { "PASS" } else { "FAIL" },
+            self.launches,
+            self.failed,
+            self.reference_only
+        ));
+    }
+}
+
+/// The report of the shadow backend that the engine runs on, and `None` on every other backend.
+#[cfg(feature = "cuda")]
+fn compared(shadow: &Option<ParityHandle>) -> Option<Parity> {
+    let report = shadow.as_ref()?.snapshot();
+    Some(Parity {
+        launches: report.families.values().map(|f| f.launches).sum(),
+        failed: report.failed,
+        reference_only: report.reference_only(),
+        table: report.table(),
+        failures: report.failures,
+    })
+}
+
+/// A build without the kernels has no shadow backend.
+#[cfg(not(feature = "cuda"))]
+fn compared(_: &Option<ParityHandle>) -> Option<Parity> {
+    None
+}
 
 /// What the artifact and the input say without a backend: the layout of the shards, the epsilon of the model's norms,
 /// and the sequences that are asked for.
@@ -189,13 +256,26 @@ fn open(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<(Loaded, Trunk)> {
 
 /// Writes the shards of `sequences` as `provider` reads them. The rotating writer makes a file only for a sequence that
 /// was captured whole, and publishes it when it is full: what a failure leaves are finished shards.
-fn export(args: &ExportTapsArgs, sequences: Vec<Sequence>, config: TapConfig, eps: f32, provider: &mut dyn TapPrefillProvider) -> Result<Vec<TapShardHeader>> {
+///
+/// `parity` is what a shadow backend has compared up to now. It is asked after every sequence, before the sequence is
+/// written: one with a launch out of tolerance ends the export as a capture that fails does, and is in no shard.
+fn export(
+    args: &ExportTapsArgs,
+    sequences: Vec<Sequence>,
+    config: TapConfig,
+    eps: f32,
+    provider: &mut dyn TapPrefillProvider,
+    parity: &mut dyn FnMut() -> Option<Parity>,
+) -> Result<Vec<TapShardHeader>> {
     let output_error = |e| Fail::new(IO, format!("--output {}: {e}", args.output.display()));
     let mut writer = RotatingTapShardWriter::new(&args.output, config, args.shard_tokens.get()).map_err(output_error)?;
     let (all, mut tokens) = (sequences.len(), 0);
     for (done, (number, ids)) in sequences.into_iter().enumerate() {
         tokens += ids.len();
         let seq = capture_sequence(provider, ids, config, eps).map_err(|e| Fail::new(DEVICE_FAULT, format!("prefill at line {number}: {e}")))?;
+        if let Some(parity) = parity() {
+            parity.held().map_err(|f| Fail::new(f.code, format!("prefill at line {number}: {}", f.message)))?;
+        }
         writer.write_sequence(&seq).map_err(output_error)?;
         tracing::debug!(sequence = done + 1, of = all, tokens, "captured");
     }

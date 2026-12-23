@@ -71,8 +71,9 @@ All notable changes to this project are documented in this file. The format is b
   been checked or measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.4).
 - `sparkplug export-taps` writes what a 3-tap EAGLE-3 drafter is trained on: the hidden states after three layers of the
   model, and what the model predicts, in SPK3TAPS shards. The engine reads the sequences, with the engine flags of
-  `run`, and the capture reads what its launches leave: the same code on the reference backend and on a device. It has
-  not run on a GPU yet ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
+  `run`, and the capture reads what its launches leave: the same code on the reference backend and on a device. On a
+  GB10 it writes about 1,100 tokens a second and 17.5 GiB for a million tokens of NemoChonk-Nano
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
 - `tools/eagle3_hass_train` makes a set of prompts, collects a running server's answers to them, and trains a 3-tap
   EAGLE-3 drafter on them, for `sparkplug convert --eagle3`. Its drafts are those of the engine, and `--resume` goes on
   with a run that broke off. It is not ready for a model of full size: nothing loads the tensors of the model for it yet.
@@ -178,6 +179,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- `sparkplug export-taps --backend shadow` holds the capture to what it compares. It used to compare every launch and
+  ask for none of it: an export ended with 0 and its shards, whatever the device had made. A comparison out of
+  tolerance, or a kernel family that the device does not run, now ends it with 9 before the sequence is written, and
+  the table and the verdict of `bench --suite parity` go to stderr
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
 - A float in a tool's schema or arguments that lies exactly between two shortest forms is written as Python writes
   it, so that the prompt is what the model's own template makes.
 - The counters of the experts' line kernels are zeroed on the stream of the launches, which then waits for it, and no

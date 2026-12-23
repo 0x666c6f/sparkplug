@@ -504,7 +504,7 @@ fn a_capture_that_fails_ends_the_export_with_its_line_and_keeps_what_is_finished
         passes == 3
     });
     let mut trunk = trunk_by_hand(&plain, &plain, Some(fail_on));
-    let f = export(&bench.args, sequences.clone(), layout, 1e-5, &mut trunk).unwrap_err();
+    let f = export(&bench.args, sequences.clone(), layout, 1e-5, &mut trunk, &mut || None).unwrap_err();
     assert!(f.code == DEVICE_FAULT && f.message.starts_with("prefill at line 4: ") && f.message.contains("injected fault"), "{}", f.message);
     let kept = shards(&bench.args.output);
     assert_eq!(kept.iter().map(|(header, _)| (header.num_sequences, header.total_tokens)).collect::<Vec<_>>(), [(1, 9)]);
@@ -515,7 +515,7 @@ fn a_capture_that_fails_ends_the_export_with_its_line_and_keeps_what_is_finished
     // A capture that looks for other weights than the engine reads finds no row, and says that.
     bench.args.output = bench.dir.path().join("other");
     let mut blind = trunk_by_hand(&plain, &plain.clone(), None);
-    let f = export(&bench.args, sequences.clone(), layout, 1e-5, &mut blind).unwrap_err();
+    let f = export(&bench.args, sequences.clone(), layout, 1e-5, &mut blind, &mut || None).unwrap_err();
     assert_eq!((f.code, f.message.as_str()), (DEVICE_FAULT, "prefill at line 1: the engine read 0 of 9 rows"));
     assert!(!bench.args.output.exists(), "no shard is begun for a sequence that was not captured");
 
@@ -523,7 +523,7 @@ fn a_capture_that_fails_ends_the_export_with_its_line_and_keeps_what_is_finished
     let mut sound = trunk_by_hand(&plain, &plain, None);
     let f = capture_sequence(&mut sound, vec![1, 2], TapConfig { layers: [0, 1, 3], ..layout }, 1e-5).unwrap_err();
     assert!(f.to_string().contains("not of [0, 1, 3]"), "{f}");
-    let written = export(&bench.args, sequences, layout, 1e-5, &mut sound).unwrap();
+    let written = export(&bench.args, sequences, layout, 1e-5, &mut sound, &mut || None).unwrap();
     assert_eq!(written.iter().map(|h| (h.num_sequences, h.total_tokens)).collect::<Vec<_>>(), [(1, 9), (2, 12)]);
 }
 
@@ -550,7 +550,9 @@ fn every_row_of_a_provider_is_written() {
     let sequences = vec![(1, vec![1, 2]), (3, vec![3]), (4, vec![4, 5])];
     for raw in [false, true] {
         args.output = dir.path().join(if raw { "raw" } else { "normalized" });
-        let shards = export(&args, sequences.clone(), TapConfig { layers: [1, 3, 5], ..config(LAYERS, 2, raw, LogitDtype::F16) }, 1e-5, &mut Mock).unwrap();
+        let shards =
+            export(&args, sequences.clone(), TapConfig { layers: [1, 3, 5], ..config(LAYERS, 2, raw, LogitDtype::F16) }, 1e-5, &mut Mock, &mut || None)
+                .unwrap();
         assert_eq!(shards.len(), 2);
         let vectors = if raw { [2.0, -3.0, 4.0] } else { [1.0, -1.0, 1.0] };
         let row: Vec<_> = vectors.into_iter().flat_map(|v| vec![f32_to_bf16(v); D]).collect();
@@ -569,4 +571,48 @@ fn every_row_of_a_provider_is_written() {
             assert!(reader.read_sequence().unwrap().is_none());
         }
     }
+}
+
+/// `--backend shadow` counts a launch that is out of tolerance and goes on with the device's result. An export that
+/// did not ask wrote that result into a shard and ended with 0: the run that was to say whether the device captures
+/// what the reference computes said nothing.
+#[test]
+fn a_shadow_comparison_out_of_tolerance_ends_the_export_before_its_sequence_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = parse(&["--shard-tokens", "2"]).unwrap();
+    let sequences = vec![(1, vec![1, 2]), (3, vec![3]), (4, vec![4, 5])];
+    let layout = TapConfig { layers: [1, 3, 5], ..config(LAYERS, 2, true, LogitDtype::F16) };
+    let kept = |dir: &Path| shards(dir).iter().map(|(header, seqs)| (header.num_sequences, seqs[0].token_ids.clone())).collect::<Vec<_>>();
+    let sound = Parity { launches: 40, table: "fam   output\n".into(), ..Default::default() };
+    assert!(sound.held().is_ok());
+
+    // The second sequence has a launch out of tolerance. The first, which had none, is the only one in a shard.
+    args.output = dir.path().join("failed");
+    let mut asked = 0;
+    let mut report = || {
+        asked += 1;
+        let failures = if asked < 2 { vec![] } else { vec!["K13 logits: rel 3.1e-2 > 2.0e-3".to_string(), "K02 out_a: 2 BF16 steps".to_string()] };
+        Some(Parity { failed: failures.len() as u64, failures, ..sound.clone() })
+    };
+    let f = export(&args, sequences.clone(), layout, 1e-5, &mut Mock, &mut report).unwrap_err();
+    assert_eq!(f.code, DEVICE_FAULT);
+    assert_eq!(f.message, "prefill at line 3: kernel parity: 2 comparisons out of tolerance, the first: K13 logits: rel 3.1e-2 > 2.0e-3");
+    assert_eq!(asked, 2, "the third sequence is not read");
+    assert_eq!(kept(&args.output), [(1, vec![1, 2])]);
+
+    // A family that the device does not run has the reference backend's results, which are no capture of the device.
+    args.output = dir.path().join("reference");
+    let lacking = Parity { reference_only: vec!["K07", "K12"], ..sound.clone() };
+    let f = export(&args, sequences.clone(), layout, 1e-5, &mut Mock, &mut || Some(lacking.clone())).unwrap_err();
+    assert_eq!(
+        (f.code, f.message.as_str()),
+        (DEVICE_FAULT, "prefill at line 1: kernel parity: the device does not run K07, K12, so these are no taps of the device")
+    );
+    assert!(!args.output.exists(), "and nothing of it is written");
+
+    // Comparisons that all held change nothing, and a backend that compares nothing is not asked for more.
+    args.output = dir.path().join("held");
+    let written = export(&args, sequences.clone(), layout, 1e-5, &mut Mock, &mut || Some(sound.clone())).unwrap();
+    assert_eq!(written.iter().map(|h| (h.num_sequences, h.total_tokens)).collect::<Vec<_>>(), [(1, 2), (2, 3)]);
+    assert_eq!(compared(&None), None);
 }
