@@ -116,7 +116,7 @@ impl GrammarState {
     pub(crate) fn read_forced<T>(&mut self, read: impl FnOnce(&mut dyn Iterator<Item = u8>) -> T) -> T {
         let (mut cursor, len) = (self.cursor, self.heap.len());
         let bytes = std::iter::from_fn(|| {
-            let b = self.grammar.only_byte(&mut self.heap, &cursor)?;
+            let b = self.grammar.only_byte(&mut self.heap, &mut cursor)?;
             self.grammar.step(&mut self.heap, &mut cursor, b);
             Some(b)
         });

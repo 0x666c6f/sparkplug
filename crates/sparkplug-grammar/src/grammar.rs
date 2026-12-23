@@ -286,6 +286,12 @@ impl Grammar {
             || Point::with_digits(part(&self.points, leaf.points), n).iter().any(|p| p.accepts(n, leaf.plain))
     }
 
+    /// The string constants of the leaf with a rank in the range.
+    pub(crate) fn constants_within(&self, leaf: &Leaf, lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
+        let ranks = part(&self.constants, leaf.constants);
+        ranks[ranks.partition_point(|r| *r < lo)..].iter().copied().take_while(move |r| *r < hi)
+    }
+
     /// Whether the leaf has a string constant with a rank in the range.
     pub(crate) fn constant_within(&self, leaf: &Leaf, lo: u32, hi: u32) -> bool {
         let ranks = part(&self.constants, leaf.constants);
@@ -332,6 +338,11 @@ impl Object {
         self.names.binary_search(&rank).ok()
     }
 
+    /// The names with a rank in the range.
+    pub fn within(&self, lo: u32, hi: u32) -> std::ops::Range<usize> {
+        self.names.partition_point(|r| *r < lo)..self.names.partition_point(|r| *r < hi)
+    }
+
     /// Whether one of the `open` names has a rank in the range.
     pub fn open_within(&self, open: &[u32], lo: u32, hi: u32) -> bool {
         let from = self.names.partition_point(|r| *r < lo);
@@ -362,6 +373,38 @@ pub(crate) fn has(bits: &[u32], i: usize) -> bool {
     bits[i / 32] >> (i % 32) & 1 != 0
 }
 
+/// The words of a set with so many bits.
+pub(crate) fn words_for(bits: u32) -> usize {
+    bits.div_ceil(32) as usize
+}
+
+/// Whether one of the bits from `lo` to before `hi` is set.
+pub(crate) fn any_within(bits: &[u32], lo: u32, hi: u32) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    let (from, to) = (lo as usize / 32, (hi as usize - 1) / 32);
+    let (after, before) = (u32::MAX << (lo % 32), u32::MAX >> (31 - (hi - 1) % 32));
+    if from == to {
+        return bits[from] & after & before != 0;
+    }
+    bits[from] & after != 0 || bits[to] & before != 0 || bits[from + 1..to].iter().any(|w| *w != 0)
+}
+
 pub(crate) fn insert(bits: &mut [u32], i: usize) {
     bits[i / 32] |= 1 << (i % 32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_of_bits_has_one_or_none() {
+        for bits in [[0, 0, 0], [1, 0, 0], [1 << 31, 0, 1], [0, 1 << 7, 0], [0, 0, 1 << 31], [1 << 5, 1 << 9, 1 << 30]] {
+            for (lo, hi) in (0..=96).flat_map(|lo| (0..=96).map(move |hi| (lo, hi))) {
+                assert_eq!(any_within(&bits, lo, hi), (lo..hi).any(|i| has(&bits, i as usize)), "{bits:?} from {lo} to {hi}");
+            }
+        }
+    }
 }

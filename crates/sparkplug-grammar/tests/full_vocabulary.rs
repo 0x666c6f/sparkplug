@@ -273,6 +273,92 @@ fn a_mask_goes_through_the_names_of_an_object_a_few_times() {
     assert!(short < 25 * long, "{short:?} in a name that they may have, {long:?} in one that they have not");
 }
 
+/// Types that each know a few constants or names, and one that knows them all. A mask finds out once which of these
+/// may come. It does not ask every type about every token.
+#[test]
+fn the_strings_of_many_types_cost_little_more_than_those_of_one() {
+    const TYPES: usize = 400;
+    let (model, _alone) = alone();
+    // Texts that are tokens, so that a mask follows thousands of tokens into them.
+    let words = model.vocab.iter().filter(|t| t.len() > 1 && t.iter().all(u8::is_ascii_alphabetic));
+    let strings: Vec<&str> = words.step_by(10).take(10 * TYPES).map(|t| std::str::from_utf8(t).unwrap()).collect();
+    assert_eq!(strings.len(), 10 * TYPES);
+    let list = |strings: &[&str], after: &str| strings.iter().map(|s| format!("\"{s}\"{after}")).collect::<Vec<_>>().join(", ");
+    let constants = |i: usize, own: &[&str]| {
+        let member = format!(r#"{{"enum": [{}]}}"#, list(own, ""));
+        format!(r#"{{"type": "object", "properties": {{"v": {member}, "t{i}": {{}}}}, "required": ["v"]}}"#)
+    };
+    let names = |_: usize, own: &[&str]| format!(r#"{{"type": "object", "properties": {{{}}}, "additionalProperties": false}}"#, list(own, ": {}"));
+    let mut mask = vec![0; model.index.words()];
+    let mut compare = |of: &dyn Fn(usize, &[&str]) -> String, tags: Option<Tags>, texts: &[&str]| {
+        let grammars = [TYPES, 1].map(|types| {
+            let types: Vec<String> = strings.chunks(strings.len() / types).enumerate().map(|(i, own)| of(i, own)).collect();
+            let (schema, options) = (format!(r#"{{"anyOf": [{}]}}"#, types.join(", ")), GrammarOptions::complete());
+            Arc::new(tags.map_or_else(|| Grammar::json_schema(&schema, &options), |tags| Grammar::tagged_arguments(&schema, &options, tags)).unwrap())
+        });
+        for text in texts {
+            let mut times = [vec![], vec![]];
+            for _ in 0..9 {
+                for (grammar, times) in grammars.iter().zip(&mut times) {
+                    let mut state = GrammarState::new(grammar);
+                    assert!(state.advance(text.as_bytes()));
+                    times.push(timed(|| model.index.mask(&mut state, &mut mask)).0);
+                }
+            }
+            let [many, one] = times.map(|times| typical(times).0);
+            let text = text.trim_end();
+            println!("after {text}: {many:?} with many types, {one:?} with one");
+            assert!(many < 8 * one, "after {text}: {many:?} with many types, {one:?} with one");
+        }
+    };
+    // Before the quote too: a token can be a quote and a part of the string.
+    compare(&constants, None, &[r#"{"v": ""#, r#"{"v": "#]);
+    compare(&names, None, &[r#"{""#, "{"]);
+    // Between the tags of a chat format a constant has no quotes, and a name is within a tag.
+    compare(&constants, Some(Tags::Qwen4), &["<parameter=v>\n"]);
+    compare(&names, Some(Tags::Qwen4), &["<parameter="]);
+}
+
+/// Types that all know the same two long strings, beside one that has a string for every other letter wherever these
+/// have one. To find what must follow, every such letter is tried. That does not ask every type about each.
+#[test]
+fn what_must_follow_is_found_without_asking_every_type_about_every_letter() {
+    const TYPES: usize = 2000;
+    const LETTERS: usize = 40;
+    let (model, _alone) = alone();
+    let long = "z".repeat(LETTERS);
+    let known = |i: usize| format!(r#"{{"type": "object", "properties": {{"v": {{"enum": ["{long}y", "{long}z"]}}, "t{i}": {{}}}}, "required": ["v"]}}"#);
+    let types = (0..TYPES).map(known).collect::<Vec<_>>().join(", ");
+    let others = (0..=LETTERS).flat_map(|n| (b'0'..b'z').filter(u8::is_ascii_alphanumeric).map(move |b| format!("\"{}{}\"", "z".repeat(n), b as char)));
+    let others = others.collect::<Vec<_>>().join(", ");
+    let other = format!(r#"{{"type": "object", "properties": {{"w": {{"enum": [{others}]}}}}, "additionalProperties": false}}"#);
+    let grammar = Arc::new(Grammar::json_schema(&format!(r#"{{"anyOf": [{types}, {other}]}}"#), &GrammarOptions::canonical()).unwrap());
+
+    // One look at all types: at a letter that none of them has there.
+    let mut state = GrammarState::new(&grammar);
+    assert!(state.advance(br#"{"v": "z"#));
+    let look = typical((0..9).map(|_| timed(|| assert!(!state.advance(b"0"))).0).collect()).0;
+
+    let marks = Marks { ends: vec![model::END], layout: Layout::Mistral { think: None, call: None } };
+    let answer = Arc::new(AnswerRules::new(&model.index, marks).text(grammar)).begin(AnswerStart::Text).unwrap();
+    // Where a letter must follow, and where it may be one of two.
+    for (text, certain) in [(r#"{"v": ""#.to_string(), true), (format!(r#"{{"v": "{long}"#), false)] {
+        let mut answer = answer.fork();
+        assert!(answer.commit(&model.tokenizer.encode(text.as_bytes())));
+        let mut drafts = [0; 2 * LETTERS];
+        let times = (0..9).map(|_| {
+            let (time, n) = timed(|| answer.fast_forward(&mut drafts, 0));
+            // The letters that all of them have, as far as tokens end within them.
+            let certain_text = model.text(&drafts[..n]);
+            assert!(certain_text.is_empty() != certain && long.as_bytes().starts_with(&certain_text), "{} after {text}", certain_text.escape_ascii());
+            time
+        });
+        let time = typical(times.collect()).0;
+        println!("after {text}: {time:?}, and {look:?} for a look");
+        assert!(time < 25 * look, "after {text}: {time:?}, and {look:?} for a look");
+    }
+}
+
 #[test]
 fn setting_up_takes_no_time_that_a_request_would_notice() {
     let (model, _alone) = alone();

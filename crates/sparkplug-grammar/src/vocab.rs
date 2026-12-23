@@ -532,13 +532,16 @@ impl VocabMaskIndex {
             At::Bare(bare) if bare.is_open() => self.bare(&mut on, at, &bare, mask),
             _ => {
                 mask.fill(0);
+                let base = on.heap.len();
+                let from = grammar.gather(on.heap, at);
                 grammar.candidates(&at.at, |b| {
                     let node = self.first[b as usize];
                     if node != NONE {
-                        self.walk(&mut on, &self.all, node as usize..self.all.nodes[node as usize].skip as usize, at, 1, mask);
+                        self.walk(&mut on, &self.all, node as usize..self.all.nodes[node as usize].skip as usize, from, 1, mask);
                     }
                     true
                 });
+                on.heap.truncate(base);
             }
         }
         if let Some(tagged) = grammar.tagged.as_ref().filter(|_| !grammar.never.is_empty()) {
@@ -563,7 +566,7 @@ impl VocabMaskIndex {
         if text.node != NONE {
             // Of a declared name the tag may have more characters than of the others.
             let declared = Cursor { at: At::InTagName(Text { room: 0, ..*text }), ..at };
-            self.walk(on, &self.all, self.all.all(), declared, 1, mask);
+            self.walk_declared(on, self.all.all(), declared, mask);
         }
     }
 
@@ -588,7 +591,7 @@ impl VocabMaskIndex {
             }
             // Declared strings, numbers and words may be longer than the others.
             let others = Cursor { at: At::Bare(bare.without_room()), ..at };
-            self.walk(on, &self.all, self.all.all(), others, 1, mask);
+            self.walk_declared(on, self.all.all(), others, mask);
         }
         for bracket in b"{[".iter().copied().filter(|b| bare.opens(*b)) {
             let node = self.first[bracket as usize];
@@ -621,16 +624,27 @@ impl VocabMaskIndex {
             at += 1;
             if node.skip as usize > at {
                 on.path.truncate(place + 1);
-                on.path.push((cursor, on.heap.len() as u32));
-                if let At::InString(text) | At::InName(text) = cursor.at {
-                    if node.opens != NONE && text.is_free() {
-                        self.text(on, cursor, &text, &self.openings[node.opens as usize], mask);
-                        at = node.skip as usize;
+                if node.opens != NONE {
+                    match cursor.at {
+                        At::InString(text) | At::InName(text) if text.is_free() => {
+                            self.text(on, cursor, &text, &self.openings[node.opens as usize], mask);
+                            at = node.skip as usize;
+                        }
+                        _ => cursor = on.grammar.gather(on.heap, cursor),
                     }
                 }
+                on.path.push((cursor, on.heap.len() as u32));
             }
         }
         on.path.truncate(bottom);
+        on.heap.truncate(base);
+    }
+
+    /// Sets the bits of the tokens at `nodes` that make one of the declared strings of a text, or its beginning.
+    fn walk_declared(&self, on: &mut Walk, nodes: Range<usize>, from: Cursor, mask: &mut [u64]) {
+        let base = on.heap.len();
+        let from = on.grammar.gather(on.heap, from);
+        self.walk(on, &self.all, nodes, from, 1, mask);
         on.heap.truncate(base);
     }
 
@@ -672,7 +686,7 @@ impl VocabMaskIndex {
         if most != NONE && text.node != NONE {
             // A declared string may be longer than the others.
             let declared = Cursor { at: At::InString(Text { room: 0, ..*text }), ..at };
-            self.walk(on, &self.all, inside.nodes.clone(), declared, 1, mask);
+            self.walk_declared(on, inside.nodes.clone(), declared, mask);
         }
     }
 

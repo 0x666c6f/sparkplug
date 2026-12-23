@@ -158,10 +158,10 @@ impl<'a> Finisher<'a> {
     }
 
     /// What is missing in the innermost container, and its end. No generated schema asks for more
-    /// than a few items or for as many members as this; what goes on is a `oneOf` that no end can
-    /// satisfy any more.
+    /// than a few items or for as many members as this, though all other names may come before the
+    /// one that must; what goes on is a `oneOf` that no end can satisfy any more.
     fn close(&mut self, empty: bool) -> bool {
-        for i in 0..60 {
+        for i in 0..60 + self.strings.len() {
             if self.take(b"]") || self.take(b"}") {
                 return true;
             }
