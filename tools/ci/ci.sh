@@ -37,9 +37,6 @@ done
 python_tests() {
   local run=("$1") title=$1 out ran verdict code=0
   [[ ! -d $1 ]] || run=(-m unittest discover -s "$1")
-  # Waived, like the tests in WAIVED of cpu_suite.py. The rest of the file counts, and the log names this one.
-  [[ $1 != tests/test_systemd.py ]] || run=(tools/ci/without.py test_a_signal_takes_the_unit_away \
-    "waived, it fails once in 20 runs: deploy/systemd/try-as-user-unit does not heed a signal that its second thread gets" "$1")
   out=$(python3 -EsB "${run[@]}" -v 2>&1) || code=1
   ran=$(grep -E '^Ran [1-9][0-9]* tests? in ' <<<"$out" | tail -n 1)
   # Not always the last line: what a test has printed may come after it.

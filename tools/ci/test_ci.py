@@ -15,7 +15,6 @@ import unittest
 from pathlib import Path
 
 CI = Path(__file__).resolve().with_name("ci.sh")
-WITHOUT = CI.with_name("without.py")
 ROOT = CI.parents[2]
 
 TESTS = """import os, unittest
@@ -52,14 +51,9 @@ NOT_IN_TOOLS = {
 }
 IN_TOOLS = [suite for suite in SUITES if not suite.startswith(tuple(NOT_IN_TOOLS))]
 
-# The one test that ci.sh leaves out of a file, in a toy where it would fail.
-WAIVED_IN, WAIVED = "tests/test_systemd.py", "test_a_signal_takes_the_unit_away"
-WITH_IT = TESTS.format(body="pass") + f"    def {WAIVED}(self):\n        self.fail('nobody waived this')\n" + MAIN
-
 # What the stages with Python tests start. The CPU suite is a toy too: no stage here needs Rust.
 TREE = {
     **dict.fromkeys(SUITES, GOOD),
-    WAIVED_IN: WITH_IT,
     "tools/ci/cpu_suite.py": "import sys\nprint('the suite ran', *sys.argv[1:])\n",
     "tools/ci/hygiene.py": "print('hygiene ran')\n",
     "tools/kernel_lab/report.py": "print('the budget was checked')\n",
@@ -84,8 +78,7 @@ class Stages(unittest.TestCase):
                 if text is not None:
                     path.write_text(text)
                     path.chmod(0o755 if text.startswith("#!") else 0o644)
-            for real in (CI, WITHOUT):
-                shutil.copy(real, Path(root) / "tools/ci")
+            shutil.copy(CI, Path(root) / "tools/ci")
             env = {**os.environ, **dict.fromkeys(("CARGO_BUILD_JOBS", "CDPATH", "CUDA_HOME", "CUDA_PATH")), "NVCC": f"{root}/no-nvcc"}
             env |= {name: value and value.replace("{root}", root) for name, value in variables.items()}
             env = {name: value for name, value in env.items() if value is not None}
@@ -104,7 +97,7 @@ class Stages(unittest.TestCase):
         ran = {}
         for part in out.split("== ci: ")[1:]:
             stage, _, report = part.partition("\n")
-            ran[stage] = re.findall(r"^-- (\S+): Ran [12] tests? in ", report, re.M)
+            ran[stage] = re.findall(r"^-- (\S+): Ran 1 test in ", report, re.M)
         self.assertEqual(sorted(ran["tools"]), sorted(IN_TOOLS))
         for what, stage in NOT_IN_TOOLS.items():
             with self.subTest(what):
@@ -136,22 +129,8 @@ class Stages(unittest.TestCase):
                     status, out = self.ci(stage, files={**(ONE_KERNEL_SUITE if stage == "kernels" else {}), name: text})
                     self.assertEqual((status, says in out), (1, True), out)
 
-    def test_a_waived_test_is_left_out_by_name_and_the_rest_of_its_file_counts(self):
-        status, out = self.ci("tools")
-        self.assertEqual(status, 0, out)
-        self.assertRegex(out, rf"\n-- {WAIVED_IN}: Ran 2 tests in \S+s\n{WAIVED} \(__main__\.T\S*\) \.\.\. skipped 'waived, .+'\nOK \(skipped=1\)\n")
-        for what, text, says in (
-            ("another test fails", WITH_IT.replace("pass", "self.fail('it is wrong')"), "AssertionError: it is wrong"),
-            ("the waived one is gone", GOOD, f"{WAIVED_IN} has no {WAIVED}: ci.sh need not leave it out"),
-            ("the file does not run", "import no_such_module\n" + WITH_IT, "No module named 'no_such_module'"),
-            ("it has no unittest.main()", WITH_IT.replace(MAIN, ""), "no result of any test"),
-        ):
-            with self.subTest(what):
-                status, out = self.ci("tools", files={WAIVED_IN: text})
-                self.assertEqual((status, says in out), (1, True), out)
-
     def test_every_suite_of_tools_can_fail_and_none_hides_another(self):
-        toys = {suite: (WITH_IT if suite == WAIVED_IN else GOOD).replace("pass", f"self.fail('{suite} is wrong')") for suite in IN_TOOLS}
+        toys = {suite: GOOD.replace("pass", f"self.fail('{suite} is wrong')") for suite in IN_TOOLS}
         status, out = self.ci("tools", files=toys)
         self.assertEqual((status, out.splitlines()[-1]), (1, "== ci: FAILED: tools"), out)
         self.assertEqual(sorted(re.findall(r"^AssertionError: (\S+) is wrong$", out, re.M)), sorted(IN_TOOLS))
@@ -193,8 +172,7 @@ class Stages(unittest.TestCase):
     def test_a_suite_has_what_lies_beside_it_and_nothing_of_the_callers(self):
         # Those of tests/ share a module, and do not put their directory on the path for it.
         uses = "import support, importlib.util; self.assertIsNone(importlib.util.find_spec('of_the_caller'))"
-        toys = {"tests/test_soak.py": GOOD, WAIVED_IN: WITH_IT}
-        files = {**{suite: toy.replace("pass", uses) for suite, toy in toys.items()}, "tests/support.py": "", "elsewhere/of_the_caller.py": ""}
+        files = {"tests/test_soak.py": GOOD.replace("pass", uses), "tests/support.py": "", "elsewhere/of_the_caller.py": ""}
         status, out = self.ci("tools", files=files, PYTHONPATH="{root}/elsewhere")
         self.assertEqual(status, 0, out)
 

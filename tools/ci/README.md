@@ -38,12 +38,6 @@ It needs Python, git and `patch`, no Rust, no model and no network but the loopb
 Some tests need more: `g++`, `rustc`, `curl`, `systemd-analyze` or `promtool`. Where it is missing they skip, and the log
 lists them. `CARGO_BUILD_JOBS` files run at a time, four if it is not a positive number.
 
-One test is waived by name, in `ci.sh`, and [without.py](without.py) reports it as skipped in every run:
-`test_a_signal_takes_the_unit_away` in `tests/test_systemd.py` fails about once in 20 runs. It stops
-[try-as-user-unit](../../deploy/systemd/try-as-user-unit), whose second thread now and then gets the signal; the script
-then does not heed it before the program it waits for has ended. To run the test by hand:
-`python3 -B tests/test_systemd.py Trial.test_a_signal_takes_the_unit_away`.
-
 **A new `test_*.py` under `tests/` or `tools/` goes into a stage**, or with its reason into `NOT_IN_TOOLS` of `test_ci.py`:
 those tests fail until it does. Two directories are there: [eagle3_hass_train](../eagle3_hass_train), where all but
 `test_build_prompts.py` needs NumPy and PyTorch, and [sparkplug-eval](../sparkplug-eval), which takes a minute.
