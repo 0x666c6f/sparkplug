@@ -120,7 +120,8 @@ static SpkHeadArgs head(uint32_t v, uint32_t d, uint32_t rows, uint32_t entry_ro
   return a;
 }
 
-static bool packed; /* the experts have S2 planes in place of their W1 scales */
+/* K08's experts: 0, MXFP4; 1, with S2 planes in place of their W1 scales; 2, MXFP4_S2, whose records have both. */
+static int packed;
 
 static SpkStatus call(SpkRt* rt, const char* op) {
   if (!std::strcmp(op, "embed")) {
@@ -157,10 +158,10 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     a.bias = mem(), a.x = mem(), a.logits = mem(), a.ids = mem(), a.weights = mem(), a.groups = mem(), a.row_sel = SPK_ROWS_ALL;
     return spk_k_router_topk(rt, &a);
   }
-  if (!std::strcmp(op, "packed")) {
-    packed = true;
+  if (!std::strcmp(op, "packed") || !std::strcmp(op, "format22")) {
+    packed = op[0] == 'p' ? 1 : 2;
     const SpkStatus st = call(rt, "experts");
-    packed = false;
+    packed = 0;
     return st;
   }
   if (!std::strcmp(op, "experts") || !std::strcmp(op, "sparse")) {
@@ -171,7 +172,8 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     const uint64_t codes = (uint64_t)nm * kl / (w25 ? 4 : 2), s = w25 ? (uint64_t)nm * (kl / 64) * 2 + (uint64_t)kl * (nm / 64) * 2 : (uint64_t)nm * (kl / 32) + (uint64_t)kl * (nm / 32);
     a.experts = weight(w25 ? SPK_FMT_W25Q2 : SPK_FMT_MXFP4, nm, kl);
     a.experts.stride_bytes = 2 * codes + s;
-    if (packed) a.experts.aux = (uint64_t)(uintptr_t)a.experts.dev + codes;
+    if (packed == 1) a.experts.aux = (uint64_t)(uintptr_t)a.experts.dev + codes;
+    if (packed == 2) a.experts.format = SPK_FMT_MXFP4_S2, a.experts.aux = 2 * codes + s, a.experts.stride_bytes = up(2 * codes + s + 8ull * nm + 33ull * kl, 4096);
     if (family == 0) a.experts.format = SPK_M2_FMT_MXFP4_W2T, a.experts.stride_bytes = codes + (uint64_t)(nm / 32) * kl;
     a.experts.bytes = a.experts.stride_bytes * e;
     a.a = mem(), a.groups = mem(), a.h = mem(), a.y = mem(), a.out = mem(), a.latent_norm_weight = mem(), a.chunk_rows = a.rows;
@@ -363,6 +365,7 @@ def step_calls(g):
         yield f"experts 6 {moe} {rows} {g.top_k}", lambda r=rows: limits.k06(g, r)
         yield f"experts 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r)
         yield f"packed 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r, packed=True)
+        yield f"format22 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r, fmt=limits.MXFP4_S2)
         for window in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
             if window and (rows % window or rows // window > MOST_STREAMS):
                 continue

@@ -825,6 +825,7 @@ dependencies = [
  "sparkplug-core",
  "sparkplug-format",
  "sparkplug-models",
+ "sparkplug-mxfp4s2",
  "tempfile",
 ]
 

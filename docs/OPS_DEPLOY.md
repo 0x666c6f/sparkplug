@@ -283,6 +283,7 @@ collector.
 | stop | `systemctl stop` sends SIGTERM and the server drains. New requests and those in the queue get 503 `shutting_down`, `/healthz` says `draining`, and the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30); what is not done by then ends with the same error. After that the SSD prefix cache saves what is in the slots. It has 20 s for that, because a drive that others keep busy can need them ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md) has the figures); the log says if it was not enough. Then the self-check looks at the engine once more (5 s at most), connections get 2 s to close, and serve exits 0. An engine that hangs is given up some 10 s after the grace, or, if it begins to hang while it saves, when those 25 s are over; the process then ends with 9 within 10 s more. `TimeoutStopSec=75` leaves room for all of that before systemd's SIGKILL. Raise it with the grace: the grace and 40 s at least. |
 | restart, config change | `systemctl restart sparkplug` drains, then starts. With `SPARKPLUG_SSD_CACHE` the conversations that were in the slots go on from the SSD, also those whose answer was cut off. There is no reload. |
 | device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
+| a request without numbers | Its logits were infinite or not a number. It ends with 500 `numeric_fault`, the others go on, and the log has an `ERROR` that says so. The self-check (below) then looks at the engine at once, and if an answer is wrong the server ends as above. It also ends if this happens to a fourth request within 5 minutes. `sparkplug_numeric_faults_total` counts them. If the server still gives the right answers, look for what these requests have in common. |
 | an engine that hangs | It has requests and gets nowhere for `SPARKPLUG_STALL_TIMEOUT` seconds (120 on a GPU): the same as a device fault. |
 | a wrong answer | The self-check fails: the same again. The last line of the log names the prompt and the token. What the SSD prefix cache has saved since the last check that passed is deleted first. |
 | crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. What was not on the SSD yet is computed again (below). |
@@ -318,6 +319,7 @@ the server asks its engine for them
 
 - before it listens, all at once,
 - every `SPARKPLUG_SELF_CHECK_INTERVAL` seconds (an hour), one after the other and beside the other requests,
+- as soon as a request has ended with `numeric_fault`, all at once,
 - whenever somebody asks: `curl -X POST http://127.0.0.1:8000/selfcheck` (with the API key, if there is one) answers
   200 `passed`, or 500 `self_check_failed` with the reason,
 - and before the end of a server that has saved anything to the SSD since the last check. If the answer is wrong,

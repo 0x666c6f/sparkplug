@@ -1,7 +1,7 @@
 # ADR-009: TP = 2 over ConnectX-7 — rank views of one artifact, flag-synchronised all-reduce inside the step graph
 
-**Status:** proposed (2026-12-21); revised 2026-12-22 with what `crates/sparkplug-tp` found on a CPU, change
-by change in [V2_TP2_NOTES.md](../V2_TP2_NOTES.md) §6. The decision is the same. Version 2,
+**Status:** proposed (2026-12-21); revised 2026-12-22 and 2026-12-23 with what `crates/sparkplug-tp` found on
+a CPU, change by change in [V2_TP2_NOTES.md](../V2_TP2_NOTES.md) §6. The decision is the same. Version 2,
 [ROADMAP.md](../ROADMAP.md) §11 track 1. No version 1 interface changes, and no work on it in the engine
 starts before G-D1 passes (grill question 8 says why). On `main` it has, with 112.8 tok/s against 110 at a host
 load of 4–6. On a fully busy host (load 20–22) the same code made 105.6, below the gate
@@ -31,10 +31,11 @@ printed by examples/tp2_report.rs]`:
 - **For eight streams** today's engine would gain about 6% over two independent engines, not the 15% that
   gate G-T4 asks for.
 
-`crates/sparkplug-tp` (CPU only; 186 tests, 227 with its feature `rdma`) has the rank views, the exchange
+`crates/sparkplug-tp` (CPU only; 200 tests, 241 with its feature `rdma`) has the rank views, the exchange
 protocol, an RDMA data plane, the fallback logic, and the whole decode step of the engine's tiny fixture on
-two ranks, which emits the engine's tokens. **No network adapter, no GPU kernel and no second Spark has taken
-part in any of it**, and nothing in the engine depends on that crate.
+two ranks, which emits the engine's tokens, also if the link is cut in the middle of a generation. **No network
+adapter, no GPU kernel and no second Spark has taken part in any of it**, and nothing in the engine depends on
+that crate.
 
 ## Context
 
@@ -201,14 +202,20 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
   mirrored to the leader on the 64-token grid, into two alternating regions; 1.16 ms of one rail per GDP
   checkpoint `[ESTIMATE: 14,204,928 B at 98 Gb/s]`. **The second rail is required for it.** On the rail of the
   exchanges one mirror stalls a step by 1.06 ms, and eight slots at the same grid point would hold the rail for
-  9.3 ms, past the budget of a wait `[ESTIMATE]`. The KV arenas and the indexer are on both ranks already.
+  9.3 ms, past the budget of a wait `[ESTIMATE]`. A mirror that is not there when the next one may be due is a
+  fault, like an exchange that does not come: otherwise the exchanges could go on over one rail while the other
+  delivers nothing, and nothing would bound the replay. The KV arenas and the indexer are on both ranks already.
 - *Prefix cache:* a GDP checkpoint of the leader holds both halves. A slot restored from it at TP = 2 needs
   the follower's half sent over: 14.2 MB, 1.16 ms of one rail `[ESTIMATE]`. The alternative, a pool on the
   follower, takes 2.1 GB for the same 151 GDP checkpoints and is not planned.
 - *Recovery:* the leader restores both halves at the newest GDP checkpoint the follower delivered,
   replays at most 63 tokens (127 if the last one was still in flight) with the prefill kernels — the
-  path of a prefix-cache restore — and continues the request at TP = 1. In the mock the emitted values
-  are unchanged bit for bit, for a fault before any exchange of a step and with a lost GDP checkpoint
+  path of a prefix-cache restore — and continues the request at TP = 1. Behind a prefill window of more than
+  64 rows the window takes the place of the 64. The first token should therefore wait for the mirror of the
+  prompt, 1.16 ms `[ESTIMATE]`, so that this cannot happen to an answer that has begun; the fixture, with
+  windows of 16 rows, does not show it. The fixture gives the same bits for a cut in front of any message of a
+  generation `[MEASURED-CPU: tests/fixture_fallback.rs]`, and the mock the same values for a fault before any
+  exchange of a step and with a lost GDP checkpoint
   `[MEASURED-CPU: session tests, 6 fault positions, 2 algorithms, 2 and 3 ranks; tests/rdma_mock.rs with a cut
   cable]`.
 - TP = 2 is re-armed only between requests and only by a passed bring-up check; there is no flapping.
@@ -288,6 +295,10 @@ Where they stand before any hardware:
 - **G-T4** has a first clause that the estimates meet (× 1.64) and a second that they miss: two engines at c4
   make 2 × 225.8 tok/s today `[MEASURED: docs/M2_NOTES.md §10 on main, e9a437f]`, so it asks for × 1.77 over one
   Spark at c8 (question 7).
+- **G-T5** passes on the tiny fixture but for its 0.5 s, about which a CPU says nothing. With the link cut once
+  in each of 80 generations of 256 tokens, a leader that goes on adding as the engine does today emits the
+  engine's tokens in all of them, and one that adds in rank-root order gives every bit of an unbroken run
+  `[MEASURED-CPU: tests/fixture_fallback.rs]` ([V2_TP2_NOTES.md](../V2_TP2_NOTES.md) §4.6).
 
 ## Consequences
 

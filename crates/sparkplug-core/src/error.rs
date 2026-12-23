@@ -74,8 +74,12 @@ impl From<BackendError> for StateError {
 /// Errors reported by the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineError {
-    /// A device fault (non-zero status or NUMERIC_FAULT); the engine moves to `Failed`.
+    /// A device fault: a non-zero status, a panic on the engine thread, or numeric faults that keep coming. The
+    /// engine moves to `Failed`.
     Device(String),
+    /// A numeric fault: the logits of this request were not numbers (NUMERIC_FAULT). It ends the request and nothing
+    /// else.
+    Numeric(String),
     /// The configuration cannot be served.
     Config(String),
     /// Binding the architecture failed.

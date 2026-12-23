@@ -26,6 +26,9 @@
 //!   weights, its number formats, its drafter — on one rank or on two over any [`Transport`].
 //!   `tests/fixture_step.rs` holds one rank to values recorded from the engine and two ranks to
 //!   one: gate G-T2 on a CPU.
+//! - [`mirror`]: the follower's half of the recurrent state on the leader, every 64 tokens. With it
+//!   the leader finishes a request alone if the follower is lost in the middle of it.
+//!   `tests/fixture_fallback.rs` does that at every message of a generation: gate G-T5 on a CPU.
 //! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
 //!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
 //! - [`measured`]: the same on the kernel times of today's engine, measured on one Spark, with its
@@ -53,6 +56,7 @@ pub mod dl;
 pub mod fixture;
 pub mod histogram;
 pub mod measured;
+pub mod mirror;
 pub mod overlap;
 pub mod projection;
 pub mod provider;

@@ -3,6 +3,12 @@
   "arch": "sm_121a",
   "flags": ["-arch=sm_121a", "-O3", "-std=c++17"],
   "kernels": {
+    "eagle3.cu": {
+      "k_fc_bf16": {"registers": 37, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_fc_group<0>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_fc_group<1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_tap": {"registers": 28, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 16, "dynamic_smem": null}
+    },
     "k01_embed.cu": {
       "k_embed_gather": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0}
     },
@@ -83,12 +89,15 @@
     },
     "k08_s2.cu": {
       "k_s2_check": {"registers": 39, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
-      "k_s2_line<1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2144},
-      "k_s2_line<1,3>": {"registers": 47, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 7448},
-      "k_s2_line<2,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 9616},
+      "k_s2_line<1,1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2144},
+      "k_s2_line<1,1,3>": {"registers": 47, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 7448},
+      "k_s2_line<1,2,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 9616},
+      "k_s2_line<2,1,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2144},
+      "k_s2_line<2,1,3>": {"registers": 47, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 7448},
       "k_s2_pack": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
-      "k_s2_wide<1>": {"registers": 70, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
-      "k_s2_wide<2>": {"registers": 70, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null}
+      "k_s2_wide<1,1>": {"registers": 70, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_s2_wide<1,2>": {"registers": 70, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_s2_wide<2,1>": {"registers": 70, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null}
     },
     "k09_decode.cu": {
       "k_gdp_step<0,0>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 96880},

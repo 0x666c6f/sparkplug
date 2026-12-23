@@ -19,6 +19,7 @@
 //! bodies live in anonymous namespaces of `k03_linear.cu`, `k05_router.cu`, `k06_experts.cu` and
 //! `k11_dsa.cu`; merging them is a change inside those files (docs/M2_STEPGRAPH_NOTES.md §6).
 use sparkplug_core::backend::*;
+use sparkplug_core::weights::TensorFormat;
 
 use super::SPK_M2_FMT_MXFP4_W2T;
 use crate::step_graph::launch::{M2Call, OwnedCall};
@@ -94,8 +95,8 @@ pub fn expand(call: &M2Call) -> Option<Vec<OwnedCall>> {
             OwnedCall::DsaIndex(SpkDsaIndexArgs { ops: SPK_DSA_TOPK, ..*a }),
         ]),
         M2Call::ExpertsLatentUp(e, l) => {
-            let experts =
-                if e.experts.format == sparkplug_core::weights::TensorFormat::Mxfp4 as u32 { OwnedCall::Mxfp4Moe(*e) } else { OwnedCall::W25Decode(*e) };
+            let mxfp4 = [TensorFormat::Mxfp4, TensorFormat::Mxfp4S2].iter().any(|&f| e.experts.format == f as u32);
+            let experts = if mxfp4 { OwnedCall::Mxfp4Moe(*e) } else { OwnedCall::W25Decode(*e) };
             Some(vec![experts, OwnedCall::LinearDecode(*l)])
         }
         _ => None,
@@ -213,14 +214,13 @@ mod tests {
         assert_eq!(format!("{back:?}"), format!("{run:?}"));
         assert_eq!(call.stands_for() as usize, back.len());
 
-        let mxfp4 = SpkWeight { format: sparkplug_core::weights::TensorFormat::Mxfp4 as u32, ..Default::default() };
-        let w25 = SpkWeight { format: sparkplug_core::weights::TensorFormat::W25Q2 as u32, ..Default::default() };
         let up = SpkLinearArgs::default();
-        let kinds: Vec<&str> = [mxfp4, w25]
+        let kinds: Vec<&str> = [TensorFormat::Mxfp4, TensorFormat::Mxfp4S2, TensorFormat::W25Q2]
             .into_iter()
+            .map(|format| SpkWeight { format: format as u32, ..Default::default() })
             .map(|experts| expand(&M2Call::ExpertsLatentUp(SpkExpertArgs { experts, ..Default::default() }, up)).unwrap()[0].family())
             .collect();
-        assert_eq!(kinds, ["K08", "K06"]);
+        assert_eq!(kinds, ["K08", "K08", "K06"]);
         assert!(expand(&M2Call::SparseW2(Default::default())).is_none());
     }
 }

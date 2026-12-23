@@ -1,7 +1,7 @@
 /* rt_internal.h — what the runtime shim (rt.cpp) and the kernel launchers share.
  *
  * Not part of the C interface: nothing here crosses the language line. rt.cpp is the only file that
- * allocates, registers, copies or captures; the kernel files only launch on rt->stream.
+ * allocates, registers, copies or captures; the kernel files only launch, on the lane's stream.
  */
 #ifndef SPARKPLUG_RT_INTERNAL_H
 #define SPARKPLUG_RT_INTERNAL_H

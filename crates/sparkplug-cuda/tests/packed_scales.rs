@@ -1,6 +1,7 @@
 //! MXFP4-S2 on the device (kernels/k08_s2.cu): K08 over experts whose scales are packed leaves the bits
 //! that K08 leaves over the plain ones (`h`, `y` and `out`, at every number of rows a step has and in a
-//! prefill window), from planes in a buffer of their own and from planes in the place of the W1 scales;
+//! prefill window), from planes in a buffer of their own, from planes in the place of the W1 scales, and
+//! from records of format 22, which have them behind the experts (ADR-013 §4.2);
 //! and a tensor with more far rows than a plane has room for is left as it was.
 //! tools/p4_p5_proto runs the same kernels on the CPU. Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
@@ -11,6 +12,8 @@ use sparkplug_core::layouts::ExpertGeom;
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes, f32_to_f16_bytes};
 use sparkplug_core::weights::TensorFormat;
 use sparkplug_cuda::CudaBackend;
+use sparkplug_mxfp4s2::record::encode_record;
+use sparkplug_mxfp4s2::Layout;
 use std::time::Instant;
 
 const N_MID: usize = 4096;
@@ -82,6 +85,23 @@ fn experts(dev: Dev, copies: usize) -> SpkWeight {
     let (sub_offsets, stride_bytes) = ExpertGeom { n_mid: N_MID, k_lat: K_LAT }.mxfp4_sub_offsets();
     let bytes = (EXPERTS * copies) as u64 * stride_bytes;
     SpkWeight { dev, bytes, format: TensorFormat::Mxfp4 as u32, n: N_MID as u32, k: K_LAT as u32, stride_bytes, sub_offsets, ..Default::default() }
+}
+
+/// The records of an `MXFP4` tensor as records of format 22.
+fn stored(mxfp4: &[u8]) -> Vec<u8> {
+    let lay = Layout::new(ExpertGeom { n_mid: N_MID, k_lat: K_LAT });
+    let mut r = vec![];
+    for rec in mxfp4.chunks_exact(lay.mxfp4_bytes as usize) {
+        encode_record(&lay, rec, &mut r).unwrap();
+    }
+    r
+}
+
+fn stored_experts(dev: Dev, copies: usize) -> SpkWeight {
+    let lay = Layout::new(ExpertGeom { n_mid: N_MID, k_lat: K_LAT });
+    let w = experts(dev, copies);
+    let bytes = w.bytes / w.stride_bytes * lay.record_bytes;
+    SpkWeight { bytes, format: TensorFormat::Mxfp4S2 as u32, stride_bytes: lay.record_bytes, aux: lay.s1_words, ..w }
 }
 
 /// A `Groups` record over `rows` tokens, its routes (token, expert, slot, weight) by expert.
@@ -190,11 +210,30 @@ fn packed_experts_give_the_bits_of_the_plain_ones() {
         assert!(is[..planes.start] == was[..planes.start] && is[planes.end..] == was[planes.end..], "expert {e}: only the W1 scales are replaced");
     }
 
+    // Planes in the records, as an artifact of format 22 has them. A packed row's own exponents are still
+    // there; the ones here are wrong, and no kernel may read them.
+    let mut records = stored(&bytes);
+    let lay = Layout::new(ExpertGeom { n_mid: N_MID, k_lat: K_LAT });
+    for rec in records.chunks_exact_mut(lay.record_bytes as usize) {
+        for r in 0..N_MID {
+            if rec[lay.s1_words as usize + 8 * r + 7] == 0 {
+                rec[so[1] as usize + r * (K_LAT / 32)..][..K_LAT / 32].fill(0x5A);
+            }
+        }
+        for r in 0..K_LAT {
+            if rec[lay.s2_bases as usize + r] != 0xFF {
+                rec[so[3] as usize + r * (N_MID / 32)..][..N_MID / 32].fill(0x5A);
+            }
+        }
+    }
+    let in_records = stored_experts(put(&mut b, &records), 1);
+    assert_eq!(b.s2_pack(&in_records, image, true).unwrap(), None, "there is nothing left to pack");
+
     for rows in [1u32, 2, 3, 4, 5, 8, 9, 16, 24, 120] {
         let mut a = call(&mut b, plain, rows, &routes(rows, EXPERTS as u32, rows as u64));
         let want = bits(&mut b, &a);
         assert!(bf16_slice_to_f32(&want[2]).iter().all(|v| v.is_finite()), "the output is degenerate");
-        for (what, w) in [("beside", beside), ("in place", in_place)] {
+        for (what, w) in [("beside", beside), ("in place", in_place), ("in the records", in_records)] {
             a.experts = w;
             let got = bits(&mut b, &a);
             for (name, (g, w)) in ["h", "y", "out"].into_iter().zip(got.iter().zip(&want)) {
@@ -231,8 +270,8 @@ fn only_experts_of_the_kernels_geometry_are_packed() {
 }
 
 /// Timing aid, not a check (gate G-MX3): K08 by rows of a step, over 516 records (1.7 GB, so that no call
-/// finds its experts in a cache), plain and packed in turn. `SPK_TIME_FAR` is the share of far rows, in
-/// a hundred (default 5); set it to what the engine reports of the model.
+/// finds its experts in a cache), plain, packed and of format 22 in turn. `SPK_TIME_FAR` is the share of
+/// far rows, in a hundred (default 5); set it to what the engine reports of the model.
 /// `cargo test --release -p sparkplug-cuda --features cuda --test packed_scales -- --ignored --nocapture`
 #[test]
 #[ignore = "timing aid"]
@@ -241,14 +280,15 @@ fn time_packed_scales() {
     let far = std::env::var("SPK_TIME_FAR").ok().map_or(5, |v| v.parse::<u64>().unwrap());
     let mut b = CudaBackend::new().expect("backend");
     let (bytes, _) = records(|_| far);
-    let mut tensor = || {
+    let mut tensor = |bytes: &[u8]| {
         let dev = b.alloc((COPIES * bytes.len()) as u64, MemClass::Scratch).unwrap().dev;
         for c in 0..COPIES {
-            b.write(dev + (c * bytes.len()) as u64, &bytes).unwrap();
+            b.write(dev + (c * bytes.len()) as u64, bytes).unwrap();
         }
-        experts(dev, COPIES)
+        dev
     };
-    let (plain, own) = (tensor(), tensor());
+    let (plain, own) = (experts(tensor(&bytes), COPIES), experts(tensor(&bytes), COPIES));
+    let in_records = stored_experts(tensor(&stored(&bytes)), COPIES);
     let image = b.alloc((COPIES * EXPERTS * PLANE) as u64, MemClass::Scratch).unwrap().dev;
     let t = Instant::now();
     let stats = b.s2_pack(&own, image, true).unwrap().unwrap();
@@ -269,20 +309,25 @@ fn time_packed_scales() {
                 SpkExpertArgs { groups: window_groups(&mut b, n, rows, &r), ..first }
             })
             .collect();
-        let mut times = [vec![], vec![]];
-        for pass in 0..30 {
+        let mut times = [vec![], vec![], vec![]];
+        for pass in 0..45 {
             let t = Instant::now();
             for a in &calls {
-                b.launch(&KernelCall::Mxfp4Moe(&SpkExpertArgs { experts: [plain, packed][pass % 2], ..*a })).unwrap();
+                b.launch(&KernelCall::Mxfp4Moe(&SpkExpertArgs { experts: [plain, packed, in_records][pass % 3], ..*a })).unwrap();
             }
             b.sync().unwrap();
-            times[pass % 2].push(t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
+            times[pass % 3].push(t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
         }
-        let [p, s] = times.map(|mut v| {
+        let [p, s, r] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         });
         let mb = named as f64 / calls.len() as f64 * plain.stride_bytes as f64 / 1e6;
-        eprintln!("{rows:>2} rows, {mb:>6.1} MB plain: median {p:>7.1} µs a call plain, {s:>7.1} packed ({:+.1}%)", (s / p - 1.0) * 100.0);
+        let than_plain = |v: f64| (v / p - 1.0) * 100.0;
+        eprintln!(
+            "{rows:>2} rows, {mb:>6.1} MB plain: median {p:>7.1} µs a call plain, {s:>7.1} packed ({:+.1}%), {r:>7.1} of format 22 ({:+.1}%)",
+            than_plain(s),
+            than_plain(r)
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! What MXFP4-S2 saves per decode step — `[ROOFLINE]`: bytes only, at a stated bandwidth, with no
-//! kernel built (the tags of ADR-013). The saving is per distinct expert a step streams.
+//! kernel measured (the tags of ADR-013). The saving is per distinct expert a step streams.
 use sparkplug_core::layouts::ExpertGeom;
 
 use crate::record::Layout;

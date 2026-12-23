@@ -1,23 +1,28 @@
-//! `sparkplug-prune`: analyse, repack and verify dead hidden units of MoE experts. CPU only; the
-//! sources are opened read-only.
+//! `sparkplug-prune`: analyse, repack and verify dead hidden units of MoE experts, and calibrate how
+//! many of them a router reads. CPU only; the sources are opened read-only.
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
 use sparkplug_prune::analyze::{analyze, AnalyzeOptions};
-use sparkplug_prune::fixture::{write_checkpoint, LayerFixture};
+use sparkplug_prune::fixture::{route_trace, write_checkpoint, LayerFixture};
 use sparkplug_prune::mask::PackView;
 use sparkplug_prune::mmap::MappedPack;
 use sparkplug_prune::payload::{FfnGeom, PayloadKind};
 use sparkplug_prune::pipeline::{describe_pack, prove_parity, repack, repack_to, verify_parity, MaskSource, ParityOptions, RepackOptions};
 use sparkplug_prune::policy::{Granularity, Policy};
+use sparkplug_prune::routes::{Goal, Replay, RouteTrace, Thresholds, VisitBytes, L6_MEAN_ACTIVE};
 use sparkplug_prune::savings::{bandwidth_rows, project, rows_markdown, StepModel};
 use sparkplug_prune::source::{self, small_geom, FixtureSource};
 use sparkplug_prune::{PruneError, Result};
 
 #[derive(Parser)]
-#[command(name = "sparkplug-prune", version, about = "Lossless dead-neuron pruning of MoE experts: census, prune packs, bit-exact parity (CPU only)")]
+#[command(
+    name = "sparkplug-prune",
+    version,
+    about = "Lossless dead-neuron pruning of MoE experts: census, prune packs, bit-exact parity; calibration of the router's pruning (CPU only)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -35,8 +40,10 @@ enum Command {
     Prove(ProveArgs),
     /// Print the header and the layers of a prune pack
     Inspect(InspectArgs),
-    /// Print the GB10 step-model tables for a number of bytes saved per step
+    /// Print the GB10 step-model tables for a number of bytes saved per step, or for fewer routes a row
     Project(ProjectArgs),
+    /// Find the router thresholds that keep fewer routes at the least divergence, from recorded routes (lever L6)
+    Calibrate(CalibrateArgs),
     /// Write a synthetic SafeTensors checkpoint with planted dead units
     Fixture(FixtureArgs),
     /// Analyse, repack and verify synthetic experts of every payload kind
@@ -45,6 +52,10 @@ enum Command {
 
 fn parse_kind(s: &str) -> std::result::Result<PayloadKind, String> {
     PayloadKind::parse(s).ok_or_else(|| format!("unknown payload kind `{s}` (w25, mxfp4, int4, f16, bf16, f32)"))
+}
+
+fn parse_thresholds(s: &str) -> std::result::Result<Thresholds, String> {
+    Thresholds::parse(s).map_err(|e| e.to_string())
 }
 
 fn parse_granularity(s: &str) -> std::result::Result<Granularity, String> {
@@ -184,14 +195,41 @@ struct InspectArgs {
 #[derive(Args)]
 struct ProjectArgs {
     /// Megabytes (10^6 bytes) a decode step stops streaming
-    #[arg(long, value_name = "MB", conflicts_with = "routed_share")]
+    #[arg(long, value_name = "MB", conflicts_with_all = ["routed_share", "mean_active"])]
     saved_mb: Option<f64>,
     /// Or: the share of the routed-expert bytes removed, in percent
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", conflicts_with = "mean_active")]
     routed_share: Option<f64>,
+    /// Or: the routes a row keeps on average, 8.46 today; lever L6 has 7
+    #[arg(long, value_name = "K")]
+    mean_active: Option<f64>,
     /// Megabytes a step streams before; the reference point of SPEC.md §4.2 if absent
     #[arg(long, value_name = "MB")]
     step_mb: Option<f64>,
+}
+
+#[derive(Args)]
+struct CalibrateArgs {
+    /// Routes of a run before pruning, as JSON Lines: {"block": 3, "experts": [[17, …], …], "weights": [[0.93, …], …]}
+    trace: PathBuf,
+    /// The mean active k to come down to, with the least divergence; 7 if there is no --max-kl either
+    #[arg(long, value_name = "K")]
+    target_k: Option<f64>,
+    /// The most that the route weights may diverge on average, in nats; without --target-k, the fewest routes within that
+    #[arg(long, value_name = "NATS")]
+    max_kl: Option<f64>,
+    /// Look for nothing and score this setting, for example on texts that it was not calibrated on
+    #[arg(long, value_name = "MIN_K:CUM_MASS", value_parser = parse_thresholds, conflicts_with_all = ["target_k", "max_kl"])]
+    setting: Option<Thresholds>,
+    /// Blocks whose routes are not pruned, as in the engine's --router-unpruned-blocks
+    #[arg(long, value_delimiter = ',', default_value = "27", value_name = "ID,…")]
+    unpruned_blocks: Vec<u32>,
+    /// Also add up the bytes that the windows of the trace read of this prune pack
+    #[arg(long, value_name = "PACK")]
+    pack: Option<PathBuf>,
+    /// Write the calibration and the comparison as JSON
+    #[arg(long, value_name = "FILE")]
+    json: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -221,6 +259,9 @@ struct FixtureArgs {
     /// Share of the hidden units to kill in a typical expert
     #[arg(long, default_value_t = 0.1)]
     dead: f32,
+    /// Also write a synthetic route trace over the routed layers: 64 windows of 3 rows in each, a row with 10 routes or, of fewer experts, all
+    #[arg(long, value_name = "FILE")]
+    routes: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
     seed: u64,
 }
@@ -395,10 +436,23 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
     if let Some(mb) = a.step_mb {
         model.step_bytes = mb * 1e6;
     }
-    let saved = match (a.saved_mb, a.routed_share) {
-        (Some(mb), _) => mb * 1e6,
-        (None, Some(percent)) => percent / 100.0 * model.routed_bytes,
-        (None, None) => return Err(PruneError::invalid("give --saved-mb or --routed-share")),
+    let saved = match (a.saved_mb, a.routed_share, a.mean_active) {
+        (Some(mb), ..) => mb * 1e6,
+        (_, Some(percent), _) => percent / 100.0 * model.routed_bytes,
+        (.., Some(k)) => {
+            let now = model.mean_active;
+            if !(1.0..=now).contains(&k) {
+                return Err(PruneError::invalid(format!("a mean active k of {k}: it is {now} today, and a row keeps at least 1 route")));
+            }
+            let fewer = model.with_mean_active(k);
+            println!(
+                "mean active k {now} → {k}: {:.1} → {:.1} routed-expert records a step by the occupancy model\n",
+                model.routed_records(),
+                fewer.routed_records()
+            );
+            model.step_bytes - fewer.step_bytes
+        }
+        _ => return Err(PruneError::invalid("give --saved-mb, --routed-share or --mean-active")),
     };
     if !(0.0..=model.step_bytes).contains(&saved) {
         return Err(PruneError::invalid(format!("{:.1} MB saved of a step of {:.1} MB", saved / 1e6, model.step_bytes / 1e6)));
@@ -416,6 +470,41 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_calibrate(a: CalibrateArgs) -> Result<ExitCode> {
+    let trace = RouteTrace::open(&a.trace)?;
+    eprintln!("{}", trace.describe());
+    let replay = Replay::new(&trace, &a.unpruned_blocks)?;
+    let visits = match &a.pack {
+        Some(path) => {
+            let mapped = MappedPack::open(path)?;
+            let view = mapped.view()?;
+            view.verify_index()?;
+            Some(VisitBytes::of_pack(&view)?)
+        }
+        None => None,
+    };
+    let calibration = match a.setting {
+        Some(_) => None,
+        None => {
+            let mean_active = a.target_k.or(a.max_kl.is_none().then_some(L6_MEAN_ACTIVE));
+            Some(replay.calibrate(Goal { mean_active, max_kl: a.max_kl })?)
+        }
+    };
+    let setting = a.setting.or(calibration.as_ref().map(|c| c.best.thresholds)).expect("a setting is given or looked for");
+    let comparison = replay.compare(setting, visits.as_ref())?;
+    if let Some(c) = &calibration {
+        println!("{}", c.to_markdown());
+    }
+    let model = StepModel::C1_K2;
+    print!("{}", comparison.to_markdown(&model));
+    if let Some(path) = a.json {
+        let doc = serde_json::json!({"calibration": calibration.as_ref().map(|c| c.to_json()), "comparison": comparison.to_json(&model)});
+        write_file(&path, serde_json::to_string_pretty(&doc).expect("JSON values serialise").as_bytes())?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(if calibration.is_some_and(|c| c.misses_target()) { ExitCode::from(2) } else { ExitCode::SUCCESS })
+}
+
 fn cmd_fixture(a: FixtureArgs) -> Result<ExitCode> {
     let geom = FfnGeom { hidden: a.hidden, d_in: a.d_in, d_out: a.d_out, gated: a.gated };
     geom.validate(a.kind)?;
@@ -430,6 +519,16 @@ fn cmd_fixture(a: FixtureArgs) -> Result<ExitCode> {
     let shard = write_checkpoint(&a.dir, &layers)?;
     let dead: usize = layers.iter().map(|(_, l)| l.dead_units()).sum();
     println!("wrote {}: {} layers × {} experts of {} {geom:?}, {dead} dead units planted", shard.display(), layers.len(), a.experts, a.kind);
+    if let Some(path) = a.routes {
+        // Three rows are a step with two drafts, and ten routes what the reference model has. The
+        // drafter's layer is left out: its routes are never pruned.
+        let blocks: Vec<u32> = (0..a.layers).collect();
+        let trace = route_trace(&blocks, 64, 3, a.experts as usize, 10, a.seed)?;
+        let mut text = Vec::new();
+        trace.write(&mut text).map_err(|e| PruneError::io(path.display(), e))?;
+        write_file(&path, &text)?;
+        println!("wrote {}: {}", path.display(), trace.describe());
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -502,6 +601,7 @@ fn main() -> ExitCode {
         Command::Prove(a) => cmd_prove(a),
         Command::Inspect(a) => cmd_inspect(a),
         Command::Project(a) => cmd_project(a),
+        Command::Calibrate(a) => cmd_calibrate(a),
         Command::Fixture(a) => cmd_fixture(a),
         Command::Selftest(a) => cmd_selftest(a),
     };

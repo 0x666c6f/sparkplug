@@ -2,8 +2,13 @@
 //! backend computes with. The converter's packers (in `sparkplug-format`) are tested against them.
 use crate::numerics::{bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f16_to_f32, f32_slice, round_f16};
 
+mod mxfp4_s2;
 mod nvfp4;
 pub mod packed_int4;
+
+#[cfg(test)]
+pub(crate) use mxfp4_s2::mxfp4_s2_record;
+pub use mxfp4_s2::Mxfp4S2Offsets;
 
 pub const ALIGN_TILE: u64 = 128;
 
