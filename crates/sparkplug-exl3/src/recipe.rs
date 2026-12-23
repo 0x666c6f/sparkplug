@@ -286,7 +286,7 @@ impl RateOption {
 
     /// Bits per weight of the bit streams alone, for a trellis record.
     pub fn stream_bits(&self) -> Option<f64> {
-        self.half_bits.map(|(w1, w2)| (w1 + w2) as f64 / 4.0)
+        self.half_bits.map(|(w1, w2)| (w1 as f64 + w2 as f64) / 4.0)
     }
 
     pub fn sqnr_db(&self) -> f64 {
@@ -637,10 +637,11 @@ impl Recipe {
         self.expert_mb(routes) * 8e6 / (routes.records_per_block() * MOE_BLOCKS.len() as f64 * EXPERT_WEIGHTS as f64)
     }
 
-    /// Bytes of the artifact: `w25-int4-mxfp8` with its routed experts replaced.
+    /// Bytes of the artifact: `w25-int4-mxfp8` with its routed experts replaced. Saturates at `u64::MAX`, as
+    /// [`artifact_bytes`] does.
     pub fn artifact_bytes(&self) -> u64 {
-        let experts: u64 = (0..MOE_BLOCKS.len()).map(|b| (0..EXPERTS).map(|e| self.record_bytes(b, e)).sum::<u64>()).sum();
-        artifact_bytes(0) + experts
+        let records = (0..MOE_BLOCKS.len()).flat_map(|b| (0..EXPERTS).map(move |e| self.record_bytes(b, e)));
+        records.fold(artifact_bytes(0), u64::saturating_add)
     }
 
     /// Routed experts of MoE block `b` stored as each entry of the ladder.
@@ -750,7 +751,7 @@ pub fn sample_steps(recipe: &Recipe, routes: &RouteModel, steps: usize, seed: u6
             for b in 0..MOE_BLOCKS.len() {
                 for (e, &probability) in routes.step_probability.iter().enumerate() {
                     if (uniform_at(seed, b as u32, step * EXPERTS as u64 + e as u64) as f64) < probability {
-                        bytes += recipe.record_bytes(b, e);
+                        bytes = bytes.saturating_add(recipe.record_bytes(b, e));
                     }
                 }
             }
@@ -1402,6 +1403,27 @@ mod tests {
         let sure = sample_steps(&recipe, &RouteModel { step_probability: vec![1.0; EXPERTS] }, 3, 1);
         assert_eq!(sure.max_mb, ROUTED_EXPERTS as f64 * W25_RECORD_BYTES as f64 / 1e6);
         assert_eq!((sure.mean_mb, sure.p50_mb, sure.p95_mb), (sure.max_mb, sure.max_mb, sure.max_mb));
+    }
+
+    /// `budget::artifact_bytes` saturates and the same sum over a recipe wrapped around: a panic in a debug build, in any
+    /// other an artifact of 14,336 records of 2^60 bytes that "has" 6.4 GB. The bytes of a step did the same.
+    #[test]
+    fn the_bytes_of_a_recipe_are_never_fewer_than_it_has() {
+        let of = |record_bytes: u64| Recipe::uniform(RateOption { record_bytes, ..RateOption::w25() });
+        let largest = (u64::MAX - artifact_bytes(0)) / ROUTED_EXPERTS;
+        for record_bytes in [0, 1, W25_RECORD_BYTES, 1 << 50, largest, largest + 1, 1 << 60, u64::MAX / 4, u64::MAX] {
+            assert_eq!(of(record_bytes).artifact_bytes(), artifact_bytes(record_bytes), "records of {record_bytes} bytes");
+        }
+        assert!(of(largest).artifact_bytes() < u64::MAX && of(largest + 1).artifact_bytes() == u64::MAX);
+        // Every expert in every step: the last one that a u64 counts, and one more.
+        let all = RouteModel { step_probability: vec![1.0; EXPERTS] };
+        let largest = u64::MAX / ROUTED_EXPERTS;
+        assert_eq!(sample_steps(&of(largest), &all, 2, 1).max_mb, (largest * ROUTED_EXPERTS) as f64 / 1e6);
+        assert_eq!(sample_steps(&of(largest + 1), &all, 2, 1).max_mb, u64::MAX as f64 / 1e6);
+        assert_eq!(sample_steps(&of(u64::MAX / 4), &RouteModel::uniform(), 4, 1).p50_mb, u64::MAX as f64 / 1e6);
+        // The rates of an option are two u32, and their sum need not be one.
+        let rates = |half_bits| RateOption { half_bits, ..RateOption::w25() }.stream_bits();
+        assert_eq!((rates(Some((3, 4))), rates(Some((u32::MAX, u32::MAX))), rates(None)), (Some(1.75), Some(2_147_483_647.5), None));
     }
 
     #[test]

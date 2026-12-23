@@ -76,10 +76,11 @@ impl TrellisSpec {
         (self.offset(i + 1) - self.offset(i)) as u32
     }
 
-    /// Bits of one sequence.
+    /// Bits of one sequence. A code that [`Self::check`] refuses can have more than a `usize` counts: half of `usize::MAX`
+    /// then, and not what is left of them.
     #[inline]
     pub const fn stream_bits(&self) -> usize {
-        self.seq_len * self.half_bits as usize / 2
+        self.seq_len.saturating_mul(self.half_bits as usize) / 2
     }
 
     /// Bytes of one sequence.

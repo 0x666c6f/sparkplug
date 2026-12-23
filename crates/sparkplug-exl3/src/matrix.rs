@@ -9,13 +9,18 @@
 use crate::trellis::{Decoder, Encoder, TailBiting, TrellisSpec};
 use crate::Exl3Error;
 use rayon::prelude::*;
-use sparkplug_core::layouts::{frag_col, frag_row, up, ExpertGeom, ALIGN_TILE, W25_SIGN_MASK};
+use sparkplug_core::layouts::{frag_col, frag_row, ExpertGeom, ALIGN_TILE, W25_SIGN_MASK};
 use sparkplug_core::numerics::{f16_to_f32, f32_to_f16};
 
 /// Edge of a sub-tile.
 pub const SUB: usize = 16;
 /// Weights of a sub-tile: the length of a trellis sequence.
 pub const SEQ: usize = SUB * SUB;
+
+/// `bytes` rounded up to whole 128-byte lines. What a `u64` does not count is `u64::MAX`.
+pub(crate) const fn lines(bytes: u64) -> u64 {
+    bytes.div_ceil(ALIGN_TILE).saturating_mul(ALIGN_TILE)
+}
 
 /// `(row, column)` inside the sub-tile of sequence position `i = 8·ℓ + e`.
 #[inline]
@@ -125,19 +130,27 @@ impl TrellisMatrix {
     }
 
     /// Bytes of the three planes `[streams, sub-tile scales, row scales]`, each padded to whole 128-byte lines.
+    ///
+    /// Any shape and any code have a size, also those that [`Self::check`] refuses. A plane of more bytes than a `u64`
+    /// counts has `u64::MAX`, and so has every sum it is a part of: no shape makes a size small again.
     pub fn plane_bytes(rows: usize, cols: usize, spec: &TrellisSpec) -> [u64; 3] {
-        let subs = (rows / SUB * (cols / SUB)) as u64;
-        [up(subs * spec.stream_bytes() as u64, ALIGN_TILE), up(subs * 2, ALIGN_TILE), up(rows as u64 * 2, ALIGN_TILE)]
+        let subs = ((rows / SUB) as u64).saturating_mul((cols / SUB) as u64);
+        [lines(subs.saturating_mul(spec.stream_bytes() as u64)), lines(subs.saturating_mul(2)), lines((rows as u64).saturating_mul(2))]
+    }
+
+    /// Bytes of a `[rows, cols]` matrix in a record: its three planes.
+    fn matrix_bytes(rows: usize, cols: usize, spec: &TrellisSpec) -> u64 {
+        Self::plane_bytes(rows, cols, spec).iter().fold(0, |bytes, &plane| bytes.saturating_add(plane))
     }
 
     /// Bytes this matrix occupies in a record.
     pub fn stored_bytes(&self) -> u64 {
-        Self::plane_bytes(self.rows, self.cols, &self.spec).iter().sum()
+        Self::matrix_bytes(self.rows, self.cols, &self.spec)
     }
 
     /// Stored bits per weight, scales and padding included.
     pub fn bits_per_weight(&self) -> f64 {
-        self.stored_bytes() as f64 * 8.0 / (self.rows * self.cols) as f64
+        self.stored_bytes() as f64 * 8.0 / (self.rows as f64 * self.cols as f64)
     }
 
     /// Quantizes `w` (row-major, already in the basis the kernel multiplies in).
@@ -268,17 +281,14 @@ pub struct TrellisExpert {
 impl TrellisExpert {
     /// Bytes of one record `[W1 streams | W1 sub-tile scales | W1 row scales | W2 …]`.
     pub fn record_size(geom: ExpertGeom, spec: &TrellisSpec) -> u64 {
-        let w1: u64 = TrellisMatrix::plane_bytes(geom.n_mid, geom.k_lat, spec).iter().sum();
-        let w2: u64 = TrellisMatrix::plane_bytes(geom.k_lat, geom.n_mid, spec).iter().sum();
-        w1 + w2
+        Self::split_record_size(geom, spec, spec)
     }
 
     /// Bytes of one record whose two matrices have different codes: `W1` as `w1`, `W2` as `w2`.
     /// Rates of 3 and 4 half-bits make a record of 1.75 bits per weight out of two half-bit codes.
+    /// Saturates at `u64::MAX`, as the planes do ([`TrellisMatrix::plane_bytes`]).
     pub fn split_record_size(geom: ExpertGeom, w1: &TrellisSpec, w2: &TrellisSpec) -> u64 {
-        let first: u64 = TrellisMatrix::plane_bytes(geom.n_mid, geom.k_lat, w1).iter().sum();
-        let second: u64 = TrellisMatrix::plane_bytes(geom.k_lat, geom.n_mid, w2).iter().sum();
-        first + second
+        TrellisMatrix::matrix_bytes(geom.n_mid, geom.k_lat, w1).saturating_add(TrellisMatrix::matrix_bytes(geom.k_lat, geom.n_mid, w2))
     }
 
     pub fn quantize(w1: &[f32], w2: &[f32], geom: ExpertGeom, spec: TrellisSpec, tail: TailBiting) -> Result<Self, Exl3Error> {
@@ -344,7 +354,7 @@ impl TrellisExpert {
         if bytes.len() as u64 != size {
             return Err(Exl3Error::Record(format!("{} bytes for a record of {size}", bytes.len())));
         }
-        Ok(bytes.split_at(TrellisMatrix::plane_bytes(geom.n_mid, geom.k_lat, spec_w1).iter().sum::<u64>() as usize))
+        Ok(bytes.split_at(TrellisMatrix::matrix_bytes(geom.n_mid, geom.k_lat, spec_w1) as usize))
     }
 }
 
@@ -754,6 +764,38 @@ mod tests {
             let geom = ExpertGeom { n_mid: rows, k_lat: cols };
             assert!(matches!(TrellisExpert::from_record(&[], geom, s), Err(Exl3Error::Shape(_))), "[{rows}, {cols}]");
         }
+    }
+
+    /// The sizes of what `check_shape` refuses wrapped around: a panic in a debug build, and in any other a record of
+    /// [2^34, 2^34] at 2.0 bits that is smaller than one of [4096, 768].
+    #[test]
+    fn a_size_too_large_to_count_is_not_a_small_one() {
+        let (s, low) = (spec(8, 4), spec(8, 2));
+        let matrix = |rows: usize, cols: usize, spec: TrellisSpec| TrellisMatrix { rows, cols, spec, row_scales: vec![], sub_scales: vec![], streams: vec![] };
+        for (rows, cols) in [(1 << 34, 1 << 34), (usize::MAX & !15, 16), (16, usize::MAX & !15), (usize::MAX, usize::MAX), (1 << 62, 1 << 62)] {
+            let geom = ExpertGeom { n_mid: rows, k_lat: cols };
+            assert_eq!((TrellisExpert::record_size(geom, &s), TrellisExpert::split_record_size(geom, &low, &s)), (u64::MAX, u64::MAX), "[{rows}, {cols}]");
+            assert_eq!(TrellisMatrix::plane_bytes(rows, cols, &s)[0], u64::MAX, "[{rows}, {cols}]");
+            let m = matrix(rows, cols, s);
+            assert!(m.stored_bytes() == u64::MAX && m.bits_per_weight() >= 0.0, "[{rows}, {cols}]: {} bits per weight", m.bits_per_weight());
+        }
+        // Planes that a u64 counts and whose sum it does not: 2^63 bytes of bit streams and as many of row scales.
+        assert_eq!(TrellisMatrix::plane_bytes(1 << 62, 16, &low), [1 << 63, 1 << 59, 1 << 63]);
+        assert_eq!(matrix(1 << 62, 16, low).stored_bytes(), u64::MAX);
+        // Matrices that it counts and whose record it does not.
+        let geom = ExpertGeom { n_mid: 3 << 60, k_lat: 16 };
+        let (w1, w2) = (matrix(3 << 60, 16, low).stored_bytes(), matrix(16, 3 << 60, low).stored_bytes());
+        assert_eq!((w1, w2, TrellisExpert::record_size(geom, &low)), ((3 << 62) + (3 << 57), (3 << 61) + (3 << 57) + 128, u64::MAX));
+        // The scales of more rows than half a u64 counts, and of more sub-tiles.
+        assert_eq!(TrellisMatrix::plane_bytes(usize::MAX, 0, &s), [0, 0, u64::MAX]);
+        assert_eq!(TrellisMatrix::plane_bytes(1 << 63, 256, &TrellisSpec { half_bits: 0, ..s }), [0, u64::MAX, u64::MAX]);
+        // A code that is none has as many bits as can be counted, not the few that are left of them.
+        let endless = TrellisSpec { seq_len: usize::MAX, ..s };
+        assert_eq!((endless.stream_bits(), TrellisMatrix::plane_bytes(16, 16, &endless)), (usize::MAX / 2, [1 << 60, 128, 128]));
+        // And the largest sizes that are sizes stay what they were.
+        assert_eq!(lines(u64::MAX - 127), u64::MAX - 127);
+        assert_eq!((lines(u64::MAX - 126), lines(u64::MAX)), (u64::MAX, u64::MAX));
+        assert_eq!(TrellisExpert::record_size(ExpertGeom { n_mid: 1 << 20, k_lat: 1 << 18 }, &spec(16, 16)), (1 << 39) + (1 << 32) + (5 << 19));
     }
 
     #[test]
