@@ -66,6 +66,10 @@ Non-goals: streaming download, partial files, compression, encryption, in-place 
 | `ALIGN_TENSOR` | 4,096 B | start of every tensor, every metadata blob, the footer | Base page size of Spark A (`Hugepagesize: 2048 kB` with 4 KiB base pages) `[MEASURED: /proc/meminfo]`. A tensor never shares a page with another, so `madvise`/`mlock` can be per tensor. |
 | `ALIGN_SECTION` | 2,097,152 B | start of every payload **section** | PMD size: lets the page cache map a section with 2 MiB entries when the filesystem provides large folios, and lets each section be registered with CUDA independently. |
 
+A file may promise more than these three and not less. The place and the stride of every tensor are held to what the
+header promises, and a kernel loads whole tile lines: so a reader rejects a header in which `align_tile`,
+`align_tensor` or `align_section` is no power of two or is below the constant of this version.
+
 ---
 
 ## 3. File structure
@@ -141,6 +145,11 @@ A reader rejects a file in which a role it *requires* uses a format it does not 
 sections and roles it does not know. A section of an unknown kind may start at any byte, but it lies wholly in the
 index region or wholly between `payload_offset` and `footer_offset`, and does not overlap another section. `--verify`
 does not take its bytes for padding; of what is in it, it checks the CRC32C of the tensors.
+
+**Limits.** The index region, `[4096, payload_offset)`, is read and hashed before anything in it can be trusted. A
+reader takes one of 1 GiB at most and rejects a header that promises more, before it reads it; a converter refuses to
+write one. A file has at most 65,536 sections, as many as the 16 bits can name in which a tensor says which is its
+own: a writer refuses more. The three alignment fields are at least this version's constants (§2).
 
 ### 3.2 SectionEntry — 64 bytes
 
@@ -1276,11 +1285,26 @@ changes in this section:
    fail the same way: a product or a sum that overflows, a side of more than 32 bits, tensors that are together larger
    than any file. What the converter does not know it refuses with exit 4: an architecture, a recipe that is not the
    checkpoint's, and in a checkpoint of §4.4 to §4.6 a key of the configuration or a tensor that nothing would read.
+   A number of `params.json` or `config.json` that no model has is refused by its name before anything is computed,
+   searched or listed with it, with one of the same two exit codes: more blocks in a layer pattern, or more layers,
+   than the tensor table can number; an n-gram table that no tensor holds; more experts than the checkpoint has
+   tensors for; a layer of a drafter that is not there; a head too wide for its table of rotations. So are the
+   numbers that only the engine reads: a context of 0 tokens, a norm epsilon or a scale that is not above 0, or is 0
+   or infinite in FP32, an attention factor or a rotation that gives no number, more experts for a token than there are, a number
+   of draft layers that is no number or more than one. A `generation_config.json` that is there and cannot be read is
+   an error, not a file that is absent. A tokenizer without a token is refused. A `tekken.json` that has the same
+   vocabulary entry or the same special token twice is refused with exit 7: one id of the two would never be used.
 2. **Plan.** Compute every tensor's format, size and offset with the alignment rules of §2 and the order
    of §3. The plan is pure arithmetic on shapes. `--dry-run` prints it and stops; `tools/byte_budget.py`
    is the reference implementation and must agree with it byte for byte (converter test CV-1).
+   `META_PROVENANCE` gets its room here, by the length that the record of the tensors and their sources will have.
+   A plan that no reader takes is refused before any work (exit 4): an index region of more than 1 GiB, more than
+   65,536 sections (§3.1), and a record of the sources longer than the 512 KiB that `META_PROVENANCE` may have.
 3. **Transform + write.** Create the output at its full size (`ftruncate`: a byte that nothing writes is zero, and so
-   is the padding) under a temporary name in the destination directory. A bounded worker pool processes tensors
+   is the padding) under a temporary name in the destination directory. The file is locked (`flock`) for as long as
+   it is written: a second conversion that comes to the same temporary name, as one with the same process id in
+   another container does, is refused (exit 6), and what a killed process left under the name is taken over empty. A
+   link under that name is not written through. A bounded worker pool processes tensors
    independently; each worker reads its sources with `pread`, transforms on the CPU, and writes with `pwrite` at the
    planned offset. Peak memory is bounded by `workers × largest_tensor_working_set`; the largest working set is the LM
    head (1.61 GB of BF16 in, 3.22 GB as FP32, 465.6 MB out). A matrix that is quantized is held whole as FP32. If a Q2
@@ -1306,7 +1330,8 @@ changes in this section:
    hold (the BF16 scale of an INT4 group overflows) fails the conversion (exit 7) with the tensor's name, the
    position and the value: `output.weight[3, 17] is NaN: a weight must be finite`. A quantizer would turn such a
    weight into some finite number that no checksum can question. The rule holds for every tensor the converter
-   reads.
+   reads. It holds for what the converter computes as well: a head with a weight that the FP16 steps and offsets
+   of its Q2 screen cannot hold is refused (exit 7), where the screen would have had an infinity in it.
 4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash up to here
    leaves no file with a valid header and footer. The artifact is complete now and has its temporary name.
 5. **Verify** (on by default; also `sparkplug convert --verify FILE.splug` on an existing artifact). Hold the
@@ -1326,12 +1351,20 @@ changes in this section:
    BF16). A `RAW_*` tensor of at most 64 MiB and all of `PACKED_INT4G256` are compared whole; of an expert tensor its
    first, middle and last record; of the n-gram table its scale, rows like any other matrix's, and the first row of every
    part it came in. The draft head and the Q2 screen are held against the stored head, and the frequencies of a rotation
-   against the parameters, with or without sources.
+   against the parameters, with or without sources. The sources have to be those of this artifact, and are refused
+   before a row of them is read if they are not (exit 8, as whatever else a verification finds): a checkpoint whose parameters are not the artifact's, also
+   for a hybrid, whose parameters are stored as the checkpoint has them; a source tensor of another type or shape
+   than the converter would have taken; a W25 file of another model; and a W25 file at all for an artifact whose
+   recipe has no W25 experts. A tensor of a role this version does not know is not held to a planned tensor that
+   has its name. Padding is read piece by piece, however long the file says it is.
 6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
    before that, the output is what it was: absent, or the artifact it held; the temporary file is removed (a
    process that is killed leaves `OUT.splug.tmp.<pid>`, never a broken `OUT.splug`). An existing output is
    replaced only with `--force` **and** only by an artifact that has verified: `--force --no-verify` onto an
-   existing file is refused before any work is done.
+   existing file is refused before any work is done. Without `--force` the rename itself refuses a name that
+   something has taken since the conversion began (`renameat2` with `RENAME_NOREPLACE`, where the filesystem has
+   it). A link that leads nowhere has the output's name like any file, and an output that is a directory is refused
+   before anything is read, with `--force` too (exit 6).
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.
@@ -1455,8 +1488,11 @@ baseline (2,204.4 MB `[STUDY §2.3]`): GDP 1,158.0, DSA and indexer 240.1, share
 A conforming reader MUST:
 
 1. reject wrong magic, `version_major`, `endian_tag`, record sizes, `header_crc32c`, footer, or `file_bytes`, a footer
-   that differs from the header, and reserved header bytes that are not zero;
-2. verify `index_blake3` before trusting any table, and then reject a section that is not aligned, a second section of
+   that differs from the header, reserved bytes of the header or of the footer that are not zero (no checksum covers
+   the footer's), an alignment field that is no power of two or is below this version's constant (§2), and an index
+   region of more than 1 GiB, before it is read (§3.1);
+2. verify `index_blake3` before trusting any table, and then reject tensors whose names share bytes of the string
+   table, so that together they are longer than it, a section that is not aligned, a second section of
    the same metadata kind, a table or a metadata section that leaves the index region, a payload section that starts in
    it, sections that overlap, and a section of an unknown kind that lies on both sides of `payload_offset` (§3.1);
 3. reject a tensor whose `offset` is not `align_tensor`-aligned, whose range leaves its section, or which
@@ -1465,7 +1501,8 @@ A conforming reader MUST:
    divide `shape[0]`, or whose `bytes ≠ (shape[0] / tile_rows) × stride_bytes`;
 5. reject an expert tensor whose `bytes ≠ shape[0] × stride_bytes`;
 6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for, and a `RAW_E4M3` tensor
-   whose `aux` is not the bits of a positive, finite FP32;
+   whose `aux` is not the bits of a positive, finite FP32; and then a tensor that has the name of an earlier one,
+   whatever their roles;
 7. never write to the file or to its mapping;
 8. before it serves, compare the tensors with the inventory that `META_PARAMS` and the recipe call for
    (§4.1, §4.3), in both directions. Reject a tensor that is missing, one the inventory does not have, a

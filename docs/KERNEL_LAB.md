@@ -93,6 +93,26 @@ of trials too. It then says how well they fit:
 - `NO: other template arguments`: a trial's kernels, of other shapes. That and everything else ends with exit
   status 1.
 
+What `--check` takes for a step, and what it leaves out:
+
+- **The head's mode is part of a step's shape**, read from the kernels up to the sampler: the screen, the whole head,
+  or both. By default every 128th screened step computes the whole head as well (`--head-audit`), and such a step is
+  planned as an audited one.
+- **The last step is left out if the trace ended in it**: it lacks `k_head_order`, or it is the start of a plan and
+  nothing more, as when the trace ended in the drafter. If a fork ran then, either lane has only its first kernels. A
+  trace can also end between the samplers of two entries, and what is left looks like a whole step of fewer streams
+  but for template arguments: the last step is left out too if it fits a plan less closely than the others do and
+  is the start of one as closely as they fit. The same start in a step that is not the last is not as planned.
+- **Prefill passes** are found among the kernels that no graph launched, whatever their number of rows and wherever
+  they start: a pass shows its start only in how many of its first groups of 256 rows need no scan of the indexer,
+  and each such number is tried. They are listed and counted. The exit status rests on the steps alone.
+- **Several exports** are each compared. One that cannot be read is named on stderr and keeps no other back; the
+  exit status is 2 then.
+
+An export that cannot be read is refused, with exit status 2. That includes one with a `-wal` or a `-journal` beside
+it, which says that its writer has not finished (a journal whose first byte is 0 is over), and one in which a
+kernel's graph node id is no whole number. The tools open an export read-only and leave nothing beside it.
+
 ### 1.4 `anatomy.py`: the time of a step by lane and kernel
 
 ```sh
@@ -108,9 +128,10 @@ nsys profile --trace=cuda --cuda-graph-trace=node -o run …
 nsys export --type=sqlite -o run.sqlite run.nsys-rep
 ```
 
-One without the step boundary kernel, `k_head_order`, is refused: it has no steps. Kernels of a lane overlap,
-because the next one starts early, reads weights and then waits. So the tool gives each moment to the lane's
-oldest running kernel. Its `ms` add up to the time the lane was busy; the durations nsys reports add up to more.
+One without the step boundary kernel, `k_head_order`, is refused: it has no steps. So is one that `plan.py --check`
+cannot read (§1.3); the exit status is 2. Lanes and calls come from the plan, so a step that audits the head has
+them as any other planned step does. Kernels of a lane overlap, because the next one starts early, reads weights and
+then waits. So the tool gives each moment to the lane's oldest running kernel. Its `ms` add up to the time the lane was busy; the durations nsys reports add up to more.
 
 ### 1.5 `k06_order.py`: the order of an expert's sums
 

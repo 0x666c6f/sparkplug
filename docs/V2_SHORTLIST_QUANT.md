@@ -134,7 +134,9 @@ computed once per step. Cauchy–Schwarz gives the bound.
   gauges are `‖c‖`, `‖r‖`, `‖P r‖` and `‖h‖ + ‖c‖`. The term that matters is the second: **the codes of
   the rest are gauged by the norm of the hidden vector outside the basis**. A basis that holds a share
   `a` of the energy of `h` shrinks that radius by `√(1 − a)`. `Basis::calibrate` finds such directions
-  from recorded hidden vectors by block power iteration.
+  from recorded hidden vectors by block power iteration. The `rank` it is asked for is the most it returns: where
+  the vectors span fewer directions, the first round drops what none of them has, and the basis has fewer. One
+  recorded vector gives a basis of rank 1, whatever was asked for. Read the rank from the basis (`Basis::rank`).
 - Exact rows: radius 0.
 
 The bound is loose by design. The error a quantized row really makes on a hidden vector that is not

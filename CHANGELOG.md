@@ -46,7 +46,9 @@ All notable changes to this project are documented in this file. The format is b
   less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
 - [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md) lists what was measured, each number with its commit and the load of the
-  machine. `tools/prod_bench/ledger.py` makes a row from a report.
+  machine. `tools/prod_bench/ledger.py` makes a row from a report. Its rows of 2026-12-23 hold 6562d82 against baffcc4:
+  with 16 streams of a prompt each, 367.09 and 430.33 tok/s decode, 17.2 % more; with 8 streams no difference
+  `[MEASURED]`. The machine was busy, and which step program the 16 streams ran was not verified.
 - `tools/step_sim` tells how long a decode step takes, from the bytes it reads and the kernels it launches.
 - `prod-bench load` sends requests at random times, so many a second, and looks for the highest rate that keeps a limit
   for the first token and one for the time between tokens.
@@ -87,6 +89,10 @@ All notable changes to this project are documented in this file. The format is b
 - The certified LM head of `sparkplug-shortlist` can bound the weight of all rows left out together (`with_joint_radius`)
   and begin with a probe of 16 rows (`TwoStageHead::with_probe`). On made-up contexts fewer steps need the full head then,
   and a step rescores fewer rows.
+- `sparkplug-shortlist` refuses tiers of a `TieredScreen` that have more rows together than can be counted, or that
+  reach beyond any head, with a `Shape` error. `ByteModel::full` and `Geometry::weights` have a value for sides whose
+  product is beyond a count, and a hidden vector of zeros has a `cos_top` of 0. `Basis::calibrate` says that it returns
+  fewer directions than the rank it is asked for where the samples span fewer.
 - `sparkplug-dualstream` says what is wrong with the form of a step program before it looks for races, when each launch
   runs and which lane waits (`schedule`), and which launch wrote what another one reads (`sources`).
 - `sparkplug-otlp` can send header fields of the caller's, such as a key for the collector (`ExporterConfig::headers`).
@@ -157,6 +163,10 @@ All notable changes to this project are documented in this file. The format is b
   of a kind that this version does not know may start at any byte.
 - `sparkplug bench` looks at its files and flags before the first suite. A run that fails later keeps what it has
   measured: `incomplete` in the report says why it ended, and its verdict is never `pass`.
+- `sparkplug bench` holds each engine that it opens against the memory that is available, before it takes any, and
+  leaves a twentieth of the machine free. A run over several K or suites that has no memory for its next engine ends
+  there with exit code 5, keeps what it has measured, and names the `--k` that measure the rest in a process of
+  their own ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
 - The systemd unit gives the server less: no capability, no home directories, no other user's processes, no core dumps, and
   only three directories of its own to write to. An artifact in a home directory and an SSD prefix cache on another drive
   need a drop-in ([docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) §4).
@@ -235,6 +245,11 @@ All notable changes to this project are documented in this file. The format is b
 - A model that fails to load gives back the device memory it had taken.
 - `sparkplug convert --eagle3` refuses a drafter with values that are not finite, or that its format has no value for. It
   had taken them, and written some as NaN. A drafter with a row of zeros is no longer refused.
+- A reader refuses an artifact whose header promises less alignment than this version's, whose index region is longer
+  than 1 GiB, whose footer has anything in its reserved bytes, or in which two tensors have one name, or names that
+  are together longer than the string table. `sparkplug convert` refuses numbers of `params.json` and `config.json` that
+  no model has, a `tekken.json` with a token in it twice, a second conversion into the same temporary file, and, where
+  it verifies, the sources of another model ([docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) §8.2, §9).
 - `sparkplug doctor --bundle` tells steps apart by the window of their program, as `/metrics` does. It had called a step
   slow, or a stall several, only because the requests of the program had different numbers of drafts. A clock that was
   set, or a machine that slept, no longer makes up a hang or hides one.
@@ -256,6 +271,10 @@ All notable changes to this project are documented in this file. The format is b
   do not fit 64 bits had wrapped.
 - `sparkplug-tp`: timeouts without end no longer panic, a wait for a message that nobody can send is refused, and a machine
   that was started again may connect again.
+- `sparkplug-tp-bench` refuses an option that its run would not use, with exit code 2 and the name of the option: its
+  rows had been those of another run than the one asked for. The line of the pins names each rank that the run knows,
+  under its own number. A rank that gives up, or that ends before it has dialed, no longer keeps the other one waiting
+  ([docs/V2_RDMA_TRANSPORT.md](docs/V2_RDMA_TRANSPORT.md) §4.2).
 - The alert `SparkplugStreamsStall` fires with Prometheus 3 too, and `SparkplugBacklog` no longer within a minute of a
   start. `sparkplug-wait-ready` asks this machine, whatever proxy is set. The soak ends its servers when it is stopped.
 - In `prod-bench`, a request that the server gave up, or whose answer breaks off, has failed. It had counted as an answer,
@@ -268,6 +287,22 @@ All notable changes to this project are documented in this file. The format is b
   of them. Steps that no program takes, and factors that make no sense, are refused.
 - The checks of `tools/kernel_lab`, `tools/p4_p5_proto` and `tools/ci`, and those of the scripts that go through a
   checkpoint or the compiled kernels, fail where they could not look. Several had passed without having checked anything.
+- `sparkplug-prune` takes an MXFP4 weight for non-finite also where its code and its scale give an infinity in FP32, and
+  never drops the column of one. It numbers layers by the number in their name, so that block 10 comes after block 2,
+  and reads a release that has its weights in two layouts from the consolidated shards alone. A SafeTensors header with
+  a name in it twice, with tensors that overlap, or of more than 256 MiB is refused. A standard output that cannot be
+  written is an error with exit code 1, and the file of `--json` is there all the same.
+- A damaged block in the manifest of the SSD prefix cache (`--ssd-cache`) costs the transactions in it and what hangs
+  from them, and no longer every transaction behind it. A write that finds no room where the store had seen some, under
+  a quota or because another program was faster, costs its transaction and not the saving
+  ([ADR-008](docs/ADRs/ADR-008-ssd-prefix-cache.md)).
+- `tools/kernel_lab/plan.py --check` knows the steps that audit the head, finds prefill passes of any length and start,
+  leaves out a last step that the trace cut off, and goes on after an export that it cannot read. An export that is
+  still being written is refused ([docs/KERNEL_LAB.md](docs/KERNEL_LAB.md) §1.3).
+- `tools/p4_p5_proto/patches/p4-compact.patch` applies to the crate as it is. It gives no entry to the routes of an
+  expert that is not there, and `k_expert_batch_w1` takes 74 registers with it, 72 without.
+- `paired_eval.py` compares Muse-Glimmer and Qwen4 under a constraint too. Their files still said that the server holds
+  only NemoChonk's chat format to a schema, so the axis was skipped for them.
 - The memory plan of `serve`, `run`, `bench` and `doctor` has the scratch memory of `--expert-ring` as the engine
   allocates it. It had planned 622 MiB more for the real model, the scratch without the ring, and could refuse a start
   that fits.

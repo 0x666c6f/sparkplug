@@ -288,6 +288,10 @@ A client opens a connection for each request, and a request may take as long as 
   stops generating.
 - A redirect is not followed, since the key is for this server alone. Say the new address in `base_url`.
 
+`timeout` and `connect_timeout` are seconds above 0, or `None` to wait for ever. Anything else, such as 0, is a
+`ValueError` when the client is made. If the host has several addresses, each of them gets `connect_timeout`, with
+`AsyncClient` as with `Client`.
+
 ## What differs from OpenAI
 
 [`sdk/openapi.json`](../sdk/openapi.json) has every field. What matters most to who comes from there:

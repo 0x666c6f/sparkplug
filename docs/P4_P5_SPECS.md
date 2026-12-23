@@ -65,7 +65,9 @@ order of the slots*, so its sums are `main`'s.
 It writes 15.4% less of `y`: `main`'s reduction fills the slots without a route with zeros, 37,847 B a layer at 8
 rows. In `h` those slots are not touched today either. It allocates as much as before, since a step may use every slot.
 If all of those zeros went to DRAM, a step of 24 rows would gain 0.014 ms `[ROOFLINE]`, so expect no difference. The
-price is a second reduction kernel and an indirection.
+price is a second reduction kernel, an indirection, and two registers more in `k_expert_batch_w1`, which fills the
+map: 74 instead of `main`'s 72 `[MEASURED-COMPILE]` (§3). The routes of an expert that is not there get no entry,
+since no kernel writes their `y`; `main` leaves such a slot out too.
 The patch is complete and tested, behind `SPK_K06_COMPACT`: with 0 the machine code of both files is `main`'s
 `[MEASURED-COMPILE]`. With 1, `tests/experts.rs` may no longer compare `y` slot by slot.
 
@@ -266,6 +268,8 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
 | `k_expert_ring` | 80 | 56 | 112 / 80 | `k_expert_gemm<1,1,256,1>` and | 80 | 40 | 76 / 44 |
 | | | | | `k_expert_gemm<2,2,256,1>` | 80 | 48 | 188 / 172 |
 | `k_expert_gather` (variant A) | 40 | 0 | 0 / 0 | `k_expert_reduce` | 64 | 0 | 0 / 0 |
+| `k_expert_batch_w1` (variant A) | 74 | 0 | 0 / 0 | `k_expert_batch_w1` | 72 | 0 | 0 / 0 |
+| `k_expert_line<1,2,1,1>` (variant A) | 42 | 0 | 0 / 0 | `k_expert_line<1,2,1,1>` | 40 | 0 | 0 / 0 |
 
 - (Since #121 `k_expert_gemm` spills 72 / 40 in W1 and 52 / 36 in W2, with 40 and 24 B of stack.)
 - No new kernel of a step spills. The ring does, less than the two kernels it stands for together did: 768 threads a block
