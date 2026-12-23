@@ -1000,7 +1000,7 @@ def connect(client: Client, model: str | None = None, extra: dict | None = None)
 
 # --- Prompts ------------------------------------------------------------------------------------
 
-# The delivery export of the W25 v3 study, from which its bench and Needle prompts are cut.
+# The delivery export of the study of the baseline, from which its bench and Needle prompts are cut.
 REGIONS = ("Lyon", "Paris", "Nantes", "Genève")
 STATUSES = ("timeout", "ok", "retry", "blocked", "ok")
 NOTES = ("échéance dépassée", "en cours", "à vérifier")

@@ -3,7 +3,7 @@
 
 Each case hides one sentence, "The archival identifier for project Willow is <code>.", among delivery
 rows and asks for the identifier. It passes when the reply, stripped of surrounding whitespace, is the
-code and nothing else, as the W25 v3 study judged it. The report gives the recall, the time to the first
+code and nothing else, as the study of the baseline judged it. The report gives the recall, the time to the first
 token, the prefill rate behind it and the decode rate.
 
 prod-bench has the other lengths: ``needle`` is SPEC §10's gate G-A2 (32K, the study's own three prompts), and
