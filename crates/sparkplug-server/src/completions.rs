@@ -201,6 +201,11 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     let logprobs = body.alternatives("logprobs")?;
     // How likely the prompts are, and with no budget nothing else.
     let listed = logprobs.is_some() && body.boolean("echo")? == Some(true);
+    // The model is made to say such a prompt ([`crate::chat`]), and the engine has nobody say a text that no token ends.
+    if listed && common.ignore_eos {
+        let message = "`ignore_eos` does not go with `echo` and `logprobs` together: the tokens of a prompt cannot be listed for an answer that no token ends";
+        return Err(ApiError::invalid_value("ignore_eos", message));
+    }
     let max_tokens = match body.int("max_tokens")? {
         Some(0) if listed => 0,
         _ => body.budget("max_tokens")?.unwrap_or(DEFAULT_MAX_TOKENS),
