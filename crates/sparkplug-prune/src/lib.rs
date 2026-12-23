@@ -1,4 +1,5 @@
-//! Lossless dead-neuron pruning of MoE FFN experts (docs/V2_DEAD_NEURON_PRUNING.md).
+//! Lossless dead-neuron pruning of MoE FFN experts, and the calibration of the router's pruning
+//! thresholds from recorded routes (docs/V2_DEAD_NEURON_PRUNING.md).
 pub mod analyze;
 pub mod bits;
 pub mod codec;
@@ -13,6 +14,7 @@ pub mod pipeline;
 pub mod plan;
 pub mod policy;
 pub mod repack;
+pub mod routes;
 pub mod safetensors;
 pub mod savings;
 pub mod source;
