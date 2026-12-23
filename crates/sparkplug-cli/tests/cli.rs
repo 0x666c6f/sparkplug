@@ -21,6 +21,7 @@ use common::{
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::Tokenizer;
+use sparkplug_eagle3::{LogitDtype, TapSequence, TapShardReader};
 use sparkplug_format::{fixture, ConvertOptions, MemStore, Tekken};
 use sparkplug_models::qwen4;
 
@@ -1142,4 +1143,72 @@ fn run_takes_qwen4_on_the_reference_backend_alone() {
         assert_eq!(code(&o), 4, "{extra:?}: {}", stderr(&o));
         assert!(stderr(&o).contains(why), "{extra:?}: {}", stderr(&o));
     }
+}
+
+/// `export-taps` writes shards that the trainer's reader takes, and the teacher in them is the model that `run` asks:
+/// what a row predicts first is the token that the model writes behind it.
+#[test]
+fn export_taps_writes_shards_of_what_the_model_predicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = three_tap_artifact(dir.path());
+    let input = dir.path().join("input.jsonl");
+    let export = |lines: &str, out: &Path, extra: &[&str]| {
+        std::fs::write(&input, lines).unwrap();
+        let flags = ["export-taps", "--model", s(&model), "--input", s(&input), "--output", s(out), "--taps", "0,1,2", "--top-k", "8", "--max-context", "256"];
+        run(&[&flags[..], extra].concat())
+    };
+    let read = |out: &Path, shard: usize| {
+        let mut reader = TapShardReader::open(out.join(format!("shard_{shard:06}.spk3taps"))).unwrap();
+        let sequences: Vec<TapSequence> = std::iter::from_fn(|| reader.read_sequence().unwrap()).collect();
+        (*reader.header(), sequences)
+    };
+
+    // A text is tokenised as `run --raw` does it.
+    let first = dir.path().join("first");
+    let o = export("{\"text\":\"The quick brown fox\"}\n", &first, &[]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let prompt = read(&first, 0).1.remove(0).token_ids;
+    let n = prompt.len();
+    assert_eq!(stdout(&o), format!("shard_000000.spk3taps  1 sequences  {n} tokens\n1 shards  1 sequences  {n} tokens  in {}\n", first.display()));
+    let o = run(&["run", s(&model), "--mtp-k", "0", "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let answer: Vec<u32> =
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap() as u32).collect();
+    assert_eq!(answer.len(), 12);
+
+    // The prompt with all of the answer but its last token, and a sequence of one token in a shard of its own.
+    let text = [&prompt[..], &answer[..11]].concat();
+    let out = dir.path().join("taps");
+    let lines = format!("{}\n\n{}\n", serde_json::json!({"token_ids": text}), serde_json::json!({"tokens": [prompt[0]]}));
+    let o = export(&lines, &out, &["--shard-tokens", &text.len().to_string(), "--logit-dtype", "f16"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o).lines().count(), 3, "{}", stdout(&o));
+    let (header, sequences) = read(&out, 0);
+    let config = header.config;
+    assert_eq!((config.layers, config.hidden_size as usize, config.vocab_size as usize, config.top_k), ([0, 1, 2], fixture::D, fixture::VOCAB, 8));
+    assert_eq!((config.unit_rms, config.logit_dtype, header.num_sequences, header.total_tokens), (true, LogitDtype::F16, 1, text.len() as u64));
+    let [whole] = &sequences[..] else { panic!("one sequence, not {}", sequences.len()) };
+    assert_eq!(whole.token_ids, text);
+    assert_eq!((whole.taps.len(), whole.top_k_ids.len(), whole.top_k_logits.len()), (text.len() * 3 * fixture::D, text.len() * 8, text.len() * 8));
+    for (i, &token) in answer.iter().enumerate() {
+        assert_eq!(whole.top_k_ids[(n - 1 + i) * 8], token, "the token behind row {}", n - 1 + i);
+    }
+    let (header, sequences) = read(&out, 1);
+    assert_eq!((header.num_sequences, header.total_tokens, &sequences[0].token_ids[..]), (1, 1, &prompt[..1]));
+    assert_eq!(sequences[0].taps[..], whole.taps[..3 * fixture::D], "a sequence is read from its first row, whatever was read before");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+
+    // No shard is replaced, and what cannot be is said before anything is made.
+    let o = export(&lines, &out, &[]);
+    assert!(code(&o) == 6 && stderr(&o).contains("shard_000000.spk3taps already exists"), "{}", stderr(&o));
+    let none = dir.path().join("none");
+    let o = export(&lines, &none, &["--taps", "0,1,3"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("--taps"), "{}", stderr(&o));
+    let o = export("{\"token_ids\":[1,2,100000]}\n", &none, &[]);
+    assert!(code(&o) == 2 && stderr(&o).contains("--input line 1: token ID 100000 outside vocabulary"), "{}", stderr(&o));
+    if !sparkplug_cuda::compiled_with_cuda() {
+        let o = export(&lines, &none, &["--backend", "cuda"]);
+        assert!(code(&o) == 4 && stderr(&o).contains("CUDA"), "{}", stderr(&o));
+    }
+    assert!(!none.exists());
 }

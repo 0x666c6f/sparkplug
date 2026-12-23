@@ -1,5 +1,5 @@
 //! Command-line definitions (API_AND_CLI.md §1–§5): a file for each command, and in [`engine`] the flags
-//! that `serve`, `run` and `bench` share.
+//! that `serve`, `run`, `bench` and `export-taps` share.
 pub mod bench;
 pub mod convert;
 pub mod doctor;
@@ -81,7 +81,9 @@ pub enum Command {
     Bench(BenchArgs),
     /// Convert a checkpoint into a .splug artifact, or verify / inspect one.
     Convert(ConvertArgs),
-    /// Export EAGLE-3 prefill taps and teacher logits (requires a GPU capture hook).
+    /// Write what a 3-tap EAGLE-3 drafter is trained on: the trunk's taps and the model's predictions.
+    ///
+    /// Takes the engine flags of `run`: the taps are those of an engine started with them.
     ExportTaps(ExportTapsArgs),
     /// Say what would stop or slow `serve` on this machine, without starting it.
     ///
@@ -230,7 +232,8 @@ mod tests {
             Command::Serve(a) => a.engine,
             Command::Run(a) => a.engine,
             Command::Bench(a) => a.engine,
-            Command::Convert(_) | Command::ExportTaps(_) => panic!("command has no engine flags"),
+            Command::ExportTaps(a) => a.engine,
+            Command::Convert(_) => panic!("command has no engine flags"),
             Command::Doctor(a) => a.serve.engine,
         }
     }

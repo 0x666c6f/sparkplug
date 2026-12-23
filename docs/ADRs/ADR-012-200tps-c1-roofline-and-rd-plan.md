@@ -546,8 +546,8 @@ with the shipped drafter on lossless levers `[ROOFLINE]`.
 - **The main one-Spark track is a drafter, not a kernel.** That is new work outside the engine: a
   feature dump, a trainer and an offline acceptance harness. Its first result is a per-position
   acceptance curve, and that curve decides between one Spark and two before any kernel is written.
-  (There is one of each by now, for a chained three-tap drafter: `sparkplug export-taps`, which still lacks its
-  capture hook, `tools/eagle3_hass_train`, and the replay of
+  (There is one of each by now, for a chained three-tap drafter: `sparkplug export-taps`,
+  `tools/eagle3_hass_train`, and the replay of
   [ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.7.)
 - Byte levers are re-ranked by what they are worth. L2 cache persistence and dead-unit removal are
   +0.5% each: a day's experiment and a rider on a re-encode, not projects. Union-aware routing has the

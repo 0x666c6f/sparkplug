@@ -403,6 +403,15 @@ fn head_config(e: &EngineArgs) -> HeadConfig {
 /// taken, and ends it if the machine does not have it. The timeline stays open: the caller closes it with
 /// [`Loaded::ready`] once whatever it does before serving (a warm-up, the HTTP bind) is done.
 pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Plan) -> Result<()>) -> Result<Loaded> {
+    open_with(path, e, p, fits, &mut |backend, _| Ok(backend))
+}
+
+/// What stands between an engine and its backend: it is given the backend with the weights placed on it, and the
+/// engine runs on what it returns.
+pub type Wrap<'a> = dyn FnMut(Box<dyn Backend>, &MmapStore) -> Result<Box<dyn Backend>> + 'a;
+
+/// [`open`] with something between the engine and its backend, which sees every launch (`export-taps`).
+pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Plan) -> Result<()>, wrap: &mut Wrap<'_>) -> Result<Loaded> {
     let origin = startup::origin();
     // First of all: every thread made from here on begins with the CPUs of this one.
     let engine_cpus = cpu_affinity::apply(&e.cpu_affinity);
@@ -417,7 +426,8 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Pla
         ssd = wire::cache::open_ssd(e, store, backend.caps(), &router)?;
         Ok(())
     };
-    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
+    let Opened { backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
+    let mut backend = wrap(backend, &store)?;
     let plan = plan.expect("every backend is made with a look at the artifact");
     let mut st = Startup::default();
     // §7.5 budgets process start and argument parsing with the header, footer and index checks.

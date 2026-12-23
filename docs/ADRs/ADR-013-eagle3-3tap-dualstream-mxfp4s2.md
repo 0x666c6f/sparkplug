@@ -348,8 +348,8 @@ the same places. The replay measures how much that is, and its texts can be as l
 **What it does not say.** How long a step takes: that is for the device. What `--mtp-k` leaves to the
 engine: its default prices K step by step, and a walk has one K. What the Q2 screen of the draft head (L1)
 misses: the replay takes the exact argmax. And a shard has the taps of a prefill, which on a device may
-differ from a step's in the last bits. No shard of the real trunk exists yet either: `sparkplug export-taps`
-checks its input and then stops, because no capture hook is attached to it.
+differ from a step's in the last bits. No shard of the real trunk exists yet either. `sparkplug export-taps`
+writes them (§8.4), but its capture has not run on a GPU.
 
 **2026-12-23:** `walk_priced` prices K too. What it cannot say is which K the engine picks where other streams share the
 program, or where the draft head has its Q2 screen. Since ba361fc the screen says how likely each draft is right, and the
@@ -702,6 +702,13 @@ is a budget assumption, and G-TAP2 and G-TAP3 remain open.
 - K03 and K04 dispatch `SPK_EPI_ADD_ROUNDED_BF16` to the same projection kernel for each format.
   It rounds the dot to BF16, adds `fin` in FP32, then rounds again. Only trunk rows reach
   `mtp_append`. Chained drafts keep calling `mtp_input` with the block's own output.
+- `sparkplug export-taps` needs none of this, and no drafter in the artifact. Its engine runs on a backend that
+  passes every call on (`sparkplug-cli/src/export_taps/trunk.rs`). Behind a K02 launch that reads with the mixer
+  norm of block tap + 1, or with the final norm, it reads `xa` or `fin` back: the three vectors that `SPK_RN_TAP`
+  normalizes. Then it has K13 make the full logits of `fin`, four rows a launch and without a control block. It
+  refuses to capture a graph, so the engine runs its steps launch by launch. Nothing in `sparkplug-cuda` knows of
+  it. On the reference backend a shard has the bits that an engine without the capture computes token by token,
+  taps and logits. The device has not run it.
 
 ### 8.5 MXFP4-S2 in K08 (`kernels/k08_s2.cu`; the entry point is in `kernels/k06_experts.cu`)
 
@@ -798,7 +805,7 @@ Then, on the device:
 3. **G-TAP3:** `bench --suite decode` with `--mtp-k 2` and `--mtp-k 3`, on
    `nemochonk-nano.splug` (the MTP head), `nemochonk-nano-eagle3.splug` and
    `nemochonk-nano-eagle3-fcbf16.splug`. That times the steps. For the tokens per step, export texts with
-   `sparkplug export-taps --raw-taps` once it has its capture hook, and replay them (§2.7).
+   `sparkplug export-taps --raw-taps` and replay them (§2.7).
 
 The API under the command is `sparkplug_eagle3::graft(&GraftOptions)`, which returns a `GraftReport` with
 the plan, the per-tensor errors, the payload digest and the verification. `graft::dry_run` returns the
