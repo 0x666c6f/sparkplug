@@ -974,7 +974,7 @@ impl World {
                 row("checkpoints", Place::Device, checkpoints, Some(checkpoints * 0.87)),
                 row("pass_records", Place::Device, 142_049_280.0, Some(142_049_280.0)),
                 row("scratch", Place::Device, 2.58e9, Some(2.58e9)),
-                row("control", Place::Device, 39_188.0, Some(39_188.0)),
+                row("control", Place::Device, 39_252.0, Some(39_252.0)),
                 row("shim", Place::Device, 8_131_088.0, Some(8_131_088.0)),
                 row("staging", Place::Host, 16_777_216.0, Some(16_777_216.0)),
                 // Taken whole at the start, with the slots.
