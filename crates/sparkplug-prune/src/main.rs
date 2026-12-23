@@ -405,6 +405,10 @@ fn cmd_repack(a: RepackArgs) -> Result<ExitCode> {
 }
 
 fn cmd_verify(a: VerifyArgs) -> Result<ExitCode> {
+    // `--index-only` without `--source` starts no pool, and takes 0 for no threads all the same.
+    if a.threads == 0 {
+        return Err(PruneError::invalid("0 threads do no work"));
+    }
     let mapped = MappedPack::open(&a.pack)?;
     let view = mapped.view()?;
     view.verify_index()?;

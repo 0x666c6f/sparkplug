@@ -206,6 +206,7 @@ fn damage_and_misuse_exit_non_zero() {
         &["repack", s(&ckpt), "-o", s(&new)],
         &["verify", s(&pack)],
         &["verify", s(&pack), "--index-only", "--source", s(&ckpt)],
+        &["verify", s(&pack), "--index-only"],
         &["prove", s(&ckpt)],
         &["selftest"],
     ] {
