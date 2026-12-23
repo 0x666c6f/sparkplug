@@ -139,6 +139,10 @@ All notable changes to this project are documented in this file. The format is b
   gathers from the KV cache, as the weight matrices, the experts and the screen of the LM head did before. Building with
   `SPARKPLUG_NVCC_FLAGS=-DSPK_L2_HINTS=0` leaves all of these hints out. What the new ones are worth has not been
   measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.6).
+- A prompt that is not in the prefix cache is read in about 20% less time: 5,960 tokens in 1.35 s instead of 1.68, 8,139
+  in 1.84 s instead of 2.30, on a DGX Spark. The gates on these times, 1.703 and 2.325 s, were missed when other work
+  kept the CPU busy; now a prompt takes a fifth less than they allow. The tokens and their log-probabilities are the
+  same bit for bit ([M2_NOTES](docs/M2_NOTES.md) §1).
 - A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
   all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
   code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in

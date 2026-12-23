@@ -8,7 +8,7 @@ host drives these kernels: [ARCHITECTURE.md](ARCHITECTURE.md) §5–§8. Source 
 in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
 **The design: 14 kernel families (K01–K14), a `.cu` file and a launcher for each, 30 `__global__` entry points.
-As built: 21 `.cu` files, 61 `__global__` kernels and 16 launchers (`spk_k_*`), one for each family and two for
+As built: 21 `.cu` files, 62 `__global__` kernels and 16 launchers (`spk_k_*`), one for each family and two for
 the EAGLE-3 drafter.** The entry points in the tables of §2 and §3 are the design's; §2 also names the kernels
 that do their work.
 
@@ -186,7 +186,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring`; up to 8 rows `k_expert_line` or `k_expert` |
 | K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
-| K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_rows`, `k_gdp_scan_rows`, `k_gdp_norm`; `k_gdp_prep`, `k_gdp_scan` |
+| K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
 | K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
 | K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
@@ -419,6 +419,24 @@ warps, one tile each (384 output rows), over 96 activation rows, which it stages
 activations fit 12 MiB, half of L2: the weights come from memory once a slab. The router's BF16 gate takes the same
 kernel in prefill. What was tried beside it, with the measurements, is in [M1_NOTES.md](M1_NOTES.md) §5.7.
 
+**As built (M2, a block does more rows).** What bounds this kernel is not the tensor core alone but what a block does
+around its MMAs, so it now does less of that for each row:
+
+- A block has 16 warps, one tile each (256 output rows), over 144 activation rows: as many accumulators as fit 128
+  registers a thread. The weights, their decoded operands and the way of the activations through shared memory
+  (79,872 B with the scales) serve half as many rows again. No thread spills.
+- INT4 codes become BF16 operands by one addition to a pair of them, without a table: `0x4300 | c` is 128 + c in BF16,
+  and the sums with −(128 + zero point) are exact. The MXFP8 codes keep their table.
+- The outputs go from the registers through two shuffles into `Y`, a 32-byte sector of a row at a time (`gemm_put`), and
+  not through shared memory. The rotation needs 64 outputs of a row at once and goes the old way, and so do a `Y` that is
+  not aligned to 8 bytes and a clamp that is no power of two.
+- The clamped ReLU² takes the steps of `tanhf` on a value that keeps its scale (`clamp_tanh` in `common.cuh`), with less
+  than half of the instructions and the same result for each of the 2³² inputs.
+- A slab's activations fit 6 MiB, a quarter of L2.
+
+Every output has the bits it had. With 9 to 145 rows the mixers' in-projection takes about 0.05 ms longer a launch, since
+its 72 blocks are two rounds on 48 SMs where 48 were one. The times of the three prefill kernels are in §5.
+
 ### K05 `router_topk`
 
 Semantics transcribed from `[WT:vllm/models/mistral/mistral_large5/nvidia/moe.py]`:
@@ -617,6 +635,13 @@ of W1 is 24 tiles for up to 96 routes of an expert, one of W2 48 tiles for up to
 read once. Records of another geometry stay with `k_expert`, 32 routes at a time. The scratch is sized for a pass of
 8,192 rows, one chunk ([M1_NOTES.md](M1_NOTES.md) §5.7).
 
+**As built (M2, the window after this one).** W2 reads the `h` of a route once, and from memory: 8 KB. While it computes
+over a window of 256 columns it now asks for the next one in L2, and for the lines its code rows get to. The epilogues read
+shared memory by 16 bytes, with four spare words a route so that the four rows a warp stores at once lie in different
+banks. A lane then has eight neighbouring values, three of the rotation's six stages stay within it, and `h` and `y` are
+written by 16 bytes. Both have to be aligned for that, as the engine's are; other buffers take `k_expert`. W2 spills 52 B
+a thread instead of 188. The bits are the same.
+
 **Through a ring (`k07_ring.cu`; `--expert-ring`, off).** `k_expert_gemm` keeps the hidden activations of
 every route, 8 KB each, between its two launches: 564 MB a layer for a prompt of 8,139 tokens, which go to
 memory and come back, in 640 MiB of scratch. When `h` has slots for fewer rows than the pass has
@@ -755,7 +780,7 @@ window in one launch, `<<<dim3(24, B), …>>>`: a block per (head, entry) comput
 vectors and their norms, the recurrence, the state stores and the gated norm. Everything it reads is staged
 in shared memory in three rounds of loads. Prefill keeps the two kernels above (`k10_prefill.cu`), and
 `k09_gdp.cuh` holds what both share, so a state reached by decode still has the bits of the one prefill
-reaches (P-11).
+reaches (P-11). (For a window of the model's geometry prefill has one kernel for the two since, see K10.)
 
 Lever L3 is the flag `SPK_GDP_FACTOR_COMMIT`, which the planner sets for step programs. The state after a
 draft row is stored as the factors of its update (`exp(g)`, the `k̂_j` and the `v'_j`: 577 floats a head
@@ -813,6 +838,29 @@ and geometries outside these kernels, take the two kernels that K09's M1 paragra
 trace of a 5,961-token pass the scans of all 32 mixers take 195 ms, prep 88, gates 28 and the norm 10
 ([M1_NOTES.md](M1_NOTES.md) §3). The scan is thus slower than estimated above, 33 µs a token against 5 to 28; the
 prefill gates pass with it (§5), so the WY fallback was not built.
+
+**As built (M2, the vectors stay on the SM).** `k_gdp_prep_rows` wrote 68 KB of records a token and `k_gdp_scan_rows` read
+them back. For the model's geometry (`key_dim` 128, three updates, `value_dim` a multiple of 32) one kernel now does the
+work of both, `k_gdp_prep_scan`, `<<<dim3(24, 2), 256>>>`: a block has 32 state rows of a head and an SM to itself.
+
+- *Producers.* Four warps, one for each of `q̂` with the output gates and the three `k̂_j` with their `v_j`, compute 16 tokens
+  from `u` into shared memory, four tokens at a time. The gates still come from `k_gdp_gates` through the records.
+- *Consumers.* Four warps run the recurrence over the 16 tokens before. The two halves of shared memory change hands at a
+  barrier: 2 × 41,216 B, allotted at launch, because a static array may have 48 KiB.
+- *The chain.* The recurrence is one chain of dependent operations a token, so its latency is what counts. A state row
+  belongs to four threads with 32 values each, not to sixteen with eight, which makes a dot product two shuffles instead
+  of four. The loads of a token lie in the time of the shuffles before it, and the read-out of a token beside the first
+  update of the next. Of a vector, a 16-byte load gives a lane four values, and the eight lanes that read the same four
+  are neighbours: such a load takes the SM's shared memory two clocks `[MEASURED]`.
+- *Same bits.* Every operation on a value and its order are those of `k09_gdp.cuh`. Divisions, square roots and SiLUs take
+  sequences without a branch where these equal the plain functions, checked for every float of the ranges
+  (`rcp_in_range` and its siblings in `common.cuh`); a group of tokens with a value outside takes the plain functions.
+  `tests/gdp.rs` holds P-11 also off the checkpoint grid, for loud activations and for a pass into its own ring entry.
+- *The conv windows* of the stored states are written by `k_gdp_norm`: a pass may store into the entry it starts from,
+  and a block that is still to start reads its window there.
+
+`[MEASURED: the launcher alone, medians]` 10.2 → 3.3 ms for 5,960 rows and 13.7 → 4.8 ms for 8,139; 16 rows take 0.77 of
+the time they took, 256 rows 0.37. Other geometries keep the four launches above.
 
 ### K11 `dsa_index`
 
@@ -1212,6 +1260,26 @@ scheduler; none of these is quantified by a measurement yet. The prefill gate is
 
 **As built (M1).** Both probes pass: 5,961 tokens in 1.692–1.698 s (3,520 tok/s) and 8,138 in 2.314–2.319 s
 (3,515 tok/s), against 1.703 and 2.325 s. Where the time goes is in [M1_NOTES.md](M1_NOTES.md) §3.
+
+**As built (M2, prefill again).** Later the same probes failed on a busy host, by 7 and 8 % at a load of 18, and in turn
+with them so did the very build that had passed on a calm one ([M2_NOTES.md](M2_NOTES.md) §1). K04, K07 and K10 as they
+are now (see there) leave a margin of about 20 %. What the device spends in a pass, two passes each, with an SM clock of
+2,327 MHz before and 2,294 after `[MEASURED: nsys]`:
+
+| ms a pass | 5,960 tokens, before | after | 8,139 tokens, before | after |
+|---|---:|---:|---:|---:|
+| K04 | 674 | 603 | 922 | 817 |
+| K07, W1 and W2 | 394 | 344 | 525 | 456 |
+| K10, prep and scan | 293 | 80 | 399 | 110 |
+| K10, gates and norm | 46 | 44 | 58 | 56 |
+| K12 | 103 | 104 | 149 | 149 |
+| K02 | 105 | 104 | 138 | 137 |
+| K11 | 60 | 60 | 104 | 103 |
+| the experts' sum, the router | 49 | 50 | 60 | 63 |
+| **First kernel to last** | **1,659** | **1,327** | **2,288** | **1,829** |
+
+Before is 42eaa2d3e4, after #121. The rows add up to 60 to 70 ms more than the last one: in the trace a kernel starts
+a little before the one ahead of it has ended.
 
 ---
 
