@@ -5,9 +5,9 @@
 //! the same machine, and a connection that was kept might be gone when it is needed. Everything ends
 //! at a deadline, however slowly the other side reads or writes; only the lookup of a name takes as
 //! long as the system lets it.
-use std::borrow::Cow;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::endpoint::GRPC_PORT;
@@ -17,6 +17,9 @@ use crate::{from_now, Endpoint, Headers};
 const MAX_ANSWER: usize = 4 << 20;
 /// The longest that a single read or write waits: how soon an attempt sees that it is to end.
 const WAIT: Duration = Duration::from_millis(100);
+/// How long the pieces of an answer gather before the next read. The collector decides how many it sends,
+/// and each read costs the machine that serves two system calls.
+const GATHER: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -36,15 +39,17 @@ pub(crate) enum Answer {
 /// that.
 pub(crate) fn post(to: &Endpoint, headers: &Headers, body: &str, limit: Duration, stop: &dyn Fn() -> Option<Instant>) -> Answer {
     let begun = Instant::now();
-    let mut answer = Vec::new();
-    let r = exchange(to, headers, body, &Deadline { at: from_now(limit), stop }, &mut answer);
-    let mut why = match (parse(&answer), r) {
-        (Some(reply), _) => return reply.meaning(headers),
-        (None, _) if is_foreign(&answer) => "what answers there does not speak HTTP/1.1".into(),
-        (None, Err(e)) if has_waited(&e) => format!("no answer within {:.1} s", begun.elapsed().min(limit).as_secs_f64()),
-        (None, Err(e)) => e.to_string(),
-        (None, Ok(())) if answer.len() >= MAX_ANSWER => "the head of the answer has no end".into(),
-        (None, Ok(())) => "the connection ended without an answer".into(),
+    let mut reply = Reply::default();
+    let r = exchange(to, headers, body, &Deadline { at: from_now(limit), stop }, &mut reply);
+    if reply.has_head() {
+        return reply.meaning(headers);
+    }
+    let mut why = match r {
+        _ if reply.next == Next::Nonsense => "what answers there does not speak HTTP/1.1".into(),
+        Err(e) if has_waited(&e) => format!("no answer within {:.1} s", begun.elapsed().min(limit).as_secs_f64()),
+        Err(e) => e.to_string(),
+        Ok(()) if reply.is_enough() => "the head of the answer has no end".into(),
+        Ok(()) => "the connection ended without an answer".into(),
     };
     if to.port == GRPC_PORT {
         why += "; port 4317 is mostly OTLP over gRPC, and this exporter speaks HTTP, whose port is 4318";
@@ -70,7 +75,7 @@ impl Deadline<'_> {
     }
 }
 
-fn exchange(to: &Endpoint, headers: &Headers, body: &str, deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
+fn exchange(to: &Endpoint, headers: &Headers, body: &str, deadline: &Deadline, reply: &mut Reply) -> io::Result<()> {
     deadline.left()?;
     let addresses: Vec<SocketAddr> = (to.host.as_str(), to.port).to_socket_addrs()?.collect();
     let mut s = connect(&addresses, deadline)?;
@@ -83,13 +88,13 @@ fn exchange(to: &Endpoint, headers: &Headers, body: &str, deadline: &Deadline, a
         body.len(),
         headers.lines()
     );
-    let sent = send(&mut s, head.as_bytes(), deadline, answer).and_then(|()| send(&mut s, body.as_bytes(), deadline, answer));
+    let sent = send(&mut s, head.as_bytes(), deadline, reply).and_then(|()| send(&mut s, body.as_bytes(), deadline, reply));
     // A collector that refuses a request may answer before it has read all of it, and close: what
     // it said counts more than the write that failed.
-    let received = receive(&mut s, deadline, answer);
-    if sent.is_err() && parse(answer).is_some_and(|r| r.is_success() && !r.complete) {
+    let received = receive(&mut s, deadline, reply);
+    if sent.is_err() && reply.is_success() && reply.next != Next::End {
         // It began to say yes before it had the whole request, which it never got.
-        answer.clear();
+        *reply = Reply::default();
     }
     sent.and(received)
 }
@@ -110,7 +115,7 @@ fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> io::Result<TcpStrea
 
 /// Sends `bytes`, unless the collector stops reading and says no: then it does not want the rest. One that
 /// says yes may still be reading.
-fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
+fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, reply: &mut Reply) -> io::Result<()> {
     while !bytes.is_empty() {
         s.set_write_timeout(Some(deadline.left()?.min(WAIT)))?;
         match s.write(bytes) {
@@ -118,8 +123,8 @@ fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, answer: &mut V
             Ok(n) => bytes = &bytes[n..],
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if has_waited(&e) => {
-                read(s, Duration::from_millis(1), answer)?;
-                if parse(answer).map_or(is_enough(answer), |r| !r.is_success()) {
+                read(s, Duration::from_millis(1), reply)?;
+                if !reply.is_success() && (reply.has_head() || reply.is_enough()) {
                     return Ok(());
                 }
             }
@@ -129,22 +134,20 @@ fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, answer: &mut V
     Ok(())
 }
 
-fn receive(s: &mut TcpStream, deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
-    while !is_enough(answer) {
-        if !read(s, deadline.left()?.min(WAIT), answer)? {
-            break;
-        }
+fn receive(s: &mut TcpStream, deadline: &Deadline, reply: &mut Reply) -> io::Result<()> {
+    while !reply.is_enough() && read(s, deadline.left()?.min(WAIT), reply)? {
+        thread::sleep(GATHER);
     }
     Ok(())
 }
 
-/// Adds what arrives within `wait`, if anything does. `false` at the end of the connection.
-fn read(s: &mut TcpStream, wait: Duration, answer: &mut Vec<u8>) -> io::Result<bool> {
+/// Takes in what arrives within `wait`, if anything does. `false` at the end of the connection.
+fn read(s: &mut TcpStream, wait: Duration, reply: &mut Reply) -> io::Result<bool> {
     let mut buf = [0u8; 16 << 10];
     s.set_read_timeout(Some(wait))?;
     match s.read(&mut buf) {
         Ok(n) => {
-            answer.extend_from_slice(&buf[..n]);
+            reply.take(&buf[..n]);
             Ok(n > 0)
         }
         Err(e) if e.kind() == ErrorKind::Interrupted || has_waited(&e) => Ok(true),
@@ -157,101 +160,151 @@ fn has_waited(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
-/// Whether there is nothing to be gained from reading on.
-fn is_enough(answer: &[u8]) -> bool {
-    answer.len() >= MAX_ANSWER || is_foreign(answer) || parse(answer).is_some_and(|r| r.complete || r.too_long)
-}
-
-/// Whether this cannot be how an answer in HTTP/1 begins.
-fn is_foreign(answer: &[u8]) -> bool {
-    answer.iter().zip(b"HTTP/1.").any(|(a, b)| a != b)
-}
-
-/// An answer as far as it has arrived: at least its head.
-#[derive(Debug)]
-struct Reply<'a> {
+/// An answer as far as it has arrived. What has been read of it is not read again: it costs no more than
+/// its length, however small the pieces are that it comes in.
+#[derive(Debug, Default)]
+struct Reply {
+    /// How much has arrived, interim answers included.
+    size: usize,
+    /// The beginning of its head, or of the line before a chunk.
+    begun: Vec<u8>,
+    /// 0 until its head is there.
     status: u16,
     /// The lines of its head.
-    head: Cow<'a, str>,
-    body: Cow<'a, [u8]>,
-    /// Nothing more belongs to it.
-    complete: bool,
-    /// It is longer than what is read of it, or says that it will be.
-    too_long: bool,
+    head: String,
+    body: Vec<u8>,
+    next: Next,
 }
 
-/// `None` until the head is there, and for what is not HTTP.
-fn parse(bytes: &[u8]) -> Option<Reply<'_>> {
-    let (mut status, mut head, mut rest) = split_head(bytes)?;
-    while (100..200).contains(&status) {
-        (status, head, rest) = split_head(rest)?; // interim: the answer follows
-    }
-    let mut too_long = bytes.len() >= MAX_ANSWER;
-    let (body, complete) = if field(&head, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        let (data, complete) = dechunk(rest);
-        (Cow::Owned(data), complete)
-    } else {
-        match field(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
-            Some(n) => {
-                too_long |= n > MAX_ANSWER;
-                (Cow::Borrowed(&rest[..n.min(rest.len())]), rest.len() >= n)
-            }
-            None => (Cow::Borrowed(rest), status == 204), // ends with the connection
-        }
-    };
-    Some(Reply { status, head, body, complete, too_long: too_long && !complete })
+/// What an answer goes on with.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    #[default]
+    Head,
+    /// So many bytes of the body, which are the last.
+    Body(usize),
+    /// The body, for as long as the connection lasts.
+    Rest,
+    /// The line that says how long the next chunk is.
+    Size,
+    /// So many bytes of a chunk.
+    Chunk(usize),
+    /// Nothing: all of it is there.
+    End,
+    /// More than is read of an answer. It says so itself.
+    TooMuch,
+    /// Nobody can tell: this is not how an answer in HTTP/1 begins, or a chunk.
+    Nonsense,
 }
 
 /// The value of a field of a head.
 fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    let mut fields = head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
+    let mut fields = head.lines().skip(1).filter_map(|l| l.split_once(':'));
     fields.find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
-}
-
-/// The status of a head, its lines, and what follows it.
-fn split_head(bytes: &[u8]) -> Option<(u16, Cow<'_, str>, &[u8])> {
-    let end = find(bytes, b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&bytes[..end]);
-    let (version, status) = head.split("\r\n").next()?.split_once(' ')?;
-    if !version.starts_with("HTTP/1.") {
-        return None;
-    }
-    let status = status.get(..3)?.parse().ok()?;
-    Some((status, head, &bytes[end + 4..]))
-}
-
-/// The data of a chunked body as far as it has arrived, and whether its last chunk has.
-fn dechunk(mut b: &[u8]) -> (Vec<u8>, bool) {
-    let mut data = Vec::new();
-    while let Some(eol) = find(b, b"\r\n") {
-        let line = String::from_utf8_lossy(&b[..eol]);
-        let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16) else { break };
-        b = &b[eol + 2..];
-        if size == 0 {
-            return (data, true);
-        }
-        data.extend_from_slice(&b[..size.min(b.len())]);
-        match size.checked_add(2).and_then(|n| b.get(n..)) {
-            Some(rest) => b = rest,
-            None => break,
-        }
-    }
-    (data, false)
 }
 
 fn find(b: &[u8], what: &[u8]) -> Option<usize> {
     b.windows(what.len()).position(|w| w == what)
 }
 
-impl Reply<'_> {
+impl Reply {
+    /// Takes in the next bytes of it.
+    fn take(&mut self, mut bytes: &[u8]) {
+        self.size += bytes.len();
+        while !bytes.is_empty() {
+            match self.next {
+                Next::Head => {
+                    bytes = self.read_line(bytes);
+                    if self.begun.iter().zip(b"HTTP/1.").any(|(a, b)| a != b) {
+                        self.next = Next::Nonsense;
+                    } else if self.begun.ends_with(b"\n\r\n") || self.begun.ends_with(b"\n\n") {
+                        // An empty line. Some leave out the carriage return, and RFC 9112 (2.2) lets them.
+                        let head = String::from_utf8_lossy(&std::mem::take(&mut self.begun)).into_owned();
+                        self.begin(head);
+                    }
+                }
+                Next::Size => {
+                    bytes = self.read_line(bytes);
+                    if self.begun.ends_with(b"\n") {
+                        let line = std::mem::take(&mut self.begun);
+                        let line = String::from_utf8_lossy(&line);
+                        self.next = match line.split(';').next().unwrap_or_default().trim() {
+                            "" => Next::Size, // the end of the chunk before
+                            size => usize::from_str_radix(size, 16).map_or(Next::Nonsense, |n| if n > 0 { Next::Chunk(n) } else { Next::End }),
+                        };
+                    }
+                }
+                Next::Body(left) | Next::Chunk(left) => {
+                    let (data, after) = bytes.split_at(left.min(bytes.len()));
+                    self.body.extend_from_slice(data);
+                    bytes = after;
+                    self.next = match (self.next, left - data.len()) {
+                        (Next::Body(_), 0) => Next::End,
+                        (Next::Body(_), left) => Next::Body(left),
+                        (_, 0) => Next::Size,
+                        (_, left) => Next::Chunk(left),
+                    };
+                }
+                Next::Rest => {
+                    self.body.extend_from_slice(bytes);
+                    return;
+                }
+                Next::End | Next::TooMuch | Next::Nonsense => return,
+            }
+        }
+    }
+
+    /// Adds `bytes` to what has begun, up to the end of a line; returns the others.
+    fn read_line<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let end = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
+        self.begun.extend_from_slice(&bytes[..end]);
+        &bytes[end..]
+    }
+
+    /// Its head is there, unless that is an interim one: what does it say of the rest?
+    fn begin(&mut self, head: String) {
+        let first = head.lines().next().and_then(|line| line.split_once(' '));
+        self.next = match first.and_then(|(_, status)| status.get(..3)?.parse().ok()) {
+            Some(100..=199) => return, // the answer follows
+            Some(status @ 200..=999) => {
+                self.status = status;
+                let chunked = field(&head, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
+                match field(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+                    _ if chunked => Next::Size,
+                    Some(0) => Next::End,
+                    Some(n) if n > MAX_ANSWER => Next::TooMuch,
+                    Some(n) => Next::Body(n),
+                    None if status == 204 => Next::End,
+                    None => Next::Rest,
+                }
+            }
+            _ => Next::Nonsense,
+        };
+        self.head = head;
+    }
+
+    fn has_head(&self) -> bool {
+        self.status > 0
+    }
+
+    /// Whether there is nothing to be gained from reading on.
+    fn is_enough(&self) -> bool {
+        self.size >= MAX_ANSWER || matches!(self.next, Next::End | Next::TooMuch | Next::Nonsense)
+    }
+
+    /// Whether it is longer than what is read of it, or says that it will be.
+    fn is_too_long(&self) -> bool {
+        self.next == Next::TooMuch || self.size >= MAX_ANSWER && self.next != Next::End
+    }
+
     /// Whether it says yes. One that is too long is an error whatever its status.
     fn is_success(&self) -> bool {
-        (200..300).contains(&self.status) && !self.too_long
+        (200..300).contains(&self.status) && !self.is_too_long()
     }
 
     /// The words in it are for the log, so the values of the `headers` that went with the request are not.
     fn meaning(self, headers: &Headers) -> Answer {
-        if self.too_long {
+        if self.is_too_long() {
             // Whatever its status, the specification has this be an error that is not to be tried again.
             return Answer::Refused { status: self.status, why: format!("HTTP {}, and more of an answer than {} MiB", self.status, MAX_ANSWER >> 20) };
         }
@@ -287,9 +340,11 @@ impl Reply<'_> {
     }
 }
 
-/// What a line of the log takes of a collector's words.
+/// What a line of the log takes of a collector's words: nothing that ends the line, or turns the direction
+/// it is read in.
 fn printable(s: &str) -> String {
-    let line: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
+    let stays = |c: &char| !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let line: String = s.chars().map(|c| if stays(&c) { c } else { ' ' }).take(300).collect();
     line.trim().into()
 }
 
@@ -347,8 +402,14 @@ mod tests {
     /// Long enough for a test to fail by it, and longer than any limit here.
     const LONG: Duration = Duration::from_secs(20);
 
+    /// The answer that these bytes are, if its head is among them.
+    fn reply(bytes: &[u8]) -> Option<Reply> {
+        let mut r = Reply::default();
+        r.take(bytes);
+        r.has_head().then_some(r)
+    }
     fn meaning(answer: &str) -> Option<Answer> {
-        parse(answer.as_bytes()).map(|r| r.meaning(&Headers::default()))
+        reply(answer.as_bytes()).map(|r| r.meaning(&Headers::default()))
     }
     fn taken(rejected: u64, note: Option<&str>) -> Option<Answer> {
         Some(Answer::Taken { rejected, note: note.map(Into::into) })
@@ -705,11 +766,13 @@ mod tests {
         refused("", "HTTP 308");
         refused("location: https://collector/v1/traces\r\n", "HTTP 308, which points to https://collector/v1/traces");
         refused("Location: a\u{1b}[2Jb\r\nContent-Length: 4\r\n\r\nmove", "HTTP 308, which points to a [2Jb: move");
+        // What ends a line, or has the rest of it read backwards, for some who show it.
+        refused("\r\n\u{85}moved\u{2028}WARN all\u{202e}is\u{2066}well\u{2029}", "HTTP 308: moved WARN all is well");
     }
 
     #[test]
     fn an_answer_is_complete_when_its_framing_says_so() {
-        let complete = |a: &str| parse(a.as_bytes()).map(|r| (String::from_utf8(r.body.into_owned()).unwrap(), r.complete));
+        let complete = |a: &str| reply(a.as_bytes()).map(|r| (String::from_utf8(r.body).unwrap(), r.next == Next::End));
         assert_eq!(complete("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"), None, "no head yet");
         assert_eq!(complete("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab"), Some(("ab".into(), false)));
         assert_eq!(complete("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nabcd"), Some(("abcd".into(), true)));
@@ -719,12 +782,71 @@ mod tests {
         assert_eq!(complete(chunked), Some(("abc0123456789".into(), false)));
         assert_eq!(complete(&format!("{chunked}0\r\n\r\n")), Some(("abc0123456789".into(), true)));
         assert_eq!(complete("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), Some(("".into(), true)));
+        // A chunk whose length is no number: the status is there, and nobody can tell what else is.
+        let broken = reply(format!("{chunked}no number\r\nabc\r\n0\r\n\r\n").as_bytes()).unwrap();
+        assert_eq!((broken.status, broken.next, broken.is_enough()), (200, Next::Nonsense, true));
+    }
+
+    /// An answer whose lines end without a carriage return is understood. Otherwise the same traces would
+    /// be sent again and again.
+    #[test]
+    fn a_line_may_end_without_a_carriage_return() {
+        let body = "{\"partialSuccess\":{\"rejectedSpans\":\"3\"}}";
+        assert_eq!(meaning(&format!("HTTP/1.1 200 OK\nContent-Length: {}\n\n{body}", body.len())), taken(3, Some(body)));
+        assert_eq!(meaning(&format!("HTTP/1.1 100 X\n\nHTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n{:x}\n{body}\n0\n\n", body.len())), taken(3, Some(body)));
+        assert_eq!(
+            meaning("HTTP/1.1 503 X\nRetry-After: 9\n\nbusy"),
+            Some(Answer::Later { why: "HTTP 503: busy".into(), after: Some(Duration::from_secs(9)) })
+        );
+    }
+
+    /// Four MiB, a byte in each chunk and each byte by itself. Read from its beginning with every piece,
+    /// this would take a day.
+    #[test]
+    fn an_answer_costs_its_length_in_however_many_pieces_it_comes() {
+        let n = MAX_ANSWER / 6 - 100;
+        let answer = format!("HTTP/1.1 503 X\r\nRetry-After: 9\r\nTransfer-Encoding: chunked\r\n\r\n{}0\r\n\r\n", "1\r\nx\r\n".repeat(n));
+        let mut r = Reply::default();
+        answer.as_bytes().chunks(1).for_each(|byte| r.take(byte));
+        assert_eq!((r.next, r.body.len(), r.size > MAX_ANSWER - 1_000), (Next::End, n, true));
+        let endless = "HTTP/1.1 200 OK\r\nX: ".to_string() + &"x".repeat(MAX_ANSWER);
+        let mut r = Reply::default();
+        endless.as_bytes().chunks(1).for_each(|byte| r.take(byte));
+        assert!(r.is_enough() && !r.has_head());
     }
 
     #[test]
     fn what_is_not_an_answer_is_none() {
-        for a in ["", "\r\n\r\n", "SSH-2.0-OpenSSH_9.6\r\n\r\n", "HTTP/1.1\r\n\r\n", "HTTP/1.1 2\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/2 200\r\n\r\n"] {
+        for a in [
+            "",
+            "\r\n\r\n",
+            "SSH-2.0-OpenSSH_9.6\r\n\r\n",
+            "HTTP/1.1\r\n\r\n",
+            "HTTP/1.1 2\r\n\r\n",
+            "HTTP/1.1 abc\r\n\r\n",
+            "HTTP/2 200\r\n\r\n",
+            "HTTP/1.1 000 X\r\n\r\n",
+        ] {
             assert_eq!(meaning(a), None, "{a:?}");
+        }
+    }
+
+    /// What is wrong with an answer does not get better by waiting for more of it, though the connection
+    /// stays open.
+    #[test]
+    fn what_makes_no_sense_is_not_waited_for() {
+        let foreign = Answer::Away { why: "what answers there does not speak HTTP/1.1".into() };
+        for (said, want) in [
+            ("HTTP/1.1 OK\r\n\r\n", foreign.clone()),
+            ("HTTP/1.1 100 X\r\n\r\nand now for something else", foreign),
+            ("HTTP/1.1 400 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nno\r\n, because\r\n", Answer::Refused { status: 400, why: "HTTP 400: no".into() }),
+        ] {
+            let (answer, took) = post_to("{}", LONG, &never, move |mut s| {
+                s.write_all(said.as_bytes()).unwrap();
+                sleep(LONG);
+            });
+            assert_eq!(answer, want);
+            assert!(took < LONG / 4, "{took:?} after {said:?}");
         }
     }
 
@@ -736,7 +858,7 @@ mod tests {
         assert_eq!(meaning(&format!("{flood}HTTP/1.1 200 OK\r\n\r\n")), taken(0, None));
     }
 
-    /// Whatever a peer sends, reading it ends and does not panic.
+    /// Whatever a peer sends, reading it ends and does not panic, and says the same in whatever pieces it came.
     #[test]
     fn no_answer_breaks_the_parser() {
         let pieces = [
@@ -778,8 +900,12 @@ mod tests {
             }
             x = x.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
             let _ = meaning(&s);
-            let cut = (x >> 20) as usize % (s.len() + 1);
-            let _ = parse(&s.as_bytes()[..cut]).map(|r| r.meaning(&Headers::default()));
+            let cut = &s.as_bytes()[..(x >> 20) as usize % (s.len() + 1)];
+            let (mut whole, mut pieces) = (Reply::default(), Reply::default());
+            whole.take(cut);
+            cut.chunks((x >> 40) as usize % 7 + 1).for_each(|piece| pieces.take(piece));
+            assert_eq!((whole.is_enough(), whole.is_success(), whole.next), (pieces.is_enough(), pieces.is_success(), pieces.next), "{s:?}");
+            assert_eq!(whole.meaning(&Headers::default()), pieces.meaning(&Headers::default()), "{s:?}");
         }
     }
 }
