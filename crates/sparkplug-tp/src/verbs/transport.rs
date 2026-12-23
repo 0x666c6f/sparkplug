@@ -173,7 +173,7 @@ struct Shared {
 
 /// One rank's end of an RDMA link between two. Dropped, it still sends what was put: see `drop`.
 pub struct RdmaTransport {
-    // First, so that the thread is gone before what it uses.
+    // Taken by `drop` once the last message is out.
     proxy: Option<Proxy>,
     shared: Arc<Shared>,
 }
@@ -529,6 +529,8 @@ impl Drop for RdmaTransport {
         if !self.shared.closing.load(Ordering::Acquire) {
             let _ = self.shared.flush(self.shared.options.send_timeout);
         }
+        // Here and not with the fields, so that the thread is gone before anything that it uses.
+        drop(self.proxy.take());
     }
 }
 
