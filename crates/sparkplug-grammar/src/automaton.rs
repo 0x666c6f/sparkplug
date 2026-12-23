@@ -491,9 +491,9 @@ impl Grammar {
                         threads += 1;
                     }
                 }
-            }
-            if heap.len() - at > MAX_LEVEL + HEADER {
-                return false;
+                if heap.len() - at > MAX_LEVEL + HEADER {
+                    return false;
+                }
             }
         }
         heap[at + 2] = threads;
