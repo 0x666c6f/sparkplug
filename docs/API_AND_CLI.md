@@ -576,7 +576,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
 | `chat_template_kwargs` | object | extension | the switches of a chat format of the model's own (§6.4) |
 | `continue_final_message` | boolean | extension | true: the last message, which has to be the assistant's, is a prefix that the answer continues (§6.4) |
 | `logprobs`, `top_logprobs` (≤ 20) | boolean, integer | yes | host sampler, full head: slower |
-| `logit_bias` | object | yes | host sampler |
+| `logit_bias` | object | yes | keys are token ids in digits; what the keys of one token (`"5"`, `"05"`) add up to is in [-100, 100]. Host sampler |
 | `presence_penalty`, `frequency_penalty` | number | yes | host sampler |
 | `repetition_penalty` | number | extension | host sampler |
 | `n` | integer 1–128 | yes | that many answers to one evaluation of the prompt. The first is the one `n: 1` gives; the seeds of the others follow from its seed. A request has no more answers generated at a time than `--max-concurrency` |
@@ -930,7 +930,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `memory_plan_on_demand_bytes` | gauge | | of `memory_plan_bytes{part="slots"}`: the KV rows and indexer keys that `--on-demand-kv` reserves at the start and gives memory when requests reach them; 0 without it. The plan less this is what the start takes |
 | `kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes` | gauge | | with `--on-demand-kv`: the address space reserved for the KV rows and indexer keys of the slots, which costs no memory, and the device memory that is mapped behind it now, in whole chunks. Both follow the requests while they run: the second grows as they reach new positions and falls when a slot gives back what it does not keep. 0 without the flag, and where the device has no such memory |
 | `memory_reserve_bytes`, `memory_promised_bytes` | gauge | | `--memory-reserve`, where requests are held to it, and 0 elsewhere; what the running requests may still take |
-| `memory_refused_total` | counter | | requests that got 429 `memory_full` |
+| `memory_refused_total` | counter | | requests that got 429 `memory_full` for the machine's memory (`--memory-reserve`); those that the device had none for (`--on-demand-kv`) are in `kv_out_of_memory_total` |
 | `self_checks_total` | counter | `result` (`passed`, `wrong`) | self-checks that came to a result; a wrong one ends the server |
 | `self_check_prompts` | gauge | | prompts with known answers; 0 if the server has none |
 | `self_check_last_pass_timestamp_seconds` | gauge | | when one last passed, in seconds since 1970; 0 if none has |
