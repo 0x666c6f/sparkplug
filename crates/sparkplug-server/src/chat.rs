@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes, HttpBody};
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +23,7 @@ use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
 
 use crate::conn::{self, Conn};
 use crate::errors::ApiError;
+use crate::inbox::{Held, Lost};
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
@@ -1022,25 +1023,23 @@ fn accepting(s: &AppState, name: &str, large: bool) -> Result<(), ApiError> {
 pub(crate) struct Received {
     pub s: AppState,
     pub conn: Option<Conn>,
-    pub body: Bytes,
+    pub body: Held,
 }
 
 impl FromRequest<AppState> for Received {
-    type Rejection = ApiError;
+    type Rejection = Response;
 
-    async fn from_request(req: Request, s: &AppState) -> Result<Received, ApiError> {
-        let (conn, most) = (conn::of(&req), s.config().max_body_bytes);
-        // A client that says so much is told before it sends it, and is not asked to (`Expect: 100-continue`).
-        if req.body().size_hint().lower() > most as u64 {
-            return Err(ApiError::request_too_large(most));
-        }
+    async fn from_request(req: Request, s: &AppState) -> Result<Received, Response> {
+        let conn = conn::of(&req);
         if let Some(conn) = &conn {
             conn.arriving();
         }
-        let body = Bytes::from_request(req, s).await.map_err(|e| match e.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => ApiError::request_too_large(most),
-            _ if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout(),
-            _ => ApiError::invalid_json(e.body_text()),
+        let body = s.inbox().receive(req.into_body(), left(conn.as_ref())).await.map_err(|lost| match lost {
+            Lost::TooLarge => ApiError::request_too_large(s.config().max_body_bytes).into_response(),
+            Lost::Late => ApiError::request_timeout().into_response(),
+            Lost::Broken(_) if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout().into_response(),
+            Lost::Broken(e) => ApiError::invalid_json(format!("the body cannot be read: {e}")).into_response(),
+            Lost::Left => nobody_there(),
         })?;
         if let Some(conn) = &conn {
             conn.arrived();
@@ -1057,7 +1056,7 @@ const READ_IN_PLACE: usize = 16 << 10;
 /// `still_wanted` when its turn has come.
 pub(crate) async fn read<T: Send + 'static>(
     s: &AppState,
-    body: Bytes,
+    body: Held,
     still_wanted: impl FnOnce() -> Result<(), ApiError>,
     ask: fn(&AppState, &[u8]) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
@@ -1175,14 +1174,18 @@ async fn left(conn: Option<&Conn>) {
     }
 }
 
+/// The answer to a client that has left: the status nginx logs for this. Nobody is there to read it.
+fn nobody_there() -> Response {
+    StatusCode::from_u16(499).expect("a valid status").into_response()
+}
+
 /// Answers a request, unless its client leaves before that. hyper drops the handler of one that has left,
 /// where it notices; here the others are (see [`crate::conn`]).
 pub(crate) async fn unless_left(conn: Option<&Conn>, answer: impl Future<Output = Result<Response, ApiError>>) -> Response {
     tokio::select! {
         biased;
         answer = answer => answer.unwrap_or_else(IntoResponse::into_response),
-        // The status nginx logs for this; nobody is there to read it.
-        _ = left(conn) => StatusCode::from_u16(499).expect("a valid status").into_response(),
+        _ = left(conn) => nobody_there(),
     }
 }
 

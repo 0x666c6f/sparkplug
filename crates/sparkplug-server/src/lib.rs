@@ -9,8 +9,9 @@
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
 //! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
-//!   that left or stopped reading is noticed; `places`: the engine's places when it is the server that
-//!   ends an answer; `panics`: what a bug costs, and whom;
+//!   that left or stopped reading is noticed; `inbox`: the bodies of requests on their way in, and the
+//!   memory they take; `places`: the engine's places when it is the server that ends an answer; `panics`:
+//!   what a bug costs, and whom;
 //! - [`guard`]: a server that may not go on, an engine that hangs, and memory for the next request;
 //!   [`selfcheck`]: an engine that computes the wrong tokens;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8); `openapi`: `/openapi.json`;
@@ -43,6 +44,7 @@ mod completions;
 mod conn;
 pub mod errors;
 pub mod guard;
+mod inbox;
 pub mod json;
 pub mod metrics;
 mod openapi;
@@ -104,7 +106,8 @@ pub struct ServerConfig {
     pub served_model_names: Vec<String>,
     /// `--api-key`: if set, every endpoint but health and metrics needs `Authorization: Bearer KEY`.
     pub api_key: Option<String>,
-    /// `--max-body-bytes`.
+    /// `--max-body-bytes`: the largest body of a request. All that are on their way in together take no more
+    /// memory than five of these, and a little for each connection: the next one waits, unread.
     pub max_body_bytes: usize,
     /// Hex of the artifact UUID (`system_fingerprint`, `/v1/models`).
     pub artifact_uuid: String,
@@ -133,7 +136,8 @@ pub struct ServerConfig {
     pub keep_alive: Duration,
     /// `--client-timeout`: a client that takes nothing for this long while there is something for
     /// it, that stops for this long in the middle of a request, or that has vanished for this long,
-    /// has given up its request. `None`: never.
+    /// has given up its request. `None`: never. While bodies wait for memory, the one that they wait for
+    /// has this long for all of its rest, and half a minute if this is `None`.
     pub client_timeout: Option<Duration>,
     /// How long a request may wait for a slot before it is refused after all. `None`, the default: until
     /// it gets one, or its client leaves. The queue is short, but each answer before it can take minutes.
@@ -263,6 +267,7 @@ struct Inner {
     started: Instant,
     conn: Arc<ConnCounters>,
     metrics: ServerMetrics,
+    inbox: inbox::Inbox,
     large_bodies: Arc<Semaphore>,
     places: places::Places,
     /// Made when it is first asked for ([`AppState::vocabulary`]).
@@ -270,7 +275,7 @@ struct Inner {
 }
 
 /// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
-/// too, and several times its size in memory.
+/// too, and several times its size in memory. For as many of the largest there is room on their way in.
 const LARGE_BODIES: usize = 4;
 
 /// Accepted connections, and how many got `TCP_NODELAY`.
@@ -308,8 +313,9 @@ impl AppState {
         let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort).with_format(cfg.format.clone());
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
         let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
+        let inbox = inbox::Inbox::new(LARGE_BODIES, cfg.max_body_bytes, cfg.client_timeout);
         let vocabulary = OnceLock::new();
-        AppState(Arc::new(Inner { engine, guard, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies, places, vocabulary }))
+        AppState(Arc::new(Inner { engine, guard, source, tokenizer, specials, renderer, cfg, started, conn, metrics, inbox, large_bodies, places, vocabulary }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -371,6 +377,10 @@ impl AppState {
     pub(crate) fn vocabulary(&self) -> &Arc<VocabMaskIndex> {
         let inner = &self.0;
         inner.vocabulary.get_or_init(|| Arc::new(response_format::index(inner.tokenizer.as_ref(), &inner.specials, inner.engine.info().vocab_size)))
+    }
+
+    pub(crate) fn inbox(&self) -> &inbox::Inbox {
+        &self.0.inbox
     }
 
     pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {

@@ -1,5 +1,6 @@
 //! P2-10: large request bodies. Reading one is a second's work at the size limit: it must not hold up
-//! the runtime that serves everybody else, nor be done for a prompt that cannot fit.
+//! the runtime that serves everybody else, nor be done for a prompt that cannot fit. And before that it
+//! takes memory, of which there is so much for all of them together (`src/inbox.rs`).
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,8 +14,10 @@ use serde_json::json;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{StreamDecoder, Tokenizer};
 use sparkplug_format::Tekken;
-use sparkplug_server::{router, AppState, Outcome};
+use sparkplug_server::{router, AppState, Outcome, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout, Instant};
 
 /// The rig's tokenizer, which notes the long texts it is given, and on which threads, and can be made
 /// to take its time over them.
@@ -78,9 +81,13 @@ fn watching(tok: &Tekken) -> Arc<Watched> {
 
 /// A scripted server with `max_context` tokens over a watched tokenizer.
 fn watched(max_context: u32) -> (Rig, Arc<Watched>) {
-    let mut rig = scripted_over(server_config(), EngineOptions { max_context, ..Default::default() });
+    watched_with(server_config(), max_context)
+}
+
+fn watched_with(cfg: ServerConfig, max_context: u32) -> (Rig, Arc<Watched>) {
+    let mut rig = scripted_over(cfg.clone(), EngineOptions { max_context, ..Default::default() });
     let tok = watching(&rig.tok);
-    rig.state = AppState::with_source(rig.engine.clone(), rig.source.clone(), tok.clone(), server_config());
+    rig.state = AppState::with_source(rig.engine.clone(), rig.source.clone(), tok.clone(), cfg);
     rig.app = router(rig.state.clone());
     (rig, tok)
 }
@@ -92,6 +99,12 @@ fn ask(text: &str) -> String {
 /// A body of more than 20 KiB around a prompt that fits the fixture's 4,096 tokens.
 fn ask_at_length(text: &str) -> String {
     json!({"model": "spark", "messages": [{"role": "user", "content": text}], "user": "x".repeat(20 << 10)}).to_string()
+}
+
+/// A body of so many bytes around a prompt that fits, and is noted.
+fn ask_of(len: usize) -> String {
+    let of = |fill: usize| json!({"model": "spark", "messages": [{"role": "user", "content": "a b ".repeat(LONG / 2)}], "user": "x".repeat(fill)}).to_string();
+    of(len - of(0).len())
 }
 
 /// Lets go of the held readers when a test ends early: the runtime waits for them.
@@ -307,4 +320,206 @@ async fn of_a_prediction_no_more_is_read_than_an_answer_can_have() {
     let text = "x y ".repeat(LONG / 4);
     let (tokens, seen) = predicted(&text).await;
     assert_eq!((tokens, seen), (rig.tok_text(&text)[..CONTEXT.min(rig.tok_text(&text).len())].to_vec(), vec![text.len()]));
+}
+
+/// The largest body of the tests below. Those on their way in have room for four of them, beside the 16 KiB
+/// that each has in any case.
+const MOST: usize = 1 << 20;
+
+/// Bodies that take all the room there is, for as long as the tokenizer is held: four are being read, the
+/// fifth has what they left over. With `turn` there is a sixth, which got in without room; only one can.
+async fn fill(rig: &Rig, tok: &Watched, turn: bool) -> Vec<tokio::task::JoinHandle<StatusCode>> {
+    let mut all = vec![];
+    for len in [MOST, MOST, MOST, MOST, 5 * (16 << 10), MOST].into_iter().take(5 + usize::from(turn)) {
+        let app = rig.app.clone();
+        let mut answer = Box::pin(async move { call(&app, chat(&ask_of(len))).await.0 });
+        // The body is there at once: by the end of this it has what it needs.
+        assert!(timeout(5 * MS, answer.as_mut()).await.is_err());
+        all.push(tokio::spawn(answer));
+    }
+    until("four are being read", || tok.reading() == 4).await;
+    all
+}
+
+/// The head of a request with a body of so many bytes, and of no other after it.
+fn head(path: &str, len: usize) -> String {
+    format!("POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n")
+}
+
+/// A client that can send little more than the server reads: its own kernel takes next to nothing of it.
+async fn unbuffered(addr: std::net::SocketAddr) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(8 << 10).unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
+/// Reads an answer up to where the server closes the connection, in an orderly way or not.
+async fn answer(s: &mut TcpStream) -> String {
+    let (mut answer, mut buf) = (vec![], [0; 4096]);
+    while let Ok(n @ 1..) = timeout(STUCK, s.read(&mut buf)).await.expect("the server went quiet") {
+        answer.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8(answer).unwrap()
+}
+
+/// When the room is used up, nobody reads on what a client sends, so that it cannot send on. It is not
+/// refused, nor given up for a silence that is not its own; and an ordinary request waits for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_without_room_waits_unread_and_an_ordinary_request_does_not() {
+    unless_it_stood_still(three_that_wait_and_many_that_do_not).await;
+}
+
+async fn three_that_wait_and_many_that_do_not() {
+    const PATIENCE: Duration = Duration::from_millis(300);
+    let (rig, tok) = watched_with(ServerConfig { max_body_bytes: MOST, client_timeout: Some(PATIENCE), ..server_config() }, 4096);
+    let _release = Release(tok.clone());
+    let (addr, stop, server) = serve_rig(&rig).await;
+    tok.hold(true);
+    let others = fill(&rig, &tok, true).await;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let clients: Vec<_> = (0..3)
+        .map(|_| {
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let mut s = unbuffered(addr).await;
+                s.write_all(head(CHAT, MOST).as_bytes()).await.unwrap();
+                for piece in ask_of(MOST).as_bytes().chunks(4 << 10) {
+                    s.write_all(piece).await.unwrap();
+                    sent.fetch_add(piece.len(), Ordering::SeqCst);
+                }
+                answer(&mut s).await
+            })
+        })
+        .collect();
+    // Much longer than a client may be silent.
+    let since = Instant::now();
+    let mut ordinary = 0;
+    while since.elapsed() < 5 * PATIENCE {
+        let mut s = send_chat(addr, &ask("hi")).await;
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        let answers = answer(&mut s).await;
+        assert_eq!(answers.matches("HTTP/1.1 200 OK").count(), 2, "{answers}");
+        ordinary += 1;
+        // Thousands of connections a second would only try the kernel.
+        sleep(5 * MS).await;
+    }
+    let sent = sent.load(Ordering::SeqCst);
+    println!("{ordinary} ordinary requests answered; the three that wait could send {sent} of {} bytes", 3 * MOST);
+    assert!(sent < 3 * MOST / 2, "somebody has read {sent} bytes, or the kernel takes that much");
+    assert!(clients.iter().all(|client| !client.is_finished()));
+    tok.hold(false);
+    for client in clients {
+        let answer = client.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    }
+    for other in others {
+        assert_eq!(other.await.unwrap(), StatusCode::OK);
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// hyper does not look at the socket of a client while nobody asks for its body. Somebody else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_while_its_body_waits_for_room_is_noticed() {
+    let (rig, tok) = watched_with(ServerConfig { max_body_bytes: MOST, ..server_config() }, 4096);
+    let _release = Release(tok.clone());
+    let (addr, stop, server) = serve_rig(&rig).await;
+    tok.hold(true);
+    let others = fill(&rig, &tok, true).await;
+    for path in [CHAT, "/v1/completions", "/v1/responses", "/tokenize", "/detokenize"] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(head(path, MOST).as_bytes()).await.unwrap();
+        s.write_all(&ask_of(MOST).as_bytes()[..40 << 10]).await.unwrap();
+        s.shutdown().await.unwrap();
+        let answer = answer(&mut s).await;
+        assert!(answer.starts_with("HTTP/1.1 499 "), "{path}: {answer}");
+    }
+    assert_eq!(tok.reading(), 4, "the room is still used up");
+    tok.hold(false);
+    for other in others {
+        assert_eq!(other.await.unwrap(), StatusCode::OK);
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// One that sends slowly has all the time it wants, unless it has got in without room: then the others wait
+/// for it, and it has `client_timeout` for the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_body_does_not_keep_the_others_out() {
+    unless_it_stood_still(a_slow_one_and_the_next).await;
+}
+
+async fn a_slow_one_and_the_next() {
+    const PATIENCE: Duration = Duration::from_millis(500);
+    let (rig, tok) = watched_with(ServerConfig { max_body_bytes: MOST, client_timeout: Some(PATIENCE), ..server_config() }, 4096);
+    let _release = Release(tok.clone());
+    let (addr, stop, server) = serve_rig(&rig).await;
+    // Forty kilobytes at once, and then a byte at a time for twice as long as it could be silent.
+    let slow = || async move {
+        let body = ask_of(40 << 10);
+        let (first, rest) = body.as_bytes().split_at(body.len() - 50);
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(head(CHAT, body.len()).as_bytes()).await.unwrap();
+        s.write_all(first).await.unwrap();
+        let since = Instant::now();
+        for byte in rest.chunks(1) {
+            sleep(PATIENCE / 25).await;
+            // It may have been told by now.
+            if s.write_all(byte).await.is_err() {
+                break;
+            }
+        }
+        (answer(&mut s).await, since.elapsed())
+    };
+    let (with_room, took) = slow().await;
+    assert!(with_room.starts_with("HTTP/1.1 200 OK") && took > PATIENCE, "after {took:?}: {with_room}");
+    tok.hold(true);
+    let others = fill(&rig, &tok, false).await;
+    let (without, _) = slow().await;
+    assert!(without.starts_with("HTTP/1.1 408 ") && without.contains("request_timeout"), "{without}");
+    // Now the next one gets in without room, and is read to its end.
+    let mut next = unbuffered(addr).await;
+    let asks = head(CHAT, MOST) + &ask_of(MOST);
+    timeout(STUCK, next.write_all(asks.as_bytes())).await.expect("nobody reads it").unwrap();
+    assert_eq!(tok.reading(), 4, "the room is still used up");
+    tok.hold(false);
+    let next = answer(&mut next).await;
+    assert!(next.starts_with("HTTP/1.1 200 OK"), "{next}");
+    for other in others {
+        assert_eq!(other.await.unwrap(), StatusCode::OK);
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// A server that stops does not wait for bodies of which it has a half, nor for those that wait for these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_that_wait_for_room_do_not_hold_a_server_that_stops() {
+    for client_timeout in [None, Some(Duration::from_secs(30))] {
+        let (rig, _) = watched_with(ServerConfig { max_body_bytes: MOST, client_timeout, ..server_config() }, 4096);
+        let (addr, stop, server) = serve_rig(&rig).await;
+        let clients: Vec<_> = (0..12)
+            .map(|_| {
+                tokio::spawn(async move {
+                    let mut s = TcpStream::connect(addr).await.unwrap();
+                    let mut all_but_one = head(CHAT, MOST) + &ask_of(MOST);
+                    all_but_one.pop();
+                    // As far as it gets.
+                    let _ = s.write_all(all_but_one.as_bytes()).await;
+                    answer(&mut s).await
+                })
+            })
+            .collect();
+        until("all of them are there", || rig.state.connections().accepted.load(Ordering::SeqCst) == 12).await;
+        sleep(100 * MS).await;
+        assert!(clients.iter().all(|client| !client.is_finished()));
+        let _ = stop.send(());
+        timeout(Duration::from_secs(10), server).await.unwrap_or_else(|_| panic!("held, {client_timeout:?}")).unwrap().unwrap();
+        for client in clients {
+            let answer = client.await.unwrap();
+            assert!(answer.is_empty() || answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        }
+    }
 }

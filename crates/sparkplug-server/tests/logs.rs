@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use sparkplug_core::telemetry::SpanKind;
 use sparkplug_core::Rejected;
+use sparkplug_server::ServerConfig;
 use tracing::field::{Field, Visit};
 use tracing::Level;
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -28,7 +29,7 @@ impl Logged {
     }
 }
 
-/// Collects the `sparkplug::request` events.
+/// Collects the `sparkplug::request` events, and what is said of a body that waits.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<Logged>>>);
 
@@ -51,7 +52,7 @@ impl Visit for Fields<'_> {
 
 impl<S: tracing::Subscriber> Layer<S> for Capture {
     fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
-        if e.metadata().target() != "sparkplug::request" {
+        if !["sparkplug::request", "sparkplug_server::inbox"].contains(&e.metadata().target()) {
             return;
         }
         let mut fields = BTreeMap::new();
@@ -184,4 +185,33 @@ async fn a_text_completion_continues_its_callers_trace() {
     rig.engine.telemetry().ring.read_from(&mut from, &mut seen);
     let caller = seen[0].trace_context().expect("the caller's span comes before the request's own");
     assert_eq!((caller.trace_id, caller.span_id), (0x4bf92f3577b34da6a3ce929d0e0e4736, 0x00f067aa0ba902b7));
+}
+
+/// Of a request that waits with its body nothing else is to be seen: it is none before the body is there.
+#[tokio::test]
+async fn a_body_that_waits_for_room_says_so_once() {
+    use tokio::io::AsyncWriteExt;
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    // There is room for eight of these bodies when 20 KiB of each are there, and a ninth gets in without.
+    const MOST: usize = 32 << 10;
+    let rig = scripted(ServerConfig { max_body_bytes: MOST, ..server_config() });
+    let (addr, _stop, _server) = serve_rig(&rig).await;
+    let mut clients = vec![];
+    for _ in 0..10 {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let begun = format!("POST /tokenize HTTP/1.1\r\nHost: x\r\nContent-Length: {MOST}\r\n\r\n{}", " ".repeat(20 << 10));
+        s.write_all(begun.as_bytes()).await.unwrap();
+        clients.push(s);
+    }
+    until("the tenth waits", || !capture.0.lock().unwrap().is_empty()).await;
+    let logged = capture.take();
+    assert_eq!((logged.len(), logged[0].level), (1, Level::INFO), "{logged:?}");
+    let there: usize = logged[0].get("bytes").parse().unwrap();
+    assert!((16 << 10..=20 << 10).contains(&there), "{there}");
+    // An ordinary request has nothing to do with it.
+    rig.say(&[&["abc", "</s>"]]);
+    rig.complete(&body(r#""stream": false"#)).await;
+    let logged = capture.take();
+    assert!(logged.len() == 1 && logged[0].fields.contains_key("finish_reason"), "{logged:?}");
 }
