@@ -13,11 +13,12 @@
 //! The selection K11 writes is in positions, as before; K12 finds their rows itself. A run of
 //! positions inside one page is contiguous, which is what lets K11's scan read a page of keys at once.
 //!
-//! Not used by the reference backend: ADR-017 says in which stage a slot record carries a page table.
+//! The reference backend comes here for a call whose slot record has a page table ([`dsa_index_tabled`],
+//! [`smqa_attend_tabled`]); no engine writes such a record yet, ADR-017 says in which stage one will.
 use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, Matrix};
 use super::k11::{decode_kv_row, encode_kv_row};
 use super::Mem;
-use crate::backend::{Dev, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
+use crate::backend::{Dev, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK, SPK_KV_PAGE_SHIFT};
 use crate::error::BackendError;
 use crate::geometry::{index_key_bytes, kv_row_bytes};
 use crate::ids::SlotId;
@@ -68,6 +69,27 @@ fn slot(m: &Mem, at: Dev, what: &str) -> Result<SpkSlotView, BackendError> {
         return invalid(format!("{what} needs the active-slot record"));
     }
     Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
+}
+
+/// The page table that a slot record names, as a kernel reads it: an entry for every page of
+/// `1 << SPK_KV_PAGE_SHIFT` positions below the slot's capacity.
+fn table_of(m: &Mem, sv: &SpkSlotView) -> Result<Vec<u32>, BackendError> {
+    let Ok(entries) = usize::try_from(sv.capacity_tokens.div_ceil(1 << SPK_KV_PAGE_SHIFT)) else {
+        return invalid("a slot of more positions than a page table holds");
+    };
+    Ok(m.read(sv.page_table, entries * 4)?.chunks_exact(4).map(|e| u32::from_le_bytes(e.try_into().unwrap())).collect())
+}
+
+/// K11 for a slot record `sv` that has a page table: [`dsa_index_paged`] through it.
+pub(super) fn dsa_index_tabled(m: &mut Mem, a: &SpkDsaIndexArgs, sv: &SpkSlotView) -> Result<(), BackendError> {
+    let table = table_of(m, sv)?;
+    dsa_index_paged(m, a, &PageMap { table: &table, page_shift: SPK_KV_PAGE_SHIFT })
+}
+
+/// K12 for a slot record `sv` that has a page table: [`smqa_attend_paged`] through it.
+pub(super) fn smqa_attend_tabled(m: &mut Mem, a: &SpkSmqaArgs, sv: &SpkSlotView) -> Result<(), BackendError> {
+    let table = table_of(m, sv)?;
+    smqa_attend_paged(m, a, &PageMap { table: &table, page_shift: SPK_KV_PAGE_SHIFT })
 }
 
 /// K11 through a page table: [`super::k11::dsa_index`] for a slot whose rows lie where `pages` says.
@@ -533,6 +555,47 @@ mod tests {
             }
         }
         assert!(runs >= 100 && dense > 500 && sparse > 1_000, "{runs} runs, {dense} rows that see all, {sparse} that select");
+    }
+
+    /// The form the device's kernels have (ADR-017 §4): pages of `1 << SPK_KV_PAGE_SHIFT` positions, the table in
+    /// memory and its address in the slot record. `k11::dsa_index` and `k12::smqa_attend` then read through it.
+    #[test]
+    fn a_record_that_names_a_table_is_read_through_it() {
+        let per = 1u64 << SPK_KV_PAGE_SHIFT;
+        for (kind, len) in [(0usize, per + 9), (2, 2 * per + 5), (3, per - 1)] {
+            let mut rng = Rng(len + kind as u64);
+            let need = len.div_ceil(per) as u32;
+            let total = 3 * need + 2;
+            let table = assignment(kind, need, total, &mut rng);
+            let map = PageMap { table: &table, page_shift: SPK_KV_PAGE_SHIFT };
+            let mut rig = Rig::new(len ^ 0x51);
+            let (flat, flat_record) = rig.arena(&mut rng, len, len);
+            let (mut pool, pool_record) = rig.arena(&mut rng, total as u64 * per, len);
+            pool.page_table = rig.m.alloc(table.len() as u64 * 4);
+            rig.m.write(pool.page_table, &table.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            rig.m.write(pool_record, &pool.to_bytes()).unwrap();
+            let untouched: Vec<Vec<u8>> = (0..total as u64 * per).map(|row| rig.stored(&pool, row)).collect();
+            let tokens: Vec<u32> = (0..len as u32).map(|i| 2_000 + i * 11 % 89).collect();
+            let (mut p, mut turn) = (0usize, 0);
+            while p < len as usize {
+                let rows = [ROWS, 5, 1, 7][turn % 4].min(len as usize - p);
+                let a = rig.window(flat_record, p as u64, &tokens[p..p + rows], None).unwrap();
+                let b = rig.window(pool_record, p as u64, &tokens[p..p + rows], None).unwrap();
+                same(&a, &b, &format!("{len} positions, assignment {kind}, window at {p}"));
+                (p, turn) = (p + rows, turn + 1);
+            }
+            let mut written = vec![false; (total as u64 * per) as usize];
+            for pos in 0..len {
+                let row = map.row(pos).unwrap();
+                assert!(rig.stored(&flat, pos) == rig.stored(&pool, row), "{len} positions, assignment {kind}: position {pos}");
+                written[row as usize] = true;
+            }
+            for (row, before) in untouched.iter().enumerate() {
+                assert!(written[row] || rig.stored(&pool, row as u64) == *before, "row {row} of the pool was written");
+            }
+            // In order a table changes no address: the pool's first rows are the arena's, byte for byte.
+            assert!(kind != 0 || (0..len).all(|pos| map.row(pos).unwrap() == pos));
+        }
     }
 
     #[test]

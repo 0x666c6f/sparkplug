@@ -11,6 +11,9 @@ pub fn smqa_attend(m: &mut Mem, a: &SpkSmqaArgs) -> Result<(), BackendError> {
         return invalid("SMQA needs the active-slot record");
     }
     let sv = SpkSlotView::from_bytes(&m.read(a.slot, SpkSlotView::BYTES)?);
+    if sv.page_table != 0 {
+        return super::paged::smqa_attend_tabled(m, a, &sv);
+    }
     let (h, hd, topk) = (a.heads as usize, a.head_dim as usize, a.topk as usize);
     let kvb = kv_row_bytes(a.head_dim) as u64;
     let qkv_w = h * hd + 2 * hd;

@@ -123,7 +123,7 @@ SPK_M2_ASSERT(offsetof(SpkSgRecord, next_rows) == 84, "SpkSgRecord.next_rows");
 SPK_M2_ASSERT(offsetof(SpkSgRecord, next_window) == 88, "SpkSgRecord.next_window");
 SPK_M2_ASSERT(offsetof(SpkSgRecord, active_routes) == 120, "SpkSgRecord.active_routes");
 /* What the glue kernels rely on in sparkplug_cuda.h: they move these records as 32-bit words. */
-SPK_M2_ASSERT(sizeof(SpkStepCtl) == 512 && sizeof(SpkSlotView) == 288 && sizeof(SpkStagingView) == 64, "glue record sizes");
+SPK_M2_ASSERT(sizeof(SpkStepCtl) == 512 && sizeof(SpkSlotView) == 296 && sizeof(SpkStagingView) == 64, "glue record sizes");
 SPK_M2_ASSERT(offsetof(SpkStagingView, write_seq) == 24 && offsetof(SpkStagingView, records) == 44, "SpkStagingView fields");
 
 /* First launch of a batched graph. For each entry b < entries: loads the control block of batch

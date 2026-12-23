@@ -41,10 +41,10 @@ mod tests {
 
     #[test]
     fn documented_struct_sizes() {
-        // ARCHITECTURE.md §5.3: the step control block is 512 bytes, the slot record 288.
+        // ARCHITECTURE.md §5.3: the step control block is 512 bytes, the slot record 296.
         let sizes: Vec<(&str, usize)> = abi_layout().into_iter().map(|(n, s, _)| (n, s)).collect();
         assert!(sizes.contains(&("SpkStepCtl", 512)));
-        assert!(sizes.contains(&("SpkSlotView", 288)));
+        assert!(sizes.contains(&("SpkSlotView", 296)));
         assert!(sizes.contains(&("SpkWeight", 88)));
         // ADR-003 (revised): the batch view and the 16 MiB staging buffer's record.
         assert!(sizes.contains(&("SpkBatchView", 256)));

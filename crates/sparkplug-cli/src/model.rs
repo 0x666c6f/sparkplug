@@ -12,6 +12,8 @@ use sparkplug_core::backend::Backend;
 use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, Event, HeadConfig, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::state::StatePool;
+use sparkplug_core::testing::{PageOrder, PageTabledPool};
 use sparkplug_core::{EngineError, HostStatePool, ModelArch, PoolConfig, ProfileResolution, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
@@ -420,6 +422,28 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Pla
     open_with(path, e, p, fits, &mut |backend, _| Ok(backend))
 }
 
+/// A switch for a measurement, and no option of the engine: with `SPARKPLUG_TEST_KV_PAGE_TABLE=in-order` every slot
+/// record names a page table that lists the slot's own arena in order (ADR-017, stage 1). The kernels then go through
+/// a table, and every row lies where it lies without one. `in-order@FILE` does so for the requests that are admitted
+/// while FILE exists, so that one engine can be timed with and without a table by turns. Anything else is refused.
+fn test_page_table(pool: Box<dyn StatePool>, capacity_tokens: u64, backend: &mut dyn Backend) -> Result<Box<dyn StatePool>> {
+    let value = std::env::var("SPARKPLUG_TEST_KV_PAGE_TABLE").unwrap_or_default();
+    let file = match value.as_str() {
+        "" => return Ok(pool),
+        "in-order" => None,
+        v => match v.strip_prefix("in-order@") {
+            Some(file) if !file.is_empty() => Some(file),
+            _ => return Err(Fail::usage(format!("SPARKPLUG_TEST_KV_PAGE_TABLE={v}: `in-order`, or `in-order@FILE`"))),
+        },
+    };
+    tracing::warn!("SPARKPLUG_TEST_KV_PAGE_TABLE={value}: slot records name a page table in order, for a measurement of ADR-017 stage 1");
+    let tabled = PageTabledPool::new(pool, capacity_tokens, PageOrder::InOrder, backend)?;
+    Ok(Box::new(match file {
+        Some(file) => tabled.only_while(file.into()),
+        None => tabled,
+    }))
+}
+
 /// What stands between an engine and its backend: it is given the backend with the weights placed on it, and the
 /// engine runs on what it returns.
 pub type Wrap<'a> = dyn FnMut(Box<dyn Backend>, &MmapStore) -> Result<Box<dyn Backend>> + 'a;
@@ -472,6 +496,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let t = Instant::now();
     let slots = HostStatePool::new(geometry, pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
     let (pool, caches) = wire::cache::pool(slots, e, ssd, backend.as_mut())?;
+    let pool = test_page_table(pool, pool_cfg.capacity_tokens, backend.as_mut())?;
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");

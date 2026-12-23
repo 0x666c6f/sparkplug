@@ -14,7 +14,7 @@ pub mod lanes;
 /// A device address (`void*` in the C header). 0 is NULL.
 pub type Dev = u64;
 
-pub const SPK_ABI_VERSION: u32 = 1;
+pub const SPK_ABI_VERSION: u32 = 2;
 
 pub const SPK_OK: i32 = 0;
 pub const SPK_E_CUDA: i32 = 1;
@@ -418,13 +418,22 @@ pub struct SpkSlotView {
     pub kv_layers: u32,
     pub ring_entries: u32,
     pub recurrent_bytes: u64,
+    /// 0: position `p` is record `p` of `kv_rows[l]` and `index_keys[l]`. Else a table of `u32` with an entry
+    /// for every [`SPK_KV_PAGE_SHIFT`] positions below `capacity_tokens`, and position `p` is record
+    /// `table[p >> shift] << shift | p & mask` of both arrays, in every layer (ADR-017 §4).
+    pub page_table: Dev,
 }
 
-impl SpkSlotView {
-    pub const BYTES: usize = 288;
+/// A KV page is `1 << SPK_KV_PAGE_SHIFT` consecutive positions of a slot, in every KV layer.
+pub const SPK_KV_PAGE_SHIFT: u32 = 8;
+/// A page-table entry that names no page: K11 stores nothing at its positions, and K12 reads nothing there.
+pub const SPK_KV_PAGE_UNMAPPED: u32 = 0xFFFF_FFFF;
 
-    pub fn to_bytes(&self) -> [u8; 288] {
-        let mut out = [0u8; 288];
+impl SpkSlotView {
+    pub const BYTES: usize = 296;
+
+    pub fn to_bytes(&self) -> [u8; 296] {
+        let mut out = [0u8; 296];
         let mut w = Writer { buf: &mut out, at: 0 };
         self.kv_rows.iter().for_each(|&v| w.u64(v));
         self.index_keys.iter().for_each(|&v| w.u64(v));
@@ -433,6 +442,7 @@ impl SpkSlotView {
         w.u32(self.kv_layers);
         w.u32(self.ring_entries);
         w.u64(self.recurrent_bytes);
+        w.u64(self.page_table);
         out
     }
 
@@ -446,6 +456,7 @@ impl SpkSlotView {
         s.kv_layers = r.u32();
         s.ring_entries = r.u32();
         s.recurrent_bytes = r.u64();
+        s.page_table = r.u64();
         s
     }
 }
@@ -1077,7 +1088,7 @@ pub fn abi_layout() -> AbiLayout {
                 draft_confidence
             ]
         ),
-        layout!(SpkSlotView, "SpkSlotView", [kv_rows, index_keys, ring, capacity_tokens, kv_layers, ring_entries, recurrent_bytes]),
+        layout!(SpkSlotView, "SpkSlotView", [kv_rows, index_keys, ring, capacity_tokens, kv_layers, ring_entries, recurrent_bytes, page_table]),
         layout!(SpkBatchView, "SpkBatchView", [batch_size, graph_batch, k_drafts, flags, slot_ids, ctls, slot_table, staging, pad]),
         layout!(SpkStagingView, "SpkStagingView", [host, dev, bytes, write_seq, read_seq, record_bytes, records, pad]),
         layout!(SpkEmbedGatherArgs, "SpkEmbedGatherArgs", [ctl, ids, table, streams, plain, rows, d_model, entry_rows, ids_stride, id_step, reserved]),
@@ -1238,14 +1249,15 @@ const _: () = {
     assert!(size_of::<SpkStepCtl>() == 512 && align_of::<SpkStepCtl>() == 8);
     assert!(offset_of!(SpkStepCtl, window_ids) == 24 && offset_of!(SpkStepCtl, batch_index) == 196);
     assert!(offset_of!(SpkStepCtl, pad1) == 384 && offset_of!(SpkStepCtl, draft_confidence) == 484);
-    assert!(align_of::<SpkSlotView>() == 8 && offset_of!(SpkSlotView, ring) == 256);
+    assert!(align_of::<SpkSlotView>() == 8 && offset_of!(SpkSlotView, ring) == 256 && offset_of!(SpkSlotView, page_table) == 288);
     assert!(align_of::<SpkBatchView>() == 8 && offset_of!(SpkBatchView, slot_ids) == 16);
     assert!(align_of::<SpkStagingView>() == 8 && offset_of!(SpkStagingView, write_seq) == 24);
 };
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, n_emit) == 256);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, context_len) == 176);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, prev_ring_base) == 380);
-const _: () = assert!(std::mem::size_of::<SpkSlotView>() == 288);
+const _: () = assert!(std::mem::size_of::<SpkSlotView>() == 296);
+const _: () = assert!(SPK_KV_PAGE_UNMAPPED == crate::state::paged::UNMAPPED);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, slot_id) == 192);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, batch) == 200);
 const _: () = assert!(std::mem::size_of::<SpkBatchView>() == 256);
@@ -1913,5 +1925,11 @@ mod tests {
         assert_eq!(SpkSlotView::from_bytes(&b), s);
         assert_eq!(u64::from_le_bytes(b[64..72].try_into().unwrap()), 0xABCD);
         assert_eq!(u64::from_le_bytes(b[280..288].try_into().unwrap()), 28_409_856);
+        // Without a table the record ends in zeros: what a flat slot is to a kernel.
+        assert_eq!(b[288..296], [0; 8]);
+        s.page_table = 0x7000_0000_1000;
+        let b = s.to_bytes();
+        assert_eq!(SpkSlotView::from_bytes(&b), s);
+        assert_eq!(u64::from_le_bytes(b[288..296].try_into().unwrap()), 0x7000_0000_1000);
     }
 }

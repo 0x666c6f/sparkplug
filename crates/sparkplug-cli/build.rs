@@ -25,7 +25,7 @@ fn main() {
     println!("cargo:rustc-env=SPARKPLUG_GIT_SHA={sha}");
     let cuda = if std::env::var_os("CARGO_FEATURE_CUDA").is_some() { "cuda=on" } else { "cuda=off" };
     println!("cargo:rustc-env=SPARKPLUG_FEATURES={cuda}");
-    println!("cargo:rustc-env=SPARKPLUG_ABI_VERSION=1");
+    println!("cargo:rustc-env=SPARKPLUG_ABI_VERSION=2");
     println!("cargo:rerun-if-changed=build.rs");
     for path in commit_files(here) {
         println!("cargo:rerun-if-changed={}", path.display());

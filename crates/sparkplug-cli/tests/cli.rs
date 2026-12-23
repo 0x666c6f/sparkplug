@@ -32,7 +32,7 @@ fn version_names_the_features_and_the_abi() {
     let v = stdout(&o);
     assert!(v.starts_with("sparkplug 0.1.0 (git "), "{v}");
     let cuda = if cfg!(feature = "cuda") { "cuda=on" } else { "cuda=off" };
-    assert!(v.contains(cuda) && v.contains("abi 1"), "{v}");
+    assert!(v.contains(cuda) && v.contains("abi 2"), "{v}");
 }
 
 #[path = "../build.rs"]

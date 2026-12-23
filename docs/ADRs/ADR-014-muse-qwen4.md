@@ -1008,7 +1008,7 @@ token's. Larger cases come from the kernels themselves: `sparkplug_core::referen
 ```text
 SpkWeight 88: dev 0, bytes 8, format 16, n 20, k 24, group 28, tile_rows 32, reserved 36, stride_bytes 40, sub_offsets 48, aux 80
 SpkRowsAt 56: ctl 0, slot 8, start_position 16, checkpoint_bitmap 24, checkpoint_out 32, rows 40, from_ctl 44, ring_in 48, ring_out 52
-SpkSlotView 288: kv_rows 0, index_keys 128, ring 256, capacity_tokens 264, kv_layers 272, ring_entries 276, recurrent_bytes 280
+SpkSlotView 296: kv_rows 0, index_keys 128, ring 256, capacity_tokens 264, kv_layers 272, ring_entries 276, recurrent_bytes 280, page_table 288
 SpkGatedDeltaArgs 168: at 0, u 56, x 64, out 72, decay_beta 80, conv 88, decay_params 96, norm 104, state_offset 112, window_offset 120, eps 128, gate 132, key_heads 136, value_heads 140, key_dim 144, value_dim 148, taps 152, d_model 156, elem 160, reserved 164
 SpkExpertsV3Args 144: experts 0, x 88, shared 96, ids 104, weights 112, out 120, rows 128, top_k 132, elem 136, reserved 140
 SpkRouteV3Args 128: gate 0, x 88, ids 96, weights 104, rows 112, top_k 116, elem 120, reserved 124

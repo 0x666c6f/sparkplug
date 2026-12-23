@@ -95,6 +95,9 @@ fn kv_commit(m: &mut Mem, a: &SpkTreeCommitArgs) -> Result<(), BackendError> {
     if a.first_layer + a.layers > sv.kv_layers {
         return invalid("KV layers out of range");
     }
+    if sv.page_table != 0 {
+        return invalid("a draft tree does not move rows through a page table");
+    }
     if ctl.commit_row >= t.rows || ctl.n_emit != t.depth[ctl.commit_row as usize] as u32 + 1 {
         return invalid("the control block is not the one K14 left for this window record");
     }

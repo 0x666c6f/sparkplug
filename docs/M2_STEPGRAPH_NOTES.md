@@ -51,7 +51,8 @@ reached the device by another path (see the note above).
 ## 1. The interface
 
 Everything is additive. `include/sparkplug_cuda.h` is unchanged, its 30 functions keep their meaning and
-`SPK_ABI_VERSION` stays 1. (2026-12-23: that header has 36 functions by now, and the version is still 1.)
+`SPK_ABI_VERSION` stays 1. (2026-12-23: that header has 36 functions by now. The version is 2 since the slot
+record names a page table, [ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md).)
 `include/sparkplug_m2.h` declares seven new functions for this (it was nine
 before L3 moved into K09) and two new structs:
 
@@ -92,9 +93,9 @@ fixed addresses, allocated once by `StepControl`:
 | Record | Size | Written by |
 |---|---|---|
 | working control blocks `SpkStepCtl[16]` | 8,192 B | the graph; entry 0 is the fast path's own block |
-| working slot records `SpkSlotView[16]` | 4,608 B | `spk_sg_begin`; the host for entry 0 on the fast path |
+| working slot records `SpkSlotView[16]` | 4,736 B | `spk_sg_begin`; the host for entry 0 on the fast path |
 | batch control blocks `SpkStepCtl[16]` | 8,192 B | `spk_sg_end`; the host when a slot joins |
-| slot table `SpkSlotView[slots]` | 288 B per slot | the host, once per slot |
+| slot table `SpkSlotView[slots]` | 296 B per slot | the host, once per slot |
 | batch view `SpkBatchView` | 256 B | the host when the batch changes; `spk_sg_end` (window) |
 | staging: `SpkStagingView`, then the record ring | 128 B + 128 B per record (1,023 by default) | `spk_sg_end`; pinned, read in place |
 

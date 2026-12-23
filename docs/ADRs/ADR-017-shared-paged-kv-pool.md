@@ -1,6 +1,7 @@
 # ADR-017: One pool of KV pages for all slots — pages of 256 positions, a page table per slot, prefixes shared and copied on write
 
-**Status:** proposed (2026-12-23). It would supersede two sentences: "Arenas, not pages" of
+**Status:** accepted for stage 2 (2026-12-23; proposed earlier that day, and Stage 1 has met its gates since, §13).
+It would supersede two sentences: "Arenas, not pages" of
 [ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md), and rule 2 of
 [ARCHITECTURE.md](../ARCHITECTURE.md) §6. Both stand until the gates of §11 are met.
 
@@ -13,6 +14,10 @@ today's path is what it was. Tags as in [SPEC.md](../SPEC.md), plus:
 |---|---|
 | `[ESTIMATE]` | computed from constants of the code, which the place names; or a projection, with its derivation |
 | `[MEASURED-CPU]` | counted or read on the CPU of the machine this was written on, by a test of this change. It says nothing about a GPU |
+
+*(Since Stage 1, 2026-12-23: K11 and K12 on the device read through a page table, and every gate of Stage 1 is
+met; §13 has what was built and measured. The engine still gives every slot an arena and no table: a table
+comes from tests only, and there is no pool in the engine.)*
 
 The idea is not mine. Another engine for the same model, `nemochonk-engine` (Apache-2.0), keeps its KV rows in
 pages of 256 positions that requests share, with a context of 524,288 by default and up to 1,048,576. I read
@@ -409,7 +414,7 @@ other way round.
    chunks in a fixed order (`k_smqa_merge`). The translation happens after that order is fixed: where a
    position's row is read from changes no partial sum. K12 on the GPU is within 1e-4 of the reference today and
    not equal to it (the header of `k11_dsa.cu`); that does not change. What Stage 1 must show is that K12
-   through a table equals K12 without one, bit for bit, on the GPU.
+   through a table equals K12 without one, bit for bit, on the GPU. *(It does: §13.3.)*
 6. **G-X1.** A draft that is refused leaves no trace in what follows, and a request computes the same tokens
    whether or not it shares pages with another. On the CPU: a run with windows of drafts through a pool equals,
    row for row, a run that never drafted in an arena (§12) `[MEASURED-CPU]`.
@@ -417,7 +422,8 @@ other way round.
 ## 10. The kernel edits of Stage 1
 
 Lines are those of `crates/sparkplug-cuda/kernels/k11_dsa.cu` at `f061b520b8`. K12 lives in the same file.
-**No `.cu` file is changed by this ADR.** No other kernel computes a KV address: `kv_rows` and `index_keys`
+**No `.cu` file is changed by this ADR.** *(Stage 1 has made these edits since; §13.1 says where the code differs
+from this section.)* No other kernel computes a KV address: `kv_rows` and `index_keys`
 appear in no other file under `kernels/`.
 
 ### 10.1 One helper
@@ -508,7 +514,7 @@ million tokens is paid for in the scan, not in the table.
 | Stage | What | Go if | Otherwise |
 |---|---|---|---|
 | **0** (this change) | The allocator and the paged K11 and K12 on the CPU, used by nothing | On the CPU: paged equals contiguous bit for bit over every table shape; pages are conserved and counts exact over 150,000 random operations; no operation allocates. **Met** `[MEASURED-CPU]`, §12 | — |
-| **1** | §10: the kernels read through a table. The engine still gives every slot an arena and no table. A test backend gives tables: in order, and shuffled | On the GPU, three things. **Flat:** every existing suite passes unchanged, and the step time at c1 and c8 and the prefill rate are within the run-to-run spread of the ledger. **Paged equals flat:** with a table in order and with a shuffled one, the stored rows, `sel` and K12's output equal the flat run's bit for bit, at lengths below and above the top-k and over a page boundary. **Cost:** a step through a table in order is at most 0.5% slower at c1 and c8, and prefill at most 1% slower; `build.rs` finds no `ULEA` hazard; `k_dsa_scan` keeps its blocks per SM | Keep arenas. Time 64 against 256 only if the scan is what costs. If K12's dependent load is what costs, try the translation one chunk ahead, once |
+| **1** | §10: the kernels read through a table. The engine still gives every slot an arena and no table. A test backend gives tables: in order, and shuffled | On the GPU, three things. **Flat:** every existing suite passes unchanged, and the step time at c1 and c8 and the prefill rate are within the run-to-run spread of the ledger. **Paged equals flat:** with a table in order and with a shuffled one, the stored rows, `sel` and K12's output equal the flat run's bit for bit, at lengths below and above the top-k and over a page boundary. **Cost:** a step through a table in order is at most 0.5% slower at c1 and c8, and prefill at most 1% slower; `build.rs` finds no `ULEA` hazard; `k_dsa_scan` keeps its blocks per SM. **Met** `[MEASURED]`, §13 | Keep arenas. Time 64 against 256 only if the scan is what costs. If K12's dependent load is what costs, try the translation one chunk ahead, once |
 | **2** | The pool takes the arenas' place behind a flag that is off: `--kv-pool POSITIONS`. Slots are tables, a fork shares, a recycled slot publishes, admission reserves (§6) | Every test of `state.rs` and its oracle passes with the pool on. G-X1 passes with it. The guard sees no write into a page with a count above 1, with drafts on. A fork of `n` positions copies at most one page, counted. Eight slots at a limit of 524,288 start in 11.6 GiB of KV with a pool of 2,097,152. A soak of 30 minutes ends with free + used = total and no page that no table names. The step time is that of Stage 1 | The flag stays off. The cause decides whether it is the rule of §5 or the admission of §6 that is wrong |
 | **3** | The limit goes to 1,048,576 (`engine/mod.rs:430`, `MAX_CONTEXT_CAP`). The RAM tier's rows become published prefixes, the SSD tier reads and writes through tables (§8). The pool becomes the default, with a default limit of 524,288 | A prompt of 1,048,576 tokens prefills and decodes, and sampled positions equal the reference's. A log written before restores after, and the other way round. `acquire` with the tier on copies no rows: bytes copied a request fall to the GDP states and at most one page. The decode rate at 524,288 and 1,048,576 is reported, as SPEC.md §4.6 reports it today | The pool stays opt-in at 524,288 |
 
@@ -556,7 +562,215 @@ order.
   dropped. Each turned at least one test red `[MEASURED-CPU]`.
 
 **Not covered:** draft trees (`reference/tree.rs`), which mask and copy rows by position and need the same
-translation; the ring and GDP state, which a pool does not touch; anything on a GPU.
+translation; the ring and GDP state, which a pool does not touch; anything on a GPU. *(The GPU since: §13. Draft
+trees still refuse a table.)*
+
+## 13. Stage 1, measured
+
+Stage 1 is built as §10 describes it, on `main` at #128, and was held against the three gates of §11 on a DGX
+Spark (GB10, `sm_121a`, CUDA 13.0, nvcc 13.0.88) on 2026-12-23. The machine was shared with other work that
+built and measured on it, the load average was between 2 and 21, and the SM clock moved between 1,930 and
+2,470 MHz. So every comparison below is of runs taken by turns, and what I give is the median of the
+ratios of neighbours with the lowest and the highest, not a difference of two averages. `[MEASURED]` is a run
+on that GPU; the other tags are those of the head of this document.
+
+**Verdict: go.** Every gate of Stage 1 is met, so the decision is accepted for Stage 2. Arenas stay what the
+engine uses until Stage 2 has met its own gate.
+
+| Gate of §11 | Result | |
+|---|---|---|
+| Flat: the existing suites pass | the device suite of `sparkplug-cuda`, 30 binaries: 221 passed, none failed, 21 ignored (the 20 of `main` and the timing aid of §13.4) `[MEASURED]`; the CPU tests of `sparkplug-core`, `sparkplug-cuda`, `sparkplug-cli` and `sparkplug-server` pass `[MEASURED-CPU]`. Tests are as they were but for the size of a slot record and the ABI version where one had them as a number | met |
+| Flat: the bits | 70 hashes of stored rows, keys, `sel` and K12's output from ten scripts of launches are the same from `main`'s kernels and from these, twice each `[MEASURED]` (§13.3) | met |
+| Flat: step time and prefill within the run-to-run spread | six pairs of engines by turns, this build against `main`: step time −0.26% at c1, −0.90% at c8, cold prefill −1.48% and −0.55%, each inside what `main` differs from itself (§13.5) `[MEASURED]` | met |
+| Paged equals flat, bit for bit | in order and shuffled, below and above the top-k, across page boundaries, one slot and three in a step program, a page that is not mapped; six broken kernels each turn tests red (§13.3) `[MEASURED]` | met |
+| Cost: a step through a table in order at most 0.5% slower at c1 and c8 | −0.01% at c1 (95% interval of the median −0.23% to +0.25%), −0.05% at c8 (−0.78% to +0.35%), 48 rounds in one engine (§13.5) `[MEASURED]` | met |
+| Cost: prefill at most 1% slower | +0.32% at 5,960 tokens (−0.16% to +0.82%), +0.19% at 8,139 (−0.23% to +0.56%), the same 48 rounds (§13.5) `[MEASURED]` | met |
+| `build.rs` finds no `ULEA` hazard | none, with the check running (§13.2) `[MEASURED-CPU]` | met |
+| `k_dsa_scan` keeps its blocks per SM | 4 and 3 by registers before and after, 2 with the served model's shared memory before and after (§13.2) `[MEASURED-CPU]` | met |
+
+The translation one chunk ahead in K12 (§10.5) was not tried: the gate did not ask for it.
+
+### 13.1 What was built, against §10
+
+The lines of §10 are those of an older commit. Cold prefill (#121) and memory on demand (#125, #128) have
+landed since; the places are the same ones, and both claims of §10 still hold: `kv_rows` and `index_keys` occur
+in `sparkplug_cuda.h` and `k11_dsa.cu` and in no other file under `kernels/`, and an item of the scan is a span
+of 256 or 128 positions that begins at a multiple of the span, so it lies inside one page.
+
+- **The helper** is §10.1's, word for word. **The append** is §10.2's. **K12** is §10.3's in both kernels,
+  through one small function (`smqa_row`) that also gives −1 for a record at or past 2<sup>31</sup>.
+- **The scan at a page that is not mapped.** §10.2 did not say. The positions of such an item that a row may
+  see score −∞ and no key is read, so a selection takes none of them while it has the top-k among the others.
+  A selection can still name one (a row that sees no more positions than the top-k takes them all); K12 reads
+  no row for it.
+- **The reference backend refuses what the device declines.** `reference/k11.rs` and `k12.rs` take the table
+  from the record and call `reference/paged.rs`, which returns an error for a position in a page that is not
+  mapped. The device stores nothing and reads nothing there. The device tests therefore hold that case to what
+  a slot without a table computes, not to the reference.
+- **Draft trees are not paged.** No kernel on the device builds a tree; `reference/tree.rs` refuses a record
+  that has a table. Committing rows of a window (`SPK_ROWS_COMMIT`) goes through the same three places as
+  everything else.
+- **Of §10.4** only the ABI, its mirror and the reference kernels are built. The page copy, the shadow, the
+  guard, and the SSD tier's strips belong to a pool and are Stage 2's.
+- **Who gives a table.** `testing::PageTabledPool` puts itself around a pool and adds one table, in order or
+  shuffled, to every slot record. Nothing else does. For the timing of §13.5 the command line can put that pool
+  around a loaded model's: `SPARKPLUG_TEST_KV_PAGE_TABLE=in-order`, or `in-order@FILE` for the requests that
+  are admitted while FILE exists. It is an environment variable and no option, it says so in the log when it
+  is set, and it knows no other order: a shuffled table over arenas would move rows away from where the tier
+  and a fork copy them by position.
+
+### 13.2 The build
+
+Registers a thread, from `tools/kernel_lab/report.py` `[MEASURED-CPU]`:
+
+| Kernel | `main` | Stage 1 | Blocks an SM by registers | Why |
+|---|---:|---:|---|---|
+| `k_dsa_append` | 64 | 64 | | |
+| `k_dsa_scan<1>` | 63 | 64 | 4 → 4 | the branch for a page that is not mapped |
+| `k_dsa_scan<2>`, `<3>` | 64, 63 | 64, 63 | 4 | |
+| `k_dsa_scan<4>` | 80 | 78 | 3 → 3 | what the compiler makes of the instance with that branch in it |
+| `k_dsa_select` | 62 | 62 | | |
+| `k_smqa` | 128 | 128 | 2 | |
+| `k_smqa_tc` | 126 | 127 | 2 → 2 | the table's pointer in warp 0 |
+| `k_smqa_merge` | 64 | 64 | 4 | |
+
+An SM counts registers in eights (`tools/kernel_lab/limits.py`), so no count changes. With the shared memory
+of the served geometry each of the scan's instances and both K12 kernels have 2 blocks an SM, before and after.
+No kernel spills, none has a larger stack. Those three lines are all that `tools/kernel_lab/budget.json`
+changed by, and `report.py --check` passes over 129 kernels. The release build runs the SASS check of
+`build.rs` (it is not skipped) and it finds no hazard.
+
+### 13.3 The bits
+
+`crates/sparkplug-cuda/tests/paged.rs`, five tests on the device `[MEASURED]`. One script of launches runs on
+slots with an arena each and no table, on the same arenas through a table in order, and on one pool that all
+slots share through shuffled tables. Every stored KV row and key, read back in the order of positions, the
+head weights, `sel` and K12's output are compared byte for byte.
+
+- Three geometries, which between them run all four instances of the scan and both K12 kernels: the served
+  model's (top-k 2,048, a span of a page, K12 on the tensor core), one with a head dimension of two scale
+  groups and a top-k of 300, and one with keys so wide that a page is two spans.
+- Prefill passes that end below and above the top-k; a window of a step that begins two positions before a
+  page ends; step programs over three slots of different lengths, with windows of two and of three rows.
+- A page that is not mapped: nothing is written to the pool, a step's selection is the top-k of the other
+  positions, and K12's output is that of a slot without a table whose selection names nothing of the page.
+- The device against the reference through a shuffled table: rows, keys, head weights and `sel` equal, K12
+  within 1e-4 as §9.5 says, and K12 through the table equal to K12 without it.
+- An engine on the fixture model, four requests side by side with and without drafts, emits over slots with a
+  table in order and with a shuffled one the tokens it emits over slots without.
+
+**Do the tests see a wrong kernel?** Six builds, each with one fault `[MEASURED]`: the append, the scan and K12
+each ignoring the table, and each of the three treating a page that is not mapped as page 0. The first three
+turn all five tests red; the other three turn exactly the test of the unmapped page red; the build without a
+fault passes. On the CPU, the test of the reference fails when either of its two kernels stops asking the
+record for its table `[MEASURED-CPU]`.
+
+**Flat against `main`.** The tests above compare this build with itself. So a copy of the scripts without
+tables ran on `main`'s kernels and on these: ten scripts over the three geometries, seven arrays each (rows,
+keys, head weights, `x_ln`, `sel`, K12's output before and after the merge), hashed. All 70 hashes are equal,
+in two runs of each build `[MEASURED]`. In the timings of §13.5 the stream at c1 and the eight streams at c8
+on the bench prompt have the same text from `main` and from this build in all six pairs, and with and
+without a table in order in every round `[MEASURED]`.
+
+### 13.4 The cost, kernel by kernel
+
+The ignored test `time_k11_and_k12_through_a_table` launches K11's append, K11's scan with its selection, and
+K12 on one KV layer of the served geometry, a window of three rows a slot, 16 launches a turn, the three
+layouts by turns for 31 turns. Lengths of 4,096, 16,384, 65,536, 262,144 and 524,288 positions, one slot and
+eight, two runs of each. A run's figure is the median over its turns of the ratio to the flat launch beside
+it; below is the median of the ten runs' figures and the lowest and highest of them `[MEASURED]`.
+
+| Kernel | Slots | Flat, µs | Table in order | Shuffled table over a pool |
+|---|---:|---:|---|---|
+| K11 append | 1 | 10.5 | ×1.0118 (1.0045 to 1.0203), +0.1 µs | ×1.0177 (1.0056 to 1.0228) |
+| K11 append | 8 | 18.1 | ×1.0139 (1.0019 to 1.0191), +0.3 µs | ×1.0100 (1.0026 to 1.0145) |
+| K11 scan and selection | 1 | 19.4 at 4,096 to 1,771 at 524,288 | ×1.0057 (0.9902 to 1.0122) | ×1.0067 (0.9934 to 1.0120) |
+| K11 scan and selection | 8 | 55.0 to 5,125 | ×1.0010 (0.9945 to 1.0042) | ×1.0021 (0.9894 to 1.0062) |
+| K12 | 1 | 20.6 to 29.1 | ×1.0135 (1.0039 to 1.0356), +0.35 µs | ×1.0148 (0.9772 to 1.0273) |
+| K12 | 8 | 267 to 294 | ×1.0003 (0.9817 to 1.0534) | ×1.0071 (0.9897 to 1.0265) |
+
+The append and K12 for one slot pay about one percent of a launch that takes 10 to 30 µs; the scan, where a
+long context spends its time, pays nothing I can tell from its spread, at 524,288 positions as at 4,096. A
+shuffled table costs what a table in order costs. Put together for a step of the served model, nine KV layers
+with the bench prompt at c1: 9 × (0.1 + 0.2 + 0.35) µs, about 6 µs of a step of 18 ms, 0.03%
+`[ESTIMATE: the three medians above, the scan's at 19 to 54 µs]`. That is below what a step can show, and
+§13.5 agrees.
+
+### 13.5 The cost, in the served model
+
+NemoChonk-Nano, 95B, served by `sparkplug serve --max-concurrency 8`; decode by `prod-bench decode` at
+concurrency 1 and 8 with the bench prompt of 5,633 tokens (at c8 every stream has that same prompt, which
+flatters the rate and is the same on both sides), step time from `/metrics`; cold prefill by `sparkplug bench
+--suite prefill`, prompts of 5,960 and 8,139 tokens that the engine has not seen, time to the first token.
+Positive is slower.
+
+**`main` against this build, no table.** One engine a run, `main` and this build by turns, six pairs (the
+first was the trial of the protocol; I count it) `[MEASURED]`:
+
+| | Median of the six pairs | Lowest, highest | `main` against itself, range of its six runs |
+|---|---:|---|---:|
+| step time, c1 | −0.26% | −1.44%, +3.78% | 3.3% |
+| step time, c8 | −0.90% | −5.13%, +2.27% | 8.0% |
+| step time, c8, eight different prompts | −0.69% | −1.84%, +0.15% | 2.9% |
+| cold prefill, 5,960 tokens, median of 5 | −1.48% | −6.11%, +13.70% | 7.8% |
+| cold prefill, 8,139 tokens, median of 5 | −0.55% | −12.76%, +2.72% | 13.4% |
+
+`main` gave 109.2 to 112.8 tok/s at c1 and 494 to 533 at c8; this build 107.8 to 112.8 and 498 to 545. Two
+engines started one after the other differ by more than the two builds do. That is why the table could not be
+judged this way.
+
+**With a table in order against without, in one engine.** One engine with the file switch of §13.1; a round is
+a c1 pass, a c8 pass and the two prefill prompts without a table and the same with one, and which comes first
+changes every round. Six rounds a hold of the GPU. I had planned four holds, found the interval of the first
+three too wide to judge half a percent, and added four more: 48 rounds, all of them below `[MEASURED]`. The
+interval is the pair of order statistics that holds the median of the 48 ratios with 95%.
+
+| | Without a table, median | With a table in order, median | Median of the 48 ratios | 95% interval of that median | Quartiles of the ratios |
+|---|---:|---:|---:|---|---|
+| step time, c1 | 18.218 ms | 18.251 ms | −0.01% | −0.23% to +0.25% | −0.66% to +0.60% |
+| step time, c8 | 24.990 ms | 24.996 ms | −0.05% | −0.78% to +0.35% | −1.12% to +1.37% |
+| decode rate, c1 | 111.11 tok/s | 110.87 tok/s | +0.01% in time | −0.26% to +0.29% | −0.61% to +0.67% |
+| decode rate, c8 | 532.8 tok/s | 533.6 tok/s | −0.06% in time | −0.86% to +0.33% | −1.28% to +1.10% |
+| cold prefill, 5,960 tokens | 1,400.2 ms | 1,406.4 ms | +0.32% | −0.16% to +0.82% | −0.44% to +1.80% |
+| cold prefill, 8,139 tokens | 1,915.7 ms | 1,920.5 ms | +0.19% | −0.23% to +0.56% | −1.03% to +0.94% |
+
+The medians of the single holds lie between −0.35% and +1.67% at c1, −1.44% and +0.87% at c8, and −7.44% and
++1.77% for prefill: six rounds on this machine do not judge half a percent. Nor do 24: at c8 the planned four
+holds alone say −0.89% (−1.29% to −0.04%) and the four I added +0.47% (−0.06% to +1.79%), for prefill −0.15%
+and −0.13% against +0.59% and +0.39%. The two halves miss zero on opposite sides, so what is left is the
+machine and not the table; the gate is judged on all 48, and §13.4 gives the size to expect, a few µs a step.
+The SM clock was between 1,930 and 2,463 MHz and the load average between 2 and 21. The texts are the same
+with and without a table in every round. At c8 with eight different prompts I have four rounds, +0.53% in step
+time between −1.74% and +2.17%, which says nothing either way.
+
+**Was the table there?** A table in order changes no bit, so the texts cannot say. Three things do: the
+engine test of §13.3 goes red when a kernel ignores the table, so a record's table reaches the kernels through
+an engine; the pool that test uses is the one the switch puts around the served model's, and a unit test of
+`state.rs` holds the switch to its file `[MEASURED-CPU]`; and the server's log has the line that says the
+switch is on.
+
+### 13.6 What Stage 2 has to know
+
+- **A slot record's table is read once a launch, from the record.** The host may change a slot's table between
+  launches and not during one. Nothing on the device caches a translation.
+- **An unmapped page inside a slot's length is a fault of the host, not a state.** The device makes it
+  harmless (no write, no read); the reference refuses it. Stage 2 should keep it that way: admission maps a
+  prompt's pages before the launch (§6).
+- **The host-side readers by position are untouched**: the shadow, the guard, the RAM and SSD tiers, forks
+  and the draft trees of the reference. They are right for arenas and for a table in order, and wrong for any
+  other table. They are the work of §10.4.
+- **`SPARKPLUG_TEST_KV_PAGE_TABLE` is a measuring aid.** Stage 2 has `--kv-pool` and should take the variable
+  out with the last measurement that needs it.
+- **The step-time gate needs one engine.** Two engines differ by 3 to 8% from run to run on a shared machine;
+  the same engine with and without a table by turns resolves a few tenths of a percent.
+
+**A finding that is not of this change.** At c8 with eight different prompts one stream sometimes leaves the
+text it has alone, in `main` as in this build: when the prompts of 4,973 and 5,295 tokens are prefilled cold
+at the same time, one of the two can differ from its solo text from a fixed character on (13 of 21 trials on
+`main`, 19 of 24 on this build; never in two other pairs of prompts, and never for one cold prompt beside
+streams that decode). The six solo texts and the two deviating ones have the same hashes on both builds
+`[MEASURED]`. It is G-I1 that this touches. It was there before this change, a table has no part in it, and I
+have not found its cause; it wants a change of its own.
 
 ## Considered options
 
@@ -576,8 +790,9 @@ translation; the ring and GDP state, which a pool does not touch; anything on a 
   1,048,576 in a pool chosen by the operator; a prefix that many requests share is there once; a fork, a save
   and a restore copy one page at most where they copy the prefix today.
 - **Bad:** one more load on the path of every KV address, in the two kernels a long context spends its time
-  in. It is unmeasured. Running out of pages is a new way for a request to end (§6). A slot's rows are no
-  longer one stretch of memory, so every host-side reader of rows goes through a table (§10.4), and a
+  in. It is unmeasured *(measured since, §13.4 and §13.5: about one percent of the two short launches, nothing
+  in the scan, and nothing a step or a prefill shows)*. Running out of pages is a new way for a request to end
+  (§6). A slot's rows are no longer one stretch of memory, so every host-side reader of rows goes through a table (§10.4), and a
   debugger sees pages.
 - **Neutral:** the file formats, the names of the SSD tier, the prefix tree and the GDP checkpoints do not
   change. Other models keep flat slots.

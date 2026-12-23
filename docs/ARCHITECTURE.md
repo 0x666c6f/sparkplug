@@ -595,7 +595,7 @@ old data, fixed layout, little-endian, with explicit padding. For those of `spar
 extern "C" {
 #endif
 
-#define SPK_ABI_VERSION 1u
+#define SPK_ABI_VERSION 2u
 
 typedef int32_t SpkStatus;
 enum { SPK_OK = 0, SPK_E_CUDA = 1, SPK_E_UNSUPPORTED = 2, SPK_E_OOM = 3,
@@ -726,13 +726,15 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   float    draft_confidence[7]; /* 484  L1 top probability for window_ids[1..7], zero if absent */
 } SpkStepCtl;
 
-typedef struct SpkSlotView {                /* 288 bytes; one per entry, rewritten by the host when its request changes */
+typedef struct SpkSlotView {                /* 296 bytes; one per entry, rewritten by the host when its request changes */
   void*    kv_rows[16];         /* per KV layer: base of the 528-byte rows, indexed by position */
   void*    index_keys[16];      /* per KV layer: base of the 132-byte keys */
   void*    ring;                /* ring_entries × recurrent_bytes */
   uint64_t capacity_tokens;
   uint32_t kv_layers, ring_entries;
   uint64_t recurrent_bytes;
+  const uint32_t* page_table;   /* NULL, as the engine writes it: position p is record p. Else record
+                                   page_table[p >> 8] << 8 | p & 255 (ADR-017 §4); only tests give one */
 } SpkSlotView;
 
 typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8, 16} */
@@ -764,8 +766,9 @@ Kernels never assume slot 0 or B = 1. As built, a step program takes arrays of c
 belongs to, so the B = 1 fast path is the batched code with one entry, not a second code path. No kernel family
 reads `slot_of_row[]` or the batch view: the view belongs to the step-graph glue of `sparkplug_m2.h`, which the
 engine does not run ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)).
-The ABI version stays 1: the new fields occupy what was padding (`pad0`, and for `draft_confidence` the end of
-`pad1`), and `build.rs` asserts every offset.
+Those fields left the ABI version at 1: they occupy what was padding (`pad0`, and for `draft_confidence` the end
+of `pad1`). It is 2 since the slot record has `page_table` and is 296 bytes long
+([ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md), stage 1). `build.rs` asserts every offset.
 
 **Pinned staging buffer (as designed).** One 16 MiB `SPK_MEM_STAGING` buffer (`cudaHostAlloc`, mapped) is allocated
 at start-up. The device appends one fixed-size record per step — emitted token ids, `n_emit`/`n_acc`,
@@ -958,6 +961,8 @@ Rules:
    [ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md) proposes one pool of pages that all slots share, and would
    supersede this rule. It is proposed, and nothing of it runs in the engine: what exists since #122 is its allocator
    and K11 and K12 for the CPU that read through a page table, with their tests, beside the path described here.
+   (Since its stage 1 the kernels on the device read through a table too, which only tests give, and the ADR is
+   accepted for its stage 2. The engine has arenas, and this rule stands.)
 3. **State is device memory in every tier.** Whatever the residency of the weights, state, scratch and control
    are `cudaMalloc` memory (§5.2). `Backend::alloc` hides it: on the reference backend they are heap memory.
 4. **Unused weights can be reclaimed by the kernel.** Under tier A′, and under tier A where registration

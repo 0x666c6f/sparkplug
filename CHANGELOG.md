@@ -221,6 +221,9 @@ All notable changes to this project are documented in this file. The format is b
   GB10 the median restore of 8,096 tokens went from 37.6 to 29.0 ms and that of 32,130 tokens from 98.2 to 78.3 ms, over
   7 pairs `[MEASURED]`. The store holds a second read buffer of 32 MiB
   ([ADR-008](docs/ADRs/ADR-008-ssd-prefix-cache.md)).
+- The CUDA ABI is version 2: a slot record (`SpkSlotView`, 296 bytes) can name a page table, and K11 and K12 then find a
+  position's KV row and indexer key through it. The engine names none, so its slots, its memory and its bits are what
+  they were; only tests give a table ([docs/ADRs/ADR-017-shared-paged-kv-pool.md](docs/ADRs/ADR-017-shared-paged-kv-pool.md), stage 1).
 
 ### Fixed
 

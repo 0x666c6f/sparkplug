@@ -342,6 +342,15 @@ __host__ __device__ __forceinline__ T* row_at(T* base, uint64_t stride, uint32_t
   return (T*)((uintptr_t)base + stride * (uint64_t)m);
 }
 
+/* The record of position `pos` in a slot's KV arrays: `pos` itself, or through the slot's page table
+ * (ADR-017 §4). The entry is widened before the shift, so a record is 64 bits from its first use, and the
+ * table is a pointer the kernel loaded: an address made of it is not a sum of two parameters (see
+ * SpkGroupsView below). A record of an unmapped page has SPK_KV_PAGE_UNMAPPED above the shift. */
+__device__ __forceinline__ uint64_t spk_kv_row(const SpkSlotView* sv, uint64_t pos) {
+  const uint32_t* t = sv->page_table;
+  return t ? ((uint64_t)t[pos >> SPK_KV_PAGE_SHIFT] << SPK_KV_PAGE_SHIFT) | (pos & ((1u << SPK_KV_PAGE_SHIFT) - 1u)) : pos;
+}
+
 /* K13's Q2 screen and exact rescore, SPK_HEAD_SCREEN | SPK_HEAD_RESCORE (k13_screen.cu). */
 SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a);
 

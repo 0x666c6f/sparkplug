@@ -28,6 +28,9 @@
  *   SPK_MAX_ENTRIES; SpkEmbedGatherArgs.entry_rows / ids_stride / id_step; SpkRouterArgs,
  *   SpkGdpDecodeArgs, SpkDsaIndexArgs.entry_rows (appended); SpkSmqaArgs, SpkSampleArgs.entry_rows
  *   (the former `reserved`); SpkHeadArgs.entry_rows (the former `reserved2`) / argmax_stride.
+ *
+ * ABI 2 (ADR-017, stage 1): SpkSlotView.page_table, a trailing field, 288 B -> 296 B; SPK_KV_PAGE_SHIFT,
+ * SPK_KV_PAGE_UNMAPPED. NULL is ABI 1's meaning of every other field.
  */
 #ifndef SPARKPLUG_CUDA_H
 #define SPARKPLUG_CUDA_H
@@ -38,7 +41,7 @@
 extern "C" {
 #endif
 
-#define SPK_ABI_VERSION 1u
+#define SPK_ABI_VERSION 2u
 
 typedef int32_t SpkStatus;
 enum { SPK_OK = 0, SPK_E_CUDA = 1, SPK_E_UNSUPPORTED = 2, SPK_E_OOM = 3,
@@ -214,6 +217,10 @@ static_assert(offsetof(SpkStepCtl, window_ids) == 24 && offsetof(SpkStepCtl, pad
               offsetof(SpkStepCtl, draft_confidence) == 484, "draft offsets");
 #endif
 
+/* A KV page (ADR-017 §4): 1 << SPK_KV_PAGE_SHIFT consecutive positions of a slot, in every KV layer. */
+#define SPK_KV_PAGE_SHIFT 8
+#define SPK_KV_PAGE_UNMAPPED 0xFFFFFFFFu   /* a page-table entry that names no page */
+
 typedef struct SpkSlotView {
   void*    kv_rows[16];
   void*    index_keys[16];
@@ -221,6 +228,12 @@ typedef struct SpkSlotView {
   uint64_t capacity_tokens;
   uint32_t kv_layers, ring_entries;
   uint64_t recurrent_bytes;
+  /* NULL: position p is record p of kv_rows[l] and index_keys[l]. Else entry i is the page of positions
+   * [i << SPK_KV_PAGE_SHIFT, (i + 1) << SPK_KV_PAGE_SHIFT), and position p is record
+   * page_table[p >> SPK_KV_PAGE_SHIFT] << SPK_KV_PAGE_SHIFT | p & 255 of both arrays, in every layer. The
+   * table has an entry for every position below capacity_tokens. At a position whose entry is
+   * SPK_KV_PAGE_UNMAPPED K11 stores nothing and scores -inf without reading a key, and K12 reads no row. */
+  const uint32_t* page_table;
 } SpkSlotView;
 
 /* The slots of one multi-slot decode step (SPK_MEM_CONTROL, engine-lifetime address baked into the
@@ -258,7 +271,8 @@ typedef struct SpkStagingView {             /* 64 bytes */
 #endif
 SPK_LAYOUT(SpkStepCtl, 512, batch_index, 196);
 SPK_LAYOUT(SpkStepCtl, 512, batch, 200);
-SPK_LAYOUT(SpkSlotView, 288, ring, 256);
+SPK_LAYOUT(SpkSlotView, 296, ring, 256);
+SPK_LAYOUT(SpkSlotView, 296, page_table, 288);
 SPK_LAYOUT(SpkBatchView, 256, slot_ids, 16);
 SPK_LAYOUT(SpkBatchView, 256, ctls, 80);
 SPK_LAYOUT(SpkStagingView, 64, write_seq, 24);
