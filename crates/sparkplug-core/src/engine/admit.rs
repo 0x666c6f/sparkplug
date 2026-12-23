@@ -20,6 +20,26 @@ use crate::sampler::{GraphSampler, HostSampler, Sampler};
 use crate::state::{CachePolicy, CheckpointKind, MAX_PASS_CHECKPOINTS};
 use crate::telemetry::{CacheOutcome, ChunkRecord, LiveCounters, SpanKind};
 
+/// Names the stop tokens of `req` in its control block, each once and the architecture's EOS first. Returns those the
+/// block has no room for, in order.
+fn name_stops(ctl: &mut SpkStepCtl, req: &GenerateRequest, eos: TokenId) -> Vec<TokenId> {
+    let mut more = vec![];
+    let eos = (!req.ignore_eos).then_some(eos);
+    for &token in eos.iter().chain(&req.stop_token_ids) {
+        let n = ctl.n_stop_ids as usize;
+        if ctl.stop_ids[..n].contains(&token) {
+            continue;
+        }
+        match ctl.stop_ids.get_mut(n) {
+            Some(room) => (*room, ctl.n_stop_ids) = (token, ctl.n_stop_ids + 1),
+            None => more.push(token),
+        }
+    }
+    more.sort_unstable();
+    more.dedup();
+    more
+}
+
 /// A request admitted before another, whose prompt begins as the other's does.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Shares {
@@ -73,15 +93,7 @@ impl Runner {
         let mut sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
         let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
         sampler.configure(&q.req.sampling, &mut ctl);
-        // The architecture's EOS first: a block has room for 16.
-        let mut stops: Vec<TokenId> = q.req.stop_token_ids.to_vec();
-        if !q.req.ignore_eos {
-            stops.retain(|&t| t != self.eos);
-            stops.insert(0, self.eos);
-        }
-        stops.truncate(16);
-        ctl.n_stop_ids = stops.len() as u32;
-        ctl.stop_ids[..stops.len()].copy_from_slice(&stops);
+        let more_stops = name_stops(&mut ctl, &q.req, self.eos);
         let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
         let fixed_k = q.req.k.is_some() || self.costs.is_none();
         let mtp_k = k_requested.min(self.k_max);
@@ -91,6 +103,9 @@ impl Runner {
         // The host writes as many drafts as the engine allows, and the K of a request that names one: at
         // K = 0 it writes none.
         let host_k = self.host_k_max.min(q.req.k.unwrap_or(u8::MAX));
+        // A stop token that is not in the block is found behind the step, when what the window holds after it is
+        // committed. So nothing comes after it: each step emits one token.
+        let (mtp_k, host_k) = if more_stops.is_empty() { (mtp_k, host_k) } else { (0, 0) };
         let room = ROOM.min(q.req.max_new_tokens as usize);
         let a = Active {
             sampler,
@@ -103,6 +118,7 @@ impl Runner {
             slot: 0,
             view: SpkSlotView::default(),
             ctl,
+            more_stops,
             phase: Phase::Waiting,
             wait: Wait::default(),
             read: 0,

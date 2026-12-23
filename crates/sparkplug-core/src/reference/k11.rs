@@ -1,5 +1,5 @@
 //! K11 `dsa_index`: KV-row and indexer-key append; indexer scoring and top-k (CUDA_KERNELS.md K11).
-use super::common::{fp8_dequant, fp8_quant, invalid, layer_norm, read_ctl, selected_rows, Matrix};
+use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, Matrix};
 use super::Mem;
 use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
 use crate::error::BackendError;
@@ -119,8 +119,8 @@ pub(super) fn dsa_rows(m: &mut Mem, a: &SpkDsaIndexArgs, attend: Option<&[u64]>)
                         (score, s)
                     })
                     .collect();
-                // Highest scores first; ties go to the higher position.
-                scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal).then(y.1.cmp(&x.1)));
+                // Highest scores first, NaNs last; ties go to the higher position (k11_dsa.cu, `okey`).
+                scored.sort_by(|x, y| larger_first(x.0, y.0).then(y.1.cmp(&x.1)));
                 let mut s: Vec<i32> = scored[..topk].iter().map(|v| v.1 as i32).collect();
                 s.sort_unstable();
                 s

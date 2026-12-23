@@ -24,6 +24,13 @@ struct Region {
     _owned: Option<Box<[u64]>>,
 }
 
+impl Region {
+    /// The bytes from `addr` to the end of the region, which begins at `start`.
+    fn left(&self, start: Dev, addr: Dev) -> u64 {
+        (start + self.len).saturating_sub(addr)
+    }
+}
+
 /// The most bytes of decoded tensors [`Mem::memo`] keeps: the tiny fixture's tables fit many times
 /// over, a tensor of a real model does not and is decoded on every call, as before.
 const MEMO_BYTES: usize = 64 << 20;
@@ -48,7 +55,7 @@ impl Mem {
         let words = bytes.div_ceil(8).max(1) as usize;
         let mut b = vec![0u64; words].into_boxed_slice();
         let addr = b.as_mut_ptr() as u64;
-        self.regions.insert(addr, Region { len: bytes.max(1), writable: true, state: false, owner: None, _owned: Some(b) });
+        self.regions.insert(addr, Region { len: bytes, writable: true, state: false, owner: None, _owned: Some(b) });
         self.allocated += bytes;
         addr
     }
@@ -113,7 +120,7 @@ impl Mem {
     /// adopted read-only image, whose bytes stay what they are for as long as it is adopted.
     fn read_only(&self, addr: Dev, len: u64) -> bool {
         match self.regions.range(..=addr).next_back() {
-            Some((start, r)) => !r.writable && addr + len <= start + r.len,
+            Some((&start, r)) => !r.writable && len <= r.left(start, addr),
             None => false,
         }
     }
@@ -157,8 +164,8 @@ impl Mem {
         if addr == 0 {
             return Err(BackendError::Invalid("NULL dereference".into()));
         }
-        let (start, r) = self.regions.range(..=addr).next_back().ok_or_else(|| BackendError::Invalid(format!("address {addr:#x} is not mapped")))?;
-        if addr + len > start + r.len {
+        let (&start, r) = self.regions.range(..=addr).next_back().ok_or_else(|| BackendError::Invalid(format!("address {addr:#x} is not mapped")))?;
+        if len > r.left(start, addr) {
             return Err(BackendError::Invalid(format!("access [{addr:#x}, +{len}) leaves region [{start:#x}, +{})", r.len)));
         }
         if write && !r.writable {
@@ -259,6 +266,31 @@ mod tests {
         assert!(m.write(ro.as_ptr() as u64, &[0]).is_err());
         m.free(a);
         assert!(m.read(a, 1).is_err());
+    }
+
+    /// Its end is a small address again if it wraps, and so in front of the end of any region.
+    #[test]
+    fn an_access_past_the_last_address_is_refused() {
+        let mut m = Mem::default();
+        m.alloc(16);
+        let table = [0u64; 2];
+        m.adopt(table.as_ptr() as u64, 16, false);
+        for addr in [u64::MAX - 3, u64::MAX - 7, u64::MAX] {
+            assert!(m.read(addr, 8).is_err() && m.write(addr, &[1; 8]).is_err(), "{addr:#x}");
+            assert!(!m.read_only(addr, 8), "{addr:#x}");
+        }
+    }
+
+    #[test]
+    fn an_empty_allocation_has_no_bytes_and_gives_none_back() {
+        let mut m = Mem::default();
+        let (some, none) = (m.alloc(24), m.alloc(0));
+        assert_eq!(m.allocated_bytes(), 24);
+        assert!(m.read(none, 0).is_ok() && m.read(none, 1).is_err() && m.write(none, &[1]).is_err());
+        m.free(none);
+        assert_eq!(m.allocated_bytes(), 24);
+        m.free(some);
+        assert_eq!(m.allocated_bytes(), 0);
     }
 
     #[test]

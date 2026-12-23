@@ -4,6 +4,8 @@ use crate::geometry::{kv_row_bytes, GdpGeom, GroupsLayout};
 use crate::numerics::{f32_to_bf16_bytes, f32_to_f16_bytes};
 use crate::weights::TensorFormat;
 
+mod nan;
+
 fn buf(b: &mut ReferenceBackend, bytes: u64) -> Dev {
     b.alloc(bytes, MemClass::Scratch).unwrap().dev
 }
@@ -875,16 +877,16 @@ fn k13_draft_head_writes_its_draft_into_the_window() {
 }
 
 /// A Q2 screen whose approximate row `r` is the constant `offsets[r]` (codes 0, so every weight
-/// is its row's offset): V = 16, d = 64.
-fn q2_constant_rows(b: &mut ReferenceBackend, offsets: &[f32; 16]) -> (SpkWeight, SpkWeight) {
-    let codes = buf(b, 64 * 4);
+/// is its row's offset): V = `offsets.len()`, a multiple of 16, and d = 64.
+fn q2_constant_rows(b: &mut ReferenceBackend, offsets: &[f32]) -> (SpkWeight, SpkWeight) {
+    let codes = buf(b, offsets.len() as u64 * 16);
     let mut params = vec![];
     for &o in offsets {
         params.extend(f32_to_f16_bytes(&[0.0, o]));
     }
     let p = buf(b, params.len() as u64);
     b.write(p, &params).unwrap();
-    (SpkWeight { dev: codes, bytes: 256, ..Default::default() }, SpkWeight { dev: p, bytes: params.len() as u64, ..Default::default() })
+    (SpkWeight { dev: codes, bytes: offsets.len() as u64 * 16, ..Default::default() }, SpkWeight { dev: p, bytes: params.len() as u64, ..Default::default() })
 }
 
 #[test]
