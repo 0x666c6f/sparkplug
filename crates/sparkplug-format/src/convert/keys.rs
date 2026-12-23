@@ -47,6 +47,14 @@ impl<'a> Keys<'a> {
     pub fn num(&self, key: &str) -> Result<Option<f64>, FormatError> {
         self.typed(key, "a finite number", |v| v.as_f64().filter(|x| x.is_finite()))
     }
+    /// A number that a kernel multiplies by or adds under a root: above 0 and finite in the FP32 it computes with.
+    pub fn factor(&self, key: &str) -> Result<Option<f64>, FormatError> {
+        let x = self.num(key)?;
+        match x.filter(|&x| !(x as f32 > 0.0 && (x as f32).is_finite())) {
+            Some(x) => self.shape_error(format!("`{key}` is {x}, not a positive number in FP32")),
+            None => Ok(x),
+        }
+    }
     pub fn int(&self, key: &str) -> Result<Option<u64>, FormatError> {
         self.typed(key, "a non-negative integer", Value::as_u64)
     }
@@ -153,6 +161,14 @@ mod tests {
         let m = k.int("b").unwrap_err().to_string();
         assert!(m.contains("config.json: `b` is 2.5"), "{m}");
         assert!(k.num("c").is_err() && k.flag("a").is_err() && k.object("a").is_err() && k.need_int("d").is_err());
+        // FP32 has its own ends: the last of these numbers are 0 and infinite in it, and the first are not.
+        let v = json!({"good": [1e-45, 1e-6, 1, 3.4e38], "bad": [0, 0.0, -1e-6, 1e-46, 3.5e38, "1"]});
+        let factor = |x: &Value| Keys::of(&json!({ "x": x }), "f").unwrap().factor("x");
+        assert!(v["good"].as_array().unwrap().iter().all(|x| factor(x) == Ok(x.as_f64())));
+        for x in v["bad"].as_array().unwrap() {
+            assert!(matches!(factor(x), Err(FormatError::Inventory(m)) if m.contains("f: `x` is ")), "{x}");
+        }
+        assert_eq!(k.factor("absent"), Ok(None));
         let g = k.object("g").unwrap().unwrap();
         assert_eq!((g.what(), g.flag("h").unwrap()), ("config.json `g`", Some(true)));
         // Unset keys need no place in the list, nor do private ones.

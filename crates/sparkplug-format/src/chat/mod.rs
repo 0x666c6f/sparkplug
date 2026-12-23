@@ -93,15 +93,15 @@ impl Request {
     /// have are looked for in `chat_template_kwargs`, where vLLM takes them; one that is not known there
     /// is refused, since it would change the prompt of a server that knows it.
     pub fn from_json(text: &str) -> Result<Request, ChatError> {
-        let v = Json::parse(text).map_err(|e| ChatError(format!("the request is not JSON: {e}")))?;
+        let mut v = Json::parse(text).map_err(|e| ChatError(format!("the request is not JSON: {e}")))?;
         let mut r = Request { add_generation_prompt: true, ..Request::default() };
-        let list = |key: &str| match v.get(key) {
+        let mut list = |key: &str| match v.take(key) {
             None | Some(Json::Null) => Ok(Vec::new()),
-            Some(Json::List(l)) => Ok(l.clone()),
+            Some(Json::List(l)) => Ok(l),
             Some(_) => fail(format!("`{key}` is not a list")),
         };
         (r.messages, r.tools) = (list("messages")?, list("tools")?);
-        r.response_format = v.get("response_format").cloned();
+        r.response_format = v.take("response_format");
         let extra = match v.get("chat_template_kwargs") {
             None | Some(Json::Null) => &[][..],
             Some(Json::Object(members)) => members,

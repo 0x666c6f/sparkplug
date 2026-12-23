@@ -1,9 +1,10 @@
 //! `INT4G32_T16` (§6.3): asymmetric INT4, groups of 32, BF16 scales, MSE clip; 16-row tiles in
 //! the m16n8k16 A-operand order.
+use rayon::prelude::*;
 use sparkplug_core::layouts::int4_stride;
 use sparkplug_core::numerics::{bf16_to_f32, f32_to_bf16};
 
-use super::{first_non_finite, frag, not_finite};
+use super::{first_non_finite, not_finite, to_words};
 use crate::FormatError;
 
 /// The MSE-clip shrink factors tried after `1.0`, in order (§6.3).
@@ -19,36 +20,44 @@ pub struct Int4Group {
     pub clipped: bool,
 }
 
-fn quantize_with(w: &[f32], w_min: f32, w_max: f32, shrink: f32) -> (Int4Group, f32) {
-    let scale_bits = f32_to_bf16(((w_max - w_min) * shrink / 15.0).max(f32::MIN_POSITIVE));
-    let scale = bf16_to_f32(scale_bits);
-    let zp = (-w_min * shrink / scale).round_ties_even().clamp(0.0, 15.0);
-    let mut codes = [0u8; 32];
-    let mut err = 0.0f32;
-    for (c, &x) in codes.iter_mut().zip(w) {
-        let q = ((x / scale).round_ties_even() + zp).clamp(0.0, 15.0);
-        *c = q as u8;
-        let d = (q - zp) * scale - x;
-        err += d * d;
-    }
-    (Int4Group { codes, zp: zp as u8, scale: scale_bits, clipped: shrink != 1.0 }, err)
+/// The whole range first, then what is clipped of it. The last factor fills the lanes and wins nothing.
+const TRIED: [f32; 8] = {
+    let [a, b, c, d, e, f] = SHRINKS;
+    [1.0, a, b, c, d, e, f, f]
+};
+
+fn code(x: f32, scale: f32, zp: f32) -> f32 {
+    ((x / scale).round_ties_even() + zp).clamp(0.0, 15.0)
 }
 
 /// Quantizes one group as the baseline does, operation for operation in FP32. The weights are
 /// finite: [`try_quantize`] checks that, once per matrix.
+///
+/// The ranges are tried side by side, each in a lane of its own: the squares of one are added up in the order of the
+/// weights, as the baseline adds them. In another order the sum is another FP32, and may choose another range.
 pub fn quantize_group(w: &[f32]) -> Int4Group {
-    assert_eq!(w.len(), 32);
-    let w_min = w.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
-    let w_max = w.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(0.0);
-    let (mut best, mut best_err) = quantize_with(w, w_min, w_max, 1.0);
-    for s in SHRINKS {
-        let (g, e) = quantize_with(w, w_min, w_max, s);
-        if e < best_err {
-            best = g;
-            best_err = e;
+    let w: &[f32; 32] = w.try_into().expect("a group of 32 weights");
+    // The range has the zero in it.
+    let (mut low, mut high) = ([0f32; 8], [0f32; 8]);
+    for eight in w.chunks_exact(8) {
+        for i in 0..8 {
+            (low[i], high[i]) = (low[i].min(eight[i]), high[i].max(eight[i]));
         }
     }
-    best
+    let (w_min, w_max) = (low.into_iter().fold(0.0, f32::min), high.into_iter().fold(0.0, f32::max));
+    let scale_bits = TRIED.map(|shrink| f32_to_bf16(((w_max - w_min) * shrink / 15.0).max(f32::MIN_POSITIVE)));
+    let scale = scale_bits.map(bf16_to_f32);
+    let zp: [f32; 8] = std::array::from_fn(|i| (-w_min * TRIED[i] / scale[i]).round_ties_even().clamp(0.0, 15.0));
+    let mut err = [0f32; 8];
+    for &x in w {
+        for i in 0..8 {
+            let d = (code(x, scale[i], zp[i]) - zp[i]) * scale[i] - x;
+            err[i] += d * d;
+        }
+    }
+    // The first of the smallest.
+    let best = (1..8).fold(0, |best, i| if err[i] < err[best] { i } else { best });
+    Int4Group { codes: w.map(|x| code(x, scale[best], zp[best]) as u8), zp: zp[best] as u8, scale: scale_bits[best], clipped: best > 0 }
 }
 
 /// A quantized matrix `[n, k]` before packing.
@@ -82,54 +91,63 @@ pub fn quantize(w: &[f32], n: usize, k: usize) -> Int4Matrix {
 /// Quantizes a row-major FP32 matrix (rows in parallel). A weight that is NaN or infinite is
 /// refused: a code would turn it into some finite number.
 pub fn try_quantize(w: &[f32], n: usize, k: usize) -> Result<Int4Matrix, FormatError> {
-    use rayon::prelude::*;
     assert_eq!(w.len(), n * k);
     assert!(k % 32 == 0, "INT4G32 needs K % 32 == 0, got {k}");
     if let Some(i) = first_non_finite(w) {
         return Err(FormatError::Inventory(not_finite("weight", &[n as u64, k as u64], i, w[i])));
     }
     let g = k / 32;
-    let rows: Vec<Vec<Int4Group>> = w.par_chunks(k).map(|row| row.chunks(32).map(quantize_group).collect()).collect();
     let mut m = Int4Matrix { n, k, codes: vec![0; n * k], zp: vec![0; n * g], scale: vec![0; n * g], clipped: vec![false; n * g] };
-    for (r, groups) in rows.into_iter().enumerate() {
-        for (gi, q) in groups.into_iter().enumerate() {
-            m.codes[r * k + gi * 32..r * k + gi * 32 + 32].copy_from_slice(&q.codes);
-            m.zp[r * g + gi] = q.zp;
-            m.scale[r * g + gi] = q.scale;
-            m.clipped[r * g + gi] = q.clipped;
-        }
-    }
+    let groups = (w.par_chunks_exact(32), m.codes.par_chunks_exact_mut(32), &mut m.zp, &mut m.scale, &mut m.clipped).into_par_iter();
+    groups.with_min_len(16).for_each(|(w, codes, zp, scale, clipped)| {
+        let q = quantize_group(w);
+        codes.copy_from_slice(&q.codes);
+        (*zp, *scale, *clipped) = (q.zp, q.scale, q.clipped);
+    });
     Ok(m)
 }
 
-/// Packs a quantized matrix into `N/16` tiles of `int4_stride(K)` bytes (§6.3 table).
+/// The largest |stored − source| of a matrix (groups in parallel). A stored value that is not a number counts as
+/// infinitely far: `f32::max` alone would pass over it.
+pub(crate) fn max_abs_err(m: &Int4Matrix, w: &[f32]) -> f32 {
+    let groups = (m.codes.par_chunks_exact(32), w.par_chunks_exact(32), &m.zp, &m.scale).into_par_iter();
+    let error = |(codes, w, &zp, &scale): (&[u8], &[f32], &u8, &u16)| {
+        let (zp, scale) = (zp as f32, bf16_to_f32(scale));
+        let mut lanes = [0f32; 8];
+        for (codes, w) in codes.chunks_exact(8).zip(w.chunks_exact(8)) {
+            for ((l, &c), x) in lanes.iter_mut().zip(codes).zip(w) {
+                let e = ((c as f32 - zp) * scale - x).abs();
+                *l = l.max(if e.is_nan() { f32::INFINITY } else { e });
+            }
+        }
+        lanes.into_iter().fold(0f32, f32::max)
+    };
+    groups.with_min_len(64).map(error).reduce(|| 0f32, f32::max)
+}
+
+/// Packs a quantized matrix into `N/16` tiles of `int4_stride(K)` bytes (§6.3 table), tiles in parallel.
 pub fn pack(m: &Int4Matrix) -> Vec<u8> {
     assert!(m.n % 16 == 0, "INT4G32_T16 needs N % 16 == 0, got {}", m.n);
     let (k, g) = (m.k, m.k / 32);
     let stride = int4_stride(k as u64) as usize;
     let mut out = vec![0u8; (m.n / 16) * stride];
-    for (t, tile) in out.chunks_mut(stride).enumerate() {
+    out.par_chunks_mut(stride).enumerate().for_each(|(t, tile)| {
+        let (codes, zps, scales) = (&m.codes[16 * t * k..][..16 * k], &m.zp[16 * t * g..][..16 * g], &m.scale[16 * t * g..][..16 * g]);
+        let mut pairs = vec![0u8; 8 * k];
+        for (pair, c) in pairs.iter_mut().zip(codes.chunks_exact(2)) {
+            *pair = c[0] | c[1] << 4;
+        }
+        to_words::<1>(&pairs, &mut tile[..g * 256]);
         for gi in 0..g {
-            for s in 0..2 {
-                for l in 0..32 {
-                    let mut word = 0u32;
-                    for e in 0..8 {
-                        let (r, c) = frag(l, e);
-                        word |= (m.codes[(16 * t + r) * k + 32 * gi + 16 * s + c] as u32) << (4 * e);
-                    }
-                    let o = ((2 * gi + s) * 32 + l) * 4;
-                    tile[o..o + 4].copy_from_slice(&word.to_le_bytes());
-                }
-            }
             let mut zpw = 0u64;
             for r in 0..16 {
                 let so = g * 256 + (gi * 16 + r) * 2;
-                tile[so..so + 2].copy_from_slice(&m.scale[(16 * t + r) * g + gi].to_le_bytes());
-                zpw |= (m.zp[(16 * t + r) * g + gi] as u64) << (4 * r);
+                tile[so..so + 2].copy_from_slice(&scales[r * g + gi].to_le_bytes());
+                zpw |= (zps[r * g + gi] as u64) << (4 * r);
             }
             tile[g * 288 + gi * 8..g * 288 + gi * 8 + 8].copy_from_slice(&zpw.to_le_bytes());
         }
-    }
+    });
     out
 }
 
@@ -168,6 +186,67 @@ mod tests {
         assert!(q.clipped);
         assert_eq!((q.scale, q.zp), (0x3E51, 9));
         assert_eq!(q.codes, [10, 3, 12, 9, 6, 12, 14, 2, 8, 3, 8, 14, 15, 14, 4, 5, 11, 7, 7, 7, 9, 15, 0, 8, 10, 14, 6, 12, 7, 5, 2, 14]);
+    }
+
+    /// One range after the other, as the baseline has it (§6.3): the group, and which of the ranges it is.
+    fn by_definition(w: &[f32]) -> (Int4Group, usize) {
+        let w_min = w.iter().copied().fold(0.0, f32::min);
+        let w_max = w.iter().copied().fold(0.0, f32::max);
+        let mut best: Option<(Int4Group, usize, f32)> = None;
+        for (i, shrink) in [1.0].into_iter().chain(SHRINKS).enumerate() {
+            let scale_bits = f32_to_bf16(((w_max - w_min) * shrink / 15.0).max(f32::MIN_POSITIVE));
+            let scale = bf16_to_f32(scale_bits);
+            let zp = (-w_min * shrink / scale).round_ties_even().clamp(0.0, 15.0);
+            let (mut codes, mut err) = ([0u8; 32], 0f32);
+            for (c, &x) in codes.iter_mut().zip(w) {
+                let q = ((x / scale).round_ties_even() + zp).clamp(0.0, 15.0);
+                *c = q as u8;
+                let d = (q - zp) * scale - x;
+                err += d * d;
+            }
+            if best.as_ref().is_none_or(|b| err < b.2) {
+                best = Some((Int4Group { codes, zp: zp as u8, scale: scale_bits, clipped: i > 0 }, i, err));
+            }
+        }
+        best.map(|(g, i, _)| (g, i)).unwrap()
+    }
+
+    #[test]
+    fn a_matrix_is_what_the_definition_says() {
+        let mut w = super::super::weights_of_every_kind(1, 11 * 96);
+        // Narrow ranges are for weights that lie on their grid, but for two that lie beyond both of its ends.
+        let on_the_grid = |shrink: f32, zp: i32, codes: [i32; 30]| {
+            let inside = codes.map(|c| (c - zp) as f32 * shrink / 15.0);
+            [&[-zp as f32 / 15.0, (15 - zp) as f32 / 15.0], &inside[..]].concat()
+        };
+        w.extend(on_the_grid(0.88, 5, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15]));
+        w.extend(on_the_grid(0.84, 6, [0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 8, 9, 9, 10, 10, 11, 12, 13, 14, 14, 15, 15, 15, 15, 15, 15, 15]));
+        let (n, k) = (w.len() / 64, 64);
+        let m = quantize(&w, n, k);
+        let (mut won, mut worst) = ([0; 7], 0f32);
+        for (g, w) in w.chunks(32).enumerate() {
+            let (want, range) = by_definition(w);
+            assert_eq!(quantize_group(w), want, "{w:?}");
+            let stored = Int4Group { codes: m.codes[32 * g..][..32].try_into().unwrap(), zp: m.zp[g], scale: m.scale[g], clipped: m.clipped[g] };
+            assert_eq!(stored, want, "group {g}");
+            won[range] += 1;
+            let one = Int4Matrix { n: 1, k: 32, codes: want.codes.to_vec(), zp: vec![want.zp], scale: vec![want.scale], clipped: vec![want.clipped] };
+            let err = (0..32).map(|c| (one.value(0, c) - w[c]).abs()).fold(0f32, |a, e| if e.is_nan() { f32::INFINITY } else { a.max(e) });
+            assert_eq!(max_abs_err(&one, w).to_bits(), err.to_bits(), "{w:?}");
+            worst = worst.max(err);
+        }
+        assert_eq!(max_abs_err(&m, &w), worst);
+        // The last two cut off more than they can win: no group is known that either is the best of.
+        assert!(won[..5].iter().all(|&n| n > 0), "each range is the best of some group: {won:?}");
+    }
+
+    /// `f32::max` passes over a NaN: an infinite scale times a code of zero is one.
+    #[test]
+    fn a_stored_value_that_is_no_number_is_infinitely_far() {
+        let mut m = Int4Matrix { n: 1, k: 64, codes: vec![3; 64], zp: vec![3; 2], scale: vec![0x3F80; 2], clipped: vec![false; 2] };
+        assert_eq!(max_abs_err(&m, &[0.0; 64]), 0.0);
+        m.scale[1] = 0x7F80;
+        assert_eq!(max_abs_err(&m, &[0.0; 64]), f32::INFINITY);
     }
 
     /// P2-14: a NaN used to be stored as `(0 − zp) · scale`, a number like any other.

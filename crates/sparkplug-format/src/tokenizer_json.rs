@@ -29,7 +29,7 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tekken::merge;
+use crate::tekken::{merge, Parts};
 use crate::toktab::{IdLayout, Special, TokTab, SPECIAL_TEXT_MAX, TOKEN_ID_MAX};
 use crate::FormatError;
 
@@ -315,8 +315,9 @@ fn check_merges(regular: &[Vec<u8>], merges: &[Pair], ignore_merges: bool) -> Re
         last = id;
         listed.insert((id, left.len()));
     }
+    let mut memory = Parts::default();
     for (t, id) in regular.iter().zip(0u32..).filter(|(t, _)| t.len() > 1) {
-        let bounds = merge(t, |b| ranks.get(b).copied(), 2);
+        let bounds = merge(t, |b| ranks.get(b).copied(), 2, &mut memory);
         match bounds[..] {
             [_, at, _] if !listed.contains(&(id, at)) => {
                 return refuse(format!(

@@ -27,6 +27,18 @@ use crate::FormatError;
 /// The base every implementation of the family falls back to when a file names none.
 pub const DEFAULT_THETA: f64 = 10_000.0;
 
+/// The most elements of a head that are read. Released models have a few hundred.
+const WIDEST_HEAD: u64 = 1 << 16;
+
+/// Refuses heads that are wider than any. The table of a rotation has an entry for each pair of a head's elements,
+/// and is made before there is a tensor to hold it against.
+pub(super) fn check_head(what: &str, elements: u64) -> Result<(), FormatError> {
+    if elements > WIDEST_HEAD {
+        return Err(FormatError::Inventory(format!("{what}: heads of {elements} elements, and at most {WIDEST_HEAD} are read")));
+    }
+    Ok(())
+}
+
 /// The rotation of a model: element pair `i` of a head turns by `position · inv_freq[i]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rope {
@@ -208,7 +220,9 @@ impl Rope {
                 (lo <= 0.0 || hi <= lo || old <= 0.0).then(|| format!("frequency factors {lo} and {hi} over a context of {old}"))
             }
             Some(RopeScaling::Yarn { original_max_position_embeddings: old, beta_fast, beta_slow, attention_factor, .. }) => {
-                (old <= 0.0 || beta_slow <= 0.0 || beta_fast < beta_slow || attention_factor <= 0.0)
+                // It multiplies rows in FP32, and two `mscale`s can make a zero, an infinity or no number of it.
+                let gain = attention_factor as f32;
+                (old <= 0.0 || beta_slow <= 0.0 || beta_fast < beta_slow || !gain.is_finite() || gain <= 0.0)
                     .then(|| format!("betas {beta_fast} and {beta_slow} over a context of {old}, attention factor {attention_factor}"))
             }
             Some(RopeScaling::Linear { .. }) | None => None,

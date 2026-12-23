@@ -286,6 +286,17 @@ impl Checkpoint {
         std::fs::read(&p).map_err(|e| FormatError::io(p.display(), e))
     }
 
+    /// A file that a checkpoint need not have. One that is there and cannot be read is an error all the same, and
+    /// so is a link to a file that is gone: what it says would be missing from the artifact, and nobody would know.
+    pub fn file_if_any(&self, name: &str) -> Result<Option<Vec<u8>>, FormatError> {
+        let p = self.dir.join(name);
+        match std::fs::read(&p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(&p).is_err() => Ok(None),
+            Err(e) => Err(FormatError::io(p.display(), e)),
+        }
+    }
+
     pub fn file_len(&self, name: &str) -> Result<u64, FormatError> {
         let p = self.dir.join(name);
         Ok(std::fs::metadata(&p).map_err(|e| FormatError::io(p.display(), e))?.len())

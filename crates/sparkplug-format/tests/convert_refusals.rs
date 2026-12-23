@@ -4,9 +4,10 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::RecipeId;
+use sparkplug_format::convert::qwen4::Form;
 use sparkplug_format::convert::safetensors::{encode, Checkpoint};
-use sparkplug_format::fixture::{self, TinyPaths};
-use sparkplug_format::{convert, dry_run, verify, ConvertOptions, ConvertReport, FormatError, VerifySources};
+use sparkplug_format::fixture::{self, muse, qwen4, TinyPaths};
+use sparkplug_format::{convert, dry_run, verify, Artifact, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 /// A tiny checkpoint a test may damage, and where its artifact goes.
 struct Tiny {
@@ -108,6 +109,33 @@ fn checkpoint_scales_that_do_not_fit_the_weights_are_refused() {
     t.convert().expect("the scales were put back");
 }
 
+/// The steps and offsets of the head's 2-bit screen are FP16, which ends at 65,504. The head itself, whose scales are
+/// BF16, holds the weight; without a look at the screen, only the verification found the infinities in it.
+#[test]
+fn a_head_that_its_screen_cannot_hold_is_refused() {
+    let t = Tiny::new();
+    let mut o = t.options();
+    o.verify = false;
+    // One that the narrowest of the ranges a screen is tried with still holds, and one that none does.
+    for (weight, fits) in [(-65_536f32, true), (-1_048_576.0, false)] {
+        t.poke("output.weight", 5, &((weight.to_bits() >> 16) as u16).to_le_bytes());
+        match convert(&o).map(|_| ()) {
+            Ok(()) => assert!(fits, "{weight}"),
+            Err(e) => {
+                assert!(!fits, "{weight}: {e}");
+                let FormatError::Inventory(m) = &e else { panic!("{e}") };
+                assert!(m.starts_with("head.q2.params: a value is too large for ") && m.contains("the first inf at byte 0"), "{e}");
+            }
+        }
+        let left = t.artifacts();
+        assert_eq!(left.len(), usize::from(fits), "{left:?}");
+        left.iter().for_each(|n| std::fs::remove_file(t.dir.path().join(n)).unwrap());
+    }
+    // Without its screen, the head is converted as it is.
+    o.q2_screen = false;
+    convert(&o).unwrap();
+}
+
 /// A directory that still has a shard of another checkpoint. Both have the norm, and that of the file whose name
 /// sorts last went into the artifact; it verified too, against the same directory.
 #[test]
@@ -152,4 +180,84 @@ fn a_tensor_with_the_bytes_of_another_is_refused() {
     assert_eq!(t.artifacts(), Vec::<String>::new());
     std::fs::write(&shard, whole).unwrap();
     t.convert().expect("the header was put back");
+}
+
+/// `META_PROVENANCE` stands between the tokenizer and the payload, and had what the metadata before it happened to
+/// leave of the last 2 MiB. If that was too little, the conversion said so when all the rest was written.
+#[test]
+fn the_record_of_the_sources_has_room_wherever_the_index_ends() {
+    let t = Tiny::new();
+    let short = t.options();
+    // As long as the record of a model with a thousand tensors.
+    let long = ConvertOptions { git_sha: "0123456789abcdef".repeat(8 << 10), ..t.options() };
+    let before = dry_run(&short).unwrap();
+    assert_eq!(dry_run(&long).unwrap().payload_offset, before.payload_offset, "there is room as it is");
+
+    // JSON may end in spaces. These leave 80 KiB, which is room for the short record and none for the long one.
+    let params = t.paths.checkpoint.join("params.json");
+    let mut text = std::fs::read(&params).unwrap();
+    text.resize(text.len() + (before.payload_offset - before.index_bytes - (80 << 10)) as usize, b' ');
+    std::fs::write(&params, text).unwrap();
+    let (tight, roomy) = (dry_run(&short).unwrap(), dry_run(&long).unwrap());
+    assert_eq!((tight.payload_offset, tight.provenance_capacity), (before.payload_offset, 80 << 10));
+    assert_eq!((roomy.payload_offset, roomy.provenance_capacity), (before.payload_offset + (2 << 20), 512 << 10));
+    assert_eq!(roomy.file_bytes, tight.file_bytes + (2 << 20));
+    let report = convert(&long).unwrap();
+    assert_eq!(report.file_bytes, roomy.file_bytes);
+    let art = Artifact::open(&t.output()).unwrap().0;
+    assert_eq!(art.header.payload_offset, roomy.payload_offset);
+
+    // More than there can be room for, known before anything is written.
+    let endless = ConvertOptions { git_sha: "0".repeat(520 << 10), force: true, ..t.options() };
+    let old = std::fs::read(t.output()).unwrap();
+    for r in [dry_run(&endless).map(|_| ()), convert(&endless).map(|_| ())] {
+        assert!(matches!(&r, Err(FormatError::Unsupported(m)) if m.contains("META_PROVENANCE has 524288")), "{r:?}");
+    }
+    assert!(std::fs::read(t.output()).unwrap() == old);
+}
+
+/// Where a model stops is in `generation_config.json`, and a checkpoint without one is converted by what its
+/// `config.json` says. A file that is there and cannot be read was taken for one that is not.
+#[test]
+fn a_generation_config_that_cannot_be_read_is_not_an_absent_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, write: &dyn Fn(&Path) -> Result<PathBuf, FormatError>| {
+        let d = dir.path().join(name);
+        std::fs::create_dir(&d).unwrap();
+        write(&d).unwrap()
+    };
+    let muse = make("muse", &|d| muse::write_checkpoint(d, 7, muse::Variant::default()));
+    let qwen4 = make("qwen4", &|d| qwen4::write_checkpoint(d, 7, Form::Fp8));
+    for (family, ck, recipe) in [("muse", muse, RecipeId::INT4), ("qwen4", qwen4, RecipeId::FP8)] {
+        let o = ConvertOptions { recipe, ..ConvertOptions::new(&ck, dir.path().join("a.splug")) };
+        let file = ck.join("generation_config.json");
+        let _ = std::fs::remove_file(&file);
+        dry_run(&o).unwrap_or_else(|e| panic!("{family} without the file: {e}"));
+        let refused = |what: &str| match dry_run(&o) {
+            Err(FormatError::Io(m)) => assert!(m.contains("generation_config.json"), "{family}, {what}: {m}"),
+            other => panic!("{family}, {what}: {:?}", other.map(|p| p.tensors.len())),
+        };
+        // What a download that was cut short leaves: a link into a store that does not have the file.
+        std::os::unix::fs::symlink(ck.join("blobs/0123"), &file).unwrap();
+        refused("a link to a file that is gone");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        refused("a directory");
+        std::fs::remove_dir(&file).unwrap();
+    }
+}
+
+/// A tokenizer without a single token, for a model without a vocabulary to say so.
+#[test]
+fn a_tokenizer_without_tokens_is_refused_by_name() {
+    let t = Tiny::new();
+    let file = t.paths.checkpoint.join("tekken.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["vocab"] = serde_json::json!([]);
+    v["special_tokens"] = serde_json::json!([]);
+    v["config"]["default_vocab_size"] = 0.into();
+    v["config"]["default_num_special_tokens"] = 0.into();
+    std::fs::write(&file, v.to_string()).unwrap();
+    let r = dry_run(&t.options()).map(|p| p.tensors.len());
+    assert!(matches!(&r, Err(FormatError::Inventory(m)) if m.contains("tekken.json") && m.contains("no tokens")), "{r:?}");
 }

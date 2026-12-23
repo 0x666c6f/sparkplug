@@ -438,7 +438,9 @@ fn a_drafter_with_a_dead_row_is_grafted() {
 /// A reader ignores a section of a kind that it does not know, so a graft that loses one passes for a good one.
 #[test]
 fn a_base_that_cannot_be_carried_over_as_it_is_is_refused() {
+    use sparkplug_core::weights::TensorFormat;
     use sparkplug_format::fixture::Unsealed;
+    use sparkplug_format::image::{desc, ImageBuilder};
     use sparkplug_format::tables::{SectionEntry, SectionKind};
     let f = Files::new();
     let a = a();
@@ -469,9 +471,30 @@ fn a_base_that_cannot_be_carried_over_as_it_is_is_refused() {
         later.sections.push(SectionEntry { kind: 99, index: 0, offset, bytes: bytes as u64, crc32c: 0, flags: 0, blake3: [0; 32] });
         refused(&later, "section 14 is of kind 99, which this version does not know and cannot carry over");
     }
+    // Tensors on half pages are less than a reader takes (WEIGHT_FORMAT.md §2). Such a file is no artifact any more, and
+    // so it is no base: the reader's refusal is the graft's.
     let mut finer = base;
     finer.header.align_tensor = 2048;
-    refused(&finer, "tiles, tensors and sections are aligned to [128, 2048, 2097152] bytes, and not to [128, 4096, 2097152]");
+    let odd = f.path("finer.splug");
+    std::fs::write(&odd, finer.seal()).unwrap();
+    let no_artifact = sparkplug_format::FormatError::Invalid("align_tensor is 2048, not a power of two from 4096 up".into());
+    assert_eq!(Artifact::open(&odd).map(|_| ()), Err(no_artifact.clone()));
+    for o in [GraftOptions { taps: None, ..opts(&odd, &plain, &out) }, opts(&odd, &three, &out)] {
+        let want = GraftError::Base(no_artifact.clone());
+        assert_eq!((dry_run(&o).map(|_| ()), graft(&o).map(|_| ())), (Err(want.clone()), Err(want)));
+    }
+    assert!(!out.exists());
+    // More than this version's is a writer's to promise, and a reader takes the file if it keeps the promise. The
+    // fixture's does not, with its tensors on every page: here is one whose only tensor, and whose footer, are on
+    // pages of twice the size. The graft would lay out the index of the result for the pages of this version.
+    let coarser = f.path("coarser.splug");
+    let mut image = ImageBuilder::new(ArchId::TINY_FIXTURE, RecipeId::MXFP4);
+    let trunk = image.section(SectionKind::Trunk, 0, 0).unwrap();
+    image.tensor(trunk, desc("blk.0.mixer_norm", TensorRole::ResidMixerNorm as u16, 0, TensorFormat::RawBf16 as u16, &[4096], 8192), vec![0; 8192]).unwrap();
+    std::fs::write(&coarser, image.build().unwrap()).unwrap();
+    let mut coarser = Unsealed::read(&coarser).unwrap();
+    coarser.header.align_tensor = 8192;
+    refused(&coarser, "tiles, tensors and sections are aligned to [128, 8192, 2097152] bytes, and not to [128, 4096, 2097152]");
 }
 
 /// The output keeps what it held until the graft has verified: here the base lacks a tensor, which

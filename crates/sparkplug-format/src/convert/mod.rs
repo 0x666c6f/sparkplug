@@ -27,6 +27,7 @@ pub use write::{convert, stage, ConvertReport, Staged};
 
 use crate::formats::raw::check_shortlist;
 use crate::formats::w25::{W25Expect, W25File};
+use crate::header::{ALIGN_TENSOR, MAX_INDEX_BYTES};
 use crate::toktab::TokTab;
 use crate::FormatError;
 use safetensors::Checkpoint;
@@ -84,6 +85,33 @@ impl ConvertOptions {
     }
 }
 
+/// What the engine takes from a hybrid's `params.json` besides the sides of its tensors. The artifact has the file
+/// as it is, so that a number that is missing or is a text came up when the engine started, and one that has a
+/// default did not come up at all.
+fn check_hybrid(v: &serde_json::Value) -> Result<(), FormatError> {
+    let k = keys::Keys::of(v, "params.json")?;
+    let part = |key: &str| k.object(key)?.ok_or_else(|| FormatError::Inventory(format!("params.json: no `{key}`")));
+    let (dsa, moe, gdp) = (part("dsa")?, part("moe")?, part("gdp")?);
+    k.factor("norm_eps")?;
+    k.factor("squared_relu_tanh_clamp_scale")?;
+    moe.factor("routed_scale")?;
+    if k.int("max_position_embeddings")? == Some(0) {
+        return k.shape_error("a context of 0 tokens");
+    }
+    let (selected, taken, experts) = (dsa.need_int("topk")?, moe.need_int("num_experts_per_tok")?, moe.need_int("num_experts")?);
+    if selected == 0 || (experts > 0 && !(1..=experts).contains(&taken)) {
+        return k.shape_error(format!("{selected} positions of the index, and {taken} of {experts} experts for a token"));
+    }
+    let (qk, values, kv) = (gdp.need_int("n_qk_heads")?, gdp.need_int("n_v_heads")?, k.need_int("n_kv_heads")?);
+    if qk != values || kv != 1 {
+        return k.refuse(format!("{qk} q and k heads with {values} v heads in a GDP mixer, {kv} KV heads in an attention (as many, and one)"));
+    }
+    match k.object("mtp")?.map(|m| m.int("n_layers")).transpose()?.flatten() {
+        Some(n) if n > 1 => k.refuse(format!("{n} draft layers (one is converted)")),
+        _ => Ok(()),
+    }
+}
+
 /// Everything the inventory read: checkpoint headers, metadata, W25 directory, shortlist.
 pub struct Inputs {
     pub ckpt: Checkpoint,
@@ -102,6 +130,18 @@ impl Inputs {
     fn source_of(&self, t: &Planned) -> &Checkpoint {
         self.drafter.as_ref().filter(|_| t.section == SecKey::Mtp).unwrap_or(&self.ckpt)
     }
+}
+
+/// Opens the W25 file with the routed experts of a hybrid model of these dimensions.
+fn open_w25(path: &Path, dims: &Dims) -> Result<W25File, FormatError> {
+    let f = W25File::open(path)?;
+    f.validate(&W25Expect {
+        num_experts: dims.experts as u32,
+        n_mid: dims.expert_hidden as u32,
+        k_lat: dims.expert_latent as u32,
+        layers: dims.moe_sublayers(),
+    })?;
+    Ok(f)
 }
 
 pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
@@ -125,7 +165,7 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
                 return Ok((params, dims));
             }
             if muse::is_muse(&v) {
-                let generation = ckpt.file("generation_config.json").ok();
+                let generation = ckpt.file_if_any("generation_config.json")?;
                 let packed = muse_packed::declared(&keys::Keys::of(&v, "config.json")?)?;
                 let layout = if packed { dense::SourceLayout::MusePacked } else { dense::SourceLayout::MuseGlimmer };
                 (muse::canonical_from_config(&config, generation.as_deref())?, layout)
@@ -138,6 +178,7 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
             if !dense::is_dense(&v) {
                 let dims = Dims::from_params(&raw)?;
+                check_hybrid(&v)?;
                 return Ok((raw, dims));
             }
             (dense::canonical_from_consolidated(&v)?, dense::SourceLayout::Consolidated)
@@ -203,16 +244,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, None) => None,
     };
     let w25 = match (&opts.w25, opts.recipe) {
-        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.is_hybrid() => {
-            let f = W25File::open(p)?;
-            f.validate(&W25Expect {
-                num_experts: dims.experts as u32,
-                n_mid: dims.expert_hidden as u32,
-                k_lat: dims.expert_latent as u32,
-                layers: dims.moe_sublayers(),
-            })?;
-            Some(f)
-        }
+        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.is_hybrid() => Some(p),
         (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
@@ -225,6 +257,8 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         _ => None,
     };
     let mut tensors = inventory::tensors(&dims, opts.recipe, rows, Some(&ckpt))?;
+    // After the list, which refuses sizes that no file has: the W25 file is held to the same sizes, multiplied.
+    let w25 = w25.map(|p| open_w25(p, &dims)).transpose()?;
     if !opts.q2_screen {
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }
@@ -239,11 +273,74 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
-    Ok((Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))
+    let inputs = Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist };
+    let plan = with_room(opts, plan, &inputs, meta)?;
+    Ok((inputs, plan))
+}
+
+/// The plan with room for `META_PROVENANCE`, whose size is known when everything is converted and whose place
+/// has to be known before.
+fn with_room(opts: &ConvertOptions, plan: Plan, inputs: &Inputs, meta: [u64; 3]) -> Result<Plan, FormatError> {
+    let [least, most] = write::provenance_sizes(opts, inputs, &plan)?;
+    if least > plan::PROVENANCE_MAX {
+        let most = plan::PROVENANCE_MAX;
+        return Err(FormatError::Unsupported(format!(
+            "the record of {} tensors and their sources takes {least} bytes, and META_PROVENANCE has {most}",
+            plan.tensors.len()
+        )));
+    }
+    let plan = if most > plan.provenance_capacity {
+        Plan { left_out: plan.left_out, ..Plan::layout_with_room(plan.dims, plan.recipe, plan.tensors, meta, most) }
+    } else {
+        plan
+    };
+    readable(&plan)?;
+    Ok(plan)
+}
+
+/// Refuses a plan that no reader would take, or whose sections no descriptor could name. The end of a conversion
+/// is late to find out.
+fn readable(plan: &Plan) -> Result<(), FormatError> {
+    let index = plan.payload_offset - ALIGN_TENSOR;
+    if index > MAX_INDEX_BYTES {
+        return Err(FormatError::Unsupported(format!("the tables and the tokenizer take {index} bytes, and a reader takes {MAX_INDEX_BYTES}")));
+    }
+    if plan.sections.len() > usize::from(u16::MAX) + 1 {
+        return Err(FormatError::Unsupported(format!("{} sections, and a tensor names one of 65,536", plan.sections.len())));
+    }
+    Ok(())
 }
 
 /// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, the parameters, the
 /// tokenizer file and the W25 header and directory only.
 pub fn dry_run(opts: &ConvertOptions) -> Result<Plan, FormatError> {
     Ok(prepare(opts, true)?.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_that_no_reader_takes_is_refused() {
+        let params = crate::fixture::params_json();
+        let plan = |meta| {
+            let dims = Dims::from_params(params.as_bytes()).unwrap();
+            let list = inventory::tensors(&dims, RecipeId::MXFP4, None, None).unwrap();
+            Plan::layout(dims, RecipeId::MXFP4, list, meta)
+        };
+        // With the tables, the longest tokenizer that still has a reader.
+        let room = MAX_INDEX_BYTES - (2 << 20);
+        assert_eq!(readable(&plan([4096, room, 4096])), Ok(()));
+        let r = readable(&plan([4096, MAX_INDEX_BYTES, 4096]));
+        assert!(matches!(&r, Err(FormatError::Unsupported(m)) if m.contains("a reader takes 1073741824")), "{r:?}");
+
+        let mut many = plan([4096; 3]);
+        let last = many.sections.last().unwrap().clone();
+        many.sections.resize(1 << 16, last.clone());
+        assert_eq!(readable(&many), Ok(()));
+        many.sections.push(last);
+        let r = readable(&many);
+        assert!(matches!(&r, Err(FormatError::Unsupported(m)) if m.starts_with("65537 sections")), "{r:?}");
+    }
 }
