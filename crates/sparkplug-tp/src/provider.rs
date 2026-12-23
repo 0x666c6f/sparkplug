@@ -4,9 +4,14 @@
 //! Nothing here links against either library. The probe loads them, checks that the functions
 //! the data plane needs are exported, and asks rdma-core for its device list; it opens no
 //! device, creates no CUDA context and sends nothing.
+//!
+//! A probe says what is installed, not what is fast. [`plan`] therefore never chooses NCCL's
+//! GPU-initiated networking by itself: that takes a measurement of both data planes on the pair
+//! ([`plan_measured`]), and none exists.
 use crate::dl::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
+use std::time::Duration;
 
 /// Names tried for rdma-core's verbs library.
 pub const VERBS_SONAMES: [&str; 2] = ["libibverbs.so.1", "libibverbs.so"];
@@ -210,10 +215,35 @@ pub fn probe() -> Probe {
 /// Who rings the doorbell of the network adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataPlane {
-    /// A device thread, through NCCL's GPU-initiated networking.
+    /// A device thread, through NCCL's GPU-initiated networking. Planned only on a measurement
+    /// ([`plan_measured`]); the path itself is not written.
     GpuInitiated,
-    /// A pinned host thread that posts the RDMA WRITE when a device kernel raises a flag.
+    /// A pinned host thread that posts the RDMA WRITE when a device kernel raises a flag: ADR-009's
+    /// default, and what `verbs::Posting::Proxy` is.
     CpuProxy,
+}
+
+/// The same exchange timed through each data plane, on the pair of machines that is planned for and
+/// by whoever starts the ranks. It is the evidence ADR-009 asks for before the device may ring the
+/// doorbell: "only if `libnccl` ≥ 2.28.7 is found and measures faster".
+///
+/// Nothing produces one today. No link between two Sparks has been measured, and NCCL's path is not
+/// written, so there is no second time to take: every plan of this crate is the proxy. The one
+/// published pair, 16.7 µs against 18.0 µs per ping-pong round trip, is of H100s over InfiniBand
+/// `[PUBLISHED: arXiv 2511.15076]` and says nothing of a GB10 with a ConnectX-7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataPlaneTimes {
+    /// Through the host proxy.
+    pub cpu_proxy: Duration,
+    /// With the device ringing the doorbell.
+    pub gpu_initiated: Duration,
+}
+
+/// Whether this NCCL has GPU-initiated networking at all: the first release that documents it or a
+/// later one, with the window registration its device API builds on. Necessary for
+/// [`DataPlane::GpuInitiated`], and not enough.
+pub fn offers_gpu_initiated(nccl: &Provider<NcclInfo>) -> bool {
+    matches!(nccl, Provider::Ready(n) if n.version >= NCCL_GIN_MIN && n.window_api)
 }
 
 /// Why the engine runs on one rank.
@@ -244,9 +274,20 @@ pub enum Plan {
 }
 
 /// Decides between TP = 1 and TP = 2 from a probe. TP = 2 needs a ConnectX-7; other RDMA devices
-/// beside one are left alone. NCCL is optional: without it, or below the first release with
-/// GPU-initiated networking, the data plane is the host proxy.
+/// beside one are left alone. The data plane is the host proxy, whatever NCCL the probe found: a
+/// library that offers GPU-initiated networking has not thereby been measured
+/// ([`plan_measured`]).
 pub fn plan(requested_ranks: usize, probe: &Probe) -> Plan {
+    plan_measured(requested_ranks, probe, None)
+}
+
+/// [`plan`] with the measurement that alone can change the data plane. The device rings the
+/// doorbell if NCCL offers it ([`offers_gpu_initiated`]) *and* `measured` has it strictly faster
+/// than the proxy; without a measurement, at equal times, or with an NCCL that cannot do it, the
+/// proxy stays. The comparison is ADR-009's "measures faster" and nothing more: no margin is
+/// applied, because no measurement exists from which one could be taken. Whoever measures decides
+/// what its two times are of, the same for both.
+pub fn plan_measured(requested_ranks: usize, probe: &Probe, measured: Option<DataPlaneTimes>) -> Plan {
     if requested_ranks <= 1 {
         return Plan::Tp1(Tp1Reason::Requested);
     }
@@ -266,7 +307,8 @@ pub fn plan(requested_ranks: usize, probe: &Probe) -> Plan {
     if devices.is_empty() {
         return Plan::Tp1(Tp1Reason::NoConnectX7(names(&mut verbs.devices.iter())));
     }
-    let gpu_initiated = matches!(&probe.nccl, Provider::Ready(n) if n.version >= NCCL_GIN_MIN && n.window_api);
+    let faster = measured.is_some_and(|times| times.gpu_initiated < times.cpu_proxy);
+    let gpu_initiated = offers_gpu_initiated(&probe.nccl) && faster;
     Plan::Tp2 { devices, data_plane: if gpu_initiated { DataPlane::GpuInitiated } else { DataPlane::CpuProxy } }
 }
 
@@ -340,16 +382,37 @@ mod tests {
         assert_eq!(soft, RdmaDevice { name: "rxe0".into(), pci: None });
     }
 
+    /// ADR-009: the host proxy is the default, and the device rings the doorbell "only if `libnccl` ≥ 2.28.7
+    /// is found and measures faster". Found was enough.
     #[test]
-    fn the_data_plane_follows_what_nccl_offers() {
+    fn the_data_plane_is_the_proxy_unless_the_other_was_measured_faster() {
         let devices = ["rocep1s0f0", "roceP2p1s0f0"];
-        let with = |n: Provider<NcclInfo>| plan(2, &Probe { verbs: verbs(&devices), nccl: n });
         let tp2 = |data_plane| Plan::Tp2 { devices: devices.iter().map(|d| (*d).to_string()).collect(), data_plane };
-        assert_eq!(with(nccl((2, 32, 6), true)), tp2(DataPlane::GpuInitiated));
-        assert_eq!(with(nccl((2, 28, 7), true)), tp2(DataPlane::GpuInitiated));
-        assert_eq!(with(nccl((2, 28, 3), true)), tp2(DataPlane::CpuProxy), "older than the first release with GPU-initiated networking");
-        assert_eq!(with(nccl((2, 32, 6), false)), tp2(DataPlane::CpuProxy));
-        assert_eq!(with(Provider::Missing("not installed".into())), tp2(DataPlane::CpuProxy), "NCCL is optional");
+        let with = |n: Provider<NcclInfo>| plan(2, &Probe { verbs: verbs(&devices), nccl: n });
+        for found in
+            [nccl((2, 32, 6), true), nccl((2, 28, 7), true), nccl((2, 28, 3), true), nccl((2, 32, 6), false), Provider::Missing("not installed".into())]
+        {
+            assert_eq!(with(found.clone()), tp2(DataPlane::CpuProxy), "{found:?}: found or not, nothing was measured");
+        }
+        let us = Duration::from_micros;
+        let measured = |n: Provider<NcclInfo>, cpu_proxy, gpu_initiated| {
+            plan_measured(2, &Probe { verbs: verbs(&devices), nccl: n }, Some(DataPlaneTimes { cpu_proxy: us(cpu_proxy), gpu_initiated: us(gpu_initiated) }))
+        };
+        // Faster by any amount, and only faster: the times are whatever was measured, these are not.
+        assert_eq!(measured(nccl((2, 32, 6), true), 20, 19), tp2(DataPlane::GpuInitiated));
+        assert_eq!(measured(nccl((2, 28, 7), true), 20, 19), tp2(DataPlane::GpuInitiated), "the first release with GPU-initiated networking");
+        assert_eq!(measured(nccl((2, 32, 6), true), 20, 20), tp2(DataPlane::CpuProxy), "as fast is not faster");
+        assert_eq!(measured(nccl((2, 32, 6), true), 19, 20), tp2(DataPlane::CpuProxy));
+        // A measurement cannot give a library what it does not have.
+        assert_eq!(measured(nccl((2, 28, 3), true), 20, 1), tp2(DataPlane::CpuProxy), "older than the first release with GPU-initiated networking");
+        assert_eq!(measured(nccl((2, 32, 6), false), 20, 1), tp2(DataPlane::CpuProxy), "no window registration");
+        assert_eq!(measured(Provider::Missing("not installed".into()), 20, 1), tp2(DataPlane::CpuProxy), "NCCL is optional");
+        assert!(offers_gpu_initiated(&nccl((2, 28, 7), true)) && !offers_gpu_initiated(&nccl((2, 28, 6), true)));
+        // Nor a second rank its link.
+        let spark_a = Probe { verbs: verbs(&[]), nccl: nccl((2, 32, 6), true) };
+        let faster = Some(DataPlaneTimes { cpu_proxy: us(20), gpu_initiated: us(1) });
+        assert_eq!(plan_measured(2, &spark_a, faster), Plan::Tp1(Tp1Reason::NoRdmaDevice));
+        assert_eq!(plan_measured(1, &Probe { verbs: verbs(&devices), nccl: nccl((2, 32, 6), true) }, faster), Plan::Tp1(Tp1Reason::Requested));
     }
 
     #[test]

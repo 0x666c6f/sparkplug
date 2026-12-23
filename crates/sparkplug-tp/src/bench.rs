@@ -14,11 +14,28 @@
 //!   one-way time of a put and its flag, as ADR-009's link model counts it.
 //! - **All-reduce.** Both ranks call [`Collectives::all_reduce`] at one exchange point with
 //!   values that differ in every iteration and check the sum bit for bit against `p0 + p1`. A
-//!   sample is one call on this rank, wait for the peer included: the time an exchange costs a
-//!   step.
+//!   sample is the mean of what the two ranks' calls of one iteration took: the time an exchange
+//!   costs a step whose ranks post together.
 //!
 //! The checks run outside the timed window. They make a stale, torn or misrouted message an
 //! error instead of a fast sample (gate G-T0 asks for checked exchanges).
+//!
+//! **Why the mean of two calls.** A rank that posts a time `d` after its peer waits `d` less for
+//! the peer's values, and the peer `d` more for its own: one rank's call is the exchange less its
+//! lateness, the other's the exchange plus it. A loop of calls alone takes no `d` back: a rank
+//! that starts its next call when its last one ended and its check and fill are done is late by
+//! the other sign in every iteration, and by whatever the untimed work of one rank took longer
+//! than that of the other. Timed alone, the calls of a rank are short and long in turn, on a link
+//! that did the same thing every time. The sum of the two calls has no `d` in it: it is the two
+//! one-way times, as the round trip of a ping-pong is.
+//!
+//! That holds while the later rank still has to wait when its own `put` has returned. So the ranks
+//! **meet** before every call, in a mailbox of their own: each puts the time of its call before,
+//! once its check and its next fill are done, and waits for that of the other. Neither clock runs
+//! while either rank does untimed work, and what is left of `d` is the flight of a message of one
+//! value. The later rank still waits if the payload flies longer than that by its own `put` or
+//! more; where it does not, at the smallest sizes, a sample is over the exchange by at most half
+//! of that `put`.
 use crate::collective::{self, Collectives};
 use crate::histogram::Histogram;
 use crate::transport::Transport;
@@ -30,9 +47,13 @@ use std::time::{Duration, Instant};
 pub enum Pattern {
     /// Rank 0 writes, rank 1 writes the values back; a sample is half the round trip.
     PingPong,
-    /// Both ranks give a partial and get the sum; a sample is one call.
+    /// Both ranks give a partial and get the sum; a sample is the mean of their two calls.
     AllReduce,
 }
+
+/// The mailbox in which the ranks of an all-reduce meet before each call: the one after those of
+/// its exchange point.
+const MEETING: usize = collective::channels(1);
 
 impl Pattern {
     pub const ALL: [Pattern; 2] = [Pattern::PingPong, Pattern::AllReduce];
@@ -66,12 +87,12 @@ impl Case {
         self.values.saturating_mul(4)
     }
 
-    /// Mailboxes per direction the case needs: one for ping-pong, one double-buffered exchange
-    /// point for the all-reduce.
+    /// Mailboxes per direction the case needs: one for ping-pong; for the all-reduce one
+    /// double-buffered exchange point and the mailbox in which the ranks meet.
     pub const fn channels(&self) -> usize {
         match self.pattern {
             Pattern::PingPong => 1,
-            Pattern::AllReduce => collective::channels(1),
+            Pattern::AllReduce => MEETING + 1,
         }
     }
 
@@ -146,9 +167,9 @@ fn nanos(d: Duration) -> u64 {
 }
 
 /// Runs `case` on this rank of a world of two and returns its samples in nanoseconds: rank 0's
-/// one-way times for ping-pong (rank 1, which only echoes, returns none), each rank's own calls
-/// for the all-reduce. A failed check is a [`TpError::Protocol`] and ends the run, as are more
-/// iterations than can be counted.
+/// one-way times for ping-pong (rank 1, which only echoes, returns none); for the all-reduce the
+/// mean of the two ranks' calls, on either rank. A failed check is a [`TpError::Protocol`] and
+/// ends the run, as are more iterations than can be counted.
 pub fn run(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
     if t.world() != 2 {
         return Err(TpError::Unavailable(format!("the benchmark needs two ranks, not {}", t.world())));
@@ -205,22 +226,44 @@ fn ping_pong(t: &dyn Transport, case: &Case, iterations: u64, timeout: Duration)
 }
 
 fn all_reduce(t: &dyn Transport, case: &Case, iterations: u64, timeout: Duration) -> Result<Histogram, TpError> {
-    let rank = t.rank();
+    let (rank, peer) = (t.rank(), 1 - t.rank());
+    if case.values == 0 {
+        // Every mailbox of a case has the size of its messages, the one of the meeting too.
+        return Err(TpError::Protocol("an all-reduce of 0 values: the ranks tell each other their times in a mailbox of the size of the case".into()));
+    }
     let mut c = Collectives::new(t, &[case.values])?;
     let (mut mine, mut theirs, mut out) = (vec![0f32; case.values], vec![0f32; case.values], vec![0f32; case.values]);
     let mut samples = Histogram::new();
-    for i in 0..iterations {
-        fill(rank, i, &mut mine);
+    // What the call before took on this rank, in nanoseconds.
+    let mut took = 0u64;
+    // One meeting more than there are calls: the last one brings the peer's time of the last call.
+    for i in 0..=iterations {
+        if i < iterations {
+            fill(rank, i, &mut mine);
+        }
+        // As a value, since values are what a mailbox holds. 24 bits of a time are 6 parts in 10⁸
+        // of it, and a bucket of the histogram is 0.39 % wide.
+        let mut word = [0f32];
+        t.put(peer, MEETING, i + 1, &[took as f32])?;
+        t.get(peer, MEETING, i + 1, &mut word, timeout)?;
+        if i > 0 {
+            if !(word[0] >= 0.0 && word[0].is_finite()) {
+                return Err(TpError::Protocol(format!("rank {peer} says that its call of iteration {} took {} ns", i - 1, word[0])));
+            }
+            if i > case.warmup as u64 {
+                samples.record(took.saturating_add(word[0] as u64) / 2);
+            }
+        }
+        if i == iterations {
+            break;
+        }
         let start = Instant::now();
         c.all_reduce(0, &mine, &mut out, timeout)?;
-        let took = start.elapsed();
-        fill(1 - rank, i, &mut theirs);
+        took = nanos(start.elapsed());
+        fill(peer, i, &mut theirs);
         let (p0, p1) = if rank == 0 { (&mine, &theirs) } else { (&theirs, &mine) };
         if let Some(j) = out.iter().zip(p0.iter().zip(p1.iter())).position(|(o, (a, b))| o.to_bits() != (a + b).to_bits()) {
             return Err(TpError::Protocol(format!("iteration {i}: value {j} of the sum is {}, p0 + p1 is {}", out[j], p0[j] + p1[j])));
-        }
-        if i >= case.warmup as u64 {
-            samples.record(nanos(took));
         }
     }
     Ok(samples)
@@ -297,13 +340,38 @@ mod tests {
             });
             assert_eq!(zero.count(), 50, "{pattern:?}");
             assert_eq!(one.count(), if pattern == Pattern::PingPong { 0 } else { 50 });
-            assert_eq!(fabric.puts(), 2 * 55);
+            // The ranks of an all-reduce meet before each of the 55 calls and once after the last.
+            assert_eq!(fabric.puts(), if pattern == Pattern::PingPong { 2 * 55 } else { 2 * 55 + 2 * 56 }, "{pattern:?}");
             assert_eq!(Pattern::parse(pattern.name()), Some(pattern));
         }
         assert!(matches!(
             run(&crate::transport::Loopback, &Case { pattern: Pattern::PingPong, values: 1, warmup: 0, iters: 1 }, Duration::ZERO),
             Err(TpError::Unavailable(_))
         ));
+    }
+
+    /// A link on which a message takes 20 ms, and a rank 1 that is 10 ms behind rank 0. No exchange over this
+    /// link takes less than the 20 ms. A rank that timed its own call alone had the lead of the other in it,
+    /// which is whatever the other did untimed, its fill and its check: 10 ms and 30 ms in turn.
+    #[test]
+    fn an_all_reduce_sample_is_the_exchange_whichever_rank_is_behind() {
+        let latency = Duration::from_millis(20);
+        let case = Case { pattern: Pattern::AllReduce, values: 4, warmup: 0, iters: 6 };
+        let fabric = Fabric::new(2, case.channels(), case.values, Link { latency });
+        let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+        let ranks = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                std::thread::sleep(latency / 2);
+                run(&b, &case, Duration::from_secs(30)).unwrap()
+            });
+            [run(&a, &case, Duration::from_secs(30)).unwrap(), one.join().unwrap()]
+        });
+        let ms = |ns: Option<u64>| ns.unwrap() as f64 / 1e6;
+        for (rank, samples) in ranks.iter().enumerate() {
+            let (min, max) = (ms(samples.min()), ms(samples.max()));
+            assert_eq!(samples.count(), 6, "rank {rank}");
+            assert!(min >= 19.98, "rank {rank}: an exchange of {min:.3} ms over a link of 20 ms; the longest took {max:.3} ms");
+        }
     }
 
     /// Rank 1 echoes iteration 0 honestly and iteration 1 through `fault`, which sees the message
