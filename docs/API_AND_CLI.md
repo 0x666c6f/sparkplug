@@ -1048,7 +1048,7 @@ control tokens are left out of the text. The rest:
 | `max_tokens` | integer | default 16, as at OpenAI. 0 with `echo` and `logprobs` only: how likely the prompt is, and no answer |
 | `n`, `best_of` | integer 1–128 | `best_of` answers are generated per prompt and the `n` likeliest per token returned; not more than `n` with `stream`. A request can have 2,048 answers |
 | `logprobs` | integer 0–20 | the columns `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`. The sampled token is always among the alternatives, and one that is no text by itself is `bytes:\xc3` |
-| `echo` | boolean | the answers begin with the prompt. With `logprobs` its tokens are listed as well, before those of the answer; the first one's `token_logprobs` and `top_logprobs` are `null` |
+| `echo` | boolean | the answers begin with the prompt. With `logprobs` its tokens are listed as well, before those of the answer; the first one's `token_logprobs` and `top_logprobs` are `null`. `ignore_eos` is about the answer behind it |
 | `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
 | `suffix` | string | refused unless empty |
 | `response_format` | object | refused unless `{"type":"text"}`: chats and responses can be held to a format (§6.5) |

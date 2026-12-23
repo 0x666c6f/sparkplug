@@ -402,7 +402,6 @@ All notable changes to this project are documented in this file. The format is b
   up to has to be in [-100, 100].
 - `/v1/completions` with `--strict-requests` takes `response_format` `{"type": "text"}` and `null` as it does without
   the option, and refuses a JSON format with the same error in both.
-- `/v1/completions`: `echo` with `logprobs` and `ignore_eos` is refused with `param: "ignore_eos"`; the error had no `param`.
 - `/v1/chat/completions` and `/v1/responses`: with `tool_choice: "required"` or a named function every call has the name of
   a tool of the request, also if none is `strict`. `ignore_eos` with such a request is 400 `invalid_value`; only a named
   function with `parallel_tool_calls: false` still takes it.
@@ -413,6 +412,8 @@ All notable changes to this project are documented in this file. The format is b
   `output_config.format` in `/v1/messages`.
 - `/metrics`: `device_errors_total` no longer counts requests that were refused with 400 or 429 after they had begun.
 - `/metrics`: a request that got 503 `queue_timeout` is `rejected` in `requests_total`, and no longer `cancelled`.
+- `/v1/completions` takes `echo` with `logprobs` and `ignore_eos` together: the tokens of the prompt are listed, and the
+  answer behind them goes on past its end.
 
 ## [0.1.0] - 2026-12-22
 

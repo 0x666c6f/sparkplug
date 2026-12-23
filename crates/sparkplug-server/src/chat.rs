@@ -1098,7 +1098,8 @@ pub(crate) async fn read<T: Send + 'static>(
 /// log-probability. The answer goes on behind it.
 fn say(request: &mut GenerateRequest) {
     let rest = request.prompt.split_off(1);
-    request.max_new_tokens += rest.len() as u32;
+    request.dictated = rest.len() as u32;
+    request.max_new_tokens += request.dictated;
     request.constraint = Some(Box::new(Dictation::of(&rest)));
 }
 

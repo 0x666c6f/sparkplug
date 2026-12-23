@@ -499,9 +499,6 @@ async fn a_request_that_is_wrong_says_what_is() {
         (json!({"max_tokens": 0, "echo": true, "logprobs": 1, "prompt": [[300, 301], [300]]}), "max_tokens"),
         // The engine stops at an end token.
         (json!({"echo": true, "logprobs": 1, "prompt": [300, 2, 301]}), "prompt"),
-        // And has nobody say a prompt for an answer that no token ends.
-        (json!({"echo": true, "logprobs": 1, "ignore_eos": true}), "ignore_eos"),
-        (json!({"echo": true, "logprobs": 0, "ignore_eos": true, "max_tokens": 0, "stream": true}), "ignore_eos"),
         (json!({"stop": ["a", "b", "c", "d", "e"]}), "stop"),
         (json!({"stream_options": {"include_usage": 1}}), "stream_options.include_usage"),
         // 17 prompts with 128 answers each are more than 2,048.
@@ -532,24 +529,34 @@ async fn a_request_that_is_wrong_says_what_is() {
     rig.answer(PATH, &body(json!({"prompt": "a", "messages": [], "best_effort": true}))).await;
 }
 
-/// §6.9: a request that is refused for one of its fields is told which. The engine refuses this one too, and
-/// knows no fields; each of the two that are left is a request it takes.
+/// The tokens of a prompt can be listed for an answer that no token ends: it is the answer there is without them,
+/// and it goes on past every end as well.
 #[tokio::test]
-async fn the_engine_is_not_asked_what_it_would_refuse_without_a_name() {
+async fn a_listed_prompt_goes_with_an_answer_that_no_token_ends() {
     let rig = real(server_config(), EngineOptions::default());
+    let end = rig.tok_id("</s>");
     let ask = |more: Value| {
-        let mut all = json!({"prompt": [300, 301, 302], "max_tokens": 2, "echo": true, "logprobs": 1, "ignore_eos": true});
+        let mut all = json!({"prompt": [300, 301, 302], "max_tokens": 40, "seed": 1, "logprobs": 1, "ignore_eos": true, "logit_bias": {(end.to_string()): 12}});
         all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         body(all)
     };
-    for more in [json!({}), json!({"stream": true}), json!({"max_tokens": 0})] {
-        let (status, v) = rig.post_to(PATH, &ask(more.clone())).await;
-        assert_eq!((status.as_u16(), &v["error"]["code"], &v["error"]["param"]), (400, &json!("invalid_value"), &json!("ignore_eos")), "{more}: {v}");
-        assert!(v["error"]["message"].as_str().unwrap().contains("`echo` and `logprobs`"), "{v}");
-    }
-    let listed = |v: &Value| v["choices"][0]["logprobs"]["tokens"].as_array().map_or(0, Vec::len);
-    assert!(listed(&rig.answer(PATH, &ask(json!({"ignore_eos": false}))).await) >= 3, "the prompt, and what there is of an answer");
-    assert_eq!(listed(&rig.answer(PATH, &ask(json!({"echo": false}))).await), 2, "the answer, which no token ends");
+    let names = |v: &Value| v["choices"][0]["logprobs"]["tokens"].as_array().unwrap().clone();
+    let plain = rig.answer(PATH, &ask(json!({}))).await;
+    assert_eq!((names(&plain).len(), &plain["choices"][0]["finish_reason"]), (40, &json!("length")));
+    assert!(names(&plain)[..39].contains(&json!("</s>")), "an end that it goes past: {plain}");
+    let v = rig.answer(PATH, &ask(json!({"echo": true}))).await;
+    assert_eq!((&names(&v)[3..], &v["choices"][0]["finish_reason"]), (&names(&plain)[..], &json!("length")), "{v}");
+    assert_eq!(v["choices"][0]["text"], format!("{}{}", rig.show(&[300, 301, 302]), plain["choices"][0]["text"].as_str().unwrap()));
+    assert_eq!((v["usage"]["prompt_tokens"].as_u64(), v["usage"]["completion_tokens"].as_u64()), (Some(3), Some(40)));
+    // The same in a stream.
+    let c = chunks(&rig, serde_json::from_str(&ask(json!({"echo": true, "stream": true}))).unwrap()).await;
+    assert_eq!(assembled(&c, 1), [(v["choices"][0]["text"].as_str().unwrap().to_owned(), "length".to_owned())]);
+    // Nothing but the prompt.
+    let v = rig.answer(PATH, &ask(json!({"echo": true, "max_tokens": 0}))).await;
+    assert_eq!((names(&v).len(), v["usage"]["completion_tokens"].as_u64()), (3, Some(0)), "{v}");
+    // Where the end is one, it still is.
+    let v = rig.answer(PATH, &ask(json!({"echo": true, "ignore_eos": false}))).await;
+    assert!(v["choices"][0]["finish_reason"] == "stop" && names(&v).len() < 43, "{v}");
 }
 
 /// What the engine says about a request is told as everywhere.
