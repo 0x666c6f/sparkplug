@@ -12,7 +12,9 @@ import unittest
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Literal, Set, get_args, get_origin, get_type_hints
+from unittest import mock
+from urllib.parse import urlsplit
 
 from support import CLIENTS, DESCRIPTION, PYTHON, Server, Stub, call, for_each_client, forward, new_directory, reply, scripted_model, stream, tiny_fixture, wait_until
 
@@ -28,11 +30,13 @@ from sparkplug_client import (
     NotFoundError,
     RequestTooLargeError,
     TimedOut,
+    ToolCall,
     TransportError,
     UnavailableError,
     UnsupportedError,
     _options,
 )
+from sparkplug_client._core import Core
 from test_openapi import CHAT, COMPLETIONS, RESPONSES, WEATHER, body_of, fields
 
 SCHEMAS = Schemas(json.loads(DESCRIPTION.read_text()))
@@ -182,6 +186,35 @@ class Answers(unittest.TestCase):
         ]:
             self.assertEqual(options.__optional_keys__ - own, fields(body_of(path)).keys() - made - {argument}, path)
 
+    def test_the_options_have_the_values_of_the_file(self):
+        """A type checker goes by these: one that is not there cannot be used, and one that is too many is refused by the server."""
+
+        def values(hint: Any) -> "Set[Any]":
+            return set(get_args(hint)) if get_origin(hint) is Literal else set().union(*map(values, get_args(hint)))
+
+        def listed(schema: Any) -> "Set[Any]":
+            counted = range(schema["minimum"], schema["maximum"] + 1) if "maximum" in schema else ()
+            return set(schema.get("enum", counted)).union(*map(listed, schema.get("anyOf", []))) - {None}
+
+        found = set()
+        for path, options in [(CHAT, _options.ChatOptions), (COMPLETIONS, _options.CompletionOptions), (RESPONSES, _options.ResponseOptions)]:
+            described = fields(body_of(path))
+            for name, hint in get_type_hints(options).items():
+                if values(hint):
+                    self.assertEqual(values(hint), listed(SCHEMAS.at(described[name])), f"{path} {name}")
+                    found.add(name)
+        self.assertEqual(found, {"tool_choice", "reasoning_effort", "x_cache", "x_mtp_k"})
+
+    @for_each_client
+    def test_half_a_character(self, kind):
+        """A model can write half of a surrogate pair into the arguments of a call, and what a tool makes of it goes into the next
+        request. JSON cannot have it, and the server would refuse the whole conversation from then on."""
+        client = kind(self.tiny.url)
+        for text, sent in [("a\ud83d", "a\ufffd"), ("\ude00b", "\ufffdb"), ("\ud83d\ude00", "\U0001f600"), ("\ufeff\ud83d\U0001f600", "\ufeff\ufffd\U0001f600")]:
+            self.assertEqual(call(client, "tokenize", text), call(client, "tokenize", sent))
+            said = ToolCall("a", "f", json.dumps({"x": text})).kwargs()["x"]
+            self.assertEqual(call(client, "tokenize", [{"role": "user", "content": said}]), call(client, "tokenize", [{"role": "user", "content": sent}]))
+
     def test_options_are_checked_by_name(self):
         client = Client(self.tiny.url)
         for method, option, hint in [
@@ -323,14 +356,46 @@ class Errors(unittest.TestCase):
 
     def test_the_address(self):
         with Stub(reply(200, {})) as stub:
-            for ending, path in [("", "/healthz"), ("/", "/healthz"), ("/v1", "/healthz"), ("/v1/", "/healthz"), ("/gpu/v1", "/gpu/healthz")]:
+            for ending, path in [
+                ("", "/healthz"), ("/", "/healthz"), ("/v1", "/healthz"), ("/v1/", "/healthz"), ("/gpu/v1", "/gpu/healthz"), ("//v1", "/healthz"), ("/v1//", "/healthz"),
+                ("/a b/v1", "/a%20b/healthz"), ("/a%20b", "/a%20b/healthz"), ("/é/日", "/%C3%A9/%E6%97%A5/healthz"), ("/~me;a=1", "/~me;a=1/healthz"),
+            ]:
                 Client(stub.url + ending).health()
                 self.assertEqual(stub.received[-1].path, path)
-        for wrong in ("127.0.0.1:8000", "ftp://x", "http://", "http://x/?a=b", "http://me:pw@x"):
+        for wrong in ("127.0.0.1:8000", "ftp://x", "http://", "http://x/?a=b", "http://me:pw@x", "http://a..b", f"http://{'a' * 64}.example", "http://x:65536"):
             with self.assertRaises(ValueError):
                 Client(wrong)
         with self.assertRaises(ValueError):
             Client(api_key="a\nb")
+        with self.assertRaisesRegex(TransportError, "^could not connect to 127.0.0.1:0: "):  # And not to 80.
+            Client("http://127.0.0.1:0").health()
+
+    @for_each_client
+    def test_a_name_with_letters_of_its_own(self, kind):
+        with Stub(reply(200, {})) as stub:
+            port = urlsplit(stub.url).port
+            found = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+            for name, sent in [("Bücher.example", "xn--bcher-kva.example"), ("例え.example", "xn--r8jz45g.example"), ("Plain.example", "Plain.example")]:
+                with mock.patch.object(socket, "getaddrinfo", return_value=found) as asked:
+                    self.assertEqual(call(kind(f"http://{name}:{port}/v1"), "health"), {})
+                self.assertEqual(asked.call_args[0][0], sent.lower())
+                self.assertIn(f"\r\nHost: {sent}:{port}\r\n", stub.received[-1].head)
+
+    @for_each_client
+    def test_times_that_are_none(self, kind):
+        """No time at all is a mistake. More than the system can count is no limit, and must not become a few milliseconds."""
+        for name in ("timeout", "connect_timeout"):
+            for seconds in (0, -1, float("nan")):
+                with self.assertRaisesRegex(ValueError, f"^{name} is a number of seconds above 0, or None to wait for ever, not {seconds}$"):
+                    kind(**{name: seconds})
+
+        def later(connection: Any, received: Any) -> None:
+            time.sleep(0.05)
+            connection.sendall(reply(200, {}))
+
+        with Stub(later) as stub:
+            for seconds in (None, float("inf"), 1e12, (2**32 + 4) / 1000):
+                self.assertEqual(call(kind(stub.url, timeout=seconds, connect_timeout=seconds), "health"), {})
 
     @for_each_client
     def test_a_newer_server(self, kind):
@@ -352,6 +417,24 @@ class Errors(unittest.TestCase):
         for method, answers in [("chat_stream", [{**chunk("x", "new"), "new": 0}, "[DONE]"]), ("respond_stream", events)]:
             with Stub(stream(*answers)) as stub:
                 self.assertEqual(call(kind(stub.url, model="m"), method, "Hi")[1].text, "x")
+
+    def test_a_model_without_a_name(self):
+        """An environment variable that is empty, say. It is as if there were none."""
+        with Stub(reply(200, {"data": [{"id": "found", "max_model_len": 1}]}), reply(200, {"choices": [{"text": "x"}]})) as stub:
+            Client(stub.url, model="").complete("Hi")
+        self.assertEqual(stub.received[-1].json["model"], "found")
+
+    def test_the_model_goes_when_it_has_just_been_found(self):
+        """Another thread has been told at this very moment that there is no such model. This one asks with the name that it has got."""
+
+        class Forgetful(Core):
+            _found_model = property(lambda self: None, lambda self, name: None)
+
+        with Stub(reply(200, {"data": [{"id": "found", "max_model_len": 1}]}), reply(200, {"choices": [{"text": "x"}]})) as stub:
+            client = Client(stub.url)
+            client._core.__class__ = Forgetful
+            client.complete("Hi")
+        self.assertEqual(stub.received[-1].json["model"], "found")
 
     def test_the_model_is_looked_up_again_when_it_has_gone(self):
         def models(name: str) -> bytes:

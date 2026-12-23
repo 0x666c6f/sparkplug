@@ -5,11 +5,11 @@ import asyncio
 import os
 import ssl
 import threading
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Generic, List, Optional, Sequence, TypeVar, Union
+from urllib.parse import quote
 
-from ._answers import ChatAnswer, ChatReader, Chunk, Completion, CompletionReader, Response, ResponseEvent, ResponseReader
-from ._core import Core, next_item
+from ._answers import ChatAnswer, ChatReader, Chunk, Completion, CompletionReader, Model, Response, ResponseEvent, ResponseReader, Tokens
+from ._core import Core, next_item, understood
 from ._errors import TransportError
 from ._formats import Prompt
 from ._http import Reply
@@ -29,33 +29,8 @@ CHAT, COMPLETIONS, RESPONSES = "/v1/chat/completions", "/v1/completions", "/v1/r
 WITH_USAGE = {"stream_options": {"include_usage": True}}
 
 
-@dataclass(frozen=True)
-class Tokens:
-    """What a text or a conversation is to the model."""
-
-    count: int
-    tokens: List[int]
-    #: The text of each token, if `return_token_strs` asked for it.
-    token_strs: Optional[List[str]]
-    #: The most tokens a prompt and its answer can have together.
-    max_model_len: int
-
-    @classmethod
-    def of(cls, raw: Dict[str, Any]) -> Tokens:
-        return cls(raw["count"], raw["tokens"], raw["token_strs"], raw["max_model_len"])
-
-
-@dataclass(frozen=True)
-class Model:
-    """A name the server knows its model by."""
-
-    id: str
-    max_model_len: int
-    raw: Dict[str, Any] = field(repr=False)
-
-    @classmethod
-    def of(cls, raw: Dict[str, Any]) -> Model:
-        return cls(raw["id"], raw["max_model_len"], raw)
+def _all_models(raw: Dict[str, Any]) -> List[Model]:
+    return [Model.of(model) for model in raw["data"]]
 
 
 class Stream(Generic[Piece, Answer]):
@@ -231,7 +206,7 @@ class _Settings:
     model            the model of requests that name none. Default: the first one the server lists
     timeout          seconds to wait for the next bytes of an answer; None waits for ever. An answer that
                      is no stream comes in one piece, when all of it is generated
-    connect_timeout  seconds to wait for a connection
+    connect_timeout  seconds to wait for a connection; if the host has several addresses, for one to each
     retries          how often a request is sent again that the server has no room for (429) or is not
                      there for yet (503). It waits as long as the server asks for, and longer each time.
                      Nothing else is sent again, and nothing at all of which a part has arrived
@@ -272,7 +247,7 @@ class Client(_Settings):
         more than the API does: `tools` takes functions, `tool_choice` one of these functions, and
         `prediction` a string. `extra` has fields for the request that this client does not know.
         """
-        return ChatAnswer.of(run(self._core.generate(CHAT, chat_body(messages, options))))
+        return run(self._core.generate(CHAT, ChatAnswer.of, chat_body(messages, options)))
 
     def chat_stream(self, messages: Messages, **options: Unpack[ChatOptions]) -> Stream[Chunk, ChatAnswer]:
         """`chat`, piece by piece as the model writes."""
@@ -283,7 +258,7 @@ class Client(_Settings):
         `POST /v1/completions`; without `max_tokens` it ends after 16 tokens.
 
         The prompt may also be tokens, a list of either, or one that a `ChatFormat` has laid out."""
-        return Completion.of(run(self._core.generate(COMPLETIONS, completion_body(prompt, options))))
+        return run(self._core.generate(COMPLETIONS, Completion.of, completion_body(prompt, options)))
 
     def complete_stream(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Stream[Chunk, Completion]:
         """`complete`, piece by piece as the model writes."""
@@ -291,7 +266,7 @@ class Client(_Settings):
 
     def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
         """`chat` by OpenAI's newer endpoint, `POST /v1/responses`: the conversation is a list of items."""
-        return Response.of(run(self._core.generate(RESPONSES, response_body(input, options))))
+        return run(self._core.generate(RESPONSES, Response.of, response_body(input, options)))
 
     def respond_stream(self, input: Messages, **options: Unpack[ResponseOptions]) -> Stream[ResponseEvent, Response]:
         """`respond`, event by event as the model writes."""
@@ -300,28 +275,28 @@ class Client(_Settings):
     def tokenize(self, text: Union[Messages, Prompt], **options: Unpack[TokenizeOptions]) -> Tokens:
         """The tokens of a text, or of a conversation as `chat` would send it to the model: with the same
         options, its `count` is the length of that prompt. Also those of a prompt that is laid out already."""
-        return Tokens.of(run(self._core.tokenize(tokenize_body(text, options))))
+        return run(self._core.tokenize(tokenize_body(text, options)))
 
     def detokenize(self, tokens: Sequence[int]) -> str:
         """The text of some tokens."""
-        return run(self._core.ask("POST", "/detokenize", {"tokens": list(tokens)}))["prompt"]
+        return run(self._core.ask("POST", "/detokenize", lambda raw: raw["prompt"], {"tokens": list(tokens)}))
 
     def models(self) -> List[Model]:
         """The names the server knows its model by."""
-        return [Model.of(raw) for raw in run(self._core.models())]
+        return run(self._core.ask("GET", "/v1/models", _all_models))
 
     def model(self, id: str) -> Model:
         """One of the names of `models`; a `NotFoundError` if it is none."""
-        return Model.of(run(self._core.model(id)))
+        return run(self._core.ask("GET", f"/v1/models/{quote(id)}", Model.of))
 
     def health(self) -> Dict[str, Any]:
         """How the server is. Its `status` is `ready` if it takes requests; then `active` and
         `queue_depth` say how many are running and waiting."""
-        return run(self._core.ask("GET", "/healthz", expected=(200, 503)))
+        return run(self._core.ask("GET", "/healthz", lambda raw: {**raw}, expected=(200, 503)))
 
     def metrics(self) -> str:
         """The counters and measurements of the server, as Prometheus reads them."""
-        return run(self._core.fetch("GET", "/metrics")).decode()
+        return understood(run(self._core.fetch("GET", "/metrics")), bytes.decode)
 
 
 class AsyncClient(_Settings):
@@ -332,43 +307,43 @@ class AsyncClient(_Settings):
     _connection = AsyncConnection
 
     async def chat(self, messages: Messages, **options: Unpack[ChatOptions]) -> ChatAnswer:
-        return ChatAnswer.of(await self._core.generate(CHAT, chat_body(messages, options)))
+        return await self._core.generate(CHAT, ChatAnswer.of, chat_body(messages, options))
 
     def chat_stream(self, messages: Messages, **options: Unpack[ChatOptions]) -> AsyncStream[Chunk, ChatAnswer]:
         body = chat_body(messages, options)
         return AsyncStream(lambda: self._core.stream(CHAT, body, WITH_USAGE), ChatReader())
 
     async def complete(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Completion:
-        return Completion.of(await self._core.generate(COMPLETIONS, completion_body(prompt, options)))
+        return await self._core.generate(COMPLETIONS, Completion.of, completion_body(prompt, options))
 
     def complete_stream(self, prompt: Text, **options: Unpack[CompletionOptions]) -> AsyncStream[Chunk, Completion]:
         body = completion_body(prompt, options)
         return AsyncStream(lambda: self._core.stream(COMPLETIONS, body, WITH_USAGE), CompletionReader())
 
     async def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
-        return Response.of(await self._core.generate(RESPONSES, response_body(input, options)))
+        return await self._core.generate(RESPONSES, Response.of, response_body(input, options))
 
     def respond_stream(self, input: Messages, **options: Unpack[ResponseOptions]) -> AsyncStream[ResponseEvent, Response]:
         body = response_body(input, options)
         return AsyncStream(lambda: self._core.stream(RESPONSES, body, {}), ResponseReader())
 
     async def tokenize(self, text: Union[Messages, Prompt], **options: Unpack[TokenizeOptions]) -> Tokens:
-        return Tokens.of(await self._core.tokenize(tokenize_body(text, options)))
+        return await self._core.tokenize(tokenize_body(text, options))
 
     async def detokenize(self, tokens: Sequence[int]) -> str:
-        return (await self._core.ask("POST", "/detokenize", {"tokens": list(tokens)}))["prompt"]
+        return await self._core.ask("POST", "/detokenize", lambda raw: raw["prompt"], {"tokens": list(tokens)})
 
     async def models(self) -> List[Model]:
-        return [Model.of(raw) for raw in await self._core.models()]
+        return await self._core.ask("GET", "/v1/models", _all_models)
 
     async def model(self, id: str) -> Model:
-        return Model.of(await self._core.model(id))
+        return await self._core.ask("GET", f"/v1/models/{quote(id)}", Model.of)
 
     async def health(self) -> Dict[str, Any]:
-        return await self._core.ask("GET", "/healthz", expected=(200, 503))
+        return await self._core.ask("GET", "/healthz", lambda raw: {**raw}, expected=(200, 503))
 
     async def metrics(self) -> str:
-        return (await self._core.fetch("GET", "/metrics")).decode()
+        return understood(await self._core.fetch("GET", "/metrics"), bytes.decode)
 
 
 for _name, _method in vars(AsyncClient).items():

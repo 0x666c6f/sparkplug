@@ -89,6 +89,33 @@ class Repeats(unittest.TestCase):
             self.assertTrue(25 < self.pauses[0] < 38, self.pauses)
 
     @for_each_client
+    def test_a_time_that_nobody_can_read(self, kind):
+        """It is as if there were none, and no reason to give up."""
+        for value in ("soon", "", "nan", "Thu, 09 Jul 99999999999999999999 12:00:00 GMT", "Thu, 09 Jul 2026 12:00:00 +99999999999"):
+            with self.against(kind, error(503, "not_ready", Retry_After=value), HELLO) as (client, _):
+                self.assertEqual(call(client, "chat", "Hi").text, "Hello")
+                self.assert_pauses(0.5)
+
+    @for_each_client
+    def test_a_time_without_an_end(self, kind):
+        for value in ("inf", "1e999", "9" * 5000):
+            with self.against(kind, error(503, "not_ready", Retry_After=value)) as (client, server):
+                with self.assertRaises(UnavailableError) as caught:
+                    call(client, "chat", "Hi")
+                self.assertEqual((caught.exception.retry_after, len(server.received), self.pauses), (float("inf"), 1, []))
+
+    @for_each_client
+    def test_an_error_that_breaks_off(self, kind):
+        """The status comes before the explanation, and says enough: the server has done nothing yet."""
+        full = error(429, "queue_full", Retry_After=1)
+        with self.against(kind, full[:-20], full[:full.index(b"\r\n\r\n") + 4], HELLO) as (client, server):
+            self.assertEqual(call(client, "chat", "Hi").text, "Hello")
+            self.assertEqual(len(server.received), 3)
+            self.assert_pauses(1, 1)
+        with self.against(kind, reply(502, b"<h1>Bad gateway</h1>")[:-5]) as (client, _), self.assertRaisesRegex(ServerError, r"^<h1>Bad gateway \(502\)$"):
+            call(client, "chat", "Hi")
+
+    @for_each_client
     def test_without_a_time_it_waits_longer_and_longer(self, kind):
         with self.against(kind, error(503, "shutting_down"), retries=6) as (client, server):
             with self.assertRaises(UnavailableError):
