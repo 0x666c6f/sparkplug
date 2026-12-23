@@ -271,6 +271,10 @@ connection at all: `sparkplug serve` listens when the model is loaded, and until
 answer takes. For a stream it is the time between two signs of life: until the first piece is there, the server sends one
 every 15 s, however long the queue or the prompt is.
 
+`timeout` and `connect_timeout` are seconds above 0, or `None` to wait for ever. Anything else, such as 0, is a
+`ValueError` when the client is made. If the host has several addresses, each of them gets `connect_timeout`, with
+`AsyncClient` as with `Client`.
+
 ## What differs from OpenAI
 
 [`sdk/openapi.json`](../sdk/openapi.json) has every field. What matters most to who comes from there:
