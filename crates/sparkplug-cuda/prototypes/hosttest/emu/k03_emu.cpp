@@ -19,7 +19,7 @@ alignas(128) thread_local float part[kRegion / 4u];
 #include "../../k03_small_m/k03_small_m.cu"
 
 bool spk_linear_batch_takes(const SpkLinearArgs*) { return false; }
-SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs*) { return spk_fail(rt, SPK_E_UNSUPPORTED, "the batch kernels are not here"); }
+SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs*, bool) { return spk_fail(rt, SPK_E_UNSUPPORTED, "the batch kernels are not here"); }
 
 extern "C" {
 
