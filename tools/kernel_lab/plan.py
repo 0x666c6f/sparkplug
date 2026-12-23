@@ -248,6 +248,8 @@ class Step(Program):
     def __init__(self, shape, build=Build(), g=NANO, head="screen", context=5633, same_text=False):
         """`same_text`: the streams run one text, half of them a step ahead, as they do if prod-bench sends every
         stream the same prompt and seed. Their rows are then those of two windows."""
+        if shape.streams < 1 or shape.k < 0 or shape.drafts < -1 or context < 0:
+            raise ValueError(f"no such step: {shape.streams} streams, K = {shape.k}, {shape.drafts} drafts, {context} positions before it")
         if shape.rows > STEP_ROWS or shape.streams > MAX_ENTRIES:
             raise ValueError(f"{shape.streams} x {shape.window} rows: a step has at most {STEP_ROWS} rows and {MAX_ENTRIES} streams")
         super().__init__(g, build, shape.rows, shape.window, steps=True)
@@ -725,9 +727,11 @@ def check(path):
     print(table(["step", "steps", "kernels", "in graphs of", "planned", ""], rows))
     for ran, planned in sorted(reading.other_shapes()):
         print(f"ran {ran}; planned {planned}")
-    passes, loose = prefill_passes(export.eager(), max((fit for fit in reading.fits if fit is not None), default=EXACT), reading.build or Build())
-    if passes:
-        print("prefill as planned, rows (kernels):", ", ".join(f"{rows} ({n})" for rows, _, n in sorted(passes)))
+    loosest = max((fit for fit in reading.fits if fit is not None), default=EXACT)
+    passes, loose = prefill_passes(export.eager(), loosest, reading.build or Build())
+    if passes:  # held to no more than the steps were
+        by = {EXACT: "", NAMED: " by the kernels' names", ALIKE: " by the kernels' names without their arguments"}[loosest]
+        print(f"prefill as planned{by}, rows (kernels):", ", ".join(f"{rows} ({n})" for rows, _, n in sorted(passes)))
     in_steps = sum(len(nodes) for graphs, _ in reading.steps for nodes in graphs)
     in_prefill, probe = sum(n for _, _, n in passes), loose.pop("k_stream_read", 0)
     cut = len(export.kernels) - in_steps - len(export.eager())
@@ -766,6 +770,7 @@ def total(step, field):
 
 
 def grid_table(streams, ks, context):
+    """A line for every step there is, and why the others are none. ValueError if all of them are none."""
     rows, refused = [], []
     for n, k in itertools.product(streams, ks):
         try:
@@ -775,6 +780,8 @@ def grid_table(streams, ks, context):
             continue
         once, read, state = (total(s, f) for f in ("once", "read", "state"))
         rows.append([n, k, s.rows, len(s.calls), len(s.launches), " + ".join(map(str, s.graphs())), mb(once), mb(read), mb(state), f"{(read + state) / PRACTICAL_BW * 1e3:.1f}", "yes" if k == default_k(n) else ""])
+    if not rows:
+        raise ValueError("\n".join(refused))
     head = ["streams", "K", "rows", "calls", "launches", "in graphs of", "weights MB", "as read MB", "state MB", "ms at 225 GB/s", "default"]
     return "\n".join([table(head, rows, left=0), *refused])
 
@@ -832,6 +839,8 @@ def main(argv=None):
                 ap.error("--list and --drafts take one --streams and one --k")
             k = a.k[0]
             step = Step(Shape(a.streams[0], k, a.drafts if a.drafts is not None else k or -1), context=a.context)
+            if step.shape.drafts > most_k(step.streams):
+                raise ValueError(f"{step.shape}: the next step has room for {most_k(step.streams)} a stream at most")
             print(f"{step.shape}: {len(step.calls)} launcher calls, {len(step.launches)} launches in graphs of {' + '.join(map(str, step.graphs()))}\n")
             print(launch_table(step) if a.list else step_table(step) + "\n" + NOTES)
         else:

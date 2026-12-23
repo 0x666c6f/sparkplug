@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Tests of report.py and of the helpers in lab.py. The last class compiles two toy kernels, if nvcc is there."""
+"""Tests of report.py. The last class compiles two toy kernels, if nvcc is there."""
 import contextlib
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
+import limits  # noqa: E402
 import report  # noqa: E402
 from report import BUDGETED, CannotMeasure, compare, parse_ptxas  # noqa: E402
 
@@ -40,17 +40,6 @@ def numbers(**kw):
     return {**dict.fromkeys(BUDGETED, 0), "registers": 40, **kw}
 
 
-class Names(unittest.TestCase):
-    def test_kernel_name(self):
-        for text, name in [
-            ("void <unnamed>::k_expert_line<(int)0, (int)1, (unsigned int)3, (unsigned int)2>(<unnamed>::ExpP)", "k_expert_line<0,1,3,2>"),
-            ("void (anonymous namespace)::k_gdp_step<(unsigned int)16, (unsigned int)3>((anonymous namespace)::GdpStepP)", "k_gdp_step<16,3>"),
-            ("<unnamed>::k_pick_parts(const float *, unsigned int, unsigned int, Pick *)", "k_pick_parts"),
-            ("k_plain", "k_plain"),
-        ]:
-            self.assertEqual(lab.kernel_name(text), name)
-
-
 class Ptxas(unittest.TestCase):
     def test_numbers(self):
         k = parse_ptxas(PTXAS)
@@ -64,6 +53,26 @@ class Ptxas(unittest.TestCase):
     def test_a_kernel_without_a_register_count_is_an_error(self):
         with self.assertRaises(CannotMeasure):
             parse_ptxas(PTXAS.replace("Used 30 registers", "Used some registers"))
+
+    def test_spills_that_ptxas_did_not_give_are_an_error(self):
+        """They used to be 0, so a kernel that spills was within its budget. The same goes for a function it calls."""
+        frame = "32 bytes stack frame, 40 bytes spill stores, 64 bytes spill loads"
+        for old, new, kernel in [
+            (frame, "32 bytes of stack, 40 bytes spilled, 64 bytes filled", "_Zk_linear_u4_batch"),
+            ("    " + frame + "\n", "", "_Zk_linear_u4_batch"),
+            ("    8 bytes stack frame, 4 bytes spill stores, 12 bytes spill loads\n", "", "_Zk_sample_verify"),
+            ("ptxas info    : Function properties for _Zk_pick\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n", "", "_Zk_pick"),
+        ]:
+            with self.subTest(new), self.assertRaisesRegex(CannotMeasure, f"no stack frame and spills for {kernel}"):
+                parse_ptxas(PTXAS.replace(old, new))
+        self.assertEqual(parse_ptxas(PTXAS.replace("stack frame", "stack size")), parse_ptxas(PTXAS))  # an older ptxas
+
+    def test_a_kernel_that_is_listed_twice(self):
+        with self.assertRaisesRegex(CannotMeasure, "_Zk_sample_verify twice"):
+            parse_ptxas(PTXAS + PTXAS)
+
+    def test_no_kernel(self):
+        self.assertEqual(parse_ptxas(""), {})
 
 
 class Compare(unittest.TestCase):
@@ -121,6 +130,44 @@ class Budget(unittest.TestCase):
                 with self.assertRaises(CannotMeasure):
                     report.read_budget(text)
 
+    def test_what_is_no_budget(self):
+        """Such a file ended in a traceback, whose exit status is that of `over budget`, or was a limit nothing exceeds."""
+
+        def kernel(**kw):
+            return {"nvcc": "13.0.88", "arch": "sm_121a", "flags": ["-O3"], "kernels": {"a.cu": {"k_a": numbers(**kw)}}}
+
+        good = json.dumps(kernel())
+        cases = [
+            ("[]", "nvcc"),
+            ("7", "nvcc"),
+            ("", "not a budget file"),
+            (json.dumps({**kernel(), "flags": "-O3"}), "flags"),
+            (json.dumps({**kernel(), "kernels": []}), "kernels"),
+            (json.dumps({**kernel(), "kernels": {"a.cu": None}}), "a.cu"),
+            (json.dumps({**kernel(), "kernels": {"a.cu": {"k_a": 40}}}), "a.cu k_a has 40; expected registers"),
+            (json.dumps(kernel(more=1)), "more; expected registers"),
+            (good.replace('"k_a": {', '"k_a": {"registers": 99, '), "registers is there twice"),
+            (good.replace('{"a.cu": ', '{"a.cu": {}, "a.cu": '), "a.cu is there twice"),
+            *((json.dumps({key: v for key, v in kernel().items() if key != gone}), gone) for gone in kernel()),
+            *((json.dumps(kernel(registers=v)), "k_a: registers") for v in (float("nan"), float("inf"), "40", 40.5, True, None, -1, [])),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "budget.json"
+            path.write_text(good)
+            self.assertEqual(report.read_budget(path), kernel())
+            for text, says in cases:
+                path.write_text(text)
+                with self.subTest(text):
+                    with self.assertRaises(CannotMeasure) as e:
+                        report.read_budget(path)
+                    self.assertIn(says, str(e.exception))
+                    self.assertIn("is not a budget file", str(e.exception))
+            path.write_bytes(b"\xff\xfe")
+            with self.assertRaisesRegex(CannotMeasure, "is not a budget file"):
+                report.read_budget(path)
+            with self.assertRaisesRegex(CannotMeasure, "no budget file"):
+                report.read_budget(d)
+
     def test_the_committed_budget_covers_every_source(self):
         kept, there = set(report.read_budget(report.BUDGET)["kernels"]), {s.name for s in report.sources()}
         self.assertEqual(kept - there, set())
@@ -128,39 +175,125 @@ class Budget(unittest.TestCase):
             self.skipTest(f"budget.json is behind, it has no {', '.join(sorted(there - kept))}: run report.py --write")
 
 
-class Quiet(unittest.TestCase):
-    def test_flag(self):
+class Tools(unittest.TestCase):
+    def test_a_program_that_is_not_there(self):
+        """nvcc may be, and cu++filt beside it not."""
         with tempfile.TemporaryDirectory() as d:
-            flag = Path(d) / "quiet"
-            self.assertFalse(lab.quiet_flag_set(flag))
-            flag.touch()
-            self.assertTrue(lab.quiet_flag_set(flag))
-            old = flag.stat().st_mtime - 31 * 60
-            os.utime(flag, (old, old))
-            self.assertFalse(lab.quiet_flag_set(flag))
+            tools = report.Toolchain({"NVCC": f"{d}/nvcc"})
+            for call, name in ((tools.version, "nvcc"), (lambda: tools.demangle(["_Zk"]), "cu\\+\\+filt")):
+                with self.subTest(name), self.assertRaisesRegex(CannotMeasure, f"cannot run .*/{name}: "):
+                    call()
+            self.assertEqual(tools.demangle([]), [])
 
-    def test_a_folder_counts_by_its_newest_entry(self):
-        with tempfile.TemporaryDirectory() as d:
-            old = Path(d).stat().st_mtime - 31 * 60
-            (Path(d) / "gpu").touch()
-            os.utime(d, (old, old))
-            self.assertTrue(lab.quiet_flag_set(d))
-            os.utime(Path(d) / "gpu", (old, old))
-            self.assertFalse(lab.quiet_flag_set(d))
+    def test_a_message_of_any_bytes(self):
+        """The compiler quotes the line that it cannot compile."""
+        said = report.Toolchain({}).run([sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'caf\\xe9'); sys.exit(1)"])
+        self.assertEqual((said.returncode, said.stderr[:3], len(said.stderr)), (1, "caf", 4))  # what the last one becomes is up to the locale
 
-    def test_waiting(self):
-        with tempfile.TemporaryDirectory() as d:
-            flag, slept, log = Path(d) / "quiet", [], io.StringIO()
-            flag.touch()
 
-            def sleep(seconds):
-                slept.append(seconds)
-                if len(slept) == 2:
-                    flag.unlink()
+ONE_KERNEL = """\
+ptxas info    : Compiling entry function 'k_toy' for 'sm_121a'
+ptxas info    : Function properties for k_toy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 256 bytes smem
+"""
 
-            lab.wait_until_quiet_flag_clears(flag, sleep=sleep, log=log)
-            self.assertEqual(slept, [20, 20])
-            self.assertEqual(log.getvalue().count("waiting"), 1)
+
+class Check(unittest.TestCase):
+    """The command line, with a compiler that says what a test wants to hear."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.crate = Path(tmp.name)
+        self.budget = self.crate / "budget.json"
+        (self.crate / "kernels").mkdir()
+        said = self.said = {}
+
+        class Said(report.Toolchain):
+            def version(self):
+                return "13.0.88"
+
+            def compile(self, src, out, *mode):
+                return said[src.name]
+
+            def demangle(self, names):
+                return names
+
+        self.enterContext(mock.patch.object(report, "Toolchain", Said))
+        self.enterContext(mock.patch.dict(limits._compiled))
+        self.source("toy.cu", ONE_KERNEL)
+
+    def source(self, name, said):
+        (self.crate / "kernels" / name).touch()
+        self.said[name] = said
+
+    def report(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            status = report.main([*args, "--crate", str(self.crate), "--budget", str(self.budget), "--no-wait"])
+        return status, out.getvalue()
+
+    def refused(self, says, *args):
+        """Exit status 2, and the budget is what it was."""
+        before = self.budget.read_bytes() if self.budget.is_file() else None
+        status, out = self.report(*args)
+        self.assertEqual((status, says in out), (2, True), out)
+        self.assertEqual(self.budget.read_bytes() if self.budget.is_file() else None, before)
+
+    def test_good_and_over(self):
+        self.assertEqual(self.report("--write")[0], 0)
+        self.assertEqual(self.report("--check"), (0, "ok: 1 kernels of 1 sources, 0 over budget, 0 below\n"))
+        self.source("toy.cu", ONE_KERNEL.replace("0 bytes spill stores", "60 bytes spill stores"))
+        status, out = self.report("--check")
+        self.assertEqual(status, 1)
+        self.assertIn("OVER BUDGET   toy.cu k_toy: spill_stores 0 -> 60", out)
+
+    def test_a_report_in_other_words(self):
+        self.report("--write")
+        self.source("toy.cu", ONE_KERNEL.replace("0 bytes stack frame, 0 bytes spill stores", "64 bytes of stack, 60 bytes spill stores"))
+        for act in "--check", "--write":
+            self.refused("no stack frame and spills for k_toy", act)
+
+    def test_no_kernel_at_all(self):
+        """--write used to empty the budget then, and an empty budget is one that every --check meets."""
+        self.report("--write")
+        self.source("toy.cu", "")
+        self.refused("ptxas names no kernel in toy.cu, so there is nothing to record", "--write")
+        self.refused("ptxas names no kernel in toy.cu, so there is nothing to check", "--check")
+        report.write_budget(self.budget, "13.0.88", "sm_121a", report.Toolchain().flags, {"toy.cu": {}})
+        self.refused("nothing to check", "--check")
+        self.assertEqual(self.report()[0], 0)  # the table may be empty
+
+    def test_a_source_without_kernels_beside_one_with(self):
+        self.source("glue.cu", "")
+        self.assertEqual(self.report("--write")[0], 0)
+        self.assertEqual(self.report("--check")[0], 0)
+        self.refused("ptxas names no kernel in glue.cu", "--check", "glue")
+
+    def test_every_prefix_has_a_source(self):
+        """A mistyped one beside a good one used to be left out of the check without a word."""
+        self.report("--write")
+        self.assertEqual(self.report("--check", "toy")[0], 0)
+        self.refused("no kernel source starts with k99", "--check", "toy", "k99")
+        self.refused("no kernel source starts with k99, k98", "k99", "toy", "k98")
+
+    def test_a_budget_it_cannot_write_or_read(self):
+        self.budget.mkdir()
+        self.refused("cannot write", "--write")
+        self.refused("no budget file", "--check")
+
+    def test_a_budget_that_nothing_is_over(self):
+        self.report("--write")
+        self.budget.write_text(self.budget.read_text().replace('"registers": 40', '"registers": NaN'))
+        self.refused("k_toy: registers nan is not a limit", "--check")
+
+    def test_a_kernel_nobody_has_measured(self):
+        """limits.py launches one that is neither in the sources compiled here nor in budget.json."""
+        limits._compiled.clear()
+        (self.crate / "budget.json").write_text('{"kernels": {}}')
+        with mock.patch.object(limits, "LAB", self.crate):
+            self.refused("for a new kernel, run report.py --write")
 
 
 TOY = """#include <cuda_runtime.h>

@@ -6,6 +6,7 @@ kernels of one graph launch share its correlation id, and their node ids follow 
 step program launched them, whatever stream they ran on: the side lane of a fork first, then the main one.
 """
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
@@ -14,6 +15,13 @@ from lab import kernel_name
 STEP_BOUNDARY = "k_head_order"  # K13 runs it once in every step (once per entry before the head served a batch)
 STEP_START = "k_embed_gather"
 KERNELS = "CUPTI_ACTIVITY_KIND_KERNEL"
+NUMBERS = "start end streamId correlationId gridX gridY gridZ blockX blockY blockZ staticSharedMemory dynamicSharedMemory registersPerThread".split()
+# What no kernel's row may have, as SQL: a tool would end in a traceback on it, or add up times that never were.
+FAULTS = {f"no {column}": f"typeof({column}) <> 'integer'" for column in NUMBERS} | {
+    "no times (0 is what CUPTI writes then)": "start = 0 and end = 0",
+    "an end before the start": "end < start",
+    "a grid or block of no size": "min(gridX, gridY, gridZ, blockX, blockY, blockZ) < 1",
+}
 
 
 class BadExport(Exception):
@@ -37,25 +45,37 @@ class Kernel(NamedTuple):
 class Export:
     def __init__(self, path):
         self.path = Path(path)
-        if not self.path.is_file():
-            raise BadExport(f"{path}: no such file")
-        # Read only, and without the journal files a writer would leave beside the export.
-        db = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
         try:
-            columns = {row[1] for row in db.execute(f"pragma table_info({KERNELS})")}
-            if not columns:
-                raise BadExport(f"{path}: no {KERNELS} table; it is not an nsys export with CUDA kernels")
-            node = "graphNodeId" if "graphNodeId" in columns else "0"
-            names = {i: kernel_name(text) for i, text in db.execute(f"select id, value from StringIds where id in (select demangledName from {KERNELS})")}
-            rows = db.execute(
-                f"select start, end, streamId, correlationId, {node}, demangledName, gridX, gridY, gridZ, blockX * blockY * blockZ,"
-                f" staticSharedMemory, dynamicSharedMemory, registersPerThread from {KERNELS} order by start, end"
-            )
-            self.kernels = [Kernel(s, e, st, c, n or 0, names[d], (x, y, z), t, ss, ds, r) for s, e, st, c, n, d, x, y, z, t, ss, ds, r in rows]
-        except sqlite3.DatabaseError as e:
+            if not self.path.is_file():
+                raise BadExport(f"{path}: no such file")
+            # Read only, and without the journal files a writer would leave beside the export.
+            with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as db:
+                self.kernels = self._read(db)
+        except (OSError, sqlite3.Error) as e:
             raise BadExport(f"{path}: {e}") from None
-        finally:
-            db.close()
+
+    def _read(self, db):
+        columns = {row[1] for row in db.execute(f"pragma table_info({KERNELS})")}
+        if not columns:
+            raise BadExport(f"{self.path}: no {KERNELS} table; it is not an nsys export with CUDA kernels")
+        faults = " ".join(f"when {is_so} then '{fault}'" for fault, is_so in FAULTS.items())
+        if found := db.execute(f"select case {faults} else '' end as fault, count(*) from {KERNELS} where fault <> '' group by fault").fetchone():
+            raise BadExport(f"{self.path}: {found[0]} in {found[1]:,} of its kernels")
+        names = {}
+        for i, text in db.execute(f"select demangledName, value from (select distinct demangledName from {KERNELS}) left join StringIds on id = demangledName"):
+            if not text or not isinstance(text, str):
+                raise BadExport(f"{self.path}: a kernel without a name (StringIds has none for {i})")
+            names[i] = kernel_name(text)
+        node = "graphNodeId" if "graphNodeId" in columns else "0"
+        if {"graphNodeId", "globalPid"} <= columns:
+            (launched,) = db.execute(f"select count(distinct globalPid) from {KERNELS} where graphNodeId <> 0").fetchone()
+            if launched > 1:
+                raise BadExport(f"{self.path}: graphs of {launched} processes, which a correlation id does not tell apart")
+        rows = db.execute(
+            f"select start, end, streamId, correlationId, {node}, demangledName, gridX, gridY, gridZ, blockX * blockY * blockZ,"
+            f" staticSharedMemory, dynamicSharedMemory, registersPerThread from {KERNELS} order by start, end"
+        )
+        return [Kernel(s, e, st, c, n or 0, names[d], (x, y, z), t, ss, ds, r) for s, e, st, c, n, d, x, y, z, t, ss, ds, r in rows]
 
     def require(self, boundary=STEP_BOUNDARY):
         """Refuses an export without the kernel every step has: a `step` found in it would be an accident."""
@@ -67,8 +87,8 @@ class Export:
 
     def steps(self, boundary=STEP_BOUNDARY):
         """The decode steps in the order they ran, each a list of graph launches, each a list of kernels in
-        program order. A step starts at a graph whose first kernel is the trunk's embedding; one without the
-        boundary kernel (the trace ended in it) is left out."""
+        program order. A step starts at a graph whose first kernel is the trunk's embedding. The last one is left
+        out if it lacks the boundary kernel: the trace ended in it. Any other that does is a step gone wrong."""
         self.require(boundary)
         graphs = {}
         for k in self.kernels:
@@ -81,10 +101,10 @@ class Export:
                 steps.append([nodes])
             elif steps:
                 steps[-1].append(nodes)
-        steps = [graphs for graphs in steps if any(k.name == boundary for nodes in graphs for k in nodes)]
-        if not steps:
+        whole = [any(k.name == boundary for nodes in graphs for k in nodes) for graphs in steps]
+        if not any(whole):
             raise BadExport(f"{self.path}: {boundary} ran, but in no graph that starts with {STEP_START}, so there is no whole decode step")
-        return steps
+        return steps if whole[-1] else steps[:-1]
 
     def eager(self):
         """The kernels launched one by one, in launch order: prefill passes, and the bandwidth probe at start."""

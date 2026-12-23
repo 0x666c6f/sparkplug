@@ -151,6 +151,15 @@ class Launches(unittest.TestCase):
         with self.assertRaises(plan.DoesNotFit):
             Step(Shape(1, 4, 2), FOUR_ROWS)
 
+    def test_refuses_what_is_no_step(self):
+        """Less than none of something gave a plan of negative bytes."""
+        for shape in (0, 2, 2), (-1, 2, 2), (1, -1, 2), (1, -2, 2), (1, 2, -2):
+            with self.subTest(shape), self.assertRaisesRegex(ValueError, "no such step"):
+                Step(Shape(*shape))
+        with self.assertRaisesRegex(ValueError, "-5 positions"):
+            Step(Shape(1, 2, 2), context=-5)
+        self.assertEqual(total([c for c in Step(Shape(1, 2, 2), context=0).calls if c.what == "dsa top-k"], "state"), 0)
+
 
 class Bytes(unittest.TestCase):
     """Against the table of docs/CUDA_KERNELS.md §4.2: K = 2, one stream, the whole INT4 draft head."""
@@ -395,6 +404,30 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("1 steps, 1 as planned", out)
         self.assertIn("40 in steps cut off by the trace", out)
 
+    def test_a_step_that_lost_the_boundary(self):
+        """It is not cut off if others follow. It was left out, and what was left was as planned."""
+        kernels = self.steps((1, 2, 2), (1, 2, 2), (1, 2, 2))
+        status, out = self.check([k for k in kernels if not (k.name == "k_head_order" and k.correlation in (1002, 1003))])
+        self.assertEqual(status, 1, out)
+        self.assertIn("3 steps, 2 as planned", out)
+        self.assertRegex(out, r"NOT AS PLANNED: kernel \d+ of 568 is k_rescore")
+        self.assertIn("0 in steps cut off by the trace", out)
+
+    def test_prefill_is_held_to_no_more_than_the_steps(self):
+        """And then it says so: as planned means to the byte."""
+        prefill, steps = fake_export.eager(Prefill(100)), self.steps((1, 2, 2))
+        other = [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in prefill]
+        for kernels, says in (
+            (prefill + steps, "prefill as planned, rows"),
+            (other + steps, None),
+            (other + [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in steps], "prefill as planned by the kernels' names, rows"),
+        ):
+            self.path.unlink(missing_ok=True)
+            status, out = self.check(kernels)
+            self.assertEqual(status, 0, out)
+            self.assertIn(says or "others, not compared", out)
+            self.assertEqual("prefill as planned" in out, says is not None)
+
     def test_refuses_an_export_without_the_boundary(self):
         kernels = [k for k in self.steps((1, 2, 2)) if k.name != "k_head_order"]
         status, out = self.check(kernels)
@@ -441,6 +474,25 @@ class CommandLine(unittest.TestCase):
         self.assertIn("streams 8, K 4: 8 x 5 rows: a step has at most 32 rows", out)
         self.assertIn("streams 1, K 8: K09: 9 rows per entry; a window has at most 8", out)
         self.assertEqual(run("--streams", 1, "--k", 8)[0], 2)
+
+    def test_a_table_without_a_line(self):
+        """Nothing was planned, so the exit status is not 0; every reason is there."""
+        status, out = run("--streams", "17,18", "--k", "3")
+        self.assertEqual(status, 2)
+        self.assertEqual([line.partition(": ")[0] for line in out.removeprefix("plan: ").splitlines()], ["streams 17, K 3", "streams 18, K 3"])
+        for args in ("--streams", "0"), ("--streams=-1",), ("--context=-5",), ("--k=-2",), ("--streams=-1", "--k", "2"), ("--streams", "1", "--k=-2"):
+            with self.subTest(args):
+                status, out = run(*args)
+                self.assertEqual((status, "no such step" in out, "launches" in out), (2, True, False), out)
+
+    def test_drafts_that_the_next_step_has_no_room_for(self):
+        """32 rows: eight streams make three drafts each at most, whatever window this step has."""
+        for streams, drafts, status in ((8, 3, 0), (8, 4, 2), (1, 7, 0), (5, 5, 0), (5, 6, 2), (16, 1, 0), (16, 2, 2), (16, -1, 0)):
+            with self.subTest(streams=streams, drafts=drafts):
+                got, out = run("--streams", streams, "--k", 1, "--drafts", drafts)
+                self.assertEqual(got, status, out)
+                self.assertEqual("the next step has room for" in out, status == 2)
+        self.assertEqual(run("--streams", 17, "--k", 1, "--drafts", 7), (2, "plan: 17 x 2 rows: a step has at most 32 rows and 16 streams\n"))
 
 
 class Recorded(unittest.TestCase):

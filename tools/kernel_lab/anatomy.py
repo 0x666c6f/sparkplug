@@ -28,7 +28,7 @@ from exports import STEP_BOUNDARY, BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
 from plan import Reading  # noqa: E402
 
-SIDE_KERNELS = "k_router_", "k_expert"  # how the names of the routed experts' kernels start
+SIDE_KERNELS = "k_router_", "k_expert", "k_s2_"  # how the names of the routed experts' kernels start; k_s2_: --packed-scales
 STEADY = 0.12
 
 # One step: its kernels in program order, the lane of each, the plan's call of each, and its plan (None without one).
@@ -110,6 +110,8 @@ def play(export, boundary=STEP_BOUNDARY, by_name=False):
     out = []
     for graphs, step in steps:
         kernels = [k for nodes in graphs for k in nodes]
+        if not any(k.end > k.start for k in kernels):
+            raise BadExport(f"{export.path}: a step whose {len(kernels)} kernels all took no time")
         calls = step.call_of_each if step else None
         lanes = [c.lane for c in calls] if step else [lane_by_name(k) for k in kernels]
         rows = kernels[0].grid[1]
@@ -124,7 +126,9 @@ class Kind:
         self.steps = len(steps)
         spans = [span(s.kernels) for s in steps]
         self.median = statistics.median(spans)
-        self.steady = [s for s, ns in zip(steps, spans) if abs(ns - self.median) <= STEADY * self.median] or steps
+        if not any(map(self.near, spans)):  # it lies halfway between two middle ones that differ: take the lower of them
+            self.median = statistics.median_low(spans)
+        self.steady = [s for s, ns in zip(steps, spans) if self.near(ns)]
         self.name, self.calls, self.step = steps[0].kind, steps[0].calls, steps[0].step
         lanes, late, segments = Counter(), Counter(), Counter()
         self.own, self.alone, self.traced = ([0] * len(steps[0].kernels) for _ in range(3))
@@ -140,6 +144,9 @@ class Kind:
                 self.traced[i] += k.end - k.start
         self.lanes, self.late, self.parts = ({k: self.ms(v) for k, v in c.items()} for c in (lanes, late, segments))
         self.mean = sum(self.lanes.values())
+
+    def near(self, ns):
+        return abs(ns - self.median) <= STEADY * self.median
 
     def ms(self, ns):
         return ns / len(self.steady) / 1e6
@@ -160,10 +167,11 @@ class Kind:
 
 
 def kinds(played):
-    """The kinds of step in a run, the one that took most time first."""
+    """The kinds of step in a run, the one that took most time first. Those of a kind launch the same kernels: figures
+    are means by place in the step, and two that differ may have equally many rows and kernels."""
     groups = {}
     for s in played:
-        groups.setdefault((s.kind, len(s.kernels)), []).append(s)
+        groups.setdefault((s.kind, tuple(k.name for k in s.kernels)), []).append(s)
     return sorted(map(Kind, groups.values()), key=lambda k: -k.steps * k.median)
 
 
@@ -181,7 +189,8 @@ def detail(kind, what):
     items = sorted(kind.by(what).items(), key=(lambda x: 0) if what == "block" else (lambda x: -x[1][3]))
     for (name, lane), t in items:
         launches, ms, alone, share, traced, moved = t
-        bytes_ = [f"{moved:,.1f}", f"{moved / ms:.0f}"] if moved else ["-", "-"]
+        # Nothing to divide by if an older kernel of the lane was running all the time.
+        bytes_ = [f"{moved:,.1f}" if moved else "-", f"{moved / ms:.0f}" if moved and ms else "-"]
         rows.append([name, lane, launches, f"{ms:.3f}", f"{ms * 1e3 / launches:.1f}", f"{alone:.3f}", f"{share:.3f}", f"{share / kind.mean:.1%}", f"{traced:.3f}", *(bytes_ if planned else [])])
         sums = [a + b for a, b in zip(sums, t)]
     idle = kind.lanes["idle"]
