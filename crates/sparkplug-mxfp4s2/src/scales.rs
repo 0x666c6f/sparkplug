@@ -86,12 +86,13 @@ pub fn pack_w2_row(s: &[u8]) -> (u8, [u8; W2_LANES]) {
     (mn, d)
 }
 
-/// Exponent of block `blk` of a W2 row (`base`, `deltas`), or of `original_row` on fallback.
+/// Exponent of block `blk` of a W2 row (`base`, `deltas`), or of `original_row` on fallback. No row packs to a sum above
+/// 255; in a damaged one it wraps, as in [`w1_exponent`].
 #[inline]
 pub fn w2_exponent(base: u8, deltas: &[u8], original_row: &[u8], blk: usize) -> u8 {
     if base != W2_FALLBACK {
         let (lane, iter) = (blk % W2_LANES, blk / W2_LANES);
-        base + ((deltas[lane] >> (2 * iter)) & 3)
+        base.wrapping_add((deltas[lane] >> (2 * iter)) & 3)
     } else {
         original_row[blk]
     }
