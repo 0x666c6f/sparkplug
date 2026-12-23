@@ -381,6 +381,20 @@ report is JSON. When a suite fails, the reports keep the suites before it and sa
 not replace the one it was compared with. The exit code is that of the suite that failed, else that of `--gate`,
 else 6 for a file that could not be written.
 
+**Memory.** A local run opens an engine of its own, all in one process, for each suite but `cold-start` and
+`residency`, and for each K of `--k`. Before each of them `bench` holds what the engine will take, by the memory plan
+that `serve` starts by, against the memory that is available at that moment, and nothing of it is taken before that.
+A twentieth of the machine's memory has to stay free beside it, whatever the engines before it gave back;
+`--memory-reserve` is a flag of `serve` and has no part in it. On the reference backend, whose memory comes with
+use, only that twentieth has to be available, and the plan without the weights has to fit into the machine. An
+engine that does not fit ends the run with exit code 5, as a suite that fails does: the reports keep what was
+measured and say so under `incomplete`, and the line that puts the K of an axis side by side is still printed for
+those that ran. The message says what is needed and what is available; after the first engine of a run also what
+was available before it, and for an axis the `--suite decode --temperature T --k LIST` that measures the rest of
+it in a process of its own. If no engine was let in, nothing was measured and no report is written. Where
+`/proc/meminfo` cannot be read, every engine is let in. `--url` opens no engine, and the servers that `cold-start`
+spawns check their own start as `serve` does.
+
 ---
 
 ## 5. `sparkplug convert`
