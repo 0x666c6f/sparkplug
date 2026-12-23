@@ -145,7 +145,7 @@ class Server:
             if isinstance(event.get("error"), dict):
                 rec["error"] = f"error in the stream: {json.dumps(event['error'])[:300]}"
                 return
-            self._usage(rec, event.get("usage")) if event.get("usage") else None
+            self._usage(rec, event.get("usage"))
             for choice in event.get("choices") or []:
                 delta = choice.get("delta") or {}
                 text = delta.get("content") or ""
