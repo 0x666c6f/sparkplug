@@ -93,6 +93,9 @@ All notable changes to this project are documented in this file. The format is b
 - `paired_eval.py --resume` goes on with a run that was cut off, and asks only what has no answer yet
   ([docs/EVAL_HARNESS.md](docs/EVAL_HARNESS.md)).
 - An alert for requests that end badly, `SparkplugRequestsFailed`, and a panel with the reasons in the Grafana dashboard.
+- The Python clients take `keep_alive`, the number of connections kept for the next requests, and `deadline`, the seconds
+  a whole request may take, repeats and streaming included. Both are off by default. New with them: `DeadlineExceeded`,
+  `close()`, and `with` for both clients ([docs/SDK.md](docs/SDK.md)).
 
 ### Changed
 

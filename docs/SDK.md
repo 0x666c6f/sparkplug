@@ -252,6 +252,7 @@ except TransportError as e:
 | `ServerError` | 500: the model's numbers for this request were none (`numeric_fault`; the server goes on), the device failed (it then exits), or the server has a bug |
 | `UnavailableError` | 503, after all repeats: the server is shutting down, or the request waited longer for its turn than `--queue-timeout` allows |
 | `TimedOut` | nothing came for `timeout` seconds (600 unless set), or there was no connection within `connect_timeout` (10). It is a `TimeoutError` too |
+| `DeadlineExceeded` | the whole request took longer than `deadline`. It is a `TimedOut` too |
 | `TransportError` | the server was not reached, or the connection broke |
 
 All of them are a `SparkplugError`, those with a status an `ApiError`. A status that is not in the table is just that,
@@ -265,11 +266,27 @@ more than a minute, the error comes at once. Nothing else is ever sent again: no
 when the connection breaks, and no stream once it has begun. It begins as soon as the server has taken the request, so
 one that waits longer than `--queue-timeout` ends with the error. While a server starts there is no 503 but no
 connection at all: `sparkplug serve` listens when the model is loaded, and until then a request fails with
-`TransportError`.
+`TransportError`. A connection that was kept is an exception, as said below.
 
 **Waiting.** An answer that is no stream comes in one piece at its end, so `timeout` has to be longer than the longest
 answer takes. For a stream it is the time between two signs of life: until the first piece is there, the server sends one
 every 15 s, however long the queue or the prompt is.
+
+## Connections and deadlines
+
+A client opens a connection for each request, and a request may take as long as it needs. Both can be changed:
+`Client("http://127.0.0.1:8000", keep_alive=4, deadline=120)`, and `AsyncClient` alike.
+
+- `keep_alive` is how many connections are kept for the next requests (0 unless set). One is kept only when its answer
+  was read to the end. If the server has closed it meanwhile, the request goes over a new one. A request that generates
+  is never sent a second time once the server may have it: it ends with a `TransportError`. `close()` closes what is
+  kept, and so does leaving a `with` (`async with` for `AsyncClient`).
+- `deadline` is how many seconds a whole request may take (no limit unless set): connecting, all repeats and the pauses
+  between them, and reading, for a stream up to its last piece. Then it ends with `DeadlineExceeded`. `timeout` is still
+  the wait for the next bytes.
+- A stream that you leave before its end closes its connection, kept or not. That is how the server learns of it, and it
+  stops generating.
+- A redirect is not followed, since the key is for this server alone. Say the new address in `base_url`.
 
 ## What differs from OpenAI
 
