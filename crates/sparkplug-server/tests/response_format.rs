@@ -814,6 +814,7 @@ async fn an_answer_that_cannot_go_on_is_an_error_of_its_request_alone() {
         }
         let after = model.engine.stats();
         assert_eq!((after.failed - before.failed, after.completed - before.completed), (4, 2));
+        assert!(call(&model.app, get("/metrics")).await.2.contains("sparkplug_device_errors_total 0\n"), "nothing is wrong with the device");
         assert_eq!(model.complete(&beside).await["choices"], alone["choices"], "the engine goes on");
         assert_eq!((model.state.metrics().outcome(Outcome::Rejected), model.state.metrics().outcome(Outcome::Failed)), (4, 0));
         // It can be said without that byte, so another answer is found.

@@ -1394,7 +1394,7 @@ impl Runner {
     /// request alone, and what it said so far stays in the slot for the next one that begins with it.
     fn refuse(&mut self, sh: &Shared, mut a: Active) {
         self.vacate(sh, &mut a, Outcome::Ok);
-        self.fail(sh, &a, &EngineError::Config("the request's constraint allows no token after the text so far".into()));
+        self.end_failed(sh, &a, &EngineError::Config("the request's constraint allows no token after the text so far".into()), true);
     }
 
     /// Ends a request for whose state the machine has no memory left (`grow`). What it has computed is sound and
@@ -1402,7 +1402,7 @@ impl Runner {
     pub(super) fn starve(&mut self, sh: &Shared, mut a: Active, e: &EngineError) {
         self.vacate(sh, &mut a, Outcome::Cancelled);
         sh.stat(|s| s.out_of_memory += 1);
-        self.fail(sh, &a, e);
+        self.end_failed(sh, &a, e, true);
     }
 
     /// Ends a request whose logits were not numbers. That can have begun in any row it has computed, so nobody goes on
@@ -1415,14 +1415,20 @@ impl Runner {
         self.faults.one_too_many(a.t_admit, Instant::now())
     }
 
-    /// Finalizing → Done for a request that an error ends, the engine's or its own: recorded, counted
-    /// and told. Asks nothing of the pool or the backend, either of which may be what broke.
+    /// Finalizing → Done for a request that a fault ends, the engine's or its own.
     fn fail(&self, sh: &Shared, a: &Active, e: &EngineError) {
+        self.end_failed(sh, a, e, false);
+    }
+
+    /// Finalizing → Done for a request that an error ends: recorded, counted and told. `refused`: the error is no
+    /// fault. Asks nothing of the pool or the backend, either of which may be what broke.
+    fn end_failed(&self, sh: &Shared, a: &Active, e: &EngineError, refused: bool) {
         a.state(sh, RequestState::Finalizing);
         sh.tel.finish_request(self.record(sh, a, Ending::Failed));
         sh.stat(|s| {
             s.generated_tokens += a.emitted.len() as u64;
             s.failed += 1;
+            s.refused += refused as u64;
         });
         sh.fifo.give_back();
         a.state(sh, RequestState::Done(DoneReason::Failed));

@@ -987,9 +987,9 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `ram_tier_saved_total`, `ram_tier_evicted_total`, `ram_tier_refused_total` | counter | | restore points it took over from slots, gave up, and did not take over |
 | `ssd_prefix_cache_*` | both | | with `--ssd-cache`: what is on the drive, what was read and written, and what went wrong; every series is in [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md), "Telemetry" |
 | `tool_call_invalid_json_total` | counter | | |
-| `device_errors_total` | counter | | requests ended by a device or numeric fault |
+| `device_errors_total` | counter | | requests ended by a device or numeric fault. One that is refused after it has begun, with 400 or 429, is not among them |
 | `numeric_faults_total` | counter | | of these, the ones that got 500 `numeric_fault` |
-| `kv_out_of_memory_total` | counter | | of these, the ones that got 429 `memory_full` because the device had no memory for their KV rows (`--on-demand-kv`). The engine and the other requests go on |
+| `kv_out_of_memory_total` | counter | | requests that got 429 `memory_full` because the device had no memory for their KV rows (`--on-demand-kv`). The engine and the other requests go on |
 | `panics_total` | counter | `where` (`engine`, `http`, `background`) | |
 
 Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,

@@ -374,6 +374,7 @@ fn a_prompt_that_finds_no_memory_fails_alone() {
     assert!(starved(&ev) && emitted_tokens(&ev).is_empty(), "{ev:?}");
     let (st, mem) = (e.stats(), memory.stats());
     assert_eq!((at_rest(&e), st.out_of_memory, st.numeric_faults), (Health::Ready, 1, 0));
+    assert_eq!((st.failed, st.refused), (1, 1), "no fault ended it");
     assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 2 * CHUNK, "{mem:?}");
     // The four passes that found memory are a cache like any other, and the first to give it back.
     let ev = e.submit(GenerateRequest::greedy(vec![1], 12)).unwrap().collect_blocking();

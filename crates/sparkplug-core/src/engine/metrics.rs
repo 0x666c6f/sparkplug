@@ -13,7 +13,10 @@ pub struct EngineStats {
     pub completed: u64,
     pub cancelled: u64,
     pub failed: u64,
-    /// Of these, the requests whose logits were not numbers: each ended by itself ([`EngineError::Numeric`](crate::error::EngineError::Numeric)).
+    /// Of these, the ones that no fault ended: their constraint allowed no token, or their slot found no memory to
+    /// grow. Counted together with `failed`, so `failed - refused` never goes down.
+    pub refused: u64,
+    /// Of the failed ones, the requests whose logits were not numbers: each ended by itself ([`EngineError::Numeric`](crate::error::EngineError::Numeric)).
     pub numeric_faults: u64,
     /// And those whose slot found no memory to grow: each ended by itself ([`EngineError::OutOfMemory`](crate::error::EngineError::OutOfMemory)).
     pub out_of_memory: u64,
