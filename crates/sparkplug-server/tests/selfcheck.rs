@@ -347,13 +347,26 @@ async fn whoever_waits_for_a_check_is_not_given_up() {
     let rig = guarded(ServerConfig { client_timeout: Some(PATIENCE), ..server_config() }, o, checking);
     let (addr, stop, server) = serve_rig(&rig).await;
     let mut clients = vec![];
-    for rest in ["\r\n", "Content-Length: 0\r\n\r\n", "Content-Length: 2\r\n\r\n{}"] {
+    // What comes at once, and what comes of it later: the body is ignored, also if there is never all of it.
+    let cases = [
+        ("\r\n", ""),
+        ("Content-Length: 0\r\n\r\n", ""),
+        ("Content-Length: 2\r\n\r\n{}", ""),
+        ("Content-Length: 2\r\n\r\n", "{}"),
+        ("Content-Length: 2\r\n\r\n{", "}"),
+        ("Content-Length: 2\r\n\r\n{", ""),
+        ("Transfer-Encoding: chunked\r\n\r\n", "2\r\n{}\r\n0\r\n\r\n"),
+    ];
+    for (rest, _) in cases {
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.write_all(format!("POST {PATH} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{rest}").as_bytes()).await.unwrap();
         clients.push((rest, client));
     }
     let gate = rig.gate.clone();
     tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    for ((_, later), (_, client)) in cases.iter().zip(&mut clients) {
+        client.write_all(later.as_bytes()).await.unwrap();
+    }
     tokio::time::sleep(4 * PATIENCE).await;
     rig.gate.open();
     for (rest, mut client) in clients {
@@ -363,6 +376,54 @@ async fn whoever_waits_for_a_check_is_not_given_up() {
     }
     let _ = stop.send(());
     server.await.unwrap().unwrap();
+}
+
+/// Nobody waits for a check whose client has left, whatever that has sent with its request: it ends with the prompt it is
+/// at, and one that waits for its turn never gets it. Otherwise whoever asks again and again, with less patience than a
+/// check takes, keeps the engine busy with checks for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_ends_when_its_client_leaves() {
+    async fn ask(addr: std::net::SocketAddr, rest: &str) -> TcpStream {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(format!("POST {PATH} HTTP/1.1\r\nHost: x\r\n{rest}").as_bytes()).await.unwrap();
+        client
+    }
+    let case = |rest: String, waits: bool| async move {
+        let rig = guarded(server_config(), EngineOptions { pause_on: Some(prefill_start()), ..Default::default() }, checking);
+        let (addr, stop, server) = serve_rig(&rig).await;
+        let first = ask(addr, &rest).await;
+        let gate = rig.gate.clone();
+        tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+        // It is the one who waits for its turn that leaves, or the one whose check it is.
+        let (leaves, stays, prompts, passed) = if waits { (ask(addr, &rest).await, Some(first), 3, 1) } else { (first, None, 1, 0) };
+        tokio::time::sleep(50 * MS).await;
+        drop(leaves);
+        // Far longer than it takes to look at a connection again.
+        tokio::time::sleep(1_000 * MS).await;
+        rig.gate.open();
+        let what = format!("{rest:?}, it waits for its turn: {waits}");
+        let ended = || rig.engine.stats().completed + rig.engine.stats().cancelled;
+        until(&what, || ended() >= prompts && rig.engine.stats().active == 0).await;
+        // Whatever else it would do, it would do now.
+        tokio::time::sleep(50 * MS).await;
+        assert_eq!(rig.engine.stats().submitted, prompts, "{what}");
+        assert!(rig.metrics().await.contains(&format!("sparkplug_self_checks_total{{result=\"passed\"}} {passed}\n")), "{what}");
+        drop(stays);
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    };
+    let mut cases = tokio::task::JoinSet::new();
+    for body in ["{}", "{}\r\n", "{", ""].map(|body| format!("Content-Length: 2\r\n\r\n{body}")) {
+        cases.spawn(case(body.clone(), false));
+        cases.spawn(case(body, true));
+    }
+    for rest in ["\r\n", "Transfer-Encoding: chunked\r\n\r\n"] {
+        cases.spawn(case(rest.into(), false));
+        cases.spawn(case(rest.into(), true));
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
 }
 
 /// The last check comes when nobody else is served any more, and has to be heard.
