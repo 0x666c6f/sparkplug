@@ -6,9 +6,11 @@ use std::path::Path;
 use crate::bits::LiveMask;
 use crate::codec::{scan_record_columns, Int4Dense};
 use crate::error::{PruneError, Result};
+use crate::eval::Route;
 use crate::numerics::{f32_to_bf16, f32_to_f16, round_f16};
 use crate::payload::{FfnGeom, MatrixPlanes, PayloadKind, RecordLayout};
 use crate::plan::lossless_mask;
+use crate::routes::RouteTrace;
 
 /// SplitMix64: a tiny deterministic generator.
 #[derive(Debug, Clone)]
@@ -333,7 +335,7 @@ impl LayerFixture {
 }
 
 /// `top_k` distinct experts with positive weights, as a router would pick them.
-pub fn routes(rng: &mut Rng, experts: usize, top_k: usize) -> Vec<(usize, f32)> {
+pub fn routes(rng: &mut Rng, experts: usize, top_k: usize) -> Vec<Route> {
     let mut ids: Vec<usize> = (0..experts).collect();
     for i in 0..top_k.min(experts) {
         let j = i + rng.below(experts - i);
@@ -341,6 +343,21 @@ pub fn routes(rng: &mut Rng, experts: usize, top_k: usize) -> Vec<(usize, f32)> 
     }
     ids.truncate(top_k.min(experts));
     ids.into_iter().map(|e| (e, round_f16(0.05 + 0.4 * rng.uniform()))).collect()
+}
+
+/// A synthetic route trace: `windows` windows of `rows` rows in every block, every row with the
+/// [`routes`] of its own. Their weights come in no order, as those of a router do that chooses by
+/// biased scores. It is there to exercise the calibration, and resembles no model.
+pub fn route_trace(blocks: &[u32], windows: usize, rows: usize, experts: usize, top_k: usize, seed: u64) -> Result<RouteTrace> {
+    let mut rng = Rng::new(seed);
+    let mut trace = RouteTrace::default();
+    for _ in 0..windows {
+        for &block in blocks {
+            let window: Vec<Vec<Route>> = (0..rows).map(|_| routes(&mut rng, experts, top_k)).collect();
+            trace.push(block, &window)?;
+        }
+    }
+    Ok(trace)
 }
 
 /// One tensor of a SafeTensors file: name, dtype, shape, payload.

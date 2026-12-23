@@ -1,6 +1,6 @@
 [package]
 name = "sparkplug-prune"
-description = "Lossless dead-neuron pruning of MoE FFN experts: analyzer, mask codec, repacker and CPU parity evaluator"
+description = "Lossless dead-neuron pruning of MoE FFN experts: analyzer, mask codec, repacker and CPU parity evaluator; calibration of the router's pruning"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
