@@ -106,6 +106,7 @@ sparkplug/
     │   │   │                        # is in .cuh files
     │   │   ├── k01_embed.cu         k02_resid_norm.cu
     │   │   ├── k03_linear.cu        k03_batch.cu        # K03, K04
+    │   │   ├── k04_fp8.cu           fp8.cuh             # K04 with --prefill-fp8
     │   │   ├── k05_router.cu
     │   │   ├── k06_experts.cu       k06_batch.cu        # K06, K07, K08
     │   │   ├── k07_ring.cu          k08_s2.cu           # --expert-ring; --packed-scales and format 22
@@ -282,6 +283,8 @@ pub trait ModelArch: Send + Sync + 'static {
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
     /// Shrinks a plan to what K07's ring needs (`--expert-ring`); by default nothing changes.
     fn plan_for_ring(&self, plan: &mut ScratchPlan, limits: &Limits, ring: ExpertRing) { }
+    /// Adds the operand scratch of K04's FP8 path for the classes named (`--prefill-fp8`); by default nothing changes.
+    fn plan_for_fp8(&self, plan: &mut ScratchPlan, limits: &Limits, classes: PrefillFp8) { }
     /// Resolves tensors and scratch into a bound program. Fails if a tensor of this structure is missing. The structure
     /// was read from the tensors present, so it is the check at open that finds every missing one.
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId)
@@ -315,6 +318,8 @@ pub trait BoundArch: Send {
     fn enable_dual_stream(&mut self) -> bool;
     /// Packs the scales of MXFP4 experts where they are (`--packed-scales`, ADR-013 §4).
     fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError>;
+    /// Prefill calls of these classes ask for K04's FP8 path from now on (`--prefill-fp8`); returns those the program has.
+    fn enable_prefill_fp8(&mut self, classes: PrefillFp8) -> PrefillFp8;
 }
 
 pub struct ArchSpec {
@@ -1026,6 +1031,11 @@ the fault at the latest if the device no longer answers its own teardown.
   seed — not on K, not on which drafts were accepted (at temperature 0 this holds up to the documented
   numerical tolerance between the screen and full head; with a seed it holds for the sampler by the
   counter-based generator).
+  **With `--prefill-fp8` this is a statement about one configuration, not across the switch.** The switch
+  changes the state a prefill pass leaves (FP8 activations for the classes named, [CUDA_KERNELS.md](CUDA_KERNELS.md)
+  K04), so the tokens of a prompt may differ from those without it, and a position that a prefill pass computed
+  is not bit for bit the position a decode step would have computed. Within one setting of the switch the
+  invariant stands as written: K and the drafts still change nothing.
 
 ### 7.3 Admission and the batch tick
 

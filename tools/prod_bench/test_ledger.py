@@ -185,6 +185,9 @@ class OfBench(unittest.TestCase):
         changed = {**ENGINE, "no_dual_stream": True, "mtp_full_batch": 8, "router_cum_mass": 0.95, "router_unpruned_blocks": [], "precapture": "none"}
         method = row(bench("decode", DECODE, WARM, engine=changed))[0]
         self.assertTrue(method.endswith("--router-cum-mass 0.95, --router-unpruned-blocks none, --no-dual-stream, --mtp-full-batch 8, --precapture none"), method)
+        # A report has null for the FP8 switch when it is off, and its classes as they were typed.
+        lossy = row(bench("decode", DECODE, WARM, engine={**ENGINE, "prefill_fp8": "gdp.wqkv_gate,mlp.w2"}))[0]
+        self.assertTrue(lossy.endswith("--prefill-fp8 gdp.wqkv_gate,mlp.w2"), lossy)
 
     def test_who_drafts_is_in_its_method(self):
         def method(k, mtp_k, *drafts):
@@ -201,7 +204,7 @@ class OfBench(unittest.TestCase):
 
     def test_the_flags_are_those_of_the_command_line(self):
         source = (ledger.ROOT / "crates/sparkplug-cli/src/bench/mod.rs").read_text(encoding="utf-8")
-        flags = re.findall(r'\("--([a-z-]+)", !?(?:K::of\()?e\b', source[source.index("fn off_default"):])
+        flags = re.findall(r'\("--([a-z0-9-]+)", !?(?:K::of\()?e\b', source[source.index("fn off_default"):])
         self.assertGreater(len(flags), 10)
         self.assertEqual({f.replace("-", "_") for f in flags} - {"mtp_k"}, set(ledger.DEFAULTS), "a flag of the engine is new or gone: follow it in DEFAULTS")
 

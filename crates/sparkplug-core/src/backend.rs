@@ -7,7 +7,7 @@
 use crate::backend_v3::{V3Call, V3Op};
 use crate::error::BackendError;
 use crate::geometry::GdpGeom;
-use crate::weights::HostRegion;
+use crate::weights::{HostRegion, TensorFormat};
 
 pub mod lanes;
 
@@ -595,8 +595,51 @@ pub struct SpkLinearArgs {
     pub rows: u32,
     pub row_sel: u32,
     pub ksplit: u32,
-    /// Explicit tail padding (M0).
+    /// Explicit tail padding (M0). Bit 0: [`SPK_LINEAR_FP8`].
     pub reserved: u32,
+}
+
+/// [`SpkLinearArgs::reserved`], K04 only: the call asks for the FP8 tensor core (CUDA_KERNELS.md K04, "The FP8
+/// path"). A lossy path: the activations are rounded to E4M3, and the output is outside K04's parity bound.
+/// K04 takes it for the calls of [`SpkLinearArgs::takes_fp8`] and computes every other call as without the bit.
+pub const SPK_LINEAR_FP8: u32 = 1;
+/// The fewest output rows of a matrix that K04's FP8 path takes: below it rounding the activations costs
+/// more time than the tensor core saves.
+pub const SPK_FP8_MIN_N: u32 = 1024;
+/// A row of K activations as operands of the FP8 path is K + 16 bytes: a byte a value, and the row's scale.
+pub const SPK_FP8_ROW_TAIL: u32 = 16;
+
+impl SpkLinearArgs {
+    /// Whether K04 computes this call on the FP8 tensor core: it asks for it ([`SPK_LINEAR_FP8`]), it is all
+    /// rows of more than 8, the matrix is tiled with at least [`SPK_FP8_MIN_N`] rows and K a multiple of 64,
+    /// the epilogue is one the path has, and four outputs and their addends can move as 8 bytes. A function
+    /// of the call alone, the same in the device's launcher (`spk_linear_fp8_takes`) and here, so that a
+    /// reference computes what a device does. A decode step (K03) never takes the path.
+    pub fn takes_fp8(&self) -> bool {
+        let (w, tiled) = (&self.w, [TensorFormat::Int4G32T16 as u32, TensorFormat::Mxfp8T16 as u32]);
+        let clamp = if self.clamp == 0.0 { 16.0 } else { self.clamp };
+        self.reserved & SPK_LINEAR_FP8 != 0
+            && self.row_sel == SPK_ROWS_ALL
+            && self.rows > 8
+            && tiled.contains(&w.format)
+            && w.n >= SPK_FP8_MIN_N
+            && w.n % 16 == 0
+            && w.k > 0
+            && w.k % 64 == 0
+            && (self.y | self.add) & 7 == 0
+            && match self.epilogue {
+                SPK_EPI_NONE => true,
+                SPK_EPI_ADD_BF16 => self.add != 0,
+                // The activation's fast form takes a clamp that is a power of two, 0.5 to 256 (`ClampP::set`).
+                SPK_EPI_CLAMPED_RELU2_BF16 => (-1..=8).any(|e| clamp == 2f32.powi(e)),
+                _ => false,
+            }
+    }
+
+    /// Bytes of operands the FP8 path needs for this call's rows.
+    pub fn fp8_operand_bytes(rows: u64, k: u32) -> u64 {
+        rows * (k as u64 + SPK_FP8_ROW_TAIL as u64)
+    }
 }
 
 /// K05 arguments.
@@ -1696,6 +1739,14 @@ pub trait Backend: Send {
     /// ([`SpkExpertArgs::chunk_rows`]); `None` when it needs a slot for every route.
     fn expert_ring(&self) -> Option<ExpertRing> {
         None
+    }
+    /// Hands the backend the scratch of K04's FP8 path, `bytes` bytes at `scratch`, 16-byte aligned, which
+    /// stay the caller's and alive while calls carry [`SPK_LINEAR_FP8`]: a call of `rows` rows over K columns
+    /// uses [`SpkLinearArgs::fp8_operand_bytes`] of them. `false`, and nothing kept, when the backend has no
+    /// such path: it then computes a call with the bit as one without.
+    fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
+        let _ = (scratch, bytes);
+        Ok(false)
     }
     /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
     /// them: the loader holds its copies against the artifact's checksums. `None` when the backend

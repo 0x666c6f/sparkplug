@@ -360,6 +360,10 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn expert_ring(&self) -> Option<sparkplug_core::backend::ExpertRing> {
         Some(EXPERT_RING)
     }
+    fn prefill_fp8(&mut self, scratch: sparkplug_core::backend::Dev, bytes: u64) -> Result<bool, BackendError> {
+        self.inner.linear_fp8(scratch, bytes)?;
+        Ok(true)
+    }
     fn host_ptr(&self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Option<*mut u8> {
         self.inner.host_range(dev, bytes)
     }

@@ -56,6 +56,7 @@ unsafe extern "C" {
     pub fn spk_rt_fork(rt: *mut SpkRt) -> SpkStatus;
     pub fn spk_rt_lane(rt: *mut SpkRt, side: u32) -> SpkStatus;
     pub fn spk_rt_join(rt: *mut SpkRt) -> SpkStatus;
+    pub fn spk_rt_linear_fp8(rt: *mut SpkRt, q: *mut c_void, bytes: u64) -> SpkStatus;
     pub fn spk_rt_stream_read(
         rt: *mut SpkRt,
         dev: *const c_void,

@@ -79,6 +79,9 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         v.extend(["--ssd-cache".into(), dir.display().to_string(), "--ssd-cache-budget".into(), e.ssd_cache.budget.to_string()]);
     }
     v.extend(e.drafts.argv());
+    if !e.prefill_fp8.is_empty() {
+        v.extend(["--prefill-fp8".into(), e.prefill_fp8.to_string()]);
+    }
     if !e.router_unpruned_blocks.is_empty() {
         v.extend(["--router-unpruned-blocks".into(), e.router_unpruned_blocks.iter().map(u16::to_string).collect::<Vec<_>>().join(",")]);
     }
@@ -507,7 +510,7 @@ mod tests {
         let given = "--backend reference --profile moe --max-context 1024 --mtp-k 3 --k-policy auto --drafter hybrid --host-drafts 5 --step-costs row=1.6 \
                      --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
                      --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --step-batch 2 \
-                     --mtp-full-batch 3 --expert-ring --on-demand-kv --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
+                     --mtp-full-batch 3 --expert-ring --on-demand-kv --prefill-fp8 gdp.wqkv_gate,mlp.w2 --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
                      --ssd-cache-budget 2MiB";
         let given: Vec<&str> = given.split_whitespace().collect();
         let cli = Cli::command();

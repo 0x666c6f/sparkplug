@@ -485,6 +485,14 @@ impl Device {
         self.check(unsafe { ffi::spk_rt_s2_pack(self.rt, experts, image as *mut c_void, install as u32, &mut stats) }, "spk_rt_s2_pack")?;
         Ok(Some(stats))
     }
+
+    /// The scratch of K04's FP8 path (`kernels/k04_fp8.cu`): `bytes` bytes at `scratch`, which stay the
+    /// caller's. A call that carries `SPK_LINEAR_FP8` writes its activations there as operands.
+    pub fn linear_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<(), BackendError> {
+        // SAFETY: the runtime keeps the address and reads nothing; the caller guarantees `bytes` bytes of device
+        // memory there for as long as calls ask for the path.
+        self.check(unsafe { ffi::spk_rt_linear_fp8(self.rt, scratch as *mut c_void, bytes) }, "spk_rt_linear_fp8")
+    }
 }
 
 /// Memory on demand as the shim gives it (`shim/vmm.h`). The ranges are on the list of what the device frees when it

@@ -764,6 +764,11 @@ impl Backend for ShadowBackend {
     fn expert_ring(&self) -> Option<ExpertRing> {
         self.cuda.expert_ring()
     }
+    /// The device's scratch; the reference computes a call of the path by the same arithmetic without any
+    /// (`SpkLinearArgs::takes_fp8`), so the two are held to K04's bound as for every other call.
+    fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
+        self.cuda.prefill_fp8(scratch, bytes)
+    }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         let buf = self.cuda.alloc(bytes, class)?;
         if self.cuda.host_ptr(buf.dev, bytes.max(1)) != Some(buf.dev as *mut u8) {

@@ -109,6 +109,10 @@ impl Plan {
         if let Some(ring) = ring.filter(|_| e.expert_ring) {
             arch.plan_for_ring(&mut scratch, &limits, ring);
         }
+        // And with `--prefill-fp8` the operands of the FP8 path, whatever the backend makes of them.
+        if !e.prefill_fp8.is_empty() {
+            arch.plan_for_fp8(&mut scratch, &limits, e.prefill_fp8);
+        }
         Plan {
             weights: store.artifact().payload_span(),
             slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),

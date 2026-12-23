@@ -157,6 +157,10 @@ SpkStatus   spk_rt_vmm_limit(SpkRt* rt, uint64_t bytes);
 SpkStatus   spk_rt_fork(SpkRt* rt);
 SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);
 SpkStatus   spk_rt_join(SpkRt* rt);
+/* The scratch of K04's FP8 path (SPK_LINEAR_FP8): `bytes` bytes of device memory at `q`, aligned to 16 bytes, of
+ * which a call of `rows` rows over K columns uses rows · (K + SPK_FP8_ROW_TAIL). The caller keeps it alive while
+ * calls ask for the path; NULL takes it back. Not inside a fork or a capture. */
+SpkStatus   spk_rt_linear_fp8(SpkRt* rt, void* q, uint64_t bytes);
 /* M0 item 12 / WEIGHT_FORMAT.md §7.3: reads [dev, dev + bytes) once with a streaming kernel and
  * waits for it. `blocks` = 0 picks the default launch plan. `checksum` = XOR of the even 32-bit
  * words (low half) and the wrapping sum of the odd ones (high half); `seconds` = launch to done.
@@ -296,8 +300,14 @@ typedef struct SpkLinearArgs {
   const SpkStepCtl* ctl;
   uint64_t wht_sign_mask;  float clamp;
   uint32_t epilogue, rows, row_sel, ksplit;
-  uint32_t reserved;                                 /* M0: explicit tail padding */
+  uint32_t reserved;                                 /* M0: explicit tail padding. Bit 0: SPK_LINEAR_FP8 */
 } SpkLinearArgs;
+/* SpkLinearArgs.reserved, K04 only. SPK_LINEAR_FP8 asks for the FP8 tensor core (k04_fp8.cu): a LOSSY path, which
+ * rounds the activations to E4M3 and is outside K04's parity bound. K04 takes it for a call of more than 8 rows
+ * over an INT4G32_T16 or MXFP8_T16 matrix with N >= SPK_FP8_MIN_N and K a multiple of 64, epilogue NONE,
+ * CLAMPED_RELU2_BF16 (a clamp that is a power of two, 0.5 to 256) or ADD_BF16, y and add aligned to 8 bytes; any
+ * other call it computes as without the bit. K03 ignores the bit. The operands need spk_rt_linear_fp8 first. */
+enum { SPK_LINEAR_FP8 = 1u, SPK_FP8_MIN_N = 1024u, SPK_FP8_ROW_TAIL = 16u };
 
 typedef struct SpkRouterArgs {
   SpkWeight gate;  const void* bias;

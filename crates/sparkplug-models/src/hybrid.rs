@@ -644,6 +644,28 @@ impl ModelArch for HybridArch {
         }
     }
 
+    /// The operands of the widest matrix among the classes the trunk has, for the rows of a pass.
+    fn plan_for_fp8(&self, plan: &mut ScratchPlan, limits: &Limits, classes: PrefillFp8) {
+        let d = &self.dims;
+        let (gdp, dsa) = (self.n_gdp() > 0, self.n_dsa() > 0);
+        let (dense, moe) = (self.has_ffn(FfnKind::Dense), self.has_ffn(FfnKind::Moe));
+        let k = |class| match class {
+            Fp8Class::GdpWqkvGate if gdp => d.d_model,
+            Fp8Class::GdpOProj if gdp => d.gdp.o_dim(),
+            Fp8Class::DsaQkvProj if dsa => d.d_model,
+            Fp8Class::DsaOProj if dsa => d.attn_heads * d.head_dim,
+            Fp8Class::MlpW1 if dense => d.d_model,
+            Fp8Class::MlpW2 if dense => d.hidden,
+            Fp8Class::MoeLatentUp if moe => d.expert_latent,
+            Fp8Class::MoeSharedW1 if moe => d.d_model,
+            Fp8Class::MoeSharedW2 if moe => d.expert_hidden,
+            _ => 0,
+        };
+        let Some(widest) = classes.classes().map(k).filter(|&k| k > 0).max() else { return };
+        let rows = limits.max_prefill_rows.max(most_step_rows(limits)) as u64;
+        plan.buffers.push((FP8_SCRATCH.to_string(), SpkLinearArgs::fp8_operand_bytes(rows, widest)));
+    }
+
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
         if recipe != weights.recipe() {
             return Err(ArchError::Unsupported(format!("binding recipe {} to an artifact of recipe {}", recipe.name(), weights.recipe().name())));
@@ -831,6 +853,8 @@ impl ModelArch for HybridArch {
             screen: None,
             draft_screen: None,
             dual: false,
+            fp8: PrefillFp8::NONE,
+            fp8_bytes: scratch.buffers.get(FP8_SCRATCH).map_or(0, |b| b.bytes),
             passed: RefCell::default(),
             bufs,
             control: scratch.control,
@@ -1067,6 +1091,10 @@ struct BoundHybrid {
     /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane, each
     /// if its lanes pass the gate ([`Self::two_lanes`]).
     dual: bool,
+    /// K04's FP8 path (`--prefill-fp8`): the classes of matrices whose prefill calls ask for it, once the
+    /// engine has enabled it, and the bytes of operand scratch the program was bound with.
+    fp8: PrefillFp8,
+    fp8_bytes: u64,
     /// Whether they passed: by the entries and rows of the pass, and the fork's place in the step.
     passed: RefCell<BTreeMap<(u32, u32, usize), bool>>,
     bufs: Bufs,
@@ -1230,6 +1258,18 @@ impl BoundHybrid {
     }
 
     fn linear(&self, sink: &mut dyn Backend, pass: Pass, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
+        self.linear_as(sink, pass, None, w, x, y, epi)
+    }
+
+    /// [`Self::linear`], with `class` for a matrix of the trunk that is of a class of `--prefill-fp8`: in a prefill
+    /// pass, with the class enabled and operand scratch for the pass's rows, the call asks K04 for the FP8 tensor
+    /// core. Which calls K04 then takes that way is its own rule ([`SpkLinearArgs::takes_fp8`]): none of 8 rows or
+    /// fewer. A step never asks.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_as(&self, sink: &mut dyn Backend, pass: Pass, class: Option<Fp8Class>, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
+        let fp8 = matches!(pass, Pass::Prefill(_))
+            && class.is_some_and(|c| self.fp8.contains(c))
+            && SpkLinearArgs::fp8_operand_bytes(pass.rows() as u64, w.k) <= self.fp8_bytes;
         let (epilogue, add, mask) = match epi {
             Epi::None => (SPK_EPI_NONE, 0, 0),
             Epi::ClampedRelu2 => (SPK_EPI_CLAMPED_RELU2_BF16, 0, 0),
@@ -1251,7 +1291,7 @@ impl BoundHybrid {
             rows: pass.rows(),
             row_sel: SPK_ROWS_ALL,
             ksplit: 1,
-            reserved: 0,
+            reserved: if fp8 { SPK_LINEAR_FP8 } else { 0 },
         };
         let call = match pass {
             Pass::Prefill(_) => KernelCall::LinearPrefill(&a),
@@ -1417,8 +1457,8 @@ impl BoundHybrid {
             match &blk.ffn {
                 FfnW::None => unreachable!("an FFN read without an FFN"),
                 FfnW::Dense { w1, w2 } => {
-                    self.linear(sink, pass, *w1, b.xa, b.mlp_h, Epi::ClampedRelu2)?;
-                    self.linear(sink, pass, *w2, b.mlp_h, b.upd, Epi::None)?;
+                    self.linear_as(sink, pass, Some(Fp8Class::MlpW1), *w1, b.xa, b.mlp_h, Epi::ClampedRelu2)?;
+                    self.linear_as(sink, pass, Some(Fp8Class::MlpW2), *w2, b.mlp_h, b.upd, Epi::None)?;
                 }
                 FfnW::Moe(m) => self.moe(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?,
             }
@@ -1432,7 +1472,7 @@ impl BoundHybrid {
         let rows = pass.rows();
         match &blk.mixer {
             MixerW::Gdp { ring_offset, wqkv, decay_beta, conv, decay_params, o_norm, o_proj } => {
-                self.linear(sink, pass, *wqkv, b.xa, b.gdp_u, Epi::None)?;
+                self.linear_as(sink, pass, Some(Fp8Class::GdpWqkvGate), *wqkv, b.xa, b.gdp_u, Epi::None)?;
                 let g = dm.gdp;
                 match pass {
                     Pass::Prefill(prefill) => {
@@ -1490,16 +1530,16 @@ impl BoundHybrid {
                         sink.launch(&KernelCall::GdpDecode(&a))?;
                     }
                 }
-                self.linear(sink, pass, *o_proj, b.gdp_o, b.upd, Epi::None)
+                self.linear_as(sink, pass, Some(Fp8Class::GdpOProj), *o_proj, b.gdp_o, b.upd, Epi::None)
             }
             MixerW::Dsa { kv_layer, qkv, o_proj, wq_b, wk_wp, q_norm, k_norm } => {
                 let attn = Attn { kv_layer: *kv_layer, wk_wp: *wk_wp, q_norm: *q_norm, k_norm: *k_norm, norm_ops: 0 };
-                self.linear(sink, pass, *qkv, b.xa, b.qkv, Epi::None)?;
+                self.linear_as(sink, pass, Some(Fp8Class::DsaQkvProj), *qkv, b.xa, b.qkv, Epi::None)?;
                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND)?;
                 self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK)?;
                 self.attend(sink, pass, *kv_layer)?;
-                self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)
+                self.linear_as(sink, pass, Some(Fp8Class::DsaOProj), *o_proj, b.attn, b.upd, Epi::None)
             }
         }
     }
@@ -1608,8 +1648,8 @@ impl BoundHybrid {
     fn moe(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let b = &self.bufs;
         self.moe_routed(m, pass, io, sink)?;
-        self.linear(sink, pass, m.shared_w1, io.shared_x, b.shared_h, Epi::ClampedRelu2)?;
-        self.linear(sink, pass, m.shared_w2, b.shared_h, io.out, Epi::Add(b.lat_up))
+        self.linear_as(sink, pass, Some(Fp8Class::MoeSharedW1), m.shared_w1, io.shared_x, b.shared_h, Epi::ClampedRelu2)?;
+        self.linear_as(sink, pass, Some(Fp8Class::MoeSharedW2), m.shared_w2, b.shared_h, io.out, Epi::Add(b.lat_up))
     }
 
     /// The routed half of a MoE block: [`Self::moe_experts`], then `latent_up` into `lat_up`
@@ -1618,7 +1658,7 @@ impl BoundHybrid {
     /// buffers: what the dual-stream order runs beside the mixer.
     fn moe_routed(&self, m: &MoeW, pass: Pass, io: MoeIo, sink: &mut dyn Backend) -> Result<(), ArchError> {
         self.moe_experts(m, pass, io, sink)?;
-        self.linear(sink, pass, m.latent_up, self.bufs.lat_out, self.bufs.lat_up, io.resid.map_or(Epi::None, Epi::Add))
+        self.linear_as(sink, pass, Some(Fp8Class::MoeLatentUp), m.latent_up, self.bufs.lat_out, self.bufs.lat_up, io.resid.map_or(Epi::None, Epi::Add))
     }
 
     /// K05 on `io.routed_x`, `latent_down`, and K06–K08 with the reduction and the latent norm,
@@ -2025,6 +2065,24 @@ impl BoundArch for BoundHybrid {
     fn enable_dual_stream(&mut self) -> bool {
         self.dual = self.blocks.iter().any(|blk| matches!(blk.ffn, FfnW::Moe(_)) && blk.ffn_rn.is_some());
         self.dual
+    }
+
+    /// The trunk's matrices only: the drafter's layer keeps K04 as it is.
+    fn enable_prefill_fp8(&mut self, classes: PrefillFp8) -> PrefillFp8 {
+        let mut has = vec![];
+        for blk in &self.blocks {
+            match blk.mixer {
+                MixerW::Gdp { .. } => has.extend([Fp8Class::GdpWqkvGate, Fp8Class::GdpOProj]),
+                MixerW::Dsa { .. } => has.extend([Fp8Class::DsaQkvProj, Fp8Class::DsaOProj]),
+            }
+            match blk.ffn {
+                FfnW::None => {}
+                FfnW::Dense { .. } => has.extend([Fp8Class::MlpW1, Fp8Class::MlpW2]),
+                FfnW::Moe(_) => has.extend([Fp8Class::MoeLatentUp, Fp8Class::MoeSharedW1, Fp8Class::MoeSharedW2]),
+            }
+        }
+        self.fp8 = if self.fp8_bytes > 0 { classes.and(PrefillFp8::of(&has)) } else { PrefillFp8::NONE };
+        self.fp8
     }
 
     /// The trunk's experts, if the recipe has them in MXFP4, and the drafter's, one tensor after the

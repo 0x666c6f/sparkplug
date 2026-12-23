@@ -69,6 +69,12 @@ const SIGN_MASK: u64 = 0x9E37_79B9_7F4A_7C15;
 /// `[rows, n]` as stored, through K04. The first `before` bytes of the output's buffer are not its, nor the last four.
 #[allow(clippy::too_many_arguments)]
 fn stored<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize, x: &[u8], epilogue: u32, clamp: f32, before: usize) -> Vec<u8> {
+    stored_as(b, fmt, bytes, n, k, x, epilogue, clamp, before, 0)
+}
+
+/// [`stored`] for a call with `reserved`: `SPK_LINEAR_FP8` asks K04 for the FP8 tensor core.
+#[allow(clippy::too_many_arguments)]
+fn stored_as<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize, x: &[u8], epilogue: u32, clamp: f32, before: usize, reserved: u32) -> Vec<u8> {
     const FILL: u8 = 0xA5;
     let w = weight(b, fmt, bytes, n, k);
     let rows = x.len() / (2 * k);
@@ -85,6 +91,7 @@ fn stored<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize, x: 
         clamp,
         rows: rows as u32,
         row_sel: SPK_ROWS_ALL,
+        reserved,
         ..Default::default()
     };
     b.launch(&KernelCall::LinearPrefill(&a)).unwrap();
@@ -257,5 +264,140 @@ fn non_finite_values_stay_where_the_reference_puts_them() {
             assert_eq!(a.is_finite(), b.is_finite(), "{fmt:?}: output ({}, {}) is {a} on the device and {b} on the reference", i / n, i % n);
         }
         assert!(r.iter().enumerate().all(|(i, v)| v.is_finite() == (i % n != 37)), "{fmt:?}: the reference did not poison row 37 alone");
+    }
+}
+
+// ---- K04's FP8 path (`--prefill-fp8`, kernels/k04_fp8.cu) ------------------------------------------------------------
+
+/// A device with operand scratch for `rows` rows of `k` columns, and a reference, which needs none.
+fn fp8_backends(rows: usize, k: usize) -> (CudaBackend, ReferenceBackend) {
+    let (mut cuda, mut refb) = (CudaBackend::new().unwrap(), ReferenceBackend::new());
+    let scratch = cuda.alloc(SpkLinearArgs::fp8_operand_bytes(rows as u64, k as u32), MemClass::Scratch).unwrap();
+    assert!(cuda.prefill_fp8(scratch.dev, scratch.bytes).unwrap() && refb.prefill_fp8(0, 0).unwrap());
+    (cuda, refb)
+}
+
+const FP8_EPILOGUES: [(u32, &str); 3] = [(SPK_EPI_NONE, "bf16"), (SPK_EPI_CLAMPED_RELU2_BF16, "relu2"), (SPK_EPI_ADD_BF16, "add")];
+
+/// The path on the device against its arithmetic in the reference (`reference::fp8`), held to K04's own bound: what
+/// is left between the two is the order of FP32 sums. And against K04 itself, to see that the path ran and is what
+/// the documents say it is: another result, a few percent of a row away.
+fn check_fp8(cuda: &mut CudaBackend, refb: &mut ReferenceBackend, fmt: Fmt, n: usize, k: usize, rows: usize) {
+    let (bytes, x) = (pack(fmt, n, k), activations(n, k, rows));
+    for (epilogue, name) in FP8_EPILOGUES {
+        let w = SpkWeight {
+            format: if matches!(fmt, Fmt::Int4) { TensorFormat::Int4G32T16 } else { TensorFormat::Mxfp8T16 } as u32,
+            n: n as u32,
+            k: k as u32,
+            ..Default::default()
+        };
+        let asks = SpkLinearArgs { w, rows: rows as u32, epilogue, add: 8, reserved: SPK_LINEAR_FP8, ..Default::default() };
+        assert!(asks.takes_fp8(), "{fmt:?} [{n}x{k}] {rows} rows {name}: not a call of the path");
+        let y = bf16_slice_to_f32(&stored_as(cuda, fmt, &bytes, n, k, &x, epilogue, 0.0, 0, SPK_LINEAR_FP8));
+        let r = bf16_slice_to_f32(&stored_as(refb, fmt, &bytes, n, k, &x, epilogue, 0.0, 0, SPK_LINEAR_FP8));
+        let exact = bf16_slice_to_f32(&stored(refb, fmt, &bytes, n, k, &x, epilogue, 0.0, 0));
+        let (e, lossy) = (worst_row(&y, &r, n), worst_row(&r, &exact, n));
+        println!("K04 fp8 {fmt:?} [{n}x{k}] {rows} rows {name}: worst row rel {e:.3e} to its reference, which is {lossy:.3e} from K04");
+        assert!(r.iter().all(|v| v.is_finite()) && r.chunks(n).all(|row| row.iter().any(|v| *v != 0.0)), "{fmt:?} [{n}x{k}] {name}: degenerate reference");
+        assert!(e <= 2e-3, "{fmt:?} [{n}x{k}] {rows} rows {name}: rel {e:.3e} > 2e-3");
+        assert!(lossy > 2e-3 && lossy < 0.2, "{fmt:?} [{n}x{k}] {rows} rows {name}: {lossy:.3e} from K04");
+    }
+}
+
+/// 68 tiles (four full tile groups and one of 4), 18 groups (two windows of 256 columns and one of 64; scale lines
+/// of 4 and 8 groups and zero-point lines of 16 that end inside a line), 205 rows (a full row block and one of 61:
+/// seven full batches and one of 5 rows).
+#[test]
+fn the_fp8_path_meets_its_reference_at_the_edges_of_the_blocking() {
+    let (n, k, rows) = (1088usize, 576usize, 205usize);
+    let (mut cuda, mut refb) = fp8_backends(rows, k);
+    check_fp8(&mut cuda, &mut refb, Fmt::Int4, n, k, rows);
+    check_fp8(&mut cuda, &mut refb, Fmt::Mxfp8, n, k, rows);
+}
+
+/// Row counts around the sizes of a batch and of a block, on a single window, and the fewest rows the path takes.
+#[test]
+fn the_fp8_path_at_row_counts_around_a_batch_and_a_block() {
+    let (mut cuda, mut refb) = fp8_backends(289, 64);
+    for rows in [9usize, 16, 17, 143, 144, 145, 289] {
+        check_fp8(&mut cuda, &mut refb, Fmt::Int4, 1024, 64, rows);
+        check_fp8(&mut cuda, &mut refb, Fmt::Mxfp8, 1024, 64, rows);
+    }
+}
+
+/// K = 12288 puts three row blocks in a slab: 500 rows are two slabs, the second of one short block. K = 3072 puts
+/// thirteen: 2,000 rows are two slabs.
+#[test]
+fn the_fp8_path_over_more_than_one_slab() {
+    let (mut cuda, mut refb) = fp8_backends(2000, 12288);
+    check_fp8(&mut cuda, &mut refb, Fmt::Int4, 1024, 12288, 500);
+    check_fp8(&mut cuda, &mut refb, Fmt::Mxfp8, 1024, 3072, 2000);
+}
+
+/// A call that asks for the path and is not one of its rule has K04's bits, on the device as in the reference:
+/// 8 rows, fewer than 1,024 output rows, a K that is no multiple of 64, an epilogue the path has not, a clamp
+/// that is no power of two, and an output off its 8-byte boundary.
+#[test]
+fn a_call_outside_the_rule_of_the_fp8_path_has_the_bits_of_k04() {
+    let (mut cuda, _) = fp8_backends(256, 608);
+    let cases: [(usize, usize, usize, u32, f32, usize); 7] = [
+        (1024, 64, 8, SPK_EPI_NONE, 0.0, 0),
+        (1008, 64, 61, SPK_EPI_NONE, 0.0, 0),
+        (1024, 96, 61, SPK_EPI_NONE, 0.0, 0),
+        (1024, 64, 61, SPK_EPI_F32, 0.0, 0),
+        (1024, 64, 61, SPK_EPI_WHT64_HALF, 0.0, 0),
+        (1024, 64, 61, SPK_EPI_CLAMPED_RELU2_BF16, 10.0, 0),
+        (1024, 64, 61, SPK_EPI_ADD_BF16, 0.0, 4),
+    ];
+    for fmt in [Fmt::Int4, Fmt::Mxfp8] {
+        for (n, k, rows, epilogue, clamp, before) in cases {
+            let (bytes, x) = (pack(fmt, n, k), activations(n, k, rows));
+            let [asked, plain] = [SPK_LINEAR_FP8, 0].map(|reserved| stored_as(&mut cuda, fmt, &bytes, n, k, &x, epilogue, clamp, before, reserved));
+            assert!(
+                asked == plain,
+                "{fmt:?} [{n}x{k}] {rows} rows, epilogue {epilogue}, clamp {clamp}, y + {before}: the bit changed a call it does not cover"
+            );
+        }
+        // And one that the rule does cover is another result.
+        let (bytes, x) = (pack(fmt, 1024, 64), activations(1024, 64, 61));
+        let [asked, plain] = [SPK_LINEAR_FP8, 0].map(|reserved| stored_as(&mut cuda, fmt, &bytes, 1024, 64, &x, SPK_EPI_NONE, 0.0, 0, reserved));
+        assert!(asked != plain, "{fmt:?}: the path did not run");
+    }
+}
+
+/// A row with a NaN or an infinity has NaN for every output (0 behind the clamped ReLU², as K04 has it), and
+/// the rows beside it have the outputs they have without it. A row of zeros is zeros.
+#[test]
+fn a_row_that_is_no_number_stays_alone_on_the_fp8_path() {
+    let (n, k, rows) = (1024usize, 128usize, 40usize);
+    let (mut cuda, mut refb) = fp8_backends(rows, k);
+    let clean: Vec<f32> = bf16_slice_to_f32(&activations(n, k, rows));
+    for fmt in [Fmt::Int4, Fmt::Mxfp8] {
+        let bytes = pack(fmt, n, k);
+        for (epilogue, name) in FP8_EPILOGUES {
+            let on = |b: &mut dyn FnMut(&[u8]) -> Vec<u8>, x: &[f32]| bf16_slice_to_f32(&b(&f32_to_bf16_bytes(x)));
+            let mut dev = |x: &[u8]| stored_as(&mut cuda, fmt, &bytes, n, k, x, epilogue, 0.0, 0, SPK_LINEAR_FP8);
+            let want = on(&mut dev, &clean);
+            let mut bad = clean.clone();
+            bad[3 * k + 5] = f32::NAN;
+            bad[17 * k] = f32::INFINITY;
+            bad[18 * k + k - 1] = f32::NEG_INFINITY;
+            bad[30 * k..31 * k].fill(0.0);
+            let got = on(&mut dev, &bad);
+            let mut host = |x: &[u8]| stored_as(&mut refb, fmt, &bytes, n, k, x, epilogue, 0.0, 0, SPK_LINEAR_FP8);
+            let reference = on(&mut host, &bad);
+            for row in 0..rows {
+                let (y, w, r) = (&got[row * n..(row + 1) * n], &want[row * n..(row + 1) * n], &reference[row * n..(row + 1) * n]);
+                match row {
+                    3 | 17 | 18 if epilogue == SPK_EPI_CLAMPED_RELU2_BF16 => assert!(y.iter().all(|v| *v == 0.0), "{fmt:?} {name} row {row}"),
+                    3 | 17 | 18 => assert!(y.iter().all(|v| v.is_nan()), "{fmt:?} {name} row {row}"),
+                    30 if epilogue != SPK_EPI_ADD_BF16 => assert!(y.iter().all(|v| *v == 0.0), "{fmt:?} {name}: a row of zeros"),
+                    30 => {}
+                    _ => assert!(y.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "{fmt:?} {name} row {row} changed beside a row that is no number"),
+                }
+                // The reference says the same of every row: the same numbers where there are numbers.
+                assert!(y.iter().zip(r).all(|(a, b)| a.is_nan() == b.is_nan()), "{fmt:?} {name} row {row}: the reference disagrees on what is a number");
+            }
+        }
     }
 }

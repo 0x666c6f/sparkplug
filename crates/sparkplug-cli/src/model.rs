@@ -513,6 +513,13 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     cfg.step_batch = e.step_batch;
     cfg.full_k_batch = e.mtp_full_batch;
     cfg.expert_ring = e.expert_ring;
+    cfg.prefill_fp8 = e.prefill_fp8;
+    if !e.prefill_fp8.is_empty() {
+        tracing::warn!(
+            "--prefill-fp8 {}: prefill passes round the activations of these matrices to E4M3. The run is lossy: its tokens can differ from a run without the flag",
+            e.prefill_fp8
+        );
+    }
     e.drafts.configure(&mut cfg, p.k_policy);
     cfg.precapture = match e.precapture {
         crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,

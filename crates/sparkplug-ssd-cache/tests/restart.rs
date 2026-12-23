@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use sparkplug_core::arch::PrefillFp8;
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RouterConfig};
 use sparkplug_core::ids::{floor64, RecipeId, TokenId};
 use sparkplug_core::testing::{SharedBackend, SharedPool};
@@ -72,7 +73,7 @@ impl Life {
                 let a = weights.artifact();
                 static BUILD: OnceLock<String> = OnceLock::new();
                 let build = BUILD.get_or_init(|| this_build().unwrap());
-                let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), build, &router).unwrap();
+                let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), build, &router, PrefillFp8::NONE).unwrap();
                 let cfg = SsdCacheConfig {
                     idle_delay: Duration::ZERO,
                     segment_bytes: 16 << 20,

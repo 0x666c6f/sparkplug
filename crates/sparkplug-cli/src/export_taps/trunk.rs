@@ -268,6 +268,9 @@ impl Backend for TapBackend {
     fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> std::result::Result<Option<SpkS2Stats>, BackendError> {
         self.inner.s2_pack(experts, image, install)
     }
+    fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> std::result::Result<bool, BackendError> {
+        self.inner.prefill_fp8(scratch, bytes)
+    }
     fn has_dense_kernels(&self) -> bool {
         self.inner.has_dense_kernels()
     }

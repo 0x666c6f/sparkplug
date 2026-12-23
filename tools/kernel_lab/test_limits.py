@@ -156,6 +156,16 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     a.row_sel = u() ? SPK_ROWS_COMMIT : SPK_ROWS_ALL, a.ksplit = u();
     return steps ? spk_k_linear_decode(rt, &a) : spk_k_linear_prefill(rt, &a);
   }
+  if (!std::strcmp(op, "fp8")) { /* a prefill call that asks for the FP8 path, with room for its operands */
+    SpkLinearArgs a = {};
+    const uint32_t fmt = u(), n = u(), k = u();
+    a.w = weight(fmt, n, k), a.x = mem(), a.y = mem(), a.add = mem();
+    a.epilogue = u(), a.rows = u(), a.row_sel = SPK_ROWS_ALL, a.reserved = SPK_LINEAR_FP8;
+    rt->fp8_q = mem(), rt->fp8_bytes = ~0ull;
+    const SpkStatus st = spk_k_linear_prefill(rt, &a);
+    rt->fp8_q = nullptr, rt->fp8_bytes = 0;
+    return st;
+  }
   if (!std::strcmp(op, "router")) {
     SpkRouterArgs a = {};
     const uint32_t e = u(), d = u();
@@ -350,6 +360,15 @@ def linear_call(m, rows, steps=True, commit=False, hint=1, first=False):
     return line, lambda: limits.linear(m, rows, steps, commit, hint, first=first)
 
 
+def fp8_calls(g, passes=(8, 9, 16, 143, 144, 145, 2047, 2049, 5960, 8192)):
+    """Every matrix under every epilogue the path has and one it has not, asking for the path."""
+    for rows in passes:
+        for m in limits.matrices(g).values():
+            for epilogue in (limits.EPI_NONE, limits.EPI_RELU2, limits.EPI_ADD, EPILOGUES["f32"]):
+                if not m.wht64 and (m.fmt != "bf16" or epilogue == limits.EPI_NONE):
+                    yield f"fp8 {FORMATS[m.fmt]} {m.n} {m.k} {epilogue} {rows}", lambda m=m, r=rows, e=epilogue: limits.linear_fp8(g, m, r, e)
+
+
 MOST_STREAMS, MOST_ROWS = 17, 33  # one beyond each limit
 
 
@@ -515,6 +534,16 @@ class AgainstTheLaunchers(unittest.TestCase):
 
     def test_the_tiny_fixture(self):
         self.compare([*step_calls(TINY), *prefill_calls(TINY)])
+
+    def test_the_fp8_path_of_k04(self):
+        """Its two launches where its rule holds, and K04's where it does not: few rows, a narrow matrix, another
+        epilogue, the tiny fixture's shapes."""
+        self.compare([*fp8_calls(NANO), *fp8_calls(TINY)])
+        taken = [plan() for _, plan in fp8_calls(NANO)]
+        self.assertGreater(sum(x[0].kernel == "k_fp8_quant" for x in taken), 100)
+        self.assertGreater(sum(x[0].kernel != "k_fp8_quant" for x in taken), 100)
+        self.assertEqual({x.kernel for plan in taken for x in plan if x.kernel.startswith("k_fp8_gemm")}, {f"k_fp8_gemm<{f},{e}>" for f in (0, 1) for e in (0, 1, 2)})
+        self.assertEqual({x.kernel for x in limits.fp8_pass(NANO, 5960)}, {"k_fp8_quant", "k_fp8_gemm<0,0>", "k_fp8_gemm<0,2>", "k_fp8_gemm<1,0>", "k_fp8_gemm<1,1>", "k_fp8_gemm<1,2>"})
 
     def test_k09_takes_eight_rows_and_not_nine(self):
         lines = [f"gdp {rows} 0 1 24 128 64 3 3072" for rows in (8, 9)] + ["gdp 8 0 1 24 128 80 3 3072"]

@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
+use sparkplug_core::arch::PrefillFp8;
 use sparkplug_core::backend::SPK_FULL_K_ENTRIES;
 use sparkplug_core::cpu_affinity::CpuAffinity;
 use sparkplug_core::engine::{DEFAULT_STEP_BATCH, MAX_STEP_BATCH};
@@ -177,6 +178,15 @@ pub struct EngineArgs {
     /// either way. Without effect unless the state is in device memory.
     #[arg(long, env = "SPARKPLUG_ON_DEMAND_KV", value_parser = boolean())]
     pub on_demand_kv: bool,
+    /// LOSSY, and off unless asked for: prefill passes of more than 8 rows compute the dense matrices of
+    /// these classes on the FP8 tensor core, which rounds their activations to E4M3 (three bits of
+    /// mantissa). A cold prompt is read faster; its rows are no longer those of decode steps, the
+    /// tokens can differ, and the kernels' parity bound does not hold for these matrices. `all` is the
+    /// nine classes of matrices with 1,024 rows or more, `copy-free` the three stored as MXFP8
+    /// (dsa.qkv_proj, dsa.o_proj, moe.latent_up); or name classes, with commas: gdp.wqkv_gate,
+    /// gdp.o_proj, mlp.w1, mlp.w2, moe.shared.w1, moe.shared.w2. Decode steps are computed as without it.
+    #[arg(long, env = "SPARKPLUG_PREFILL_FP8", default_value = "off", value_name = "off|all|copy-free|CLASSES")]
+    pub prefill_fp8: PrefillFp8,
     #[command(flatten)]
     pub drafts: crate::wire::drafter::DraftArgs,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is

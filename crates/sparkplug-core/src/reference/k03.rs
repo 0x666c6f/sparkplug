@@ -1,12 +1,23 @@
 //! K03 `linear_decode` / K04 `linear_prefill`: `y[r] = W · x[r]` with an epilogue. The two
 //! families compute the same function; they differ only in how a GPU schedules it.
 use super::common::{invalid, selected_rows, Matrix};
-use super::Mem;
+use super::{fp8, Mem};
 use crate::backend::*;
 use crate::error::BackendError;
 use crate::numerics::{clamped_relu2_bf16, round_bf16, silu, wht64_rotate};
 
 pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
+    linear_as(m, a, false)
+}
+
+/// K04 for a call of its FP8 path ([`SpkLinearArgs::takes_fp8`]): the same product over the activations as
+/// the tensor core's operands, a row's sums then times the row's scale ([`fp8::operands`]). The weights and
+/// the epilogue are those of [`linear`].
+pub fn linear_fp8(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
+    linear_as(m, a, true)
+}
+
+fn linear_as(m: &mut Mem, a: &SpkLinearArgs, rounded: bool) -> Result<(), BackendError> {
     let w = Matrix::load(m, &a.w)?;
     let (n, k) = (w.n(), w.k());
     let rows = selected_rows(m, a.rows, a.row_sel, a.ctl)?;
@@ -14,7 +25,13 @@ pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
     let mut y = vec![0.0f32; n];
     for r in rows {
         let x = m.bf16(a.x + (r * k * 2) as u64, k)?;
-        w.matvec(&x, &mut y);
+        if rounded {
+            let (codes, scale) = fp8::operands(&x);
+            w.matvec(&codes, &mut y);
+            y.iter_mut().for_each(|v| *v *= scale);
+        } else {
+            w.matvec(&x, &mut y);
+        }
         match a.epilogue {
             SPK_EPI_NONE => m.put_bf16(a.y + (r * n * 2) as u64, &y)?,
             SPK_EPI_CLAMPED_RELU2_BF16 => {

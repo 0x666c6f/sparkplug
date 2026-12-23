@@ -53,6 +53,7 @@ DEFAULTS = {
     "precapture": "default",
     "expert_ring": False,
     "on_demand_kv": False,
+    "prefill_fp8": None,  # null when off, else the classes: a lossy run
     "no_telemetry": False,
     "cpu_affinity": "off",
     "ram_tier": None,  # a report writes null when the tier is off, else its bytes

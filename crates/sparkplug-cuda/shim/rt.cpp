@@ -579,6 +579,15 @@ extern "C" SpkStatus spk_rt_lane(SpkRt* rt, uint32_t side) {
   return SPK_OK;
 }
 
+extern "C" SpkStatus spk_rt_linear_fp8(SpkRt* rt, void* q, uint64_t bytes) {
+  if (!rt) return SPK_E_INVALID;
+  SPK_REQUIRE(rt, !rt->forked && !rt->capturing, "spk_rt_linear_fp8 inside a fork or a capture");
+  SPK_REQUIRE(rt, ((uintptr_t)q & 15u) == 0 && (q || bytes == 0), "spk_rt_linear_fp8: scratch that is not aligned to 16 bytes, or bytes without it");
+  rt->fp8_q = q;
+  rt->fp8_bytes = q ? bytes : 0;
+  return SPK_OK;
+}
+
 extern "C" SpkStatus spk_rt_join(SpkRt* rt) {
   if (!rt) return SPK_E_INVALID;
   SPK_REQUIRE(rt, rt->forked, "a join without a fork");

@@ -117,6 +117,15 @@ All notable changes to this project are documented in this file. The format is b
 - A CPU reference of NemoChonk-Nano's vision encoder and of its preprocessing, with the encoder's contract read from
   the checkpoint. The engine does not read images yet: there is no converter change, no server change and no device
   code ([docs/P6_PIXTRAL_VISION_SPEC.md](docs/P6_PIXTRAL_VISION_SPEC.md)).
+- `--prefill-fp8 CLASSES` (off by default) lets a prefill pass of more than 8 rows multiply the named classes of dense
+  matrices on the FP8 tensor core, with the activations rounded to E4M3. **It is lossy**: a prompt's state is no longer
+  the one the default path computes, the tokens may differ, and a row prefilled is not the row a decode step computes.
+  No weight is copied or requantised: INT4 tiles are the operand as stored. Decode steps, shorter passes and every
+  other matrix keep their code, and with the switch off nothing changes. With `all` on the GB10 a cold prefill of
+  5,960 or of 8,139 tokens is 12.9 % shorter, and the likelihood of 76,481 tokens of the evaluation harness's texts is
+  the same within 0.001 nat a token; 18 of 22 greedy answers take other tokens, and the harness has not judged the
+  answers yet. The SSD prefix cache keeps the state of each setting apart
+  ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md) K04, [docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §2.11).
 
 ### Changed
 

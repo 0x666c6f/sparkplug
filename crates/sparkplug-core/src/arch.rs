@@ -287,6 +287,129 @@ impl ScratchPlan {
     }
 }
 
+/// A class of dense matrices of a trunk that K04 can compute on the FP8 tensor core in a prefill pass
+/// (`--prefill-fp8`, CUDA_KERNELS.md K04 "The FP8 path"): the nine whose time alone the path shortens by 15% or
+/// more. A matrix of fewer than 1,024 rows is in no class: the path loses on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Fp8Class {
+    GdpWqkvGate,
+    GdpOProj,
+    MlpW1,
+    MlpW2,
+    DsaQkvProj,
+    DsaOProj,
+    MoeLatentUp,
+    MoeSharedW1,
+    MoeSharedW2,
+}
+
+impl Fp8Class {
+    pub const ALL: [Fp8Class; 9] = [
+        Fp8Class::GdpWqkvGate,
+        Fp8Class::GdpOProj,
+        Fp8Class::MlpW1,
+        Fp8Class::MlpW2,
+        Fp8Class::DsaQkvProj,
+        Fp8Class::DsaOProj,
+        Fp8Class::MoeLatentUp,
+        Fp8Class::MoeSharedW1,
+        Fp8Class::MoeSharedW2,
+    ];
+    /// The classes whose matrices the production recipe stores as MXFP8_T16, the tensor core's own format.
+    pub const COPY_FREE: [Fp8Class; 3] = [Fp8Class::DsaQkvProj, Fp8Class::DsaOProj, Fp8Class::MoeLatentUp];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Fp8Class::GdpWqkvGate => "gdp.wqkv_gate",
+            Fp8Class::GdpOProj => "gdp.o_proj",
+            Fp8Class::MlpW1 => "mlp.w1",
+            Fp8Class::MlpW2 => "mlp.w2",
+            Fp8Class::DsaQkvProj => "dsa.qkv_proj",
+            Fp8Class::DsaOProj => "dsa.o_proj",
+            Fp8Class::MoeLatentUp => "moe.latent_up",
+            Fp8Class::MoeSharedW1 => "moe.shared.w1",
+            Fp8Class::MoeSharedW2 => "moe.shared.w2",
+        }
+    }
+}
+
+/// The classes of matrices a prefill pass computes on the FP8 tensor core (`--prefill-fp8`); none by default.
+///
+/// **Lossy.** With a class in the set, a prefill pass of more than 8 rows rounds the activations of the class's
+/// matrices to E4M3, three bits of mantissa: its rows are not the rows of decode steps over the same tokens, and
+/// invariant I8 and the kernels' parity bound do not hold for those matrices (ARCHITECTURE.md §7.2,
+/// CUDA_KERNELS.md §6.1). Decode steps, and everything else of a pass, are computed as without the set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PrefillFp8(u16);
+
+impl PrefillFp8 {
+    pub const NONE: PrefillFp8 = PrefillFp8(0);
+
+    pub fn of(classes: &[Fp8Class]) -> PrefillFp8 {
+        PrefillFp8(classes.iter().fold(0, |set, &c| set | 1 << c as u8))
+    }
+    pub fn all() -> PrefillFp8 {
+        Self::of(&Fp8Class::ALL)
+    }
+    pub fn copy_free() -> PrefillFp8 {
+        Self::of(&Fp8Class::COPY_FREE)
+    }
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    pub fn contains(self, class: Fp8Class) -> bool {
+        self.0 & 1 << class as u8 != 0
+    }
+    pub fn classes(self) -> impl Iterator<Item = Fp8Class> {
+        Fp8Class::ALL.into_iter().filter(move |&c| self.contains(c))
+    }
+    /// The classes of both sets.
+    pub fn and(self, other: PrefillFp8) -> PrefillFp8 {
+        PrefillFp8(self.0 & other.0)
+    }
+}
+
+/// `off`, or the classes' names with commas between them, in the order of [`Fp8Class::ALL`].
+impl std::fmt::Display for PrefillFp8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            return f.write_str("off");
+        }
+        f.write_str(&self.classes().map(Fp8Class::name).collect::<Vec<_>>().join(","))
+    }
+}
+
+/// `off` (or nothing), or names with commas between them: a class's, `all` for the nine, `copy-free` for the
+/// three the production recipe stores as MXFP8.
+impl std::str::FromStr for PrefillFp8 {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        if s.is_empty() || s == "off" {
+            return Ok(PrefillFp8::NONE);
+        }
+        s.split(',').map(str::trim).try_fold(PrefillFp8::NONE, |set, name| {
+            let more = match name {
+                "all" => PrefillFp8::all(),
+                "copy-free" => PrefillFp8::copy_free(),
+                _ => match Fp8Class::ALL.into_iter().find(|c| c.name() == name) {
+                    Some(class) => PrefillFp8::of(&[class]),
+                    None => {
+                        let names = Fp8Class::ALL.map(Fp8Class::name).join(", ");
+                        return Err(format!("`{name}` is no class of matrices: off, all, copy-free, or of {names}"));
+                    }
+                },
+            };
+            Ok(PrefillFp8(set.0 | more.0))
+        })
+    }
+}
+
+/// The scratch buffer of K04's FP8 path in a [`ScratchPlan`]: the activations of one call as operands.
+pub const FP8_SCRATCH: &str = "fp8_x";
+
 /// Engine-owned control addresses every program needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlAddrs {
@@ -336,6 +459,13 @@ pub trait ModelArch: Send + Sync + 'static {
     /// the architecture's experts.
     fn plan_for_ring(&self, plan: &mut ScratchPlan, limits: &Limits, ring: ExpertRing) {
         let _ = (plan, limits, ring);
+    }
+    /// Adds to a plan for `limits` the scratch [`FP8_SCRATCH`] that K04's FP8 path needs for `classes`
+    /// ([`SpkLinearArgs::fp8_operand_bytes`](crate::backend::SpkLinearArgs::fp8_operand_bytes) of the widest
+    /// matrix among them, for the rows of a prefill pass). Without effect when the architecture has none of the
+    /// classes.
+    fn plan_for_fp8(&self, plan: &mut ScratchPlan, limits: &Limits, classes: PrefillFp8) {
+        let _ = (plan, limits, classes);
     }
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError>;
     /// Whether every row of the recurrent state stands where its position says, as in a ring of the K and V
@@ -398,6 +528,15 @@ pub trait BoundArch: Send {
     /// step. False when the program has no such blocks. The values computed never depend on it.
     fn enable_dual_stream(&mut self) -> bool {
         false
+    }
+    /// K04's FP8 path for the prefill passes that follow (`--prefill-fp8`): the calls over the matrices of
+    /// `classes` carry [`SPK_LINEAR_FP8`](crate::backend::SPK_LINEAR_FP8). Called once, before the first launch,
+    /// and only when the backend has taken the scratch ([`Backend::prefill_fp8`]). Returns the classes the
+    /// program has matrices of and now marks: none when it was bound without [`FP8_SCRATCH`].
+    /// **The rows of a prefill pass depend on it**: see [`PrefillFp8`].
+    fn enable_prefill_fp8(&mut self, classes: PrefillFp8) -> PrefillFp8 {
+        let _ = classes;
+        PrefillFp8::NONE
     }
     /// Packs the scales of the program's MXFP4 experts where they are (`Backend::s2_pack`): K08 then
     /// reads 4% fewer bytes of an expert, and computes the same bits. Called once, before the first
