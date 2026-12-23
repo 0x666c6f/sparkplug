@@ -290,3 +290,29 @@ fn a_tekken_file_that_no_runtime_loads_is_refused_before_a_conversion() {
     std::fs::write(&file, good.to_string()).unwrap();
     t.convert().unwrap();
 }
+
+/// A shortlist is the draft head's. For a checkpoint whose parameters say that it has no draft layer, the
+/// conversion took the file, wrote an artifact without a draft head, and named the shortlist among its sources.
+#[test]
+fn a_shortlist_for_a_checkpoint_without_a_draft_layer_is_refused() {
+    let t = Tiny::new();
+    let file = t.paths.checkpoint.join("params.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["mtp"]["n_layers"] = 0.into();
+    std::fs::write(&file, v.to_string()).unwrap();
+    let says = |r: Result<usize, FormatError>| {
+        assert!(matches!(&r, Err(FormatError::Inventory(m)) if m.contains("a shortlist is the draft head's") && m.contains("mtp.n_layers")), "{r:?}");
+    };
+    says(dry_run(&t.options()).map(|p| p.tensors.len()));
+    says(t.convert().map(|r| r.tensors));
+    assert_eq!(t.artifacts(), Vec::<String>::new());
+    let mut rows = t.options();
+    (rows.shortlist, rows.shortlist_rows) = (None, Some(256));
+    says(dry_run(&rows).map(|p| p.tensors.len()));
+    // Without one, it is the model without its drafter.
+    let mut o = t.options();
+    o.shortlist = None;
+    let plan = dry_run(&o).unwrap();
+    assert!(plan.tensors.iter().all(|t| !t.name.starts_with("mtp.")));
+    convert(&o).unwrap();
+}
