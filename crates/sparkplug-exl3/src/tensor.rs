@@ -81,7 +81,8 @@ impl Directory {
         for (e, (w1, w2)) in specs.iter().enumerate() {
             // The fields of a spec are public: check that this one is a code before its rates become bytes.
             for s in [w1, w2] {
-                if TrellisSpec::new(s.l_bits, s.half_bits, s.seq_len, s.codebook)?.seq_len != SEQ {
+                s.check()?;
+                if s.seq_len != SEQ {
                     return Err(Exl3Error::Spec(format!("record {e}: a sub-tile holds {SEQ} weights, the code holds {}", s.seq_len)));
                 }
             }
@@ -181,7 +182,8 @@ impl Directory {
     }
 }
 
-/// The tensor of `experts`, each at the rates it was quantized with, and its directory.
+/// The tensor of `experts`, each at the rates it was quantized with, and its directory. What it writes, [`TrellisTensor`] reads:
+/// it refuses an expert whose planes do not fit together ([`TrellisExpert::check`]).
 pub fn write_tensor(geom: ExpertGeom, experts: &[TrellisExpert]) -> Result<(Directory, Vec<u8>), Exl3Error> {
     let (n, k) = (geom.n_mid, geom.k_lat);
     if let Some(e) = experts.iter().position(|x| (x.w1.rows, x.w1.cols, x.w2.rows, x.w2.cols) != (n, k, k, n)) {
@@ -189,9 +191,12 @@ pub fn write_tensor(geom: ExpertGeom, experts: &[TrellisExpert]) -> Result<(Dire
     }
     let specs: Vec<_> = experts.iter().map(|x| (x.w1.spec, x.w2.spec)).collect();
     let directory = Directory::new(geom, &specs)?;
+    for (e, expert) in experts.iter().enumerate() {
+        expert.check().map_err(|err| err.within(&format!("routed expert {e}")))?;
+    }
     let mut out = directory.to_bytes();
     out.reserve_exact(directory.tensor_bytes() as usize - out.len());
-    experts.iter().for_each(|x| out.extend_from_slice(&x.to_record()));
+    experts.iter().for_each(|expert| expert.write(&mut out));
     Ok((directory, out))
 }
 
@@ -217,6 +222,7 @@ impl<'a> TrellisTensor<'a> {
         let directory = Directory::read(bytes, desc.shape[0] as usize, geom).map_err(|e| e.within(&desc.name))?;
         let fields = |d: &TensorDesc| {
             [
+                ("role", d.role as u64),
                 ("bytes", d.bytes),
                 ("shape[3]", d.shape[3] as u64),
                 ("group", d.group as u64),
@@ -241,21 +247,28 @@ impl<'a> TrellisTensor<'a> {
         &self.directory
     }
 
-    /// The bytes of record `e`, as a kernel reads them.
+    /// The bytes of record `e`, as a kernel reads them. Panics if the tensor has no such record.
     pub fn record(&self, e: usize) -> &'a [u8] {
         &self.bytes[self.directory.range(e)]
     }
 
-    /// Routed expert `e`; an error if its record holds a scale that is negative or not finite.
+    /// Routed expert `e`; an error if the tensor has no such record, or one with a scale that is negative or not finite.
     pub fn expert(&self, e: usize) -> Result<TrellisExpert, Exl3Error> {
+        if e >= self.directory.experts() {
+            return Err(Exl3Error::Record(format!("record {e} of a tensor of {}", self.directory.experts())));
+        }
         let (w1, w2) = self.directory.specs(e);
         TrellisExpert::from_split_record(self.record(e), self.directory.geom, w1, w2).map_err(|err| err.within(&format!("record {e}")))
     }
 
-    /// Reads every record; the error is that of the first bad one. A changed bit stream is still a bit stream:
-    /// only the checksum of the tensor finds that.
+    /// Checks every record as [`Self::expert`] does; the error is that of the first bad one. A changed bit stream is
+    /// still a bit stream: only the checksum of the tensor finds that, and this reads the scales alone.
     pub fn verify(&self) -> Result<(), Exl3Error> {
-        (0..self.directory.experts()).into_par_iter().find_map_first(|e| self.expert(e).err()).map_or(Ok(()), Err)
+        let error = |e: usize| {
+            let (w1, w2) = self.directory.specs(e);
+            TrellisExpert::check_split_record(self.record(e), self.directory.geom, &w1, &w2).err().map(|err| err.within(&format!("record {e}")))
+        };
+        (0..self.directory.experts()).into_par_iter().find_map_first(error).map_or(Ok(()), Err)
     }
 }
 
@@ -264,7 +277,7 @@ mod tests {
     use super::*;
     use crate::budget::{artifact_bytes, EXPERT};
     use crate::recipe::{expert_mb_at, hybrid_ladder, Granularity, RateOption, Recipe, RecipeProblem, RouteModel, EXPERTS, MOE_BLOCKS};
-    use crate::synth::trellis_expert;
+    use crate::synth::{trellis_expert, uniform_at};
 
     const SMALL: ExpertGeom = ExpertGeom { n_mid: 128, k_lat: 64 };
 
@@ -386,7 +399,8 @@ mod tests {
     fn a_descriptor_that_is_not_the_directorys_is_refused() {
         let (desc, bytes, _) = tensor();
         type Mutation = (&'static str, fn(&mut TensorDesc));
-        let mutations: [Mutation; 11] = [
+        let mutations: [Mutation; 12] = [
+            ("role: these are routed experts", |d| d.role = TensorRole::MoeSharedW1 as u16),
             ("format", |d| d.format = 18),
             ("rank", |d| d.rank = 2),
             ("bytes", |d| d.bytes += 128),
@@ -433,6 +447,62 @@ mod tests {
         let mut other = bytes.clone();
         other[start] ^= 1;
         TrellisTensor::open(&desc, &other).unwrap().verify().unwrap();
+    }
+
+    #[test]
+    fn a_record_the_tensor_does_not_have_is_an_error() {
+        let (desc, bytes, _) = tensor();
+        let t = TrellisTensor::open(&desc, &bytes).unwrap();
+        for e in [3, 4, usize::MAX] {
+            assert_eq!(t.expert(e), Err(Exl3Error::Record(format!("record {e} of a tensor of 3"))));
+        }
+    }
+
+    /// `verify` does not copy the records, but it says about each what reading it says.
+    #[test]
+    fn verifying_a_tensor_finds_what_reading_its_records_finds() {
+        let (desc, bytes, _) = tensor();
+        let records = TrellisTensor::open(&desc, &bytes).unwrap().directory().clone();
+        let (mut good, mut bad) = (0, 0);
+        for turn in 0..400 {
+            let draw = |i: u64, n: usize| (uniform_at(turn, 40, i) as f64 * n as f64) as usize;
+            let mut damaged = bytes.clone();
+            for i in 0..1 + draw(0, 3) as u64 {
+                // Anywhere in a record, or among the scales and the padding it ends with.
+                let record = records.range(draw(10 + i, 3));
+                let at = record.end - 1 - draw(20 + i, if draw(30 + i, 2) == 0 { record.len() } else { 256 });
+                damaged[at] = draw(40 + i, 256) as u8;
+            }
+            let t = TrellisTensor::open(&desc, &damaged).expect("the directory is intact");
+            let first = (0..3).find_map(|e| t.expert(e).err());
+            match t.verify() {
+                Ok(()) => good += 1,
+                Err(_) => bad += 1,
+            }
+            assert_eq!(t.verify().err(), first, "turn {turn}");
+        }
+        assert!(good > 50 && bad > 50, "{good} harmless changes, {bad} others");
+    }
+
+    /// Planes too long or too short were cut or padded into their places, and `write_tensor` returned `Ok`.
+    #[test]
+    fn an_expert_that_cannot_be_read_back_is_not_written() {
+        let (_, _, experts) = tensor();
+        type Mutation = (&'static str, fn(&mut TrellisExpert));
+        let mutations: [Mutation; 6] = [
+            ("a short plane of bit streams", |x| x.w1.streams.truncate(100)),
+            ("a long one", |x| x.w2.streams.extend([7; 4096])),
+            ("a row scale too few", |x| x.w1.row_scales.truncate(127)),
+            ("a sub-tile scale too many", |x| x.w2.sub_scales.push(1)),
+            ("an infinite scale", |x| x.w1.sub_scales[0] = 0x7C00),
+            ("a negative scale", |x| x.w2.row_scales[7] = 0x8001),
+        ];
+        for (what, mutate) in mutations {
+            let mut bad = experts.clone();
+            mutate(&mut bad[1]);
+            let e = write_tensor(SMALL, &bad).unwrap_err().to_string();
+            assert!(e.contains("routed expert 1"), "{what}: {e}");
+        }
     }
 
     #[test]
