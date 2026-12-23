@@ -3,10 +3,11 @@
 //! - [`router`]: the page under `/dashboard`, its numbers under `/v1/telemetry`, `/readyz`, and `/debug` for
 //!   whoever looks closer. No route changes anything, and no answer holds a prompt, an output or a token id
 //!   unless the source puts one into its JSON;
-//! - [`Source`]: where the numbers come from, as finished JSON. This crate reads three things in it: a frame's
-//!   number, whether the engine is over, and the commit for the name of a bundle;
-//! - `access`: who may see what; `stream`: the events of `/v1/telemetry/stream`; `assets`: the files of the
-//!   page, compiled in; `errors`: errors in the form of the server's other routes.
+//! - [`Source`]: where the numbers come from, as finished JSON. This crate passes it on, and reads four things in
+//!   it: a frame's number, whether the engine is over, the commit for the name of a bundle, and where the time goes;
+//! - `access`: who may see what; `stream`: the events of `/v1/telemetry/stream`; `bottlenecks`: what keeps the
+//!   server from being faster, worked out from its snapshot; `assets`: the files of the page, compiled in;
+//!   `errors`: errors in the form of the server's other routes.
 use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::io;
@@ -29,6 +30,7 @@ use tokio::sync::{broadcast, watch, Semaphore};
 
 mod access;
 mod assets;
+mod bottlenecks;
 mod errors;
 mod stream;
 
@@ -222,6 +224,7 @@ pub fn router_counted<S: Clone + Send + Sync + 'static>(src: Arc<dyn Source>, ac
         .route("/v1/telemetry/stream", get(watch_stream))
         .route("/v1/telemetry/history", get(history))
         .route("/v1/telemetry/experts", get(experts))
+        .route("/v1/telemetry/bottlenecks", get(bottlenecks))
         .route("/debug/requests", get(requests))
         .route("/debug/requests/{id}", get(request))
         .route("/debug/memory", get(memory))
@@ -307,6 +310,14 @@ async fn experts(State(App(d)): State<App>, q: Parameters) -> Result<Response, A
     };
     let counts = d.src.experts(ExpertQuery { prefill, window_s });
     counts.map(shared).ok_or_else(|| ApiError::not_found("nobody counts the experts: the server was started without --profile-experts, or its model has none"))
+}
+
+async fn bottlenecks(State(App(d)): State<App>) -> Result<Response, ApiError> {
+    let found = bottlenecks::find(&d.src.snapshot()).map_err(|e| {
+        tracing::warn!("the snapshot is not in the schema that the dashboard knows: {e}");
+        ApiError::internal("the server's own numbers cannot be read; its log says why")
+    })?;
+    Ok(json(StatusCode::OK, serde_json::to_vec(&found).expect("strings and numbers")))
 }
 
 async fn readyz(State(App(d)): State<App>) -> Response {
