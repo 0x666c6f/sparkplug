@@ -72,7 +72,7 @@ operands) works on `sm_121a` and is used by K03.
    tensor-core operand conversion: residual streams and inter-kernel activations are BF16; accumulation is
    FP32; router logits, GDP gates and recurrent state, attention scores and LM-head logits are FP32
    (`unemb_logits_in_fp32 = true` `[CKPT]`); the W25 path uses FP16 for the rotated latent and hidden and
-   FP32 for per-route outputs, as W25 v3 does `[WT:w25/binding.cpp]`.
+   FP32 for per-route outputs, as the baseline's does `[WT:w25/binding.cpp]`.
 5. **Clamped ReLU² follows the baseline per site.** Dense MLP and shared experts round the clamped value
    to BF16 before squaring (vLLM `clamped_relu2`, `[WT:…/nvidia/moe.py]`); routed experts stay in FP32
    (`c = 16·tanhf(x/16); r = max(c, 0); r·r`), as the W25 kernels do `[SCU:src/kernels_mxfp4_w25.cuh]`.
@@ -406,7 +406,7 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
 | | |
 |---|---|
 | Inputs / outputs | as K03 with `M ≤ 8,192`; same epilogues |
-| Method | Compute-bound tensor-core GEMM with **register-resident dequantisation**: the tile order of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.2 makes a lane's load its A fragment, so no decoded weights pass through shared memory. This is the pattern `[STUDY §1.6]` recommends ("register-resident MMA") after finding that W25 v3's shared-memory decode costs two barriers per 64-column step. |
+| Method | Compute-bound tensor-core GEMM with **register-resident dequantisation**: the tile order of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.2 makes a lane's load its A fragment, so no decoded weights pass through shared memory. This is the pattern `[STUDY §1.6]` recommends ("register-resident MMA") after finding that the shared-memory decode of the baseline's W25 kernels costs two barriers per 64-column step. |
 | Blocking | Rows are processed in M-blocks of 2,048 so that the activation slab stays in L2 (2,048 × 3,072 × 2 B = 12.6 MB < 24 MiB) `[ESTIMATE]`; weights are streamed once per M-block (4 times for 8,192 rows). |
 | Grid / block | `<<<dim3(N/64, M_block/64), 256>>>`: a block computes 64 output rows × 64 input rows; 8 warps × (16 × 8) accumulators × 4 passes |
 | Registers / shared | ≤ 64 / 64 rows × 512 columns × 2 B = 65,536 B of staged activations |
@@ -1273,13 +1273,13 @@ are recorded in an ADR when M1 closes. Model parity is a diagnostic gate; the bi
 
 ---
 
-## 7. Lessons carried over from W25 v3
+## 7. Lessons carried over from the baseline
 
 | Lesson | Evidence | Where it lands |
 |---|---|---|
 | Chunking a prompt re-streams 25.4 GB of expert weights per chunk | +3.13 ms per extra chunk per layer `[STUDY §1.4]` | K07: `kChunkRows = 8192`, one chunk per pass |
 | Register pressure halves occupancy | m16 kernels at 128/122 registers, two waves `[STUDY §1.2]` | Rule 6; K03, K06 launch bounds |
-| Shared-memory weight decode costs two barriers per step | W25 v3 is 1.42× / 1.64× slower than the MXFP4 tensor-core path at M = 4,096 / 8,192 `[STUDY §1.4]` | K04 register-resident dequantisation; K07 "P2" |
+| Shared-memory weight decode costs two barriers per step | The baseline's W25 path is 1.42× / 1.64× slower than the MXFP4 tensor-core path at M = 4,096 / 8,192 `[STUDY §1.4]` | K04 register-resident dequantisation; K07 "P2" |
 | The small-M path matters at c1 | M = 1 runs at 178 GB/s effective against 226 at M = 12 `[STUDY §1.3]` | K06 small-M dispatch |
 | The draft head is the largest item of a draft step | 79.6 MB of 160.8 MB `[STUDY §3.1]` | lever L1 (draft-head screen) |
 | An extra INT4 copy of the head is not needed for rescoring | 478.2 MB `[STUDY §2.1]` | K13 rescoring from tiles |

@@ -43,8 +43,9 @@ passes find 4,960 of those tokens in the prefix cache (4,928 before c4dafdd, §9
 baseline's 92.94 tok/s `[STUDY §1.7]`, and it is the prompt G-D1 names ("the baseline's bench prompt", [SPEC.md](SPEC.md) §10).
 Pass it with `bench --prompt-file`. The two prompts accept drafts at very different rates: about 1.75
 tokens per step for the bench prompt against 2.12 for the c1 prompt (2.16 before the first token was a
-step of its own, §9). A tok/s figure therefore means nothing without its prompt. prod-bench (§10) sends a third: *its* bench prompt, suite prompt 2 of the W25
-v3 generator, 5,633 prompt tokens, which commits 2.05 tokens a chunk at c1.
+step of its own, §9). A tok/s figure therefore means nothing without its prompt. prod-bench (§10) sends a third: *its*
+bench prompt, suite prompt 2 of the baseline study's generator, 5,633 prompt tokens, which commits 2.05 tokens a chunk
+at c1.
 
 ## 1. Gates
 
@@ -632,9 +633,9 @@ host took more than that (§1).
 ## 10. Quality, and decode through the server
 
 These runs went through `sparkplug serve` with its defaults: `--max-concurrency 8`, `--mtp-k 2`, dual
-stream, one SSE chunk a step. They were measured by `prod-bench` (`tools/prod_bench`, 0c41466), the W25 v3
-harness rebuilt against any OpenAI-compatible server. G-Q1 is from 0c41466 and the decode runs are from 6562d82. The
-Needle ran on both, and on e9a437f.
+stream, one SSE chunk a step. They were measured by `prod-bench` (`tools/prod_bench`, 0c41466): the harness with which
+the baseline (vLLM at commit `f3884eb` with W25 routed experts) was studied, rebuilt against any OpenAI-compatible
+server. G-Q1 is from 0c41466 and the decode runs are from 6562d82. The Needle ran on both, and on e9a437f.
 
 **G-Q1, GSM8K-300** (server on 0c41466, the code of cdc87c3: before L1, the hints and dual stream).
 Temperature 0, `max_tokens` 1,024, concurrency 1, the baseline harness's instruction and extraction.
@@ -672,7 +673,7 @@ first task list of this work called it G-Q2. It passed 3 of 3:
 runs) has not been run. The baseline has never been measured with that harness (ROADMAP.md §8), so the
 gate cannot be judged yet.
 
-**Decode, c1 to c16** (server: the release build of 6562d82). prod-bench's W25 v3 protocol:
+**Decode, c1 to c16** (server: the release build of 6562d82). prod-bench's decode protocol, which is the study's:
 
 - 256 tokens with `ignore_eos`;
 - one warm-up pass and 5 warm passes, seeds 42–46, settings interleaved;

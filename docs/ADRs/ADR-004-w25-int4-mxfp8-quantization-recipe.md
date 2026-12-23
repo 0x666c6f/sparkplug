@@ -15,7 +15,7 @@ On a bandwidth-bound machine, tokens per second at c1 are set by bytes read per 
 the largest tensor class (512 experts × 28 layers) and the second-largest per-step term. The baseline has
 already measured this recipe end to end:
 
-| | Production (MXFP4 experts) | W25 v3 (this recipe) | Source |
+| | Production (MXFP4 experts) | Baseline, W25 experts (this recipe) | Source |
 |---|---:|---:|---|
 | Decode c1, temperature 0 | 83.54 tok/s | 92.94 tok/s (+11.3%) | `[STUDY §1.5]` |
 | GSM8K-300 | 291 | 289 (McNemar p = 0.727) | `[STUDY §2.5]` |

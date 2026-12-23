@@ -2,7 +2,7 @@
 
 Status: **spec only** (no code, no build, no weights). Branch `feat/w7-p6-pixtral` off `main@9563432`.
 Priority: **below the c1 text north star**. Nothing here may touch the text decode path.
-Model rule: 100 % stock checkpoints (no fine-tune, no re-quant, no download by this lane).
+Model rule: only checkpoints as their makers released them (no fine-tune, no re-quant, no download by this lane).
 
 Tags: `[REPO]` read in this tree · `[REPORTED]` public Mistral/HF material, to re-check against the real
 `params.json` before code · `[UNKNOWN]` open.
@@ -28,7 +28,7 @@ Preprocessing contract (must match `mistral_common` bit-for-bit on token count, 
 
 Embedding injection: the LLM's token embedding lookup is replaced, at `[IMG]` positions only, by the adapter outputs (row-major). `[IMG_BREAK]`/`[IMG_END]` keep their normal embeddings. Positions (1D RoPE of the LLM) advance normally across image tokens.
 
-**Gating question first:** the checkpoint Sparkplug serves today (NemoChonk / Mistral family, Tekken tokenizer `[REPO]`) — does it ship a `vision_encoder` block and `[IMG]` ids in `tekken.json`? `[UNKNOWN]`. If not, P6 needs a different *stock* checkpoint (Pixtral-12B or Mistral Small 3.x), already on disk — this lane does not download.
+**Gating question first:** the checkpoint Sparkplug serves today (NemoChonk / Mistral family, Tekken tokenizer `[REPO]`) — does it ship a `vision_encoder` block and `[IMG]` ids in `tekken.json`? `[UNKNOWN]`. If not, P6 needs a different *released* checkpoint (Pixtral-12B or Mistral Small 3.x), already on disk — this lane does not download.
 
 **2026-12-23:** the served checkpoint has the ids and vision weights. `[IMG]` is 10, `[IMG_BREAK]` 12 and `[IMG_END]`
 13 in its `tekken.json`: `check_real` in `tests/golden/ttok/generate.py` compares that file's special tokens with a list
@@ -76,7 +76,7 @@ All fixtures synthetic, seeded, tiny (d=32, heads=2, 2 layers, patch=4, image 12
 5. **Encoder forward**: random weights, f32 ref vs f64 naive, max abs err ≤ 1e-5.
 6. **Adapter + injection**: embeddings at `[IMG]` positions equal adapter output; all other positions bit-identical to text path.
 7. **API**: parser accepts/rejects matrix of §3 (data URI, http URL, bad b64, oversized, wrong role, text-only artifact).
-8. **Optional golden (later, needs local stock checkpoint already on disk + mistral_common)**: pixel tensor and image-token ids identical to mistral_common for 5 images; encoder output cos ≥ 0.9999 vs HF transformers reference.
+8. **Optional golden (later, needs a local released checkpoint already on disk + mistral_common)**: pixel tensor and image-token ids identical to mistral_common for 5 images; encoder output cos ≥ 0.9999 vs HF transformers reference.
 
 Parity gates for merge: (1)–(7) green on CPU; existing text gates unchanged (parity 0 failures, Needle 32K 3/3, identical texts across K/batch/builds).
 
@@ -90,7 +90,7 @@ Parity gates for merge: (1)–(7) green on CPU; existing text gates unchanged (p
 
 ## 6. Open risks / unknowns
 
-- `[UNKNOWN]` Does the served checkpoint carry vision weights and `[IMG*]` tokens? Decides whether P6 is possible without a new stock model. (2026-12-23: it does, §1.)
+- `[UNKNOWN]` Does the served checkpoint carry vision weights and `[IMG*]` tokens? Decides whether P6 is possible without another released model. (2026-12-23: it does, §1.)
 - `[UNKNOWN]` Exact params.json values (patch 14 vs 16, merge, theta, max size, image_token_id) — every number in §1 is `[REPORTED]` until read from the real file.
 - `[UNKNOWN]` mistral_common resize kernel details (bicubic variant, antialias, alpha handling) → pixel-level parity risk.
 - Memory: encoder ~0.4 B params BF16 ≈ 0.8 GB `[ESTIMATE]` extra resident (2026-12-23: Pixtral's; the served checkpoint's takes 3,339.2 MB in the baseline, §1); acceptable on 128 GB but must not shrink KV pool on Spark B without a decision.

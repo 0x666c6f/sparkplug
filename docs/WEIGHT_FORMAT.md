@@ -299,7 +299,7 @@ The W25 file's directory lists exactly the 28 latent-MoE mixer sublayers
 | `MOE_LATENT_DOWN/UP` | `MXFP8_T16` | same | MXFP8 |
 | `GDP_DECAY_BETA`, `GDP_CONV`, `DSA_IDX_WK_WP`, `MOE_GATE` | `RAW_BF16` | same | BF16 |
 | all norms, logits, biases, decay params | `RAW_BF16` / `RAW_F32` (source dtype) | same | source dtype |
-| `MOE_EXPERTS` (trunk) | **`W25Q2`** | **`MXFP4`** | W25 (v3) / MXFP4 (production) |
+| `MOE_EXPERTS` (trunk) | **`W25Q2`** | **`MXFP4`** | W25 / MXFP4 (production before W25) |
 | `MOE_EXPERTS` (MTP block) | `MXFP4` | `MXFP4` | MXFP4 ("MTP uses its original weights") |
 | `HEAD_INT4`, `MTP_DRAFT_HEAD`, `MTP_EAGLE` | `INT4G32_T16` | same | INT4 g32 |
 | `HEAD_Q2_*` | `Q2G64_CODES` / `Q2G64_PARAMS` | same | Q2 g64 screen |

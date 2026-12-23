@@ -424,7 +424,7 @@ DS=/path/to/gsm8k/test.jsonl                   # rows with question and gold, as
 #    The study served it as `spark` on 127.0.0.1.
 systemctl stop sparkplug
 #    … start the baseline, wait for its /health …
-prod-bench suite --url http://127.0.0.1:<baseline-port> --model spark --label vllm-w25v3 \
+prod-bench suite --url http://127.0.0.1:<baseline-port> --model spark --label vllm-baseline \
   --temperatures 0,0.6 --gsm8k-dataset "$DS" --out-dir "$R/vllm"
 #    … stop the baseline; nvidia-smi lists no compute app …
 
