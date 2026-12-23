@@ -94,12 +94,44 @@ pub fn parse_pattern(p: &str) -> Result<Vec<Block>, FormatError> {
     Ok(blocks)
 }
 
+/// The product of `sizes`. They come from a file, so that they may be any numbers; `what` says which they are.
+fn product(what: &str, sizes: &[u64]) -> Result<u64, FormatError> {
+    sizes.iter().try_fold(1u64, |n, &size| n.checked_mul(size)).ok_or_else(|| overflow(what, sizes, " × "))
+}
+
+/// Their sum.
+fn sum(what: &str, sizes: &[u64]) -> Result<u64, FormatError> {
+    sizes.iter().try_fold(0u64, |n, &size| n.checked_add(size)).ok_or_else(|| overflow(what, sizes, " + "))
+}
+
+fn overflow(what: &str, sizes: &[u64], sign: &str) -> FormatError {
+    let sizes: Vec<String> = sizes.iter().map(u64::to_string).collect();
+    FormatError::Inventory(format!("{what}: {} overflows", sizes.join(sign)))
+}
+
+/// The rows of a projection for `heads` heads, a number that `params.json` calls `key`.
+fn head_rows(key: &str, heads: u64, head_dim: u64) -> Result<u64, FormatError> {
+    product(&format!("params.json: {key} × head_dim"), &[heads, head_dim])
+}
+
+/// Whether the tensor table has room for a tensor with these sides: 32 bits for each.
+fn fits(shape: &[u64]) -> bool {
+    shape.iter().all(|&n| n <= u32::MAX as u64)
+}
+
+fn check_shape(name: &str, shape: &[u64]) -> Result<(), FormatError> {
+    if !fits(shape) {
+        return Err(FormatError::Inventory(format!("{name}: a side of {shape:?} is more than the tensor table holds")));
+    }
+    Ok(())
+}
+
 impl Dims {
     pub fn from_params(json: &[u8]) -> Result<Dims, FormatError> {
         let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
         if dense::is_dense(&v) {
             let (arch, d, vocab, hidden, dd) = dense::parse(&v)?;
-            let (dsa_q, dsa_kv) = (dd.q_heads * dd.head_dim, dd.kv_heads * dd.head_dim);
+            let (dsa_q, dsa_kv) = (head_rows("n_heads", dd.q_heads, dd.head_dim)?, head_rows("n_kv_heads", dd.kv_heads, dd.head_dim)?);
             let has_mtp = dd.drafter.is_some();
             return Ok(Dims { hidden, dsa_q, dsa_kv, has_mtp, dense: Some(dd), ..Dims::without_blocks(arch, d, vocab) });
         }
@@ -139,8 +171,8 @@ impl Dims {
             gdp_dk: get("gdp.qk_head_dim")?,
             gdp_dv: get("gdp.v_head_dim")?,
             gdp_householder: get("gdp.num_householder")?,
-            dsa_q: get("n_heads")? * get("head_dim")?,
-            dsa_kv: get("n_kv_heads")? * get("head_dim")?,
+            dsa_q: head_rows("n_heads", get("n_heads")?, get("head_dim")?)?,
+            dsa_kv: head_rows("n_kv_heads", get("n_kv_heads")?, get("head_dim")?)?,
             idx_heads: get("dsa.n_heads")?,
             idx_dim: get("dsa.head_dim")?,
             experts: get("moe.num_experts")?,
@@ -189,9 +221,11 @@ impl Dims {
         self.dense.as_ref().map(DenseDims::rope_table).or_else(|| self.qwen4.as_ref().map(qwen4::Config::rope_table))
     }
 
-    pub fn gdp_dims(&self) -> (u64, u64, u64, u64) {
+    /// Rows of the GDP mixer's projections: q, k, v and the output's gate.
+    pub fn gdp_dims(&self) -> Result<(u64, u64, u64, u64), FormatError> {
         let (h, nh) = (self.gdp_heads, self.gdp_householder);
-        (h * self.gdp_dk, h * nh * self.gdp_dk, h * nh * self.gdp_dv, h * self.gdp_dv)
+        let rows = |of: &[u64]| product("params.json: the rows of gdp's heads", of);
+        Ok((rows(&[h, self.gdp_dk])?, rows(&[h, nh, self.gdp_dk])?, rows(&[h, nh, self.gdp_dv])?, rows(&[h, self.gdp_dv])?))
     }
 
     pub fn expert_geom(&self) -> ExpertGeom {
@@ -341,6 +375,8 @@ impl Builder<'_> {
         self.out.push(p);
     }
 
+    /// A side that the tensor table has no room for makes a tensor of `u64::MAX` bytes, and [`tensors`]
+    /// refuses a list with one: not every caller has an error to return.
     #[allow(clippy::too_many_arguments)]
     pub fn base(name: String, role: TensorRole, layer: u16, format: TensorFormat, shape: &[u64], section: SecKey, bytes: u64, src: Src) -> Planned {
         Planned {
@@ -350,7 +386,7 @@ impl Builder<'_> {
             format,
             shape: shape.iter().map(|&x| x as u32).collect(),
             section,
-            bytes,
+            bytes: if fits(shape) { bytes } else { u64::MAX },
             stride: 0,
             sub_offsets: [0; 4],
             group: 0,
@@ -364,13 +400,13 @@ impl Builder<'_> {
     /// Checks that `parts` (each `[n_i, ...]` or 1-D) of `dtype` concatenate to `elems` elements.
     fn check_concat(&self, parts: &[String], dtype: &str, elems: u64, what: &str) -> Result<(), FormatError> {
         let Some(c) = self.ckpt else { return Ok(()) };
-        let mut total = 0;
+        let mut total = 0u64;
         for p in parts {
             let e = c.entry(p)?;
             if e.dtype != dtype {
                 return Err(FormatError::Inventory(format!("{p}: expected {dtype}, checkpoint has {}", e.dtype)));
             }
-            total += e.elems();
+            total = total.saturating_add(e.elems());
         }
         if total != elems {
             return Err(FormatError::Inventory(format!("{what}: sources hold {total} elements, expected {elems}")));
@@ -381,13 +417,13 @@ impl Builder<'_> {
     /// Checks row-stacked matrices `[n_i, k]` with Σ n_i = n.
     fn check_rows(&self, parts: &[String], n: u64, k: u64, what: &str) -> Result<(), FormatError> {
         let Some(c) = self.ckpt else { return Ok(()) };
-        let mut rows = 0;
+        let mut rows = 0u64;
         for p in parts {
             let e = c.entry(p)?;
             if e.dtype != "BF16" || e.shape.len() != 2 || e.shape[1] != k {
                 return Err(FormatError::Inventory(format!("{p}: expected BF16 [_, {k}], checkpoint has {} {:?}", e.dtype, e.shape)));
             }
-            rows += e.shape[0];
+            rows = rows.saturating_add(e.shape[0]);
         }
         if rows != n {
             return Err(FormatError::Inventory(format!("{what}: sources stack to {rows} rows, expected {n}")));
@@ -401,7 +437,8 @@ impl Builder<'_> {
 
     /// BF16 values from BF16 sources that hold as many elements: theirs, or computed from them.
     fn derived(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
-        self.check_concat(&src.dense_sources(), "BF16", shape.iter().product(), &name)?;
+        check_shape(&name, shape)?;
+        self.check_concat(&src.dense_sources(), "BF16", product(&name, shape)?, &name)?;
         self.bf16(name, role, layer, sec, shape, src);
         Ok(())
     }
@@ -410,12 +447,14 @@ impl Builder<'_> {
         self.floats(name, role, layer, sec, TensorFormat::RawBf16, shape, src);
     }
 
-    /// Values in `RAW_BF16` or `RAW_F32`.
+    /// Values in `RAW_BF16` or `RAW_F32`. A size that 64 bits do not hold stays the largest they do, which
+    /// [`tensors`] refuses.
     #[allow(clippy::too_many_arguments)]
     pub fn floats(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, format: TensorFormat, shape: &[u64], src: Src) {
-        let width = if format == TensorFormat::RawF32 { 4 } else { 2 };
-        let mut p = Self::base(name, role, layer, format, shape, sec, shape.iter().product::<u64>() * width, src);
-        p.stride = shape.last().copied().unwrap_or(1) * width;
+        let width = if format == TensorFormat::RawF32 { 4u64 } else { 2 };
+        let bytes = shape.iter().fold(width, |n, &side| n.saturating_mul(side));
+        let mut p = Self::base(name, role, layer, format, shape, sec, bytes, src);
+        p.stride = shape.last().copied().unwrap_or(1).saturating_mul(width);
         self.push(p);
     }
 
@@ -429,6 +468,7 @@ impl Builder<'_> {
     }
 
     fn raw_f32(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, part: String) -> Result<(), FormatError> {
+        check_shape(&name, &[n])?;
         self.check_concat(std::slice::from_ref(&part), "F32", n, &name)?;
         let mut p = Self::base(name, role, layer, TensorFormat::RawF32, &[n], sec, n * 4, Src::Raw(vec![part]));
         p.stride = n * 4;
@@ -437,6 +477,7 @@ impl Builder<'_> {
     }
 
     fn check_tile(name: &str, n: u64, k: u64) -> Result<(), FormatError> {
+        check_shape(name, &[n, k])?;
         if n % 16 != 0 || k % 32 != 0 {
             return Err(FormatError::Inventory(format!("{name}: [{n}, {k}] is not a multiple of [16, 32]")));
         }
@@ -450,7 +491,8 @@ impl Builder<'_> {
             self.check_rows(parts, n, k, &name)?;
         }
         let stride = int4_stride(k);
-        let mut p = Self::base(name, role, layer, TensorFormat::Int4G32T16, &[n, k], sec, n / 16 * stride, src);
+        let bytes = product(&name, &[n / 16, stride])?;
+        let mut p = Self::base(name, role, layer, TensorFormat::Int4G32T16, &[n, k], sec, bytes, src);
         p.stride = stride;
         p.sub_offsets = crate::formats::int4::sub_offsets(k);
         p.group = 32;
@@ -461,23 +503,27 @@ impl Builder<'_> {
 
     /// The 4-bit codes of a release: the modules `parts` of `k` columns, stacked, each with its rows.
     pub fn packed(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, k: u64, parts: Vec<(String, u64)>) -> Result<(), FormatError> {
-        let n: u64 = parts.iter().map(|(_, n)| n).sum();
+        let n = sum(&name, &parts.iter().map(|(_, n)| *n).collect::<Vec<_>>())?;
         if n % 16 != 0 {
             return Err(FormatError::Inventory(format!("{name}: {n} rows are no whole number of tiles of 16")));
         }
+        check_shape(&name, &[n, k])?;
         self.expect_packed(&name, k, &parts)?;
         let (stride, so) = (packed_int4::tile_stride(k), packed_int4::tile_sub_offsets(k));
+        let bytes = product(&name, &[n / 16, stride])?;
         let src = Src::Packed(parts.into_iter().map(|(module, _)| module).collect());
-        self.push_packed(Self::base(name, role, layer, TensorFormat::PackedInt4G256, &[n, k], sec, n / 16 * stride, src), stride, so, 16);
+        self.push_packed(Self::base(name, role, layer, TensorFormat::PackedInt4G256, &[n, k], sec, bytes, src), stride, so, 16);
         Ok(())
     }
 
     /// The same for a table `[n, k]` that is looked up by the row.
     fn packed_rows(&mut self, name: String, role: TensorRole, sec: SecKey, [n, k]: [u64; 2], part: String, eps: f64) -> Result<(), FormatError> {
+        check_shape(&name, &[n, k])?;
         self.expect_packed(&name, k, &[(part.clone(), n)])?;
         let (stride, so) = (packed_int4::row_stride(k), packed_int4::row_sub_offsets(k));
+        let bytes = product(&name, &[n, stride])?;
         let src = Src::PackedRows { part, eps };
-        self.push_packed(Self::base(name, role, LAYER_GLOBAL, TensorFormat::PackedInt4G256, &[n, k], sec, n * stride, src), stride, so, 1);
+        self.push_packed(Self::base(name, role, LAYER_GLOBAL, TensorFormat::PackedInt4G256, &[n, k], sec, bytes, src), stride, so, 1);
         Ok(())
     }
 
@@ -496,7 +542,8 @@ impl Builder<'_> {
 
     /// BF16 values from as many of the source's, in FP32.
     pub fn widened(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
-        self.check_concat(&src.dense_sources(), "BF16", shape.iter().product(), &name)?;
+        check_shape(&name, shape)?;
+        self.check_concat(&src.dense_sources(), "BF16", product(&name, shape)?, &name)?;
         self.floats(name, role, layer, sec, TensorFormat::RawF32, shape, src);
         Ok(())
     }
@@ -519,7 +566,8 @@ impl Builder<'_> {
             _ => unreachable!(),
         }
         let stride = mxfp8_stride(k);
-        let mut p = Self::base(name, role, layer, TensorFormat::Mxfp8T16, &[n, k], sec, n / 16 * stride, src);
+        let bytes = product(&name, &[n / 16, stride])?;
+        let mut p = Self::base(name, role, layer, TensorFormat::Mxfp8T16, &[n, k], sec, bytes, src);
         p.stride = stride;
         p.sub_offsets = crate::formats::mxfp8::sub_offsets(k);
         p.group = 32;
@@ -529,6 +577,11 @@ impl Builder<'_> {
     }
 
     pub fn experts(&mut self, name: String, layer: u16, sec: SecKey, dims: &Dims, format: TensorFormat, src: Src) -> Result<(), FormatError> {
+        let shape = [dims.experts, dims.expert_hidden, dims.expert_latent];
+        check_shape(&name, &shape)?;
+        // A record has fewer than eight bytes for each element of `W1`, in every format. Where 64 bits hold
+        // those, they hold all that the geometry adds up.
+        product(&name, &[8, dims.expert_hidden, dims.expert_latent])?;
         let g = dims.expert_geom();
         let (so, stride, group, aux) = match format {
             TensorFormat::W25Q2 => {
@@ -552,8 +605,8 @@ impl Builder<'_> {
                 c.expect(&format!("{x}.w2.weight_scale"), &[lat, hid / 32], "U8")?;
             }
         }
-        let shape = [dims.experts, dims.expert_hidden, dims.expert_latent];
-        let mut p = Self::base(name, TensorRole::MoeExperts, layer, format, &shape, sec, dims.experts * stride, src);
+        let bytes = product(&name, &[dims.experts, stride])?;
+        let mut p = Self::base(name, TensorRole::MoeExperts, layer, format, &shape, sec, bytes, src);
         p.stride = stride;
         p.sub_offsets = so;
         p.group = group;
@@ -571,6 +624,7 @@ impl Builder<'_> {
 pub(super) fn q2_screen(b: &mut Builder, v: u64, d: u64) -> Result<(), FormatError> {
     use TensorRole as R;
     let h = SecKey::Head;
+    check_shape("head.q2", &[v, d])?;
     if v % 16 != 0 || d % 64 != 0 {
         return Err(FormatError::Inventory(format!("Q2 screen needs V % 16 == 0 and D % 64 == 0 (V {v}, D {d})")));
     }
@@ -630,6 +684,9 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
     }
     let mut b = Builder { out: Vec::new(), ckpt };
     let (d, v, muse) = (dims.d, dims.vocab, dd.block.is_some());
+    let (q, kv) = (head_rows("n_heads", dd.q_heads, dd.head_dim)?, head_rows("n_kv_heads", dd.kv_heads, dd.head_dim)?);
+    // `qkv_rows` and `rope_rows` add up some of these or all of them.
+    sum("params.json: the rows of the heads", &[q, kv, kv, q])?;
     let (qkv_rows, rope) = (dd.qkv_rows().0, dd.rope_rows());
     let t = SecKey::Trunk;
     let norm = |b: &mut Builder, name: String, role, layer, parts: Vec<String>| match muse {
@@ -646,14 +703,13 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
             false => b.int4(name, role, bi, t, rows, k, Src::Int4(vec![part])),
         };
         if packed {
-            let (q, kv) = (dd.q_heads * dd.head_dim, dd.kv_heads * dd.head_dim);
             let parts = s.qkv.iter().map(|p| module(p)).zip([q, kv, kv, q]).collect();
             b.packed(n("attn.qkv"), R::AttnQkv, bi, t, d, parts)?;
         } else {
             let qkv = if rope.is_identity() { Src::Int4(s.qkv) } else { Src::Int4Rope { parts: s.qkv, rope } };
             b.int4(n("attn.qkv"), R::AttnQkv, bi, t, qkv_rows, d, qkv)?;
         }
-        matrix(&mut b, n("attn.o_proj"), R::AttnOproj, d, dd.q_heads * dd.head_dim, s.wo)?;
+        matrix(&mut b, n("attn.o_proj"), R::AttnOproj, d, q, s.wo)?;
         norm(&mut b, n("ffn_norm"), R::ResidFfnNorm, bi, s.ffn_norm)?;
         matrix(&mut b, n("mlp.w1"), R::MlpW1, dims.hidden, d, s.w1)?;
         matrix(&mut b, n("mlp.w3"), R::MlpW3, dims.hidden, d, s.w3)?;
@@ -667,6 +723,10 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
         b.packed("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, d, vec![(module(names.head), v)])?;
         b.packed_rows("embed.tok".into(), R::EmbedTok, SecKey::Embed, [v, d], module(names.embed), dd.norm_eps)?;
         if let Some(drafter) = &dd.drafter {
+            // The products of its own numbers that are taken for its list.
+            head_rows("drafter.n_heads", drafter.q_heads, drafter.head_dim)?;
+            head_rows("drafter.n_kv_heads", drafter.kv_heads, drafter.head_dim)?;
+            product("params.json: the drafter's kernels, 4 × conv_taps × conv_groups", &[4, drafter.conv_taps, drafter.conv_groups])?;
             // Its sources are in a checkpoint of its own: `dflash::read` has looked at them.
             b.out.extend(dflash::tensors(dims, drafter, None)?);
         }
@@ -697,10 +757,11 @@ pub fn drafter(dims: &Dims, format: Option<TensorFormat>) -> Result<Vec<Planned>
     let mut b = Builder { out: Vec::new(), ckpt: None };
     let (d, ml, sec) = (dims.d, dims.mtp_layer(), SecKey::Mtp);
     let (name, role, part) = (String::from("mtp.eagle3.fc_3tap"), R::MtpFc3Tap, String::from("mtp_fc_3tap.weight"));
+    let columns = product(&name, &[3, d])?;
     match format.unwrap_or(TensorFormat::Int4G32T16) {
-        TensorFormat::Int4G32T16 => b.int4(name, role, ml, sec, d, 3 * d, Src::Int4(vec![part]))?,
-        TensorFormat::Mxfp8T16 => b.mxfp8(name, role, ml, sec, d, 3 * d, Src::Mxfp8Online(part))?,
-        TensorFormat::RawBf16 => b.raw(name, role, ml, sec, &[d, 3 * d], vec![part])?,
+        TensorFormat::Int4G32T16 => b.int4(name, role, ml, sec, d, columns, Src::Int4(vec![part]))?,
+        TensorFormat::Mxfp8T16 => b.mxfp8(name, role, ml, sec, d, columns, Src::Mxfp8Online(part))?,
+        TensorFormat::RawBf16 => b.raw(name, role, ml, sec, &[d, columns], vec![part])?,
         f => return Err(FormatError::Invalid(format!("{name}: format {}, a graft writes INT4G32_T16, MXFP8_T16 or RAW_BF16", f.name()))),
     }
     let mut taps = Builder::base("mtp.eagle3.taps".into(), R::MtpTaps, ml, TensorFormat::RawU32, &[3], sec, 12, Src::Raw(vec![]));
@@ -771,13 +832,25 @@ pub fn account(
 
 /// The tensor list, in file order, for a recipe. `ckpt` enables the source checks.
 pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
+    let list = match (&dims.dense, &dims.qwen4) {
+        (Some(dd), _) => dense_tensors(dims, dd, recipe, shortlist_rows, ckpt),
+        (_, Some(c)) => qwen4::tensors(dims, c, recipe, shortlist_rows, ckpt),
+        _ => hybrid_tensors(dims, recipe, shortlist_rows, ckpt),
+    }?;
+    // The layout adds them all up, and a file has at most `i64::MAX` bytes.
+    let mut total = 0u64;
+    for t in &list {
+        total = total.saturating_add(t.bytes);
+        if total > i64::MAX as u64 {
+            return Err(FormatError::Inventory(format!("{}: the tensors up to this one are larger than any file", t.name)));
+        }
+    }
+    Ok(list)
+}
+
+/// The tensor list of a hybrid checkpoint.
+fn hybrid_tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
     use TensorRole as R;
-    if let Some(dd) = &dims.dense {
-        return dense_tensors(dims, dd, recipe, shortlist_rows, ckpt);
-    }
-    if let Some(c) = &dims.qwen4 {
-        return qwen4::tensors(dims, c, recipe, shortlist_rows, ckpt);
-    }
     if !matches!(recipe, RecipeId::W25_INT4_MXFP8 | RecipeId::MXFP4) {
         return Err(FormatError::Unsupported(format!(
             "recipe {} has no format for a hybrid checkpoint's experts: it converts with w25-int4-mxfp8 or mxfp4",
@@ -786,7 +859,9 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
     }
     let mut b = Builder { out: Vec::new(), ckpt };
     let (d, v) = (dims.d, dims.vocab);
-    let (q, k, vv, o) = dims.gdp_dims();
+    let (q, k, vv, o) = dims.gdp_dims()?;
+    // A norm's weights, then the three logits of its reader.
+    let readout = sum("params.json: dim", &[d, 3])?;
     let t = SecKey::Trunk;
     let mut moe_layers = Vec::new();
     for blk in &dims.blocks {
@@ -797,18 +872,20 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
         let a = format!("{s}attention.");
         match blk.mixer {
             Mixer::Gdp => {
+                let rows = |of: &[u64]| sum("params.json: the rows of gdp's heads", of);
+                let hq = dims.gdp_heads;
+                let betas = product("params.json: gdp's heads × num_householder", &[hq, dims.gdp_householder])?;
                 b.int4(
                     n("gdp.wqkv_gate"),
                     R::GdpWqkvGate,
                     bi,
                     t,
-                    q + k + vv + o,
+                    rows(&[q, k, vv, o])?,
                     d,
                     Src::Int4(names(&a, &["wq.weight", "wk.weight", "wv.weight", "wo_gate.weight"])),
                 )?;
-                let hq = dims.gdp_heads;
-                b.raw(n("gdp.decay_beta"), R::GdpDecayBeta, bi, t, &[hq + hq * dims.gdp_householder, d], names(&a, &["w_decay.weight", "w_beta.weight"]))?;
-                b.raw(n("gdp.conv1d"), R::GdpConv, bi, t, &[q + k + vv, 4], names(&a, &["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"]))?;
+                b.raw(n("gdp.decay_beta"), R::GdpDecayBeta, bi, t, &[rows(&[hq, betas])?, d], names(&a, &["w_decay.weight", "w_beta.weight"]))?;
+                b.raw(n("gdp.conv1d"), R::GdpConv, bi, t, &[rows(&[q, k, vv])?, 4], names(&a, &["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"]))?;
                 b.raw(n("gdp.decay"), R::GdpDecayParams, bi, t, &[2, hq], names(&a, &["decay.A_log", "decay.dt_bias"]))?;
                 b.raw(n("gdp.o_norm"), R::GdpOnorm, bi, t, &[o], vec![format!("{a}o_norm.weight")])?;
                 b.int4(n("gdp.o_proj"), R::GdpOproj, bi, t, d, o, Src::Int4(vec![format!("{a}wo.weight")]))?;
@@ -827,13 +904,13 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
             Ffn::Moe { ordinal } => {
                 b.raw(n("ffn_norm"), R::ResidFfnNorm, bi, t, &[d], vec![format!("{s}ffn_norm.weight")])?;
                 b.raw(n("ffn_logits"), R::ResidFfnLogits, bi, t, &[3, 3], Builder::logits(&format!("{s}ffn_connection.")))?;
-                b.raw(n("moe.shortcut"), R::MoeShortcut, bi, t, &[d + 3], names(&s, &["shortcut_moe_pre_norm.weight", "shortcut_moe_reader.read_logit"]))?;
+                b.raw(n("moe.shortcut"), R::MoeShortcut, bi, t, &[readout], names(&s, &["shortcut_moe_pre_norm.weight", "shortcut_moe_reader.read_logit"]))?;
                 moe_dense(&mut b, dims, &s, bi, t, &n)?;
                 moe_layers.push((bi, blk.sub, ordinal));
             }
         }
     }
-    b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d + 3], vec!["norm.weight".into(), "wide_residual_readout.read_logit".into()])?;
+    b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[readout], vec!["norm.weight".into(), "wide_residual_readout.read_logit".into()])?;
 
     // HEAD
     b.int4("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, v, d, Src::Int4(vec!["output.weight".into()]))?;
@@ -860,7 +937,7 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
                 "mtp_norm.weight".into(),
             ],
         )?;
-        b.int4("mtp.eagle".into(), R::MtpEagle, ml, sec, d, 2 * d, Src::Int4(vec!["mtp_linear.weight".into()]))?;
+        b.int4("mtp.eagle".into(), R::MtpEagle, ml, sec, d, product("mtp.eagle", &[2, d])?, Src::Int4(vec!["mtp_linear.weight".into()]))?;
         dsa(&mut b, dims, &format!("{m}attention."), ml, sec, "mtp", false)?;
         let n = |r: &str| format!("mtp.{r}");
         moe_dense(&mut b, dims, m, ml, sec, &n)?;
@@ -891,22 +968,24 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
 
 fn dsa(b: &mut Builder, dims: &Dims, a: &str, layer: u16, sec: SecKey, prefix: &str, trunk: bool) -> Result<(), FormatError> {
     use TensorRole as R;
-    let d = dims.d;
+    let (d, ih, id) = (dims.d, dims.idx_heads, dims.idx_dim);
     let n = |r: &str| if trunk { format!("blk.{layer}.{r}") } else { format!("{prefix}.{r}") };
-    b.mxfp8(n("dsa.qkv_proj"), R::DsaQkv, layer, sec, dims.dsa_q + 2 * dims.dsa_kv, d, Src::Mxfp8Scaled(names(a, &["wq", "wk", "wv"])))?;
+    let qkv = sum("params.json: the rows of the heads", &[dims.dsa_q, dims.dsa_kv, dims.dsa_kv])?;
+    let idx_q = product("params.json: dsa.n_heads × dsa.head_dim", &[ih, id])?;
+    b.mxfp8(n("dsa.qkv_proj"), R::DsaQkv, layer, sec, qkv, d, Src::Mxfp8Scaled(names(a, &["wq", "wk", "wv"])))?;
     b.mxfp8(n("dsa.o_proj"), R::DsaOproj, layer, sec, d, dims.dsa_q, Src::Mxfp8Scaled(vec![format!("{a}wo")]))?;
-    b.mxfp8(n("dsa.indexer.wq_b"), R::DsaIdxWq, layer, sec, dims.idx_heads * dims.idx_dim, d, Src::Mxfp8Scaled(vec![format!("{a}indexer.wq_b")]))?;
+    b.mxfp8(n("dsa.indexer.wq_b"), R::DsaIdxWq, layer, sec, idx_q, d, Src::Mxfp8Scaled(vec![format!("{a}indexer.wq_b")]))?;
     b.raw(
         n("dsa.indexer.wk_wp"),
         R::DsaIdxWkWp,
         layer,
         sec,
-        &[dims.idx_dim + dims.idx_heads, d],
+        &[sum("params.json: dsa.head_dim + dsa.n_heads", &[id, ih])?, d],
         names(a, &["indexer.wk.weight", "indexer.weights_proj.weight"]),
     )?;
     if trunk {
         b.raw(n("dsa.indexer.q_norm"), R::DsaIdxQnorm, layer, sec, &[2, d], names(a, &["indexer.q_input_norm.weight", "indexer.q_input_norm.bias"]))?;
-        b.raw(n("dsa.indexer.k_norm"), R::DsaIdxKnorm, layer, sec, &[2, dims.idx_dim], names(a, &["indexer.k_norm.weight", "indexer.k_norm.bias"]))?;
+        b.raw(n("dsa.indexer.k_norm"), R::DsaIdxKnorm, layer, sec, &[2, id], names(a, &["indexer.k_norm.weight", "indexer.k_norm.bias"]))?;
     } else {
         // Row 0: q_input_norm.weight ‖ k_norm.weight; row 1: the biases.
         b.raw(
@@ -914,7 +993,7 @@ fn dsa(b: &mut Builder, dims: &Dims, a: &str, layer: u16, sec: SecKey, prefix: &
             R::MtpIdxNorms,
             layer,
             sec,
-            &[2, d + dims.idx_dim],
+            &[2, sum("params.json: dim + dsa.head_dim", &[d, id])?],
             names(a, &["indexer.q_input_norm.weight", "indexer.k_norm.weight", "indexer.q_input_norm.bias", "indexer.k_norm.bias"]),
         )?;
     }

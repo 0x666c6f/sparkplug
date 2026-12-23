@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::tekken::merge;
-use crate::toktab::{IdLayout, Special, TokTab, SPECIAL_TEXT_MAX};
+use crate::toktab::{IdLayout, Special, TokTab, SPECIAL_TEXT_MAX, TOKEN_ID_MAX};
 use crate::FormatError;
 
 #[derive(Deserialize)]
@@ -247,6 +247,9 @@ fn specials(added: &[AddedToken]) -> Result<Vec<Special>, FormatError> {
         }
         if !seen.insert(name) {
             return refuse(format!("the added token {name:?} is there twice"));
+        }
+        if a.id > TOKEN_ID_MAX {
+            return refuse(format!("the added token {name:?} has the id {}, and {TOKEN_ID_MAX} is the highest a token may have", a.id));
         }
         list.push(Special { id: a.id, is_control: a.special, is_text: !a.special, text: name.clone() });
     }
