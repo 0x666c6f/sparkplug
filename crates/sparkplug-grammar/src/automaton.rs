@@ -22,9 +22,11 @@ use crate::text::{Chars, Strings, Turn, ROOT as TRIE_ROOT};
 use crate::NONE;
 pub(crate) use bare::Bare;
 
-/// Words of a level before its threads: the level around it, what it is, how many threads it has,
-/// and for an array the index of the item, for an object the last of its undeclared names.
-const HEADER: usize = 4;
+/// Words of a level before its threads: the level around it, what it is, how many threads it has, for an
+/// array the index of the item and for an object the last of its undeclared names, and the words of a thread:
+/// its leaf, the node of the value now being written and, for an object, the names left to use. These are as
+/// many words as the largest object of the level needs, so that all of its threads take the same.
+const HEADER: usize = 5;
 const ROOT: u32 = 0;
 const ARRAY: u32 = 1;
 const OBJECT: u32 = 2;
@@ -187,7 +189,7 @@ fn mix(hash: u64, char: u32) -> u64 {
 impl Grammar {
     /// The state before the first byte. The heap must be empty.
     pub(crate) fn start(&self, heap: &mut Vec<u32>) -> Cursor {
-        heap.extend([NONE, ROOT, 1, 0, NONE, self.root]);
+        heap.extend([NONE, ROOT, 1, 0, 2, NONE, self.root]);
         let mut c = Cursor { at: At::Start, level: 0, depth: 0, space: 0 };
         if self.tagged.is_some() {
             let begins = self.open_container(heap, &mut c, TAGGED) && self.next_tag(heap, &mut c);
@@ -296,8 +298,7 @@ impl Grammar {
 
     fn level(&self, heap: &[u32], at: u32) -> Level {
         let words = &heap[at as usize..at as usize + HEADER];
-        let stride = if words[1] >= OBJECT { 2 + self.name_words } else { 2 };
-        Level { at: at as usize, around: words[0], kind: words[1], threads: words[2] as usize, last: words[3], stride }
+        Level { at: at as usize, around: words[0], kind: words[1], threads: words[2] as usize, last: words[3], stride: words[4] as usize }
     }
 
     /// Levels of containers that a value written now may add.
@@ -323,7 +324,7 @@ impl Grammar {
 
     /// The names that the thread at `t` may still use.
     fn open<'h>(&self, heap: &'h [u32], t: usize) -> &'h [u32] {
-        &heap[t + 2..t + 2 + self.name_words]
+        &heap[t + 2..t + 2 + self.object_of(heap[t]).open.len()]
     }
 
     /// The leaves that the value now being written may be. Threads that expect the same often
@@ -390,9 +391,9 @@ impl Grammar {
         }
         if let At::InName(_) | At::InTagName(_) = c.at {
             return self.level(heap, c.level).threads().any(|t| {
-                let object = self.object_of(heap[t]);
-                let open = |lo, hi| object.open_within(self.open(heap, t), lo, hi);
-                !(object.needed && text.odd) && self.strings.reachable(text.node, &text.chars, object.needed, open)
+                let (object, open) = (self.object_of(heap[t]), self.open(heap, t));
+                let within = |lo, hi| object.open_within(open, lo, hi);
+                !(object.needed && text.odd) && self.strings.reachable(text.node, &text.chars, object.needed, within)
             });
         }
         self.expected(heap, c.level).any(|leaf| {
@@ -460,15 +461,20 @@ impl Grammar {
             heap.push(heap[t + 1]);
         }
         heap[nodes..].sort_unstable();
-        let at = heap.len();
-        heap.extend([c.level, kind, 0, if kind == ARRAY { 0 } else { NONE }]);
+        let mut at = nodes;
+        for i in nodes..heap.len() {
+            let node = heap[i];
+            if node != NONE && (at == nodes || heap[at - 1] != node) {
+                heap[at] = node;
+                at += 1;
+            }
+        }
+        heap.truncate(at);
+        let name_words = if kind == ARRAY { 0 } else { heap[nodes..].iter().map(|node| self.nodes[*node as usize].name_words).max().unwrap_or(0) };
+        heap.extend([c.level, kind, 0, if kind == ARRAY { 0 } else { NONE }, 2 + name_words]);
         let mut threads = 0;
         for i in nodes..at {
-            let node = heap[i];
-            if node == NONE || i > nodes && heap[i - 1] == node {
-                continue;
-            }
-            let (from, to) = self.nodes[node as usize].leaves;
+            let (from, to) = self.nodes[heap[i] as usize].leaves;
             for id in from..to {
                 let leaf = &self.leaves[id as usize];
                 if kind == ARRAY && leaf.array != NONE {
@@ -481,7 +487,7 @@ impl Grammar {
                     let object = &self.objects[leaf.object as usize];
                     if object.height <= left {
                         heap.extend([id, NONE]);
-                        self.push_open(heap, object, None, left - 1);
+                        self.push_open(heap, object, None, left - 1, name_words as usize);
                         threads += 1;
                     }
                 }
@@ -498,15 +504,16 @@ impl Grammar {
     }
 
     /// Appends the names that an object may begin with, or that may come after the one at a place
-    /// in the order of the schema.
-    fn push_open(&self, heap: &mut Vec<u32>, object: &Object, after: Option<usize>, left: u32) {
+    /// in the order of the schema, as so many words.
+    fn push_open(&self, heap: &mut Vec<u32>, object: &Object, after: Option<usize>, left: u32, words: usize) {
+        let at = heap.len();
         if after.is_none() && object.tallest <= left {
             heap.extend_from_slice(&object.open);
-            return;
+            heap.resize(at + words, 0);
+        } else {
+            heap.resize(at + words, 0);
+            object.open_from(after.map_or(0, |place| place + 1), left, &|node| self.height(node), &mut heap[at..]);
         }
-        let at = heap.len();
-        heap.resize(at + self.name_words, 0);
-        object.open_from(after.map_or(0, |place| place + 1), left, &|node| self.height(node), &mut heap[at..]);
     }
 
     /// The node of the item at `index`, or [`NONE`] if there can be none.
@@ -538,7 +545,7 @@ impl Grammar {
         c.at = At::Item;
         let at = heap.len();
         let index = level.last + 1;
-        heap.extend([level.around, ARRAY, 0, index]);
+        heap.extend([level.around, ARRAY, 0, index, level.stride as u32]);
         let mut threads = 0;
         for t in level.threads() {
             let leaf = heap[t];
@@ -584,19 +591,19 @@ impl Grammar {
             heap.extend([level.last, text.hash as u32, (text.hash >> 32) as u32, text.count]);
         }
         let at = heap.len();
-        heap.extend([level.around, level.kind, 0, names]);
+        heap.extend([level.around, level.kind, 0, names, level.stride as u32]);
         let mut threads = 0;
         for t in level.threads() {
             let leaf = heap[t];
             let object = self.object_of(leaf);
-            let open = t + 2..t + 2 + self.name_words;
+            let open = t + 2..t + level.stride;
             if let Some(i) = object.find(rank) {
                 if !has(&heap[open.clone()], i) || object.needed && text.odd {
                     continue;
                 }
                 heap.extend([leaf, object.nodes[i]]);
                 if object.ordered {
-                    self.push_open(heap, object, Some(object.place[i] as usize), left);
+                    self.push_open(heap, object, Some(object.place[i] as usize), left, open.len());
                 } else {
                     let copy = heap.len();
                     heap.extend_from_within(open);
@@ -606,7 +613,7 @@ impl Grammar {
                 heap.extend([leaf, object.extra]);
                 if object.ordered {
                     // Undeclared names are the last.
-                    heap.resize(heap.len() + self.name_words, 0);
+                    heap.resize(heap.len() + open.len(), 0);
                 } else {
                     heap.extend_from_within(open);
                 }

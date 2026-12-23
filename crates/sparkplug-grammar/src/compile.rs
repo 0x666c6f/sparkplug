@@ -10,7 +10,7 @@
 use crate::decimal::{Decimal, Range};
 use crate::error::{Reason, SchemaError};
 use crate::grammar::{insert, Array, Grammar, Leaf, Node, Object, Op, Span, Tagged, MAX_LEVEL};
-use crate::json::Value;
+use crate::json::{text_size, Value};
 use crate::number::{finite, Digits, Interval, Point};
 use crate::options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared};
 use crate::schema::{kind, Place, Rule, Schemas, ARRAY, EVERY, FALSE, KINDS, NULL, NUMBER, OBJECT, STRING, TRUE};
@@ -23,7 +23,8 @@ use std::rc::Rc;
 
 /// Limits. Alternatives multiply, and a short schema can ask for more of them than there is
 /// memory; so the cells of a node are limited, and the work on all nodes together, which is
-/// counted in places and members looked at.
+/// counted in places, members and constants looked at. Each counts by its [size](Value::size), and every
+/// time: a reference is short, whatever it leads to.
 const MAX_CELLS: usize = 5_000;
 const MAX_WORK: usize = 2_000_000;
 /// `allOf`, `anyOf` and `oneOf` inside each other, references included.
@@ -162,11 +163,14 @@ struct Merged<'a> {
     members: Vec<Member<'a>>,
     /// Where each name is among the members.
     index: HashMap<&'a str, usize>,
-    /// Has `properties`; has `additionalProperties`.
+    /// Has `properties`; has `additionalProperties`; has a list of names.
     declares: bool,
     says: bool,
+    lists: bool,
     extra: Vec<Place>,
     values: Option<Vec<&'a Value>>,
+    /// Whether it is a leaf already.
+    used: std::cell::Cell<bool>,
 }
 
 impl<'a> Merged<'a> {
@@ -177,6 +181,16 @@ impl<'a> Merged<'a> {
     /// The member of this name if it is required.
     fn required(&self, name: &str) -> Option<&Member<'a>> {
         self.member(name).filter(|m| m.required)
+    }
+
+    /// How much there is to look at.
+    fn size(&self) -> usize {
+        let members = self.members.iter().map(|m| text_size(m.name.len()) + m.places.len()).sum::<usize>();
+        1 + members + self.prefix.iter().map(|set| 1 + set.len()).sum::<usize>() + self.range.size() + self.values_size()
+    }
+
+    fn values_size(&self) -> usize {
+        self.values.iter().flatten().map(|value| value.size()).sum()
     }
 
     /// Whether every value of one `kind` that these assertions allow is known to follow `rule`.
@@ -221,6 +235,8 @@ struct ArrayDraft {
 struct ObjectDraft<'a> {
     names: Vec<(&'a str, u32, bool)>,
     extra: u32,
+    /// Its members come in any order, whatever the options say.
+    record: bool,
 }
 
 impl LeafDraft<'_> {
@@ -480,20 +496,25 @@ impl<'a> Compiler<'a> {
             index: HashMap::new(),
             declares: rules.iter().any(|r| r.declares),
             says: rules.iter().any(|r| r.undeclared.is_some()),
+            lists: rules.iter().any(|r| r.lists),
             extra: rules.iter().filter_map(|r| r.undeclared).collect(),
             values: None,
+            used: false.into(),
         };
         for rule in &rules {
             rule.range.lo.iter().for_each(|b| m.range.at_least(b.clone()));
             rule.range.hi.iter().for_each(|b| m.range.at_most(b.clone()));
         }
         m.range = finite(m.range);
-        if m.integer {
+        // Beyond the doubles there is nothing, and its integers would have thousands of digits.
+        if m.integer && !m.range.is_empty() {
             m.range = m.range.to_integers();
         }
         let prefix = rules.iter().map(|r| r.prefix.len()).max().unwrap_or(0).min(m.items.1 as usize);
         m.prefix = (0..prefix).map(|i| rules.iter().filter_map(|r| r.item(i)).collect()).collect();
-        for name in rules.iter().flat_map(|r| r.members.iter().map(|(n, _)| *n)).chain(rules.iter().flat_map(|r| r.required.iter().copied())) {
+        // What is declared comes before what is only in a list of names, wherever that stands: a list has no order.
+        let members = |lists: bool| rules.iter().filter(move |r| r.lists == lists).flat_map(|r| r.members.iter().map(|(name, _)| *name));
+        for name in members(false).chain(members(true)).chain(rules.iter().flat_map(|r| r.required.iter().copied())) {
             m.index.entry(name).or_insert_with(|| {
                 m.members.push(Member { name, places: vec![], required: false });
                 m.members.len() - 1
@@ -616,7 +637,8 @@ impl<'a> Compiler<'a> {
         // An object that is a constant has all its names, whatever the options say.
         let names = if m.values.is_none() && self.closes(&m) { &other.members[..] } else { &[] };
         let missing = names.iter().position(|member| member.required && m.member(member.name).is_none());
-        self.comparing += x.parts.len() + y.parts.len() + missing.unwrap_or(names.len());
+        let bytes: usize = names.iter().take(missing.map_or(names.len(), |i| i + 1)).map(|member| member.name.len()).sum();
+        self.comparing += x.parts.len() + y.parts.len() + missing.unwrap_or(names.len()) + bytes / 256;
         Ok(self.comparing <= MAX_COMPARING && (missing.is_some() || !self.possible(&union(&x.parts, &y.parts), OBJECT, 0)?))
     }
 
@@ -654,7 +676,7 @@ impl<'a> Compiler<'a> {
         for x in a.all_cells() {
             let mut found = false;
             for y in b.all_cells() {
-                found = found || self.cell_within(x, y)?;
+                found = found || self.comparing <= MAX_COMPARING && self.cell_within(x, y)?;
             }
             if !found {
                 return Ok(false);
@@ -665,9 +687,11 @@ impl<'a> Compiler<'a> {
 
     fn cell_within(&mut self, x: &Cell, y: &Cell) -> Result<bool, SchemaError> {
         let m = self.merge(&x.parts)?;
-        self.comparing += y.parts.len() * (1 + m.values.as_ref().map_or(0, Vec::len));
+        self.comparing += y.parts.len();
         for part in y.parts.iter().filter(|p| !x.parts.contains(p)) {
             let rule = self.schemas.rule(*part)?;
+            // Of an object without `properties` all names that it requires are looked up.
+            self.comparing += m.values_size() + if x.kinds == OBJECT && rule.members.is_empty() { rule.size() } else { 0 };
             if let Some(values) = &m.values {
                 for value in values.iter().filter(|v| kind(v) & x.kinds != 0) {
                     if !rule.has(value) || !self.schemas.follows(&rule, value, 0)? {
@@ -735,13 +759,16 @@ impl<'a> Compiler<'a> {
     fn tells_apart(&mut self, name: &str, branches: &[Vec<&Cell>], required: bool) -> Result<bool, SchemaError> {
         let mut taken: HashMap<&'a Value, usize> = HashMap::new();
         for (i, cell) in branches.iter().enumerate().flat_map(|(i, cells)| cells.iter().map(move |c| (i, *c))) {
+            if self.comparing > MAX_COMPARING {
+                return Ok(false);
+            }
             let before = self.work;
             let m = self.merge(&cell.parts)?;
             // An object that is a constant has it or not: nothing can be left to it, and nobody asks what it might be.
             let fits = |member: &&Member| cell.kinds == OBJECT && (member.required || !required && m.values.is_none());
             let Some(member) = m.member(name).filter(fits) else { return Ok(false) };
             let Some(constants) = self.constants(&member.places)? else { return Ok(false) };
-            self.comparing += self.work - before + constants.len() + 1;
+            self.comparing += self.work - before + 1;
             let is_known = member.required || constants.len() == 1;
             if !is_known || self.comparing > MAX_COMPARING || constants.into_iter().any(|c| *taken.entry(c).or_insert(i) != i) {
                 return Ok(false);
@@ -755,7 +782,9 @@ impl<'a> Compiler<'a> {
         let tree = self.tree(set)?;
         let mut constants = vec![];
         for cell in tree.all_cells() {
-            let Some(values) = &self.merge(&cell.parts)?.values else { return Ok(None) };
+            let m = self.merge(&cell.parts)?;
+            self.comparing += m.values_size();
+            let Some(values) = &m.values else { return Ok(None) };
             constants.extend(values);
         }
         Ok(Some(constants))
@@ -858,6 +887,10 @@ impl<'a> Compiler<'a> {
         };
         for cell in cells {
             let m = self.merge(&cell.parts)?;
+            // Many sets of places can come down to one cell, and each is a node with all that is in it.
+            if m.used.replace(true) {
+                self.spend(m.size(), &cell.parts)?;
+            }
             if let Some(values) = &m.values {
                 for value in values.iter().filter(|v| kind(v) & cell.kinds != 0) {
                     match value {
@@ -872,7 +905,7 @@ impl<'a> Compiler<'a> {
                         Value::Object(members) => {
                             let names = members.iter().map(|(name, v)| Ok((name.as_str(), self.constant(v, exact)?, true)));
                             let names = names.collect::<Result<_, SchemaError>>()?;
-                            add(&mut leaves, None, Some(ObjectDraft { names, extra: NONE }));
+                            add(&mut leaves, None, Some(ObjectDraft { names, extra: NONE, record: false }));
                         }
                     }
                 }
@@ -917,7 +950,8 @@ impl<'a> Compiler<'a> {
         let names = m.members.iter().map(|member| Ok((member.name, self.node(member.places.clone(), exact)?, member.required)));
         let names = names.collect::<Result<_, SchemaError>>()?;
         let closed = !exact && self.closes(m);
-        Ok(ObjectDraft { names, extra: if closed { NONE } else { self.node(m.extra.clone(), exact)? } })
+        let extra = if closed { NONE } else { self.node(m.extra.clone(), exact)? };
+        Ok(ObjectDraft { names, extra, record: m.lists && !m.declares })
     }
 
     /// Adds the node of the objects of `root` as they are written between tags, where the values of the
@@ -928,10 +962,8 @@ impl<'a> Compiler<'a> {
     /// something else, or that the tags do not hold, is none in the nodes of these members.
     fn between_tags(&mut self, drafts: &mut Vec<Draft<'a>>, heights: &[u32], root: u32, tags: Tags) -> Result<(u32, TaggedDraft<'a>), SchemaError> {
         let height = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
-        let kinds_of = |drafts: &[Draft], node: u32| match height(node) {
-            NONE => 0,
-            _ => drafts[node as usize].leaves.iter().fold(0, |kinds, leaf| kinds | leaf.kinds(height)),
-        };
+        let kinds: Vec<u8> = drafts.iter().map(|draft| draft.leaves.iter().fold(0, |kinds, leaf| kinds | leaf.kinds(height))).collect();
+        let kinds_of = |node: u32| if height(node) == NONE { 0 } else { kinds[node as usize] };
         let unwritable = |text: &str| SchemaError { pointer: "#".into(), reason: Reason::Unwritable(text.into()) };
         let mut draft = drafts[root as usize].clone();
         // What is no object is not written between tags. Its leaf keeps the place that the formula has for it,
@@ -942,16 +974,16 @@ impl<'a> Compiler<'a> {
 
         let mut tagged = TaggedDraft { tags, kinds: HashMap::new(), other: 0 };
         for object in draft.leaves.iter().filter_map(|leaf| leaf.object.as_ref()) {
-            tagged.other |= kinds_of(drafts, object.extra);
+            tagged.other |= kinds_of(object.extra);
             for (name, node, _) in &object.names {
-                *tagged.kinds.entry(name).or_default() |= kinds_of(drafts, *node);
+                *tagged.kinds.entry(name).or_default() |= kinds_of(*node);
             }
         }
         for object in draft.leaves.iter().filter_map(|leaf| leaf.object.as_ref()).filter(|o| height(o.extra) != NONE) {
             // It may have the names that only others declare all the same.
             self.spend(tagged.kinds.len() + object.names.len(), &[])?;
             let declared: HashSet<&str> = object.names.iter().map(|(name, _, _)| *name).collect();
-            let kinds = kinds_of(drafts, object.extra);
+            let kinds = kinds_of(object.extra);
             tagged.kinds.iter_mut().filter(|(name, _)| !declared.contains(**name)).for_each(|(_, all)| *all |= kinds);
         }
 
@@ -970,24 +1002,23 @@ impl<'a> Compiler<'a> {
                 if tags.spelled(name).is_none() {
                     return Err(unwritable(name));
                 }
-                let all = drafts.get(*node as usize).and_then(|draft| draft.leaves.iter().find_map(|leaf| leaf.constants.first().copied()));
-                let possible = height(*node) != NONE;
-                *node = self.bare(drafts, *node, Kinds(tagged.kinds[name]), tags, &mut copies)?;
-                let is_empty = drafts[*node as usize].leaves.iter().all(|leaf| leaf.kinds(height) == 0);
-                if let Some(constant) = all.filter(|_| possible && is_empty && *required) {
-                    return Err(unwritable(constant));
+                let (bare, is_left) = self.bare(drafts, heights, *node, Kinds(tagged.kinds[name]), tags, &mut copies)?;
+                if *required && height(*node) != NONE && !is_left {
+                    let mut constants = drafts[*node as usize].leaves.iter().flat_map(|leaf| &leaf.constants);
+                    return Err(unwritable(constants.next().unwrap_or(name)));
                 }
+                *node = bare;
             }
             if height(object.extra) != NONE {
                 let extra = object.extra;
-                object.extra = self.bare(drafts, extra, Kinds(tagged.other), tags, &mut copies)?;
+                object.extra = self.bare(drafts, heights, extra, Kinds(tagged.other), tags, &mut copies)?.0;
                 // What only others declare is of other kinds than what nobody does. If that makes a difference to
                 // the constants, this object has the name as well.
                 let declared: HashSet<&str> = object.names.iter().map(|(name, _, _)| *name).collect();
                 let mut names: Vec<_> = tagged.kinds.iter().filter(|(name, _)| !declared.contains(**name)).collect();
                 names.sort_unstable();
                 for (name, kinds) in names {
-                    let node = self.bare(drafts, extra, Kinds(*kinds), tags, &mut copies)?;
+                    let (node, _) = self.bare(drafts, heights, extra, Kinds(*kinds), tags, &mut copies)?;
                     if node != object.extra {
                         object.names.push((name, node, false));
                     }
@@ -999,14 +1030,23 @@ impl<'a> Compiler<'a> {
         Ok((drafts.len() as u32 - 1, tagged))
     }
 
-    /// The node of a value as it stands bare: `node` without the constants that cannot.
-    fn bare(&mut self, drafts: &mut Vec<Draft<'a>>, node: u32, kinds: Kinds, tags: Tags, copies: &mut HashMap<(u32, u8), u32>) -> Result<u32, SchemaError> {
+    /// The node of a value as it stands bare: `node` without the constants that cannot. Returns also whether
+    /// that leaves any value.
+    fn bare(
+        &mut self,
+        drafts: &mut Vec<Draft<'a>>,
+        heights: &[u32],
+        node: u32,
+        kinds: Kinds,
+        tags: Tags,
+        copies: &mut HashMap<(u32, u8), (u32, bool)>,
+    ) -> Result<(u32, bool), SchemaError> {
         if let Some(copy) = copies.get(&(node, kinds.0)) {
             return Ok(*copy);
         }
         let holds = |constant: &&'a str| tags.can_hold(constant, kinds);
         let leaves = &drafts[node as usize].leaves;
-        self.spend(leaves.iter().map(|leaf| leaf.constants.len()).sum(), &[])?;
+        self.spend(leaves.iter().flat_map(|leaf| &leaf.constants).map(|constant| text_size(constant.len())).sum(), &[])?;
         let mut copy = node;
         if !leaves.iter().all(|leaf| leaf.constants.iter().all(holds)) {
             let mut draft = drafts[node as usize].clone();
@@ -1015,8 +1055,10 @@ impl<'a> Compiler<'a> {
             self.sets.push(self.sets[node as usize].clone());
             copy = drafts.len() as u32 - 1;
         }
-        copies.insert((node, kinds.0), copy);
-        Ok(copy)
+        let height = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
+        let is_left = drafts[copy as usize].leaves.iter().any(|leaf| leaf.kinds(height) != 0);
+        copies.insert((node, kinds.0), (copy, is_left));
+        Ok((copy, is_left))
     }
 }
 
@@ -1114,7 +1156,6 @@ fn build(
         constants: vec![],
         arrays: vec![],
         objects: vec![],
-        name_words: 0,
         obstacle: None,
         ignored,
         strings: Strings::new(&texts),
@@ -1142,7 +1183,6 @@ fn build(
                     Some(tags) => object(o, leaf.exact, options, &|name| rank(&spelled(name, tags)), &of, &usable),
                     None => object(o, leaf.exact, options, &rank, &of, &usable),
                 };
-                g.name_words = g.name_words.max(object.open.len());
                 g.objects.push(object);
                 g.objects.len() as u32 - 1
             });
@@ -1163,12 +1203,8 @@ fn build(
             });
         }
         let formula = append(&mut g.formulas, draft.formula.iter().copied());
-        g.nodes.push(Node { leaves: (first, g.leaves.len() as u32), height: *height, formula });
-    }
-    // Sets of names all have the width of the largest.
-    for object in &mut g.objects {
-        object.open.resize(g.name_words, 0);
-        object.required.resize(g.name_words, 0);
+        let leaves = (first, g.leaves.len() as u32);
+        g.nodes.push(Node { leaves, height: *height, formula, name_words: g.name_words(leaves) as u32 });
     }
     // Where no node has two leaves of a kind a level has one thread. Otherwise it may have any of
     // the leaves, as far as is known here.
@@ -1206,7 +1242,7 @@ fn object(
         open: vec![0; n.div_ceil(32)],
         order: vec![0; n],
         place: by_rank.values().map(|(place, _, _)| *place as u32).collect(),
-        ordered: !exact && options.order == MemberOrder::Declared,
+        ordered: !exact && options.order == MemberOrder::Declared && !draft.record,
         needed: !exact && options.escapes == Escapes::Needed,
         extra: usable(draft.extra),
         height: draft.height(height),

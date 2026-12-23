@@ -225,6 +225,16 @@ fn members_come_in_the_order_the_options_say() {
     // The order of the schema's text, not of the alphabet, and also of what a reference declares.
     let schema = r##"{"$ref": "#/$defs/z", "$defs": {"z": {"properties": {"z": {}, "y": {}, "10": {}, "9": {}}, "additionalProperties": false}}}"##;
     check_with(&options, schema, &[r#"{"z":1,"y":2,"10":3,"9":4}"#, r#"{"y":2,"9":4}"#], &[r#"{"y":2,"z":1}"#, r#"{"9":4,"10":3}"#]);
+    // A list of names is no order: whoever has written the last of a record may still want the first.
+    let record = r#"{"propertyNames": {"enum": ["a", "b", "c"]}, "required": ["b"]}"#;
+    let any = [r#"{"a":1,"b":2}"#, r#"{"b":1}"#, r#"{"c":1,"b":2,"a":3}"#, r#"{"b":1,"c":2}"#];
+    check_with(&options, record, &any, &["{}", r#"{"c":1,"a":2}"#, r#"{"b":1,"c":2,"b":3}"#, r#"{"b":1,"d":2}"#]);
+    // With `properties` there is one, and what only the list has comes last.
+    let both = r#"{"properties": {"c": {}, "a": {}}, "propertyNames": {"enum": ["a", "b", "c"]}}"#;
+    let (right, wrong) = ([r#"{"c":1,"a":2,"b":3}"#, r#"{"a":1}"#, r#"{"b":1}"#], [r#"{"a":1,"c":2}"#, r#"{"b":1,"a":2}"#, r#"{"d":1}"#]);
+    check_with(&options, both, &right, &wrong);
+    let list_first = r#"{"allOf": [{"propertyNames": {"enum": ["a", "b", "c"]}}, {"allOf": [{"properties": {"c": {}, "a": {}}}]}]}"#;
+    check_with(&options, list_first, &right, &wrong);
 }
 
 #[test]

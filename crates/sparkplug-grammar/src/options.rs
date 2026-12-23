@@ -24,7 +24,8 @@ pub enum Whitespace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberOrder {
     Any,
-    /// As in `properties`, and undeclared names last.
+    /// As in `properties`, and undeclared names last. An object without `properties` that has a list of
+    /// names in `propertyNames` is a record, and its members come in any order.
     Declared,
 }
 
@@ -47,8 +48,8 @@ pub enum Escapes {
     Needed,
 }
 
-/// Names that an object with `properties` does not declare, if the schema has no
-/// `additionalProperties` to say.
+/// Names that an object with `properties` does not declare, if the schema has neither
+/// `additionalProperties` nor a list of names in `propertyNames` to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undeclared {
     /// Any name with any value, as Draft 7 has it.

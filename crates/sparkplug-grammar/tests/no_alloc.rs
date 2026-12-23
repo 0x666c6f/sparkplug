@@ -162,6 +162,30 @@ fn candidates_are_found_without_allocating() {
 }
 
 #[test]
+fn an_object_of_many_names_takes_no_room_in_others() {
+    let list = |n: usize, item: &dyn Fn(usize) -> String| (0..n).map(item).collect::<Vec<_>>().join(", ");
+    let large = format!(r#""large": {{"type": "object", "properties": {{{}}}}}"#, list(20_000, &|i| format!(r#""n{i}": true"#)));
+    let small = list(5000, &|i| format!(r#""m{i}": {{"type": "object", "properties": {{"n{i}": {{"const": {i}}}}}}}"#));
+    let small = format!(r#""small": {{"type": "object", "properties": {{{small}}}}}"#);
+    let compiled = |members: &str| {
+        let schema = format!(r#"{{"type": "object", "properties": {{{members}}}}}"#);
+        measured(|| Grammar::json_schema(&schema, &GrammarOptions::canonical()).unwrap())
+    };
+    let ((_, alone), (few, beside), (both, together)) = (compiled(&large), compiled(&small), compiled(&format!("{small}, {large}")));
+    assert!(together.held < alone.held + beside.held, "{} bytes, and {} and {} for each by itself", together.held, alone.held, beside.held);
+    // Nor in a state, which each token may have to copy.
+    let state = |grammar| {
+        let mut state = GrammarState::new(&Arc::new(grammar));
+        assert!(state.advance(br#"{"small": {"m7": {"n7": "#));
+        state.commit();
+        let (copy, counted) = measured(|| state.fork());
+        drop(copy);
+        counted.held
+    };
+    assert_eq!(state(both), state(few));
+}
+
+#[test]
 fn going_back_and_forth_does_not_pile_up() {
     let mut state = GrammarState::new(&Arc::new(Grammar::json_schema(REPORT_SCHEMA, &GrammarOptions::canonical()).unwrap()));
     let document = REPORT.as_bytes();
