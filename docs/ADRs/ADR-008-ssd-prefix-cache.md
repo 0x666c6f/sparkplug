@@ -113,8 +113,10 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
 
 - State geometry is `kv_layers`, `kv_row_bytes`, `index_key_bytes`, `recurrent_bytes`,
   `checkpoint_grid`. The labels are everything else the bytes of a slot depend on: the backend
-  (`DeviceCaps::name`), the build, the router configuration. A rebuilt binary is a different namespace
-  on purpose: a kernel fix changes state bytes, and nobody remembers to bump a number (Q1).
+  (`DeviceCaps::name`), the build, the router configuration, and with `--prefill-fp8` its classes: that
+  switch computes a prompt's state with another arithmetic, and what it left must not continue without it
+  (no label when it is off, so the namespaces from before the switch stand). A rebuilt binary is a different
+  namespace on purpose: a kernel fix changes state bytes, and nobody remembers to bump a number (Q1).
 - The build is the BLAKE3 of the running executable (`pool::this_build`), not `version+git sha` as first
   decided: `SPARKPLUG_GIT_SHA` is the last commit's also for a tree with changes on top of it, and Cargo
   does not refresh it when a commit is added to the checked-out branch. (2026-12-23: it does since 690c7d6,

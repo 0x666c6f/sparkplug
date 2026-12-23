@@ -350,6 +350,57 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16
     return launch_tiles(m, rows, commit, steps, hint)
 
 
+# ---- K04's FP8 path: k04_fp8.cu, behind `--prefill-fp8` -------------------------------------------
+
+FP8_MIN_N, FP8_ROW_TAIL, FP8_QUANT_THREADS, FP8_QUANT_BLOCKS = 1024, 16, 256, 6
+FP8_FMT = {"mxfp8": 0, "int4": 1}
+EPI_NONE, EPI_RELU2, EPI_ADD = 0, 1, 2
+# The matrices of the trunk that the switch names, each with the epilogues its calls have (`Fp8Class`).
+FP8_CLASSES = {
+    "wqkv_gate": (EPI_NONE,),
+    "gdp_o_proj": (EPI_NONE,),
+    "mlp_w1": (EPI_RELU2,),
+    "mlp_w2": (EPI_NONE,),
+    "dsa_qkv": (EPI_NONE,),
+    "dsa_o_proj": (EPI_NONE,),
+    "latent_up": (EPI_NONE, EPI_ADD),
+    "shared_w1": (EPI_RELU2,),
+    "shared_w2": (EPI_ADD,),
+}
+
+
+def fp8_smem(fmt):
+    """`Fp8Smem`: the tables of an INT4 tile's codes, a line of scales a warp, the scales of the block's rows and two
+    windows of 256 columns, a record of 8 bytes a lane, batch and group."""
+    tables, line = (256, 256) if fmt == "int4" else (0, 128)
+    return tables + GEMM_WARPS * line + up(GEMM_ROWS, 16) + 2 * (GEMM_ROWS // 8 * 8 * 32 * 8)
+
+
+def linear_fp8_takes(m, rows, epilogue=EPI_NONE):
+    """`spk_linear_fp8_takes` for a prefill call that asks for the path, with an output on an 8-byte boundary."""
+    return rows > 8 and m.fmt in FP8_FMT and not m.wht64 and epilogue in (EPI_NONE, EPI_RELU2, EPI_ADD) and m.n >= FP8_MIN_N and m.n % 16 == 0 and m.k > 0 and m.k % 64 == 0
+
+
+def linear_fp8(g, m, rows, epilogue=EPI_NONE):
+    """A prefill call that asks for the FP8 path: the activations to E4M3, a row a block at a time, and the GEMM over
+    them. A call outside the path's rule is K04's."""
+    if not linear_fp8_takes(m, rows, epilogue):
+        return linear(m, rows, steps=False)
+    blocks = ceil_div(rows, GEMM_ROWS)
+    slab = min(blocks, max(GEMM_SLAB_BYTES // (m.k + FP8_ROW_TAIL) // GEMM_ROWS, 1))
+    smem = fp8_smem(m.fmt)
+    return [
+        launch("k_fp8_quant", min(rows, g.sm_count * FP8_QUANT_BLOCKS), FP8_QUANT_THREADS),
+        launch(f"k_fp8_gemm<{FP8_FMT[m.fmt]},{epilogue}>", (slab, ceil_div(m.n // 16, GEMM_WARPS), ceil_div(blocks, slab)), GEMM_WARPS * 32, smem, smem),
+    ]
+
+
+def fp8_pass(g, rows):
+    """Every call of a prefill pass that `--prefill-fp8 all` marks."""
+    named = matrices(g)
+    return [x for name, epilogues in FP8_CLASSES.items() for e in epilogues for x in linear_fp8(g, named[name], rows, e)]
+
+
 # ---- K05 ------------------------------------------------------------------------------------------
 
 ROUTER_EXPERTS, ROUTER_ROUTES = 1024, 32  # that a lane's mask holds; and of a row, one a lane
@@ -865,6 +916,7 @@ NOT_IN_PREFILL = ("router_gate", "wk_wp", "head", "draft_head", "mtp_latent_down
 # {name: plan(geometry, rows)} of a prefill pass.
 PASS = {
     "k04 every matrix": lambda g, r: [x for m in matrices(g).values() if m.name not in NOT_IN_PREFILL for x in linear(m, r, steps=False)],
+    "k04 with --prefill-fp8 all": fp8_pass,
     "k05 router, prefill": k05,
     "k07 W25 experts, prefill": k07,
     "k07 through the ring": expert_ring,

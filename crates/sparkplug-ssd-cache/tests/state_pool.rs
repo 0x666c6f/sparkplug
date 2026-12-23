@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use sparkplug_core::arch::{GridBitmap, StateGeometry};
+use sparkplug_core::arch::{Fp8Class, GridBitmap, PrefillFp8, StateGeometry};
 use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::StateError;
@@ -1158,7 +1158,7 @@ fn everything_the_state_depends_on_names_the_namespace() {
     let router = RouterConfig::default();
     let caps = Device::new().caps().clone();
     let of = |uuid, arch, recipe, g: &StateGeometry, caps: &DeviceCaps, build, router: &RouterConfig| {
-        namespace(uuid, arch, recipe, g, caps, build, router).unwrap().key()
+        namespace(uuid, arch, recipe, g, caps, build, router, PrefillFp8::NONE).unwrap().key()
     };
     let (arch, recipe) = (ArchId::TINY_FIXTURE, RecipeId::W25_INT4_MXFP8);
     let base = of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &router);
@@ -1176,8 +1176,11 @@ fn everything_the_state_depends_on_names_the_namespace() {
         of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &RouterConfig { unpruned_blocks: vec![], ..router.clone() }),
         of([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &RouterConfig { pruning: false, ..router.clone() }),
     ];
-    let distinct: std::collections::HashSet<Key> = others.into_iter().chain([base]).collect();
-    assert_eq!(distinct.len(), 11);
+    // `--prefill-fp8` computes the state of a prompt with another arithmetic, each set of classes its own.
+    let fp8 = [PrefillFp8::all(), PrefillFp8::copy_free(), PrefillFp8::of(&[Fp8Class::GdpWqkvGate])]
+        .map(|classes| namespace([7; 16], arch, recipe, &g, &caps, "0.1.0+abc", &router, classes).unwrap().key());
+    let distinct: std::collections::HashSet<Key> = others.into_iter().chain(fp8).chain([base]).collect();
+    assert_eq!(distinct.len(), 14);
 }
 
 #[test]

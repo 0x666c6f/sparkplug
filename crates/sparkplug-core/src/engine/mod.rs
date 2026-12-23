@@ -43,7 +43,7 @@ pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
 pub use step::control_bytes;
 
-use crate::arch::ModelArch;
+use crate::arch::{ModelArch, PrefillFp8};
 use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
 use crate::cpu_affinity::{pin_current_thread, CpuSet};
 use crate::error::{EngineError, Rejected};
@@ -157,6 +157,11 @@ pub struct EngineConfig {
     /// chunks of routes instead of those of every route, in 19 MB of scratch that stay in the device's
     /// L2 instead of 640 MiB that do not (`Backend::expert_ring`). The tokens are the same either way.
     pub expert_ring: bool,
+    /// K04 on the FP8 tensor core for the dense matrices of these classes (`--prefill-fp8`; none). **Lossy**,
+    /// unlike every other switch here: a prefill pass of more than 8 rows rounds the activations of those
+    /// matrices to E4M3, so the tokens can differ, a row prefilled is not the row decoded (I8), and the
+    /// configuration carries the `lossy` tag ([`PrefillFp8`]). 25 to 101 MB of scratch for 8,192 rows.
+    pub prefill_fp8: PrefillFp8,
     pub precapture: Precapture,
     pub router: RouterConfig,
     pub head: HeadConfig,
@@ -180,7 +185,7 @@ pub struct EngineConfig {
 impl EngineConfig {
     /// Whether numbers measured under this configuration carry the `lossy` mode tag.
     pub fn is_lossy(&self) -> bool {
-        self.router.is_lossy() || self.head.is_lossy()
+        self.router.is_lossy() || self.head.is_lossy() || !self.prefill_fp8.is_empty()
     }
 }
 
@@ -198,6 +203,7 @@ impl Default for EngineConfig {
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
             expert_ring: false,
+            prefill_fp8: PrefillFp8::NONE,
             precapture: Precapture::Default,
             router: RouterConfig::default(),
             head: HeadConfig::default(),

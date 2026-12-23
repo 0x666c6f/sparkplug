@@ -290,4 +290,8 @@ bool spk_linear_batch_takes(const SpkLinearArgs* a);
 /* `first`: the call is the stream's first matrix behind a fork and leaves SMs to the side. */
 SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a, bool first);
 
+/* K04 on the FP8 tensor core (k04_fp8.cu): whether a prefill call asks for it and is one it covers, and the call. */
+bool spk_linear_fp8_takes(const SpkLinearArgs* a);
+SpkStatus spk_linear_fp8(SpkRt* rt, const SpkLinearArgs* a);
+
 #endif /* SPARKPLUG_K03_LINEAR_CUH */

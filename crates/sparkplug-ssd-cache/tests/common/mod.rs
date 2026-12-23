@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sparkplug_core::arch::StateGeometry;
+use sparkplug_core::arch::{PrefillFp8, StateGeometry};
 use sparkplug_core::backend::{Backend, Buf, BufSlice, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
@@ -553,5 +553,5 @@ impl Engine {
 }
 
 pub fn names(g: &StateGeometry) -> Namespace {
-    namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::W25_INT4_MXFP8, g, Device::new().caps(), "test", &RouterConfig::default()).unwrap()
+    namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::W25_INT4_MXFP8, g, Device::new().caps(), "test", &RouterConfig::default(), PrefillFp8::NONE).unwrap()
 }

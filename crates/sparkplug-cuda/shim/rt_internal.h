@@ -60,6 +60,10 @@ struct SpkRt {
   /* Memory on demand (vmm.h): the driver's entry points and the reserved ranges, made by the first call that
    * asks for either. rt.cpp's alone. */
   struct SpkVmm* vmm;
+  /* K04's FP8 path (k04_fp8.cu): the activations of a call as operands, between its two launches. The
+   * caller's memory (spk_rt_linear_fp8); null without the path. */
+  void*        fp8_q;
+  uint64_t     fp8_bytes;
   struct {
     const char* name;
     unsigned long long launches;

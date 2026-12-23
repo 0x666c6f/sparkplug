@@ -180,7 +180,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K01 | `spk_k_embed_gather` | `k01_embed.cu` | `k_embed_gather` |
 | K02 | `spk_k_resid_norm` | `k02_resid_norm.cu` | `k_resid_norm` |
 | K03 | `spk_k_linear_decode` | `k03_linear.cu`, `k03_batch.cu` | one row and windows: `k_linear_u4`, `k_linear_u4_rows`, `k_linear_decode`, `k_linear_decode_bf16`; rows of several slots: `k_linear_u4_batch`, `k_linear_fp16_batch`, `k_linear_parts` |
-| K04 | `spk_k_linear_prefill` | `k03_linear.cu` | `k_linear_gemm`; up to 8 rows K03's |
+| K04 | `spk_k_linear_prefill` | `k03_linear.cu`, `k04_fp8.cu` | `k_linear_gemm`; up to 8 rows K03's; with `--prefill-fp8`, for the calls of its rule, `k_fp8_quant` and `k_fp8_gemm` |
 | K05 | `spk_k_router_topk` | `k05_router.cu` | `k_router_gate`, `k_router_gate_rows`, `k_router_select`, `k_router_fill` |
 | K06 | `spk_k_w25_decode` | `k06_experts.cu`, `k06_batch.cu` | `k_expert_line`, `k_expert`, `k_expert_reduce`; from 5 rows `k_expert_batch_w1`, `k_expert_batch_w2` |
 | K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring`; up to 8 rows `k_expert_line` or `k_expert` |
@@ -436,6 +436,51 @@ around its MMAs, so it now does less of that for each row:
 
 Every output has the bits it had. With 9 to 145 rows the mixers' in-projection takes about 0.05 ms longer a launch, since
 its 72 blocks are two rounds on 48 SMs where 48 were one. The times of the three prefill kernels are in §5.
+
+**The FP8 path (`k04_fp8.cu`, `fp8.cuh`; `--prefill-fp8`, off).** A W8A8 mode of K04 on
+`mma…kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32…e4m3.e4m3…ue8m0`: one MMA for 32 columns where `k_linear_gemm`
+needs two. **It is lossy, and it is another result than K04's**, not a faster way to the same one.
+
+- *Which calls.* A call takes the path if it sets `SPK_LINEAR_FP8` in `SpkLinearArgs.reserved` and all of this holds:
+  prefill (`spk_k_linear_prefill`, all rows), more than 8 rows, format INT4G32_T16 or MXFP8_T16, N ≥ 1,024
+  (`SPK_FP8_MIN_N`) and a multiple of 16, K a multiple of 64, `y` and `add` on 8-byte boundaries, and an epilogue of
+  NONE, ADD_BF16 or CLAMPED_RELU2_BF16 with a clamp that is a power of two from 0.5 to 256. Any other call is computed
+  as if the bit were not there, bit for bit. K03 never reads the bit: a decode step is the step it was. The rule is one
+  function of the call in C (`spk_linear_fp8_takes`) and in Rust (`SpkLinearArgs::takes_fp8`); `tests/launchers.rs`
+  holds the two to each other. The model sets the bit only on the prefill calls of the classes that `--prefill-fp8`
+  names.
+- *Activations.* `k_fp8_quant` rounds a row of BF16 activations to E4M3 codes with **one** UE8M0 scale for the row:
+  the largest magnitude of the row lands in the top binade, ties go to even, a row of zeros has the unit scale. The
+  codes go to scratch that the engine plans and hands over once (`spk_rt_linear_fp8`): K + 16 bytes a row, the row's
+  scale in the tail. This step is what makes the result another one: E4M3 has three bits of mantissa.
+- *Weights, with no copy.* A stored MXFP8_T16 tile is the operand as it is, and its UE8M0 scales go into the
+  instruction. An INT4G32_T16 tile is used as stored too: a code minus its zero point is an integer from −15 to 15,
+  which E4M3 holds exactly, so a lane turns its 4-bit codes into E4M3 bytes with four byte permutations from a table of
+  16 bytes for the group's zero point, and the group's BF16 scale is applied to the MMA's result by four multiply-adds,
+  as `k_linear_gemm` does. The weights are those of K04 to the bit; no matrix is requantised or copied.
+- *The GEMM* has `k_linear_gemm`'s shape: 16 warps and tiles a block, 18 batches of 8 rows, accumulators in registers,
+  activations staged by `cp.async` in two windows of 256 columns, slabs of 6 MiB of operands. The row scales are applied
+  in the epilogue, which is exact (a power of two). 7 kernels, 126 to 128 registers, 0 bytes of spill
+  `[MEASURED: nvcc 13.0.88]`.
+- *Non-finite rows.* A row with a NaN or an infinity among its activations is NaN in all its outputs (0 behind the
+  clamped ReLU², as in `k_linear_gemm`), and the rows beside it keep their bits (`tests/prefill.rs`).
+- *What it gives up.* On the first 512 rows of the production artifact's matrices and 432 rows of synthetic
+  activations, the output is 1.6e-2 to 2.7e-2 from the FP64 product (relative L2) where `k_linear_gemm` is 1.2e-7 to
+  3.5e-7 `[MEASURED]`. All of it is the rounding of the activations: the kernel is within 3.1e-7 of the FP64 product of
+  its own operands. So the bound of §6.1 for K04 against the exact product does **not** hold for a call the path takes,
+  nor does the 5e-3 that K06 to K08 are held to; and a row that a prefill pass computed is not the row a decode step
+  computes for the same position (ARCHITECTURE.md §7.2, I8). The reference backend computes a call of the path by the
+  same rounding (`reference/fp8.rs`), so the shadow comparison of §6.1 compares like with like and keeps its bound.
+- *What it gains* `[MEASURED]`. Standing alone at 5,960 rows, quantiser and GEMM together against `k_linear_gemm`:
+  `gdp.wqkv_gate` 1.54 times as fast, `mlp.w1` 1.51, `mlp.w2` 1.38, `moe.shared.w1` 1.30, `moe.shared.w2` 1.29,
+  `gdp.o_proj` 1.22, `dsa.qkv_proj` 1.65, `dsa.o_proj` 1.52, `moe.latent_up` 1.39. The two matrices with N below 1,024
+  lose (`dsa.indexer.wq_b`, `moe.latent_down`), which is why the rule has its floor. In the engine with
+  `--prefill-fp8 all`, on the production artifact: a cold prefill of 5,960 tokens in 1,159 ms where the default path
+  takes 1,330 ms, and one of 8,139 tokens in 1,591 ms against 1,827 ms, 12.9 % shorter both times.
+- *What it gives up in the model* `[MEASURED]`. On real activations a call's output is 0.7 % (`gdp.wqkv_gate`) to
+  4.3 % (`dsa.o_proj`) from K04's. The likelihood of 76,481 tokens of the evaluation harness's texts behind such a
+  prefill differs by −0.0006 ± 0.0003 nat a token from the default path's, and 18 of 22 greedy answers take other
+  tokens within 192. The tables and the method are in [P1_P2_P3_PREP.md](P1_P2_P3_PREP.md) §2.11.
 
 ### K05 `router_topk`
 
@@ -1298,7 +1343,7 @@ only with a recorded reason.
 |---|---|
 | K01 | bit-exact |
 | K02 | `rel ≤ 1e-5` before the BF16 store; stored BF16 differs by at most 1 ulp |
-| K03, K04 | `rel ≤ 2e-3`, cosine ≥ 0.99999 (FP16 operand conversion, tensor-core summation order) |
+| K03, K04 | `rel ≤ 2e-3`, cosine ≥ 0.99999 (FP16 operand conversion, tensor-core summation order). A call that K04's FP8 path takes (`--prefill-fp8`) is held to the same figures against the reference's FP8 arithmetic, **not** against the exact product, from which it is 1.6e-2 to 2.7e-2 away |
 | K05 | logits `rel ≤ 1e-5`; ids and grouping identical whenever the reference's 10th/11th key gap exceeds 1e-4 |
 | K06, K07, K08 | `rel ≤ 5e-3` — the tolerance the baseline itself uses between its tensor-core and m16 paths (`0.005 · ‖ref‖`, `[WT:w25/check_batch.py]`); K06 against K07 on the same inputs must also meet it |
 | K09 | output `rel ≤ 1e-5`; state after 256 steps `rel ≤ 1e-4`; every pitfall of K09 has a dedicated negative test |

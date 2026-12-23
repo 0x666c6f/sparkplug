@@ -129,7 +129,13 @@ fn words<A: Copy>(args: &A) -> Vec<u64> {
 
 /// Calls a launcher as the backend does, on a runtime of its own.
 fn call(launcher: &str, args: &[u64]) -> Outcome {
+    call_with(launcher, args, None)
+}
+
+/// [`call`] on a runtime that has been handed `scratch` (an address and its bytes) for K04's FP8 path first.
+fn call_with(launcher: &str, args: &[u64], scratch: Option<(Dev, u64)>) -> Outcome {
     type Rt = *mut c_void;
+    let fp8: unsafe extern "C" fn(Rt, *mut c_void, u64) -> i32 = function("spk_rt_linear_fp8");
     let create: unsafe extern "C" fn(u32, *mut Rt) -> i32 = function("spk_rt_create");
     let destroy: unsafe extern "C" fn(Rt) = function("spk_rt_destroy");
     let last_error: unsafe extern "C" fn(Rt) -> *const c_char = function("spk_rt_last_error");
@@ -140,6 +146,9 @@ fn call(launcher: &str, args: &[u64]) -> Outcome {
     // arguments and no buffer. A kernel's name is a constant of the library, and null when there is none left.
     unsafe {
         assert_eq!(create(0, &mut rt), SPK_OK);
+        if let Some((at, bytes)) = scratch {
+            assert_eq!(fp8(rt, at as *mut c_void, bytes), SPK_OK);
+        }
         let status = launch(rt, args.as_ptr());
         let error = CStr::from_ptr(last_error(rt)).to_str().unwrap().to_owned();
         while let Some(kernel) = next_launch().as_ref() {
@@ -619,4 +628,107 @@ fn a_row_of_sparse_w2_has_at_most_32_routes() {
     let e = sparse_w2();
     launches("spk_m2_mxfp4_w2_sparse", &SpkExpertArgs { top_k: 32, ..e }, &["k_w2_sparse", "k_expert_reduce"]);
     refused("spk_m2_mxfp4_w2_sparse", &SpkExpertArgs { top_k: 33, ..e }, SPK_E_INVALID, "1..=32 routes");
+}
+
+/// K04's FP8 path (`--prefill-fp8`, k04_fp8.cu). A call takes it if it asks for it (`SPK_LINEAR_FP8`) and the rule holds
+/// for it, which is one rule in two places: `spk_linear_fp8_takes` in the launcher and `SpkLinearArgs::takes_fp8`, by
+/// which the reference computes. Every other call launches what it launches without the bit, K03's calls among them.
+#[test]
+fn the_fp8_path_takes_the_calls_of_its_rule_and_no_others() {
+    const FP8: [&str; 2] = ["k_fp8_quant", "k_fp8_gemm"];
+    let (mut taken, mut left) = (0, 0);
+    for format in [Int4G32T16, Mxfp8T16, RawBf16] {
+        for (n, k) in [(4096u32, 3072u32), (1024, 64), (1008, 3072), (512, 3072), (3072, 96), (1024, 3104), (3072, 12_288)] {
+            let w = weight(format, n, k);
+            // A whole buffer of operands for the most rows, as the engine plans it.
+            let scratch = (mem(), SpkLinearArgs::fp8_operand_bytes(8192, k));
+            for rows in [1u32, 8, 9, 143, 144, 145, 2049, 8192] {
+                for (epilogue, clamp) in [
+                    (SPK_EPI_NONE, 0.0f32),
+                    (SPK_EPI_CLAMPED_RELU2_BF16, 0.0),
+                    (SPK_EPI_CLAMPED_RELU2_BF16, 0.5),
+                    (SPK_EPI_CLAMPED_RELU2_BF16, 256.0),
+                    (SPK_EPI_CLAMPED_RELU2_BF16, 10.0),
+                    (SPK_EPI_CLAMPED_RELU2_BF16, 512.0),
+                    (SPK_EPI_ADD_BF16, 0.0),
+                    (SPK_EPI_F32, 0.0),
+                    (SPK_EPI_HALF, 0.0),
+                    (SPK_EPI_WHT64_HALF, 0.0),
+                ] {
+                    for y_off in [0u64, 4] {
+                        let plain = SpkLinearArgs { add: if epilogue == SPK_EPI_ADD_BF16 { mem() } else { 0 }, epilogue, clamp, ..linear(w, rows) };
+                        let plain = SpkLinearArgs { y: plain.y + y_off, ..plain };
+                        let asks = SpkLinearArgs { reserved: SPK_LINEAR_FP8, ..plain };
+                        assert!(!plain.takes_fp8());
+                        for launcher in ["spk_k_linear_prefill", "spk_k_linear_decode"] {
+                            let what = format!("{launcher} {format:?} [{n}x{k}] {rows} rows, epilogue {epilogue}, clamp {clamp}, y + {y_off}");
+                            let without = call_with(launcher, &words(&plain), Some(scratch));
+                            let with = call_with(launcher, &words(&asks), Some(scratch));
+                            assert!(without.kernels.iter().all(|k| !k.starts_with("k_fp8")), "{what}: {without:?}");
+                            if launcher == "spk_k_linear_prefill" && asks.takes_fp8() {
+                                assert_eq!((with.status, with.kernels.as_slice()), (SPK_OK, &FP8[..]), "{what}: {}", with.error);
+                                assert_eq!(without.status, SPK_OK, "{what}: the path took a call that K04 refuses");
+                                taken += 1;
+                            } else {
+                                assert_eq!(with, without, "{what}");
+                                left += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Two formats, three shapes, six row counts, five epilogues with a clamp it takes, one alignment.
+    assert_eq!(taken, 2 * 3 * 6 * 5);
+    assert_eq!(left, 3 * 7 * 8 * 10 * 2 * 2 - taken);
+}
+
+/// The rule in words, on the model's largest matrix: more than 8 rows, 1,024 output rows or more, the three
+/// epilogues of a trunk's prefill, and never a decode step.
+#[test]
+fn the_fp8_rule_is_the_one_the_documents_state() {
+    let asks = |w: SpkWeight, rows: u32| SpkLinearArgs { reserved: SPK_LINEAR_FP8, ..linear(w, rows) };
+    let wqkv = weight(Int4G32T16, 18_432, 3072);
+    assert!(asks(wqkv, 9).takes_fp8() && asks(wqkv, 5960).takes_fp8());
+    assert!(!asks(wqkv, 8).takes_fp8() && !asks(wqkv, 1).takes_fp8());
+    assert!(asks(weight(Mxfp8T16, 1024, 3072), 9).takes_fp8() && !asks(weight(Mxfp8T16, 1008, 3072), 9).takes_fp8());
+    assert!(!asks(weight(Mxfp8T16, 768, 3072), 5960).takes_fp8(), "moe.latent_down");
+    assert!(!asks(weight(RawBf16, 4096, 3072), 5960).takes_fp8() && !asks(weight(W25Q2, 4096, 768), 5960).takes_fp8());
+    assert!(!SpkLinearArgs { row_sel: SPK_ROWS_COMMIT, ctl: mem(), ..asks(wqkv, 9) }.takes_fp8());
+    assert_eq!((SPK_LINEAR_FP8, SPK_FP8_MIN_N, SpkLinearArgs::fp8_operand_bytes(5960, 3072)), (1, 1024, 5960 * 3088));
+    // A decode step with the bit is the step without it.
+    let step = asks(wqkv, 12);
+    assert_eq!(
+        call_with("spk_k_linear_decode", &words(&step), Some((mem(), 1 << 30))),
+        call("spk_k_linear_decode", &words(&SpkLinearArgs { reserved: 0, ..step }))
+    );
+}
+
+/// A call of the path without operand scratch, or with less than its rows need, is refused before anything is launched,
+/// and so is scratch that the copies of 16 bytes cannot read.
+#[test]
+fn the_fp8_path_without_room_for_its_operands_is_refused() {
+    let a = SpkLinearArgs { reserved: SPK_LINEAR_FP8, ..linear(weight(Int4G32T16, 4096, 3072), 256) };
+    let need = SpkLinearArgs::fp8_operand_bytes(256, 3072);
+    for scratch in [None, Some((mem(), need - 1)), Some((mem(), 0)), Some((0, 0))] {
+        let got = call_with("spk_k_linear_prefill", &words(&a), scratch);
+        assert!(got.status == SPK_E_INVALID && got.error.contains("bytes of operands") && got.kernels.is_empty(), "{scratch:?}: {got:?}");
+    }
+    assert_eq!(call_with("spk_k_linear_prefill", &words(&a), Some((mem(), need))).kernels, ["k_fp8_quant", "k_fp8_gemm"]);
+
+    type Rt = *mut c_void;
+    let create: unsafe extern "C" fn(u32, *mut Rt) -> i32 = function("spk_rt_create");
+    let destroy: unsafe extern "C" fn(Rt) = function("spk_rt_destroy");
+    let fp8: unsafe extern "C" fn(Rt, *mut c_void, u64) -> i32 = function("spk_rt_linear_fp8");
+    let mut rt = std::ptr::null_mut();
+    // SAFETY: the C interface as src/ffi.rs declares it, on a live runtime; the function keeps an address and reads nothing.
+    unsafe {
+        assert_eq!(create(0, &mut rt), SPK_OK);
+        assert_eq!(fp8(rt, (mem() + 8) as *mut c_void, 4096), SPK_E_INVALID);
+        assert_eq!(fp8(rt, std::ptr::null_mut(), 4096), SPK_E_INVALID);
+        assert_eq!((fp8(rt, mem() as *mut c_void, 4096), fp8(rt, std::ptr::null_mut(), 0)), (SPK_OK, SPK_OK));
+        assert_eq!(fp8(std::ptr::null_mut(), mem() as *mut c_void, 4096), SPK_E_INVALID);
+        destroy(rt);
+    }
 }

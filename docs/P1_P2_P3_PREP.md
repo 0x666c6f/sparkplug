@@ -14,6 +14,7 @@ shared with builds, so ratios are taken turn by turn), `[MEASURED-COMPILE]` read
 |---|---|---|---|
 | **P1**, prefill on the FP4 tensor core | **It cannot move G-P1 or G-P2 as they stand.** Those gates run `w25-int4-mxfp8`, whose prefill contains no MXFP4 matrix. It applies to the recipe `mxfp4`. There it is within the parity bound only with four FP4 digits per activation, and then it needs as many MMAs as the FP16 path | prototype, 30 kernels, 0 spill; CPU tests; benchmark; **run on the device** | `[MEASURED]` the `mxf4` MMA is issued as fast as an FP16 one. P1 takes 0.30 to 0.45 of K08's time from 2,048 rows on, within the parity bound. **Against the production recipe it loses**: K07 on W25Q2 records takes 0.42 to 0.59 of P1's time, and an MXFP4 copy of the experts would be 47.9 GB (§2.8) |
 | **P1b**, K04 on the FP8 tensor core (new, §2.9) | One `mxf8f6f4` MMA per 32 columns where K04 needs two FP16 ones. Stored MXFP8 tiles are the operand as they are; INT4 matrices need an MXFP8 copy. **It is not K04's result**: the activations become E4M3, and a matrix's output is off by 2.7% (3.8% with requantised weights) where the parity bound is 0.5% | prototype, 15 kernels, 0 spill; benchmark; run on the device | `[MEASURED]` 1.18 to 1.95 times K04 on nine of eleven matrices, quantisation included. All of them: 203 of K04's 604 ms at 5,960 rows, a prefill 18% faster `[ESTIMATE]`, for 3.06 GB of copies. A quality decision, not a free gain (§2.10) |
+| **P1c**, the same with no copy, in the engine behind `--prefill-fp8` (new, §2.11) | INT4 tiles are the FP8 operand as stored: a code minus its zero point is exact in E4M3. No MXFP8 copy, no weight error; the activations still become E4M3. Off by default, lossy by design: prefill only, more than 8 rows, nine classes of matrices | kernels with 0 spill, device and host tests, the switch through CLI, engine, reference backend and cache namespace | `[MEASURED]` on the production artifact: cold prefill **12.9 % shorter** at 5,960 and at 8,139 tokens; the likelihood of 76,481 tokens of the harness's texts moves by −0.0006 ± 0.0003 nat a token; 18 of 22 greedy answers take other tokens. Not yet judged by the evaluation harness |
 | **P2**, the drafter's indexer | Three patches. The emitted tokens cannot change (§4.3); the first patch does not even change a draft | patches with CPU tests | about 0.4%, 0.2% and, for short contexts, 0.8% of a step `[ESTIMATE]` |
 | **P3**, one K02 launch that writes and reads twice | **Already in `main`** since the first GPU commit (8b70b3f); the backlog's "absent" is wrong. One step further is ready: a prefill stores the wide residual once a block instead of twice | patch with CPU tests | 10.5 ms of G-P1's 1.624 s, 14.4 ms of G-P2's 2.235 s `[ROOFLINE]` |
 | **K03**, small matrices | Cutting K finer and dropping a barrier should halve `dsa.indexer.wq_b`, but the finer cuts change a row's last bits. The stagger gives nothing here | sketch, 2 kernels, 0 spill; CPU tests; benchmark | about 10 of 20 µs a launch, 10 launches a K = 2 step: at most 0.5% `[ESTIMATE]` |
@@ -336,6 +337,109 @@ only be a mode of its own, off by default.
 6. P1 for the recipe `mxfp4`: nothing to do unless that recipe is to be served. Then K08's prefill path deserves
    K07's treatment first, and P1 is to be measured against that.
 
+### 2.11 Stage 2: INT4 tiles as stored, and the switch `--prefill-fp8`
+
+Stage 2 took the alternative of §2.10, item 4, and then built items 1 to 5 around it. Measured on the GB10 on
+2026-12-23, against the K04 of #121 (16 warps a block, 18 batches of 8 rows) on main.
+
+**No copy.** An INT4G32_T16 code minus its zero point is an integer from −15 to 15, and E4M3 holds each of them
+exactly. So the stored tile is the operand: a lane turns its 4-bit codes into E4M3 bytes with four byte permutations
+from a 16-byte table for the group's zero point, the MMA's block scale is the unit, and the group's BF16 scale meets
+the result in four multiply-adds, as in K04. The weights are K04's to the bit; the 3.06 GB of MXFP8 copies of §2.10
+are not needed, and neither is their 2.7 % of weight error. The activations changed layout as well: one E4M3 byte a
+value and **one** UE8M0 scale a row, applied after the sums, K + 16 bytes a row where Stage 1 wrote 2 K. 29 prototype
+kernels and the 7 of `kernels/k04_fp8.cu`: 0 bytes of spill, 126 to 128 registers `[MEASURED-COMPILE]`.
+
+Quantiser and GEMM together against K04, K04's time by theirs `[MEASURED]`, three sweeps taken in turns (nine runs
+for the first matrix at 5,960 rows), the SM clock between 2,145 and 2,489 MHz in the median of a run; in brackets
+Stage 1's variant with an MXFP8 copy, from the same runs:
+
+| Matrix | 512 rows | 2,048 | 5,960 | 8,192 | K04 and FP8 ms at 5,960 |
+|---|---:|---:|---:|---:|---:|
+| `gdp.wqkv_gate` [18,432 × 3,072] | 1.61 (1.68) | 1.49 (1.58) | **1.54** (1.78) | 1.54 (1.75) | 10.130, 6.482 |
+| `mlp.w1` [12,288 × 3,072] | 1.59 (1.71) | 1.45 (1.53) | 1.51 (1.74) | 1.52 (1.72) | 7.653, 5.074 |
+| `mlp.w2` [3,072 × 12,288] | 1.58 (1.71) | 1.45 (1.47) | 1.38 (1.55) | 1.42 (1.43) | 8.167, 5.850 |
+| `moe.shared.w1` [4,096 × 3,072] | 1.58 (1.78) | 1.36 (1.49) | 1.30 (1.41) | 1.30 (1.42) | 1.993, 1.531 |
+| `moe.shared.w2` [3,072 × 4,096] | 1.50 (1.68) | 1.42 (1.59) | 1.29 (1.38) | 1.29 (1.37) | 2.290, 1.805 |
+| `gdp.o_proj` [3,072 × 1,536] | 1.36 (1.47) | 1.39 (1.51) | 1.22 (1.32) | 1.18 (1.28) | 0.823, 0.689 |
+
+The copy was faster by 0.07 to 0.24, because its group scale is inside the instruction; it costs 3.06 GB and a second
+source of error. The matrices stored as MXFP8, with the new activation layout, at 5,960 rows: `dsa.qkv_proj` 1.65,
+`dsa.o_proj` 1.52, `moe.latent_up` 1.39; `moe.latent_down` 1.08 and `dsa.indexer.wq_b` 0.93 stay out. The lowest
+single run of the gate's cell, `gdp.wqkv_gate` at 5,960 rows, is 1.51.
+
+**Accuracy on synthetic activations**, as in §2.9 (first 512 rows of real matrices, 432 rows, against FP64)
+`[MEASURED]`: 2.65e-2 to 2.68e-2 for N(0, 1) with and without gains, 1.6e-2 to 2.4e-2 behind ReLU², where the copy
+variant has 3.74e-2 to 3.77e-2. The weights are off by 0. The kernel is within 7.8e-8 to 3.1e-7 of the FP64 product
+of its own operands.
+
+**The switch** is what §2.10 sketched. `--prefill-fp8 off|all|copy-free|CLASSES` (`SPARKPLUG_PREFILL_FP8`), off by
+default; nine classes, the nine matrices in bold in §2.9. The model marks the prefill calls of the classes named
+(bit 0 of `SpkLinearArgs.reserved`); K04's launcher takes a marked call with more than 8 rows, N of 1,024 or more
+and an epilogue the path has; everything else, K03 and so every decode step included, runs the code it ran. The
+engine plans the operand scratch (K + 16 bytes a row of the longest pass: 101 MB for `all` at 8,192 rows) and
+hands it to the backend once. The reference backend computes a taken call by the same rounding, so the shadow
+comparison keeps its bound of 2e-3; against the exact product the path is outside every bound of CUDA_KERNELS.md
+§6.1, and a row prefilled is not the row decoded: I8 and G-X1 hold within one setting of the switch and not across
+it. The SSD prefix cache names the classes in its namespace, so state computed with the switch on does not continue
+without it. A configuration with the switch on reports itself as lossy.
+
+**In the engine, on the production artifact** (`nemochonk-nano.splug`, recipe `w25-int4-mxfp8`), `--prefill-fp8 all`
+against `off`, one engine at a time under the GPU lock `[MEASURED]`:
+
+- *Cold prefill*, `sparkplug bench --suite prefill` (never-seen prompts of exactly 5,960 and 8,139 tokens, one
+  generated token, time to it), 12 runs an arm in four rounds, the arms of a round one after the other, the SM clock
+  2,242 to 2,366 MHz in the median of a process:
+
+  | Probe | Tree before the switch | `off` | `all` | `all` against `off` |
+  |---|---:|---:|---:|---:|
+  | 5,960 tokens | 1,334.2 ms | 1,330.3 ms, 4,480 tok/s | 1,158.9 ms, 5,143 tok/s | **12.9 % shorter** (12.7 to 13.1 a round) |
+  | 8,139 tokens | 1,825.5 ms | 1,826.7 ms, 4,455 tok/s | 1,591.2 ms, 5,115 tok/s | **12.9 % shorter** (11.6 to 13.2 a round) |
+
+  The estimate from the kernels alone was 13.8 % (185 of 1,340 ms). With the switch off the time is that of the tree
+  before it (−0.3 % and +0.1 %, inside the spread of a round), and six greedy answers of 256 tokens are the same
+  tokens as that tree's.
+- *What each class does to real activations.* A report of the evaluation harness, 5,082 tokens, prefilled; every
+  call of the path computed twice more on its own input, by K04 and by the FP8 path. Relative L2 error of the
+  output, all rows of all layers, and the range over the layers:
+
+  | Class | Calls | Error | Layers | Worst row |
+  |---|---:|---:|---:|---:|
+  | `gdp.wqkv_gate` | 32 | 0.74 % | 0.41 to 1.02 % | 1.8 % |
+  | `mlp.w2` (behind ReLU²) | 4 | 1.28 % | 1.27 to 1.97 % | 4.1 % |
+  | `mlp.w1` | 4 | 1.64 % | 1.52 to 1.99 % | 3.5 % |
+  | `moe.shared.w1` | 28 | 1.87 % | 1.64 to 2.08 % | 4.2 % |
+  | `dsa.qkv_proj` | 8 | 1.93 % | 1.82 to 2.07 % | 3.2 % |
+  | `gdp.o_proj` | 32 | 2.89 % | 2.34 to 3.79 % | 5.8 % |
+  | `moe.shared.w2` (behind ReLU², the product without its addend) | 28 | 3.15 % | 2.42 to 3.84 % | 6.9 % |
+  | `moe.latent_up` (the product without its addend) | 28 | 3.16 % | 2.68 to 5.29 % | 8.2 % |
+  | `dsa.o_proj` | 8 | 4.27 % | 3.36 to 5.52 % | 8.0 % |
+
+  The activations themselves are 2.66 % from their E4M3 codes in every class (2.5 to 3.7 % for `moe.latent_up`), as
+  on synthetic ones. What it does to an output is not one figure: the widest matrix loses a quarter of it, the
+  attention's output projection gains half. The pass that goes on from the FP8 results has the same errors to the
+  third digit.
+- *Likelihood of text.* The texts of `tools/sparkplug-eval/suites.py` (its seed, 240 questions a suite): the
+  questions of the suites `json` and `quote` as chat prompts, each with the right answer the harness has for it
+  (`Item.solution()`), the 20 reports of `quote` as running text, and `bench/baseline_c1.txt`. A context is
+  prefilled cold, with the switch on or off, and the text behind it is said token by token by decode steps, which
+  the switch does not change; each token has its log-probability. 670 contexts, 1,807,422 tokens prefilled,
+  **76,481 tokens scored**: 0.54730 nat a token with the switch off, 0.54672 with it on, a difference of
+  **−0.0006 ± 0.0003** (one standard error, the requests as clusters). Without the first token of each answer, which
+  the model gives 14 to 21 nat because it wants to open its reasoning first: −0.0004 ± 0.0002. By set: `json`
+  −0.0007, `quote` +0.0001, reports −0.0005, c1 −0.0031 ± 0.0024. No loss can be told from none. A single token
+  moves by 0.013 nat in the mean and by more than 0.1 in 3 % of the cases, in both directions.
+- *Greedy answers*, 22 prompts (8 questions each of `json` and `quote`, prod-bench's five kinds, the c1 prompt),
+  192 tokens: **18 differ** from the answers with the switch off, from token 2, 2, 2, 3, 3, 6, 6, 9, 12, 28, 33, 40,
+  43, 56, 58, 66, 93 and 155 on. All open with the model's reasoning, where one changed word leads another way.
+  Whether the answers are as often right has not been measured: no suite of the harness has run against either arm.
+
+**What it is, then.** A prefill 12.9 % shorter for no weight memory, 101 MB of scratch and no measurable change of the
+likelihood of text, in exchange for a state that is not the default path's: other greedy tokens after a few, G-X1 and
+I8 only within one setting, a cache namespace of its own. It stays off by default. Before it is recommended for
+serving, the evaluation harness has to judge its answers (`paired_eval.py --before`, [EVAL_HARNESS.md](EVAL_HARNESS.md)
+§2) and G-Q1 and G-Q2 have to be run with it on; neither has been.
+
 ## 3. K03 for small matrices
 
 `k_linear_decode` gives a matrix of 32 tiles 256 warps, and memory serves a warp one line per about 190 ns `[REPORTED,
@@ -567,5 +671,5 @@ new variant spilled 12 bytes there without it.
 drafts' acceptance; whether `mxf4` rounds as the CPU tests assume (`proto_bench check` is the first thing to run for
 that reason). *Since 2026-12-23* the prototypes of P1 and the FP8 GEMM have run, alone and not in the engine (§2.7 to
 §2.10); `prototypes/check.sh` then counts 12 and 9 tests and 47 kernels without spill. `proto_bench small`, the
-patches and every device test are still not run. Also not run: the tests of `sparkplug-format` and `sparkplug-server`, which open files outside this
+patches and every device test are still not run. *Stage 2, the same day:* the 12 device tests of K04 and its FP8 path pass on the GB10, and the path has run in the engine on the production artifact (§2.11); what is open there is said at its end. Also not run: the tests of `sparkplug-format` and `sparkplug-server`, which open files outside this
 lane's permission. The patches do not touch those two crates.

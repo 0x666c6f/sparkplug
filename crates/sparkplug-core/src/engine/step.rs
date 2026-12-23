@@ -39,7 +39,9 @@ use super::k::{KRule, Need};
 use super::prefill::Turns;
 use super::window::Drafting;
 use super::*;
-use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits};
+use crate::arch::{
+    BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits, FP8_SCRATCH,
+};
 use crate::backend::{Backend, GraphCapture, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
 use crate::profile::ResolvedProfile;
@@ -528,6 +530,9 @@ impl Runner {
         if let Some(ring) = backend.expert_ring().filter(|_| cfg.expert_ring) {
             arch.plan_for_ring(&mut plan, &limits, ring);
         }
+        if !cfg.prefill_fp8.is_empty() {
+            arch.plan_for_fp8(&mut plan, &limits, cfg.prefill_fp8);
+        }
         for (name, bytes) in plan.buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
         }
@@ -550,6 +555,13 @@ impl Runner {
         };
         if cfg.dual_stream {
             bound.enable_dual_stream();
+        }
+        // The lossy switch (`--prefill-fp8`): only a backend that has the path, and has its scratch, gets calls
+        // that ask for it.
+        if let Some(buf) = scratch.buffers.get(FP8_SCRATCH) {
+            if backend.prefill_fp8(buf.dev, buf.bytes)? {
+                bound.enable_prefill_fp8(cfg.prefill_fp8);
+            }
         }
         Ok(Runner {
             capacity,

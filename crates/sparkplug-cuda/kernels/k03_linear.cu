@@ -1179,11 +1179,13 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 296u, "%s: malformed INT4G32_T16 [%u, %u]", what, w.n, w.k);
       SPK_TRY(tiles_aligned(rt, p, what));
       if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
+      if (!steps && spk_linear_fp8_takes(a)) return spk_linear_fp8(rt, a);
       return launch_tiles<W_INT4>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_MXFP8_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 528u, "%s: malformed MXFP8_T16 [%u, %u]", what, w.n, w.k);
       SPK_TRY(tiles_aligned(rt, p, what));
       if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
+      if (!steps && spk_linear_fp8_takes(a)) return spk_linear_fp8(rt, a);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
       /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */

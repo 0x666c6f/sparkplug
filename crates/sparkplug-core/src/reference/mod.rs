@@ -3,6 +3,7 @@
 //! execute immediately; `begin_graph`/`end_graph`/`run_graph` record and replay the call list, so
 //! graph-shaped control flow is testable without a GPU.
 mod common;
+pub mod fp8;
 mod guard;
 mod k01;
 mod k02;
@@ -124,6 +125,7 @@ impl ReferenceBackend {
         match *call {
             KernelCall::EmbedGather(a) => k01::embed_gather(m, a),
             KernelCall::ResidNorm(a) => k02::resid_norm(m, a),
+            KernelCall::LinearPrefill(a) if a.takes_fp8() => k03::linear_fp8(m, a),
             KernelCall::LinearDecode(a) | KernelCall::LinearPrefill(a) => k03::linear(m, a),
             KernelCall::RouterTopk(a) => k05::router_topk(m, a),
             // Only K07 has a ring; the other two write a slot of `h` for every route.
@@ -190,6 +192,10 @@ impl Backend for ReferenceBackend {
     /// Every row is computed on its own, whatever the launch holds.
     fn max_window_rows(&self) -> u32 {
         crate::arch::WindowLimits::MAX_ROWS
+    }
+    /// The path's arithmetic needs no scratch here (`k03::linear_fp8`).
+    fn prefill_fp8(&mut self, _scratch: Dev, _bytes: u64) -> Result<bool, BackendError> {
+        Ok(true)
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         if dst.bytes != src.bytes {

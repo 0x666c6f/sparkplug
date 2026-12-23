@@ -62,6 +62,7 @@ fn only_weights_are_loaded_by_nc() {
         ("k03_batch.cu", "tw"),
         ("k03_linear.cu", "h l ts tw wr"),
         ("k03_linear.cuh", "hi lo sc tile"),
+        ("k04_fp8.cu", "scales tw"), // the stored tiles; the E4M3 operands are another kernel's output of the pass
         ("k05_router.cu", "at p.bias w wr"),
         ("k06_batch.cu", "cl sl"),
         ("k06_experts.cu", "cl codes ph pl sc scales sl"),

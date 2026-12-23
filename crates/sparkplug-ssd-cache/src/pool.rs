@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sparkplug_core::arch::{GridBitmap, StateGeometry};
+use sparkplug_core::arch::{GridBitmap, PrefillFp8, StateGeometry};
 use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
@@ -64,6 +64,7 @@ const NO_ROOM: Duration = Duration::from_secs(1);
 
 /// The namespace of an engine's slots: everything their bytes depend on besides the tokens
 /// (ADR-008, "Names"). `build` names the binary that computes them: [`this_build`].
+#[allow(clippy::too_many_arguments)]
 pub fn namespace(
     artifact_uuid: [u8; 16],
     arch: ArchId,
@@ -72,15 +73,18 @@ pub fn namespace(
     caps: &DeviceCaps,
     build: &str,
     router: &RouterConfig,
+    prefill_fp8: PrefillFp8,
 ) -> Result<Namespace, SsdCacheError> {
-    NamespaceBuilder::new(artifact_uuid, arch.0, recipe.0)
+    let ns = NamespaceBuilder::new(artifact_uuid, arch.0, recipe.0)
         .geometry(geometry.kv_layers as u32, geometry.kv_row_bytes, geometry.index_key_bytes, geometry.recurrent_bytes, geometry.checkpoint_grid)
         .label("backend", &caps.name)
         .label("build", build)
         // Every field there is: one that is added later and forgotten here would let the state of
         // one setting continue under another.
-        .label("router", &format!("{router:?}"))
-        .build()
+        .label("router", &format!("{router:?}"));
+    // `--prefill-fp8` computes a prompt's state with another arithmetic: what it left must not continue without
+    // it, nor under another set of classes. Off, the namespace is the one it was before the switch existed.
+    if prefill_fp8.is_empty() { ns } else { ns.label("prefill_fp8", &prefill_fp8.to_string()) }.build()
 }
 
 /// A name for the running binary that no other binary has: the digest of its executable.

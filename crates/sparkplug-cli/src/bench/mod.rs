@@ -131,6 +131,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
     config["engine"]["ssd_cache"] = json!(dir);
     config["engine"]["ssd_cache_budget"] = json!(dir.as_ref().map(|_| e.ssd_cache.budget));
     config["engine"]["on_demand_kv"] = json!(e.on_demand_kv);
+    config["engine"]["prefill_fp8"] = json!((!e.prefill_fp8.is_empty()).then(|| e.prefill_fp8.to_string()));
     config
 }
 
@@ -161,6 +162,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--precapture", e.precapture == PrecaptureArg::None),
         ("--expert-ring", e.expert_ring),
         ("--on-demand-kv", e.on_demand_kv),
+        ("--prefill-fp8", !e.prefill_fp8.is_empty()),
         ("--no-telemetry", e.no_telemetry),
         ("--cpu-affinity", e.cpu_affinity != CpuAffinity::Off),
         ("--ram-tier", e.ram_tier > 0),
@@ -519,6 +521,7 @@ mod tests {
             &["--head-audit", "64"],
             &["--precapture", "none"],
             &["--expert-ring"],
+            &["--prefill-fp8", "all"],
             &["--no-telemetry"],
             &["--cpu-affinity", "auto"],
             &["--ram-tier", "1GiB"],

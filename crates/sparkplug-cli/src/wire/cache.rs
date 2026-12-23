@@ -43,11 +43,11 @@ pub fn open_ssd(e: &EngineArgs, store: &MmapStore, caps: &DeviceCaps, router: &R
     }
     let art = store.artifact();
     let (uuid, arch, recipe, caps, router) = (art.header.uuid, art.arch(), art.recipe(), caps.clone(), router.clone());
-    let (at, config) = (dir.to_path_buf(), cfg.clone());
+    let (at, config, fp8) = (dir.to_path_buf(), cfg.clone(), e.prefill_fp8);
     let open = move || {
         // Reads the whole executable, which is why it is not done before the thread starts.
         let build = this_build()?;
-        SsdPrefixCache::open(&at, &namespace(uuid, arch, recipe, &geometry, &caps, &build, &router)?, config)
+        SsdPrefixCache::open(&at, &namespace(uuid, arch, recipe, &geometry, &caps, &build, &router, fp8)?, config)
     };
     let thread = std::thread::Builder::new()
         .name("sparkplug-ssd-open".into())
@@ -148,6 +148,7 @@ impl Monitors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparkplug_core::arch::PrefillFp8;
     use sparkplug_core::ids::{ArchId, RecipeId};
     use sparkplug_core::reference::ReferenceBackend;
     use sparkplug_core::PoolConfig;
@@ -166,7 +167,8 @@ mod tests {
             let least = least_ram_tier(&geometry);
             assert_eq!((ram(least - 1), ram(least)), (false, true), "{least} bytes for {geometry:?}");
 
-            let ns = namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::INT4, &geometry, backend.caps(), "a build", &RouterConfig::default()).unwrap();
+            let ns = namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::INT4, &geometry, backend.caps(), "a build", &RouterConfig::default(), PrefillFp8::NONE)
+                .unwrap();
             let ssd = |budget_bytes| {
                 let opened = SsdPrefixCache::open(dir.path(), &ns, SsdCacheConfig { budget_bytes, ..Default::default() });
                 !matches!(opened, Err(SsdCacheError::Config(_)))

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sparkplug_core::arch::WindowLimits;
+use sparkplug_core::arch::{PrefillFp8, WindowLimits};
 use sparkplug_core::backend::{
     Backend, Dev, ExpertRing, KernelCall, SpkEmbedGatherArgs, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL, SPK_SV_VERIFY,
 };
@@ -129,6 +129,8 @@ pub struct RigOptions {
     pub program_rows: Option<u32>,
     /// `EngineConfig::expert_ring`, on a backend whose K07 has this ring.
     pub expert_ring: Option<ExpertRing>,
+    /// `EngineConfig::prefill_fp8`.
+    pub prefill_fp8: PrefillFp8,
     /// `EngineConfig::engine_cpus`.
     pub engine_cpus: Option<CpuSet>,
 }
@@ -174,6 +176,7 @@ impl Default for RigOptions {
             window_rows: None,
             program_rows: None,
             expert_ring: None,
+            prefill_fp8: PrefillFp8::NONE,
             engine_cpus: None,
         }
     }
@@ -271,6 +274,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         host_drafts: o.host_drafts,
         runtime_profile: o.runtime_profile,
         expert_ring: o.expert_ring.is_some(),
+        prefill_fp8: o.prefill_fp8,
         dual_stream: o.dual_stream,
         engine_cpus: o.engine_cpus,
         ..Default::default()
