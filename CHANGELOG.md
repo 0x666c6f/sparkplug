@@ -88,6 +88,10 @@ All notable changes to this project are documented in this file. The format is b
 - The certified LM head of `sparkplug-shortlist` can bound the weight of all rows left out together (`with_joint_radius`)
   and begin with a probe of 16 rows (`TwoStageHead::with_probe`). On made-up contexts fewer steps need the full head then,
   and a step rescores fewer rows.
+- `sparkplug-shortlist` refuses tiers of a `TieredScreen` that have more rows together than can be counted, or that
+  reach beyond any head, with a `Shape` error. `ByteModel::full` and `Geometry::weights` have a value for sides whose
+  product is beyond a count, and a hidden vector of zeros has a `cos_top` of 0. `Basis::calibrate` says that it returns
+  fewer directions than the rank it is asked for where the samples span fewer.
 - `sparkplug-dualstream` says what is wrong with the form of a step program before it looks for races, when each launch
   runs and which lane waits (`schedule`), and which launch wrote what another one reads (`sources`).
 - `sparkplug-otlp` can send header fields of the caller's, such as a key for the collector (`ExporterConfig::headers`).
