@@ -149,6 +149,9 @@ impl Hello {
             WELCOME => true,
             other => return Err(format!("kind {other} where a hello was expected")),
         };
+        if b[25..32].iter().any(|&x| x != 0) {
+            return Err("the reserved bytes of a hello are not zero".into());
+        }
         Ok(Hello {
             welcome,
             rank: u32_at(b, 8),
@@ -173,6 +176,15 @@ impl Hello {
         }
         (self.digest != theirs.digest).then(|| format!("the digest differs: {} here, {} there", hex(&self.digest[..8]), hex(&theirs.digest[..8])))
     }
+}
+
+/// Whether the first bytes of a hello or a frame, as many as have arrived, can become one of this
+/// format: magic and version stand in the same place in every version.
+pub(crate) fn check_start(b: &[u8]) -> Result<(), String> {
+    if b.len() < 6 {
+        return Ok(());
+    }
+    check_prefix(b)
 }
 
 fn check_prefix(b: &[u8]) -> Result<(), String> {
@@ -265,6 +277,52 @@ mod tests {
         assert_eq!(ours.mismatch(&Hello { order: 2, ..ours }).unwrap(), "payload byte order differs: 1 here, 2 there");
         assert!(ours.mismatch(&Hello { digest: digest_of(&[b"other plan"]), ..ours }).unwrap().starts_with("the digest differs"));
         assert!(Hello::decode(&Header::control(Kind::Bye).encode().repeat(2).try_into().unwrap()).unwrap_err().contains("kind 3"));
+    }
+
+    /// Whatever a later version puts there, a peer of this one must not read past it.
+    #[test]
+    fn a_hello_that_uses_a_reserved_byte_is_refused() {
+        let hello = Hello { welcome: true, rank: 0, world: 2, channels: 1, capacity: 1, order: native_order(), digest: [0xff; 32] };
+        for at in 25..32 {
+            let mut bytes = hello.encode();
+            bytes[at] = 1;
+            assert!(Hello::decode(&bytes).unwrap_err().contains("reserved"), "byte {at}");
+        }
+    }
+
+    /// Every single-byte change of a hello or a header is refused or shows in a field: nothing in
+    /// these bytes is ignored.
+    #[test]
+    fn no_byte_of_the_format_is_ignored() {
+        let hello = Hello { welcome: false, rank: 1, world: 2, channels: 222, capacity: 9_216, order: native_order(), digest: digest_of(&[b"plan"]) };
+        let header = Header { kind: Kind::Data, channel: 221, len: 9_216, seq: 7 };
+        for bit in 0..8 {
+            for at in 0..HELLO_BYTES {
+                let mut bytes = hello.encode();
+                bytes[at] ^= 1 << bit;
+                let read = Hello::decode(&bytes);
+                assert_ne!(read, Ok(hello), "bit {bit} of byte {at} of a hello");
+                assert!(read.is_err() || read.unwrap().encode() == bytes, "bit {bit} of byte {at} of a hello");
+            }
+            for at in 0..HEADER_BYTES {
+                let mut bytes = header.encode();
+                bytes[at] ^= 1 << bit;
+                let read = Header::decode(&bytes);
+                assert_ne!(read, Ok(header), "bit {bit} of byte {at} of a header");
+                assert!(read.is_err() || read.unwrap().encode() == bytes, "bit {bit} of byte {at} of a header");
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_stream_is_judged_as_soon_as_its_version_is_there() {
+        let hello = Hello { welcome: false, rank: 1, world: 2, channels: 1, capacity: 1, order: native_order(), digest: [0; 32] }.encode();
+        assert!((0..=HELLO_BYTES).all(|have| check_start(&hello[..have]).is_ok()));
+        let mut later = hello;
+        later[4] = 2;
+        assert_eq!(check_start(&later[..5]), Ok(()), "half a version");
+        assert!(check_start(&later[..6]).unwrap_err().contains("version 2, this side speaks 1"));
+        assert!(check_start(b"GET / HTTP/1.1").unwrap_err().contains("magic"));
     }
 
     #[test]

@@ -171,12 +171,13 @@ impl Verbs {
         Ok(devices)
     }
 
-    /// Runs `with` on the device called `name`; the error names those that are there.
+    /// Runs `with` on the device called `name`, on the first if several are; the error names those that
+    /// are there.
     fn with_device<R>(&self, name: &str, with: impl Fn(*mut ffi::ibv_device) -> R) -> Result<R, String> {
         let (mut found, mut names) = (None, Vec::new());
         self.for_each_device(|device| {
             let this = self.name(device);
-            if this == name {
+            if this == name && found.is_none() {
                 found = Some(with(device));
             }
             names.push(this);
@@ -192,10 +193,20 @@ impl Verbs {
         self.with_device(name, |device| self.describe(device))
     }
 
-    /// Opens the device called `name`. The context is null, with `errno` set, if that failed.
+    /// Opens the device called `name`. The context is not null.
     pub(crate) fn open(&self, name: &str) -> Result<*mut ffi::ibv_context, String> {
-        // SAFETY: the device is an entry of the live list; an open context does not need the list.
-        self.with_device(name, |device| unsafe { (self.open_device)(device) })
+        self.with_device(name, |device| self.open_context(device))?
+    }
+
+    /// `errno` is read here, right after the call: whatever comes next, the release of the device
+    /// list to begin with, may change it.
+    fn open_context(&self, device: *mut ffi::ibv_device) -> Result<*mut ffi::ibv_context, String> {
+        // SAFETY: the callers pass an entry of the live list; an open context does not need the list.
+        let context = unsafe { (self.open_device)(device) };
+        if context.is_null() {
+            return Err(format!("ibv_open_device: {}", std::io::Error::last_os_error()));
+        }
+        Ok(context)
     }
 
     fn describe(&self, device: *mut ffi::ibv_device) -> DeviceInfo {
@@ -214,18 +225,19 @@ impl Verbs {
             error: None,
         };
         info.board_id = std::fs::read_to_string(info.ibdev_path.join("board_id")).ok().map(|s| s.trim().to_string());
-        // SAFETY: `device` is live; the context is closed below on every path.
-        let context = unsafe { (self.open_device)(device) };
-        if context.is_null() {
-            info.error = Some(format!("ibv_open_device: {}", std::io::Error::last_os_error()));
-            return info;
-        }
+        // Closed below on every path.
+        let context = match self.open_context(device) {
+            Ok(context) => context,
+            Err(e) => {
+                info.error = Some(e);
+                return info;
+            }
+        };
         // SAFETY: an all-zero `ibv_device_attr` is valid plain data, and the call fills it.
         let mut attr: ffi::ibv_device_attr = unsafe { std::mem::zeroed() };
         // SAFETY: `context` is open and `attr` is writable.
-        let status = unsafe { (self.query_device)(context, &mut attr) };
-        if status != 0 {
-            info.error = Some(format!("ibv_query_device: {}", std::io::Error::from_raw_os_error(status)));
+        if let Err(e) = check("ibv_query_device", unsafe { (self.query_device)(context, &mut attr) }) {
+            info.error = Some(e);
         } else {
             for port in 1..=attr.phys_port_cnt {
                 info.ports.push(self.port(context, port, &info.ibdev_path));
@@ -241,10 +253,9 @@ impl Verbs {
         let mut attr = ffi::ibv_port_attr::default();
         // SAFETY: `context` is open; `attr` is a zeroed full struct, larger than the prefix the
         // exported function fills.
-        let status = unsafe { (self.query_port)(context, port, &mut attr) };
-        let mut info = PortInfo { port, attr, gids: Vec::new(), error: None };
-        if status != 0 {
-            info.error = Some(format!("ibv_query_port: {}", std::io::Error::from_raw_os_error(status)));
+        let queried = check("ibv_query_port", unsafe { (self.query_port)(context, port, &mut attr) });
+        let mut info = PortInfo { port, attr, gids: Vec::new(), error: queried.err() };
+        if info.error.is_some() {
             return info;
         }
         let sysfs = ibdev_path.join("ports").join(port.to_string()).join("gid_attrs");
@@ -264,6 +275,16 @@ impl Verbs {
             info.gids.push(GidInfo { index: index as u32, gid: raw, kind: attr_file("types"), netdev: attr_file("ndevs") });
         }
         info
+    }
+}
+
+/// What an int-returning verb says: 0, or an errno value.
+fn check(what: &str, status: c_int) -> Result<(), String> {
+    match status {
+        0 => Ok(()),
+        // Some providers return −1 and set `errno`.
+        s if s < 0 => Err(format!("{what}: {}", std::io::Error::last_os_error())),
+        s => Err(format!("{what}: {}", std::io::Error::from_raw_os_error(s))),
     }
 }
 
@@ -789,10 +810,88 @@ mod tests {
         assert_eq!(chosen(&gids), None, "RoCE v1 entries are not used");
     }
 
+    /// Calls the mock's function and leaves `errno` as a real library may: at something else.
+    unsafe extern "C" fn free_device_list_and_errno(list: *mut *mut ffi::ibv_device) {
+        // SAFETY: the list is the mock's; the location of this thread's errno is always writable.
+        unsafe {
+            (mock::verbs().free_device_list)(list);
+            *libc::__errno_location() = libc::ENOENT;
+        }
+    }
+
+    /// Adapters labelled `twin` all bear that one name.
+    unsafe extern "C" fn get_device_name_of_twins(device: *mut ffi::ibv_device) -> *const c_char {
+        // SAFETY: the device is the mock's, and its name is NUL-terminated.
+        unsafe {
+            let name = (mock::verbs().get_device_name)(device);
+            if CStr::from_ptr(name).to_bytes().ends_with(b"_twin") {
+                c"twin".as_ptr()
+            } else {
+                name
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_that_does_not_open_says_why_though_the_list_is_released_after_it() {
+        let verbs = Verbs { free_device_list: free_device_list_and_errno, ..mock::verbs() };
+        let net = mock::Net::new(mock::Delivery::Immediate);
+        let name = net.adapter("shy");
+        net.fail_next(mock::Call::OpenDevice, libc::EACCES);
+        assert_eq!(verbs.open(&name), Err("ibv_open_device: Permission denied (os error 13)".into()));
+        net.fail_next(mock::Call::OpenDevice, libc::EACCES);
+        let info = verbs.device(&name).unwrap();
+        assert_eq!((info.error.as_deref(), info.attr), (Some("ibv_open_device: Permission denied (os error 13)"), None));
+        net.check().unwrap();
+    }
+
+    #[test]
+    fn two_devices_of_one_name_open_the_first_and_leak_nothing() {
+        let verbs = Verbs { get_device_name: get_device_name_of_twins, ..mock::verbs() };
+        let net = mock::Net::new(mock::Delivery::Immediate);
+        let _names = [net.adapter("twin"), net.adapter("twin")];
+        let context = verbs.open("twin").unwrap();
+        assert_eq!(net.live().contexts, 1, "the other one stays closed");
+        // SAFETY: opened above and closed once.
+        assert_eq!(unsafe { (verbs.close_device)(context) }, 0);
+        net.check().unwrap();
+    }
+
+    /// `verbs.h` says that a failing query returns the errno value; some providers return −1 and
+    /// set `errno` instead.
+    #[test]
+    fn a_query_that_fails_names_its_reason_either_way() {
+        unsafe extern "C" fn minus_one(_: *mut ffi::ibv_context, _: u8, _: *mut ffi::ibv_port_attr) -> c_int {
+            // SAFETY: the location of this thread's errno is always writable.
+            unsafe { *libc::__errno_location() = libc::EIO };
+            -1
+        }
+        unsafe extern "C" fn value(_: *mut ffi::ibv_context, _: *mut ffi::ibv_device_attr) -> c_int {
+            libc::EIO
+        }
+        let net = mock::Net::new(mock::Delivery::Immediate);
+        let name = net.adapter("broken");
+        let port = Verbs { query_port: minus_one, ..mock::verbs() }.device(&name).unwrap().ports.remove(0);
+        assert_eq!(port.error.as_deref(), Some("ibv_query_port: Input/output error (os error 5)"));
+        let device = Verbs { query_device: value, ..mock::verbs() }.device(&name).unwrap();
+        assert_eq!(device.error.as_deref(), Some("ibv_query_device: Input/output error (os error 5)"));
+        net.check().unwrap();
+    }
+
     #[test]
     fn a_library_without_verbs_is_refused_at_load() {
         assert!(matches!(Verbs::load_from(&["libsparkplug-no-verbs.so.1"]), Err(DlError::NotFound { .. })));
         assert!(matches!(Verbs::load_from(&["libc.so.6"]), Err(DlError::MissingSymbol { symbol, .. }) if symbol == "ibv_get_device_list"));
+    }
+
+    /// Otherwise the probe plans TP = 2 over a library that the data plane then refuses.
+    #[test]
+    fn the_probe_asks_for_the_functions_that_are_loaded_and_no_others() {
+        let mut loaded: Vec<&str> = include_str!("mod.rs").split("library.function(\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        let mut probed = [&crate::provider::VERBS_SYMBOLS[..], &crate::provider::VERBS_QUERIES].concat();
+        loaded.sort_unstable();
+        probed.sort_unstable();
+        assert_eq!(loaded, probed);
     }
 
     /// This machine as it is: the device list of the provider probe and of discovery agree, and

@@ -29,6 +29,16 @@ fn bucket(ns: u64) -> usize {
     ((shift as usize) << SUB_BITS) + (ns >> shift) as usize
 }
 
+/// The number, from 1, of the sample that is the nearest-rank percentile at `q` of `count`. A product
+/// that only the rounding of FP64 keeps from being a whole number is that number: `0.07 * 100.0` is a
+/// little more than 7, and the sample is the seventh.
+fn rank_of(q: f64, count: u64) -> u64 {
+    let product = q * count as f64;
+    let whole = product.round();
+    let rank = if (product - whole).abs() <= 2.0 * f64::EPSILON * whole { whole } else { product.ceil() };
+    (rank as u64).clamp(1, count)
+}
+
 /// The largest value that [`bucket`] sends to `index`.
 fn upper_edge(index: usize) -> u64 {
     let shift = (index >> SUB_BITS).saturating_sub(1);
@@ -94,12 +104,13 @@ impl Histogram {
     }
 
     /// The nearest-rank percentile at `q` in 0..=1: at least the exact one, at most
-    /// [`RELATIVE_ERROR`](Self::RELATIVE_ERROR) above it. `None` without samples.
+    /// [`RELATIVE_ERROR`](Self::RELATIVE_ERROR) above it. Below 0 it is that at 0, above 1 that at 1.
+    /// `None` without samples, and for a `q` that is not a number.
     pub fn percentile(&self, q: f64) -> Option<u64> {
-        if self.count == 0 {
+        if self.count == 0 || q.is_nan() {
             return None;
         }
-        let rank = ((q * self.count as f64).ceil() as u64).clamp(1, self.count);
+        let rank = rank_of(q, self.count);
         let mut seen = 0;
         let index = self.counts.iter().position(|&n| {
             seen += n;
@@ -170,6 +181,30 @@ mod tests {
         }
         h.record(u64::MAX);
         assert_eq!((h.percentile(1.0), h.mean()), (Some(u64::MAX), Some((u64::MAX as f64 + 1_234_567.0) / 2.0)));
+    }
+
+    /// Below 512 ns the histogram is exact, and here sample number k takes k ns: the answer is the rank.
+    #[test]
+    fn rounding_does_not_move_a_percentile_to_the_next_sample() {
+        for n in [1u64, 3, 10, 50, 100, 250, 511] {
+            let mut h = Histogram::new();
+            (1..=n).for_each(|ns| h.record(ns));
+            for percent in 0..=100 {
+                assert_eq!(h.percentile(percent as f64 / 100.0), Some((percent * n).div_ceil(100).max(1)), "p{percent} of {n} samples");
+            }
+        }
+        // Just above a whole number is above it: the last of 10⁹ samples, not the one before.
+        assert_eq!((rank_of(0.999_999_999, 1_000_000_000), rank_of(0.999_999_999_1, 1_000_000_000)), (999_999_999, 1_000_000_000));
+    }
+
+    #[test]
+    fn a_percentile_outside_0_to_1_is_the_nearest_one_inside_and_of_no_number_there_is_none() {
+        let mut h = Histogram::new();
+        (1..=100).for_each(|ns| h.record(ns));
+        for (q, want) in [(-0.5, 1), (f64::NEG_INFINITY, 1), (1.5, 100), (f64::INFINITY, 100)] {
+            assert_eq!(h.percentile(q), Some(want), "q {q}");
+        }
+        assert_eq!(h.percentile(f64::NAN), None);
     }
 
     #[test]

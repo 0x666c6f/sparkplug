@@ -7,7 +7,7 @@
 //! that the flag orders, exactly as the RDMA WRITE of the data precedes the WRITE of the flag
 //! on one reliable queue pair.
 use crate::TpError;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ pub trait Transport: Send + Sync {
     fn put(&self, dst: usize, channel: usize, seq: u64, payload: &[f32]) -> Result<(), TpError>;
     /// Spins until the mailbox `channel` filled by rank `src` carries `seq`, then copies it into
     /// `out`. Ends with [`TpError::Timeout`] after `timeout` and with [`TpError::Aborted`] as
-    /// soon as the abort flag is up.
+    /// soon as the abort flag is up. No message carries 0, so a wait for it is refused.
     fn get(&self, src: usize, channel: usize, seq: u64, out: &mut [f32], timeout: Duration) -> Result<(), TpError>;
     /// The newest complete content of a mailbox and its sequence number, without waiting. Works
     /// after an abort: the memory is local.
@@ -30,6 +30,15 @@ pub trait Transport: Send + Sync {
     /// Raises the sticky abort flag in every rank's memory.
     fn abort(&self);
     fn is_aborted(&self) -> bool;
+}
+
+/// Refuses a wait for sequence number 0: it is the flag of a mailbox that was never filled, and a
+/// reader that asked for it would be given an empty message that nobody sent.
+pub(crate) fn a_message(src: usize, channel: usize, seq: u64) -> Result<(), TpError> {
+    if seq == 0 {
+        return Err(TpError::Protocol(format!("channel {channel} from rank {src}: no message has sequence number 0")));
+    }
+    Ok(())
 }
 
 /// A world of one rank: TP = 1. There is nobody to exchange with.
@@ -65,11 +74,26 @@ pub struct Link {
     pub latency: Duration,
 }
 
+/// One buffer, which a put overwrites: readers find out with `begun` whether it did so under them.
 struct Mailbox {
+    /// The flag: the newest message that is complete.
     seq: AtomicU64,
+    /// The newest message that was begun. While it is another than `seq`, or has become another during
+    /// a copy, the words are those of two messages.
+    begun: AtomicU64,
     visible_at_ns: AtomicU64,
     len: AtomicUsize,
     words: Box<[AtomicU32]>,
+}
+
+impl Mailbox {
+    /// The newest message that was begun, as of the end of what this thread has copied: if that is
+    /// still the one it copied, the copy is whole.
+    fn begun_since(&self) -> u64 {
+        // Pairs with the fence in `put`: whoever has read a word of a message sees that it was begun.
+        fence(Ordering::Acquire);
+        self.begun.load(Ordering::Relaxed)
+    }
 }
 
 /// The registered memory of every rank and the link between them, in one process.
@@ -94,6 +118,7 @@ impl Fabric {
         let flags = || (0..world).map(|_| AtomicBool::new(false)).collect();
         let mailbox = || Mailbox {
             seq: AtomicU64::new(0),
+            begun: AtomicU64::new(0),
             visible_at_ns: AtomicU64::new(0),
             len: AtomicUsize::new(0),
             words: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
@@ -191,11 +216,14 @@ impl Transport for MockEndpoint {
             // The sender cannot tell: the write was posted and went nowhere.
             return Ok(());
         }
+        mailbox.begun.store(seq, Ordering::Relaxed);
+        fence(Ordering::Release);
         for (word, value) in mailbox.words.iter().zip(payload.iter()) {
             word.store(value.to_bits(), Ordering::Relaxed);
         }
         mailbox.len.store(payload.len(), Ordering::Relaxed);
-        mailbox.visible_at_ns.store(f.now_ns() + f.link.latency.as_nanos() as u64, Ordering::Relaxed);
+        let latency = u64::try_from(f.link.latency.as_nanos()).unwrap_or(u64::MAX);
+        mailbox.visible_at_ns.store(f.now_ns().saturating_add(latency), Ordering::Relaxed);
         // The flag goes last and publishes everything above.
         mailbox.seq.store(seq, Ordering::Release);
         f.puts.fetch_add(1, Ordering::Relaxed);
@@ -206,6 +234,7 @@ impl Transport for MockEndpoint {
     fn get(&self, src: usize, channel: usize, seq: u64, out: &mut [f32], timeout: Duration) -> Result<(), TpError> {
         let f = &self.fabric;
         let mailbox = f.mailbox(self.rank, src, channel)?;
+        a_message(src, channel, seq)?;
         let start = Instant::now();
         let mut spins = 0u32;
         loop {
@@ -242,8 +271,8 @@ impl Transport for MockEndpoint {
             *value = f32::from_bits(word.load(Ordering::Relaxed));
         }
         // The producer may not reuse a mailbox before its consumer is done with it (see
-        // `allreduce`): a flag that moved during the copy means the copy is torn.
-        let after = mailbox.seq.load(Ordering::Acquire);
+        // `allreduce`): a message that was begun during the copy means the copy is torn.
+        let after = mailbox.begun_since();
         if after != seq {
             return Err(TpError::Protocol(format!("channel {channel} from rank {src} moved from {seq} to {after} while it was read")));
         }
@@ -253,13 +282,22 @@ impl Transport for MockEndpoint {
     fn peek(&self, src: usize, channel: usize, out: &mut Vec<f32>) -> Option<u64> {
         let f = &self.fabric;
         let mailbox = f.mailbox(self.rank, src, channel).ok()?;
-        let seq = mailbox.seq.load(Ordering::Acquire);
-        if seq == 0 || f.now_ns() < mailbox.visible_at_ns.load(Ordering::Relaxed) {
-            return None;
+        loop {
+            let seq = mailbox.seq.load(Ordering::Acquire);
+            if seq == 0 {
+                return None;
+            }
+            let there = f.now_ns() >= mailbox.visible_at_ns.load(Ordering::Relaxed);
+            if there {
+                out.clear();
+                out.extend(mailbox.words[..mailbox.len.load(Ordering::Relaxed)].iter().map(|w| f32::from_bits(w.load(Ordering::Relaxed))));
+            }
+            if mailbox.begun_since() == seq {
+                return there.then_some(seq);
+            }
+            // A put wrote over it meanwhile. That takes as long as a copy, and its message is the newest then.
+            std::thread::yield_now();
         }
-        out.clear();
-        out.extend(mailbox.words[..mailbox.len.load(Ordering::Relaxed)].iter().map(|w| f32::from_bits(w.load(Ordering::Relaxed))));
-        Some(seq)
     }
 
     fn abort(&self) {
@@ -315,6 +353,8 @@ mod tests {
         assert!(matches!(a.put(2, 0, 6, &[1.0]), Err(TpError::Protocol(_))));
         let mut wrong = [0f32; 2];
         assert!(matches!(fabric.endpoint(1).get(0, 0, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))), "size mismatch");
+        // Rank 1 has sent nothing: the flag is 0 and the length is 0, which is not an empty message.
+        assert!(matches!(a.get(1, 0, 0, &mut [], WAIT), Err(TpError::Protocol(_))), "sequence 0 is not waited for either");
         assert!(matches!(Loopback.put(1, 0, 1, &[1.0]), Err(TpError::Unavailable(_))));
     }
 
@@ -381,5 +421,64 @@ mod tests {
         assert_eq!(b.peek(0, 0, &mut Vec::new()), Some(1));
         a.abort();
         assert_eq!((a.is_aborted(), b.is_aborted()), (true, false));
+    }
+
+    /// A mirror mailbox is written every so many steps and read once, at a moment the writer does not choose.
+    #[test]
+    fn peek_returns_the_newest_whole_message_while_messages_stream_in() {
+        const VALUES: usize = 4_096;
+        const MESSAGES: u64 = 3_000;
+        let fabric = Fabric::new(2, 1, VALUES, NO_DELAY);
+        let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+        std::thread::scope(|scope| {
+            // Whole messages of one value, and of a length that goes with it.
+            let length = |seq: u64| VALUES - (seq % 7) as usize;
+            scope.spawn(move || (1..=MESSAGES).for_each(|seq| a.put(1, 0, seq, &vec![seq as f32; length(seq)]).unwrap()));
+            let (mut last, mut peeks, mut out) = (0, 0u64, Vec::new());
+            while last < MESSAGES {
+                let Some(seq) = b.peek(0, 0, &mut out) else { continue };
+                assert!(seq >= last, "message {seq} after {last}");
+                assert_eq!(out.len(), length(seq), "message {seq}, peek {peeks}");
+                let other = out.iter().find(|&&v| v != seq as f32);
+                assert!(other.is_none(), "message {seq}, peek {peeks}: a value of message {other:?}");
+                (last, peeks) = (seq, peeks + 1);
+            }
+        });
+    }
+
+    /// A put that has begun and not ended, held still: its message is neither read as the one before nor lost.
+    #[test]
+    fn a_message_that_is_written_over_is_not_read() {
+        let fabric = Fabric::new(2, 1, 4, NO_DELAY);
+        let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+        a.put(1, 0, 1, &[1.0; 4]).unwrap();
+        let mailbox = fabric.mailbox(1, 0, 0).unwrap();
+        mailbox.begun.store(2, Ordering::Relaxed);
+        mailbox.words[0].store(2f32.to_bits(), Ordering::Relaxed);
+        // Under the flag of message 1 are words of message 2.
+        let torn = b.get(0, 0, 1, &mut [0.0; 4], WAIT);
+        assert!(matches!(&torn, Err(TpError::Protocol(why)) if why.contains("moved from 1 to 2")), "{torn:?}");
+        std::thread::scope(|scope| {
+            let peeked = scope.spawn(|| {
+                let mut out = Vec::new();
+                (b.peek(0, 0, &mut out), out)
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!peeked.is_finished(), "a mix of two messages");
+            a.put(1, 0, 2, &[2.0; 3]).unwrap();
+            assert_eq!(peeked.join().unwrap(), (Some(2), vec![2.0; 3]));
+        });
+    }
+
+    #[test]
+    fn a_link_of_endless_latency_delivers_nothing_and_overflows_nothing() {
+        for latency in [Duration::MAX, Duration::from_nanos(u64::MAX)] {
+            let fabric = Fabric::new(2, 1, 1, Link { latency });
+            let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+            std::thread::sleep(Duration::from_millis(1));
+            a.put(1, 0, 1, &[1.0]).unwrap();
+            assert!(matches!(b.get(0, 0, 1, &mut [0.0], Duration::from_millis(2)), Err(TpError::Timeout { .. })), "{latency:?}");
+            assert_eq!(b.peek(0, 0, &mut Vec::new()), None, "{latency:?}");
+        }
     }
 }

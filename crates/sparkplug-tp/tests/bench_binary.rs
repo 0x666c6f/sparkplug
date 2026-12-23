@@ -249,6 +249,18 @@ fn the_rdma_data_plane_runs_on_mock_adapters() {
     }
 }
 
+/// Added up around the end of a `usize` they were no iterations at all: no row, and exit code 0.
+#[test]
+fn a_run_of_more_iterations_than_can_be_counted_fails() {
+    let most = usize::MAX.to_string();
+    for (iters, warmup) in [(most.as_str(), None), ("1", Some(most.as_str()))] {
+        let warmup: Vec<&str> = warmup.map_or(vec![], |n| vec!["--warmup", n]);
+        let out = run(&[&["--transport", "mock", "--sizes", "4", "--iters", iters], &warmup[..]].concat());
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("more than can be counted"), "{}", text(&out.stderr));
+    }
+}
+
 #[test]
 fn bad_arguments_print_the_usage_and_exit_2() {
     for args in [

@@ -173,9 +173,13 @@ impl Window {
         if base == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        // Owned from here on: a failure below unmaps it.
+        let window = Window { base: std::ptr::NonNull::new(base.cast()).expect("mmap does not return address 0"), layout };
         // SAFETY: the range is the mapping made above.
-        unsafe { libc::madvise(base, layout.bytes, libc::MADV_DONTFORK) };
-        Ok(Window { base: std::ptr::NonNull::new(base.cast()).expect("mmap does not return address 0"), layout })
+        if unsafe { libc::madvise(base, window.layout.bytes, libc::MADV_DONTFORK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(window)
     }
 
     pub fn layout(&self) -> &Layout {
@@ -199,7 +203,13 @@ impl Window {
     }
 
     fn words(&self, offset: usize, count: usize) -> &[AtomicU64] {
-        assert!(offset % WORD == 0 && offset + count * WORD <= self.layout.bytes);
+        // Checked: a sum that wrapped would pass for an offset inside the window.
+        let end = count.checked_mul(WORD).and_then(|bytes| offset.checked_add(bytes));
+        assert!(
+            offset % WORD == 0 && end.is_some_and(|end| end <= self.layout.bytes),
+            "{count} words at {offset} are not words of a window of {} bytes",
+            self.layout.bytes
+        );
         // SAFETY: the range is inside the mapping (just checked), which is aligned to a page and
         // lives as long as `self`; zeroed memory is valid for `AtomicU64`, and all access to it
         // is atomic.
@@ -360,6 +370,22 @@ mod tests {
         deliver(LINE + WORD);
         assert_eq!(w.take(1, 7, &mut out), Taken::Other(Descriptor { seq: 8, values: 5 }));
         assert_eq!(w.announced(0).seq, 0, "the other mailbox is untouched");
+    }
+
+    /// `word` is public, and what it returns is dereferenced: no offset may lead outside, the ones
+    /// whose end wraps around the address space included.
+    #[test]
+    fn a_word_outside_the_window_is_refused_and_not_reached() {
+        let w = Window::new(Layout::new(&[4], 1).unwrap()).unwrap();
+        let bytes = w.layout().bytes();
+        assert_eq!(w.word(bytes - WORD).load(Ordering::Relaxed), 0, "the last word");
+        for outside in [bytes, bytes - 4, bytes + WORD, usize::MAX - 7, usize::MAX - 15, usize::MAX] {
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.word(outside).load(Ordering::Relaxed))).unwrap_err();
+            let why = refused.downcast_ref::<String>().expect("a message");
+            assert!(why.contains(&format!("1 words at {outside} are not words of a window of {bytes} bytes")), "{why}");
+        }
+        let many = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.words(0, usize::MAX / WORD + 2).len()));
+        assert!(many.unwrap_err().downcast_ref::<String>().is_some_and(|why| why.contains("are not words of a window")), "a length that wraps to one word");
     }
 
     #[test]

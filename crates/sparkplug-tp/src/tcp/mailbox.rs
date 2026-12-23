@@ -39,6 +39,23 @@ pub(crate) struct Mailbox {
     slots: [Slot; 2],
 }
 
+/// A reader's hold on a slot. It ends with the scope, also when the reader panics: the writer waits
+/// for the count of the slot to fall and would wait for ever.
+struct Hold<'a>(&'a AtomicU32);
+
+impl<'a> Hold<'a> {
+    fn new(readers: &'a AtomicU32) -> Hold<'a> {
+        readers.fetch_add(1, SeqCst);
+        Hold(readers)
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
 // SAFETY: every access to a slot's `UnsafeCell`s follows the slot protocol of the module
 // documentation: the single writer fills a slot only while no reader holds it and while it is
 // not the published one, and readers touch only a slot they hold. The atomics need no argument.
@@ -108,22 +125,19 @@ impl Mailbox {
                 return None;
             }
             let index = (n % 2) as usize;
-            self.readers[index].fetch_add(1, SeqCst);
+            let _hold = Hold::new(&self.readers[index]);
             if self.published.load(SeqCst) != n {
                 // A newer message is complete and this slot may be refilled: take the newer one.
-                self.readers[index].fetch_sub(1, SeqCst);
                 continue;
             }
             let slot = &self.slots[index];
             // SAFETY: this thread holds slot `index` (its count is raised and `published` still
             // equals `n` after the raise), so the writer does not touch it until the count drops;
             // the writer's stores to the slot happened before its store of `published == n`.
-            let result = unsafe {
+            return Some(unsafe {
                 let len = *slot.len.get();
                 read(*slot.seq.get(), &(&*slot.values.get())[..len])
-            };
-            self.readers[index].fetch_sub(1, SeqCst);
-            return Some(result);
+            });
         }
     }
 }
@@ -169,6 +183,19 @@ mod tests {
         // The torn slot is filled again by the next message.
         m.write(2, 1, fill_with(4.0)).unwrap();
         assert_eq!(m.read(|s, v| (s, v.to_vec())), Some((2, vec![4.0])));
+    }
+
+    #[test]
+    fn a_reader_that_panics_lets_go_of_its_slot() {
+        let m = Mailbox::new(1);
+        m.write(1, 1, fill_with(1.0)).unwrap();
+        let reader = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.read(|_, _| panic!("in the middle of a copy"))));
+        assert!(reader.is_err());
+        assert_eq!(m.readers.each_ref().map(|r| r.load(SeqCst)), [0, 0], "the writer would wait for this reader for ever");
+        for seq in 2..=5 {
+            m.write(seq, 1, fill_with(seq as f32)).unwrap();
+        }
+        assert_eq!(m.read(|s, v| (s, v.to_vec())), Some((5, vec![5.0])));
     }
 
     /// One writer publishes messages whose every value is its sequence number and whose length

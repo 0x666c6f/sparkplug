@@ -32,6 +32,9 @@ pub const VERBS_SYMBOLS: [&str; 15] = [
     "ibv_modify_qp",
     "ibv_query_gid",
 ];
+/// Functions the data plane loads besides those of [`VERBS_SYMBOLS`], to look at an adapter before it
+/// uses it. It refuses a library that lacks one, so the probe must not call that library complete.
+pub(crate) const VERBS_QUERIES: [&str; 3] = ["ibv_get_device_guid", "ibv_query_device", "ibv_query_port"];
 /// Registration of device memory by dma-buf, the route to GPU memory without a peer-memory module.
 pub const VERBS_DMABUF_SYMBOL: &str = "ibv_reg_dmabuf_mr";
 /// Host-side NCCL functions of the bootstrap and of the window registration the device API builds on.
@@ -115,9 +118,9 @@ pub const fn nccl_version(code: u32) -> (u32, u32, u32) {
     (code / 10_000, code / 100 % 100, code % 100)
 }
 
-fn load(names: &[&str], symbols: &[&str]) -> Result<Library, Provider<std::convert::Infallible>> {
+fn load(names: &[&str], symbols: &[&[&str]]) -> Result<Library, Provider<std::convert::Infallible>> {
     let library = Library::open(names).map_err(|e| Provider::Missing(e.to_string()))?;
-    let missing: Vec<String> = symbols.iter().filter(|s| !library.has(s)).map(|s| (*s).to_string()).collect();
+    let missing: Vec<String> = symbols.concat().into_iter().filter(|s| !library.has(s)).map(str::to_string).collect();
     if missing.is_empty() {
         Ok(library)
     } else {
@@ -134,7 +137,7 @@ fn widen<T>(p: Provider<std::convert::Infallible>) -> Provider<T> {
 }
 
 fn probe_verbs(names: &[&str]) -> Provider<VerbsInfo> {
-    let library = match load(names, &VERBS_SYMBOLS) {
+    let library = match load(names, &[&VERBS_SYMBOLS, &VERBS_QUERIES]) {
         Ok(library) => library,
         Err(state) => return widen(state),
     };
@@ -174,7 +177,7 @@ fn probe_verbs(names: &[&str]) -> Provider<VerbsInfo> {
 }
 
 fn probe_nccl(names: &[&str]) -> Provider<NcclInfo> {
-    let library = match load(names, &NCCL_SYMBOLS) {
+    let library = match load(names, &[&NCCL_SYMBOLS]) {
         Ok(library) => library,
         Err(state) => return widen(state),
     };
@@ -362,7 +365,7 @@ mod tests {
         // The C library stands in for an rdma-core that lacks every verb.
         let p = probe_with(&["libc.so.6"], &["libc.so.6"]);
         match p.verbs {
-            Provider::Incomplete { missing, .. } => assert_eq!(missing.len(), VERBS_SYMBOLS.len()),
+            Provider::Incomplete { missing, .. } => assert_eq!(missing, [&VERBS_SYMBOLS[..], &VERBS_QUERIES].concat()),
             other => panic!("unexpected {other:?}"),
         }
         assert!(matches!(p.nccl, Provider::Incomplete { .. }));

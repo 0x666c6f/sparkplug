@@ -487,7 +487,17 @@ impl<'t> Decoder<'t> {
     /// Teacher forcing: runs the given `tokens` whatever the head says, and returns what it says behind
     /// each token from number `from` on. Two decoders stay comparable this way, position by position,
     /// where one other token would send [`Decoder::generate`] down another text.
+    ///
+    /// It does not fall back: a rank that cannot go on says why, and ends the wait of its peer.
     pub fn replay(&mut self, tokens: &[u32], from: usize) -> Result<Vec<u32>, TpError> {
+        let said = self.force(tokens, from);
+        if let (Err(_), Mode::Rank(paired)) = (&said, &self.mode) {
+            paired.transport.abort();
+        }
+        said
+    }
+
+    fn force(&mut self, tokens: &[u32], from: usize) -> Result<Vec<u32>, TpError> {
         self.reset();
         let mut said = Vec::new();
         for window in tokens.chunks(MAX_ROWS) {

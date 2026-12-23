@@ -845,23 +845,11 @@ pub struct Plan {
 /// when `n` experts fall on two ranks by a fair coin. Exact for whole `n` (De Moivre),
 /// interpolated between.
 pub fn binomial_mean_deviation(n: f64) -> f64 {
-    fn whole(n: u32) -> f64 {
-        if n == 0 {
-            return 0.0;
-        }
-        // n · C(n − 1, ⌊(n − 1)/2⌋) / 2ⁿ, as a product that never leaves the range of an f64.
-        let k = (n - 1) / 2;
-        let mut value = n as f64 / 2.0;
-        for i in 1..=n - 1 {
-            value *= 0.5;
-            if i <= k {
-                value *= (n - i) as f64 / i as f64;
-            }
-        }
-        value
-    }
+    // n · C(n − 1, ⌊(n − 1)/2⌋) / 2ⁿ, which is n/2 · C(2m, m) / 4ᵐ with m = ⌊n/2⌋: a product of
+    // factors below 1, so nothing on the way leaves the range of an f64, however large n is.
+    let whole = |n: f64| (1..=(n / 2.0) as u64).fold(n / 2.0, |value, j| value * (2 * j - 1) as f64 / (2 * j) as f64);
     let floor = n.floor();
-    let (low, high) = (whole(floor as u32), whole(floor as u32 + 1));
+    let (low, high) = (whole(floor), whole(floor + 1.0));
     low + (n - floor) * (high - low)
 }
 
@@ -945,9 +933,11 @@ impl Plan {
         })
     }
 
-    /// Distinct routed experts of one latent MoE over `rows` rows (SPEC.md §4.2).
+    /// Distinct routed experts of one latent MoE over `rows` rows (SPEC.md §4.2). The occupancy model is
+    /// that of NemoChonk-Nano; no model has more of them than experts, or than its rows have routes.
     pub fn distinct_experts(&self, rows: u32) -> f64 {
-        projection::distinct_experts(rows as f64)
+        let g = &self.geometry;
+        projection::distinct_experts(rows as f64).min(rows as f64 * g.moe_top_k as f64).min(g.moe_experts as f64)
     }
 
     /// Expert records one latent MoE makes a rank stream when the step routes to `distinct`
@@ -1179,7 +1169,8 @@ impl Plan {
     pub fn footprint(&self, d: &Deployment) -> Footprint {
         let s = self.state();
         let (slots, ring) = (d.slots as u64, d.ring_entries as u64);
-        let checkpoints = d.checkpoint_budget / s.gdp_slot_bytes * s.gdp_slot_bytes;
+        // Whole ones; without a GDP mixer there is nothing to checkpoint.
+        let checkpoints = d.checkpoint_budget.checked_div(s.gdp_slot_bytes).unwrap_or(0) * s.gdp_slot_bytes;
         let window = self.exchange_window_bytes(d);
         let items = vec![
             // Both ranks map the whole file: the leader must be able to continue alone.
@@ -1747,9 +1738,32 @@ mod tests {
         }
         close(binomial_mean_deviation(22.0), 1.8501, 0.0001, "22 experts");
         close(binomial_mean_deviation(512.0), (512.0 / (2.0 * std::f64::consts::PI)).sqrt(), 0.01, "the normal limit");
+        // Where a power of two or a binomial coefficient of the definition is no FP64 number any more.
+        for n in [2_047.0, 2_048.0, 5_000.5, 1e6] {
+            let limit = (n / (2.0 * std::f64::consts::PI)).sqrt();
+            close(binomial_mean_deviation(n) / limit, 1.0, 1.0 / n, &format!("n = {n}, relative to the normal limit"));
+        }
         // ADR-009: "about 17 % mean imbalance" at 22.18 experts.
         let d = projection::distinct_experts(3.0);
         close(binomial_mean_deviation(d) / (d / 2.0), 0.17, 0.005, "relative to a rank's half");
+    }
+
+    /// The occupancy model gives the tiny fixture 8.08 of its 8 experts for a row that has two routes.
+    #[test]
+    fn a_step_streams_no_more_experts_than_there_are_or_than_it_routes_to() {
+        let tiny = Plan::new(Geometry::TINY_FIXTURE, MoeSplit::Hidden);
+        assert_eq!([0, 1, 2, 3, 4, 5, 1_000].map(|rows| tiny.distinct_experts(rows)), [0.0, 2.0, 4.0, 6.0, 8.0, 8.0, 8.0]);
+        let experts = tiny.tensor("moe.experts");
+        for slots in [1, 8] {
+            let ledger = tiny.ledger(&StepShape { name: "fixture", slots, drafts: 0, head: Head::Full, context: 0 });
+            let streamed = ledger.entries.iter().find(|e| e.name == "moe.experts").unwrap().tp1;
+            assert!(streamed <= (experts.count as u64 * experts.bytes) as f64, "{slots} rows stream {streamed} of {} bytes", experts.bytes);
+        }
+        // The model it was made for is not touched by it.
+        let nano = Plan::nemochonk_nano();
+        for rows in 0..=512 {
+            assert_eq!(nano.distinct_experts(rows), projection::distinct_experts(rows as f64), "{rows} rows");
+        }
     }
 
     /// Expert-parallel against tensor-parallel routed experts: the same mean bytes, another slower rank.
@@ -1911,6 +1925,17 @@ mod tests {
         assert_eq!(f.in_view[0], f.in_view[1]);
         assert_eq!(f.in_view[0].exact, 16_782_443_966);
         close(f.in_view[0].lines as f64 / 1e9, 17.51, 0.01, "GB of whole lines in a rank's view");
+    }
+
+    #[test]
+    fn a_model_without_gdp_mixers_has_nothing_to_mirror_or_to_checkpoint() {
+        let plan = Plan::new(Geometry { pattern: "*E*-", ..Geometry::TINY_FIXTURE }, MoeSplit::Hidden);
+        let f = plan.footprint(&Deployment::DEFAULT);
+        for what in ["GDP state rings", "GDP checkpoints", "GDP mirror regions"] {
+            let item = f.items.iter().find(|i| i.what == what).unwrap();
+            assert_eq!((item.tp1, item.leader, item.follower), (0, 0, 0), "{what}");
+        }
+        assert!(f.leader() > f.tp1() && f.leader() == f.follower(), "the exchange window is all that TP = 2 adds");
     }
 
     #[test]

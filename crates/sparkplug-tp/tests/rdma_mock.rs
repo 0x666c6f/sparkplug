@@ -16,8 +16,10 @@ mod mock_adapters {
     use sparkplug_tp::verbs::window::{Layout, Taken};
     use sparkplug_tp::verbs::{ffi, Mailbox, Posting, RailSpec, RdmaOptions, RdmaTransport};
     use sparkplug_tp::{Collectives, TpError, Transport};
+    use std::ffi::c_int;
     use std::net::TcpListener;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
     const WAIT: Duration = Duration::from_secs(20);
@@ -110,6 +112,8 @@ mod mock_adapters {
             let [a, b] = pair(&net, &[2, 2], Delivery::Immediate, |o| o.posting = posting);
             let refused = |r: Result<(), TpError>, why: &str| assert!(matches!(&r, Err(TpError::Protocol(text)) if text.contains(why)), "{why:?}: {r:?}");
             refused(a.put(1, 0, 0, &[1.0]), "sequence 0");
+            // 0 is what the flag shows before the first message: nothing has arrived.
+            refused(b.get(0, 0, 0, &mut [], WAIT), "no message has sequence number 0");
             a.put(1, 0, 5, &[1.0]).unwrap();
             refused(a.put(1, 0, 5, &[1.0]), "sequence 5");
             refused(a.put(1, 0, 6, &[1.0, 2.0, 3.0]), "3 values into a mailbox of 2");
@@ -127,6 +131,78 @@ mod mock_adapters {
             assert_eq!(get(&b, 0, 6, 1).unwrap(), bits(&[2.0]));
             assert_eq!((a.world(), a.rank(), b.rank()), (2, 0, 1));
             close(&net, [a, b]);
+        }
+    }
+
+    /// `Duration::MAX` is "no bound" wherever a duration is taken: no clock overflows on it.
+    #[test]
+    fn waits_without_end_are_allowed() {
+        for posting in POSTINGS {
+            let net = Net::new(Delivery::Immediate);
+            let [a, b] = pair(&net, &[1], Delivery::Immediate, |o| (o.posting, o.connect_timeout, o.send_timeout) = (posting, Duration::MAX, Duration::MAX));
+            let mut out = [0f32];
+            for seq in 1..=2 {
+                a.put(1, 0, seq, &[seq as f32]).unwrap();
+                b.get(0, 0, seq, &mut out, Duration::MAX).unwrap();
+            }
+            assert_eq!(out, [2.0]);
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| b.close(Duration::MAX));
+                a.close(Duration::MAX).unwrap();
+                other.join().unwrap().unwrap();
+            });
+            net.check().unwrap();
+        }
+    }
+
+    /// A transport that is returned has moved data both ways: the greeting of the peer is here, and the
+    /// peer's adapter has acknowledged the own one. Here every acknowledgement is held back.
+    #[test]
+    fn a_rank_is_connected_only_when_its_own_greeting_is_acknowledged() {
+        static NET: OnceLock<Net> = OnceLock::new();
+        static CONNECTED: AtomicU32 = AtomicU32::new(0);
+        /// Each rank connects a queue pair to itself for its test. The third one is the first to the peer:
+        /// both tests are over, and no greeting is posted yet.
+        unsafe extern "C" fn hold_from_the_third(qp: *mut ffi::ibv_qp, attr: *mut ffi::ibv_qp_attr, mask: c_int) -> c_int {
+            // SAFETY: the contract of the mock's function is that of this one.
+            let (status, state) = unsafe { ((mock::verbs().modify_qp)(qp, attr, mask), (*attr).qp_state) };
+            if state == ffi::IBV_QPS_RTS && CONNECTED.fetch_add(1, Ordering::SeqCst) == 2 {
+                NET.get().unwrap().hold_completions(true);
+            }
+            status
+        }
+        let net = NET.get_or_init(|| Net::new(Delivery::Immediate));
+        let mut verbs = mock::verbs();
+        verbs.modify_qp = hold_from_the_third;
+        for (released, connect_timeout) in [(true, WAIT), (false, Duration::from_millis(100))] {
+            CONNECTED.store(0, Ordering::SeqCst);
+            let before = net.traffic().writes;
+            let options = ["zero", "one"].map(|label| RdmaOptions { connect_timeout, ..RdmaOptions::new(rail(&net.adapter(label)), &[4]) });
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let results = std::thread::scope(|scope| {
+                let leader = scope.spawn(|| RdmaTransport::leader(&verbs, &listener, &options[0]));
+                let follower = scope.spawn(|| RdmaTransport::follower(&verbs, addr, &options[1]));
+                if released {
+                    let start = Instant::now();
+                    while net.traffic().writes < before + 4 {
+                        assert!(start.elapsed() < WAIT, "two writes to itself and two greetings");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(!leader.is_finished() && !follower.is_finished(), "a rank did not wait for its acknowledgement");
+                    net.hold_completions(false);
+                }
+                [leader, follower].map(|r| r.join().unwrap())
+            });
+            if released {
+                close(net, results.map(|r| r.unwrap()));
+            } else {
+                net.hold_completions(false);
+                let whys = results.map(|r| r.unwrap_err().to_string());
+                // The first to give up cuts the control connection, which may be all the other hears of it.
+                assert!(whys.iter().any(|why| why.contains("the peer's adapter has not acknowledged a write within 100ms")), "{whys:?}");
+                net.check().unwrap();
+            }
         }
     }
 
@@ -672,6 +748,12 @@ mod mock_adapters {
         malformed(&|o| o.mailboxes.clear());
         malformed(&|o| o.mailboxes[0].rail = 1);
         malformed(&|o| o.mailboxes[0].capacity = 1 << 31);
+        malformed(&|o| o.mailboxes[0].capacity = usize::MAX);
+        // Fields of 5 and 3 bits in the queue pair; an acknowledgement timeout of 0 is a wait without end.
+        malformed(&|o| o.persistence.ack_timeout = 0);
+        malformed(&|o| o.persistence.ack_timeout = 32);
+        malformed(&|o| o.persistence.retries = 8);
+        malformed(&|o| o.send_timeout = Duration::ZERO);
         net.check().unwrap();
     }
 

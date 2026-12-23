@@ -54,11 +54,13 @@ pub fn all_reduce(t: &dyn Transport, algorithm: Algorithm, point: usize, seq: u6
         return Err(TpError::Protocol(format!("partial of {} values, output of {}", partial.len(), out.len())));
     }
     let (rank, world) = (t.rank(), t.world());
-    let (sum_channel, total_channel) = (point * CHANNELS_PER_POINT, point * CHANNELS_PER_POINT + 1);
     if world == 1 {
         out.copy_from_slice(partial);
         return Ok(());
     }
+    // Of a number too large there would be the mailboxes of another point.
+    let sum_channel = point.checked_mul(CHANNELS_PER_POINT).ok_or_else(|| TpError::Protocol(format!("no exchange point has the number {point}")))?;
+    let total_channel = sum_channel + 1;
     match algorithm {
         Algorithm::OneShot => {
             for peer in (0..world).filter(|&p| p != rank) {
@@ -197,6 +199,20 @@ mod tests {
         // The slow rank resumes its round 1: the fabric tells it, it does not add round 2's bits.
         let late = slow.get(1, 0, 1, &mut out, Duration::from_millis(50));
         assert!(matches!(late, Err(TpError::Protocol(_))), "{late:?}");
+    }
+
+    #[test]
+    fn a_point_whose_mailboxes_cannot_be_numbered_does_not_take_those_of_another() {
+        let fabric = Fabric::new(2, 2 * CHANNELS_PER_POINT, 1, Link { latency: Duration::ZERO });
+        let mut out = [0f32; 1];
+        for algorithm in [Algorithm::OneShot, Algorithm::Ring] {
+            // Twice the first is 2⁶⁴, twice the second 2⁶⁴ + 2: the numbers of points 0 and 1.
+            for point in [1 << (usize::BITS - 1), (1 << (usize::BITS - 1)) + 1, usize::MAX, 2] {
+                let refused = all_reduce(&fabric.endpoint(0), algorithm, point, 1, &[1.0], &mut out, Duration::ZERO);
+                assert!(matches!(refused, Err(TpError::Protocol(_))), "{algorithm:?} at point {point}: {refused:?}");
+            }
+        }
+        assert_eq!(fabric.puts(), 0);
     }
 
     #[test]

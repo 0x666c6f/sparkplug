@@ -25,8 +25,8 @@ use super::rail::{Persistence, Rail, RailEnd, RailSpec};
 use super::window::{Descriptor, Layout, Taken, Window};
 use super::Verbs;
 use crate::tcp::wire::digest_of;
-use crate::tcp::{pin_current_thread, TcpOptions, TcpTransport};
-use crate::transport::Transport;
+use crate::tcp::{pin_current_thread, Deadline, TcpOptions, TcpTransport};
+use crate::transport::{a_message, Transport};
 use crate::TpError;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -110,6 +110,10 @@ impl RdmaOptions {
         if let Some((m, b)) = self.mailboxes.iter().enumerate().find(|(_, b)| b.rail >= self.rails.len()) {
             return protocol(format!("mailbox {m} is on rail {} of {}", b.rail, self.rails.len()));
         }
+        let Persistence { ack_timeout, retries } = self.persistence;
+        if !(1..=31).contains(&ack_timeout) || retries > 7 {
+            return protocol(format!("acknowledgement timeout {ack_timeout}, not 1 to 31, or {retries} retries, not 0 to 7"));
+        }
         let capacities: Vec<usize> = self.mailboxes.iter().map(|b| b.capacity).collect();
         Layout::new(&capacities, self.rails.len())
             .filter(|_| capacities.iter().all(|&c| u32::try_from(Layout::message_bytes(c)).is_ok()))
@@ -130,6 +134,8 @@ struct Lane {
     mailboxes: Vec<usize>,
     /// Per mailbox of the window, the newest message posted; only this rail's entries move.
     posted: Vec<u64>,
+    /// The peer's adapter has acknowledged the greeting of this rank.
+    greeted: bool,
 }
 
 /// The sending side of a mailbox.
@@ -260,13 +266,13 @@ impl Shared {
 
     /// Takes completions: they free send areas or report the failure of the rail.
     fn reap(&self, lane: &mut Lane) -> Result<bool, TpError> {
-        let posted = &lane.posted;
-        let result = lane.rail.poll(|id| {
-            if id < GREETING {
-                self.outgoing[id as usize].done.store(posted[id as usize], Ordering::Release);
-            }
+        let Lane { rail, posted, greeted, .. } = lane;
+        let result = rail.poll(|id| match id {
+            GREETING => *greeted = true,
+            ABORT => {}
+            m => self.outgoing[m as usize].done.store(posted[m as usize], Ordering::Release),
         });
-        result.map(|n| n > 0).map_err(|e| self.fail(format!("{}: {e}", lane.rail.name())))
+        result.map(|n| n > 0).map_err(|e| self.fail(format!("{}: {e}", rail.name())))
     }
 
     /// Takes the completions of every rail that no other thread is busy with, when the callers
@@ -377,14 +383,14 @@ impl RdmaTransport {
         })?;
         let theirs = swap_ends(&control, options, &window, &rails)?;
         for (rail, end) in rails.iter_mut().zip(&theirs) {
-            rail.connect(verbs, end, options.persistence).map_err(unavailable)?;
+            rail.connect(verbs, &window, end, options.persistence).map_err(unavailable)?;
         }
         // The peer drops what arrives before its queue pairs are ready to receive.
         swap(&control, 1, &[0.0], options.connect_timeout)?;
 
         let lane = |(index, rail)| {
             let mailboxes = (0..options.mailboxes.len()).filter(|&m| options.mailboxes[m].rail == index).collect();
-            Mutex::new(Lane { rail, mailboxes, posted: vec![0; options.mailboxes.len()] })
+            Mutex::new(Lane { rail, mailboxes, posted: vec![0; options.mailboxes.len()], greeted: false })
         };
         let lanes = rails.into_iter().enumerate().map(lane).collect();
         let outgoing = options.mailboxes.iter().map(|_| Outgoing { last: Mutex::new(0), done: AtomicU64::new(0) }).collect();
@@ -450,8 +456,8 @@ impl RdmaTransport {
     /// message of this rank and the peer has said the same of its own. The window stays
     /// registered until then, so no late write of the peer fails.
     pub fn close(self, timeout: Duration) -> Result<(), TpError> {
-        let deadline = Instant::now() + timeout;
-        let left = || deadline.saturating_duration_since(Instant::now());
+        let deadline = Deadline::after(timeout);
+        let left = || deadline.left().unwrap_or_default();
         let RdmaTransport { proxy, shared } = self;
         let sent = (0..shared.outgoing.len()).try_for_each(|m| shared.wait_sent(m, shared.window.rung(m), left()));
         drop(proxy);
@@ -493,7 +499,8 @@ fn swap_ends(control: &TcpTransport, options: &RdmaOptions, window: &Window, rai
 }
 
 /// One write each way on every rail: the link works, and the first exchange of a step does not pay
-/// for the adapter's first look at the window.
+/// for the adapter's first look at the window. It ends when the write of the peer is here and the peer's
+/// adapter has acknowledged the one of this rank: a link that carries one direction only is no link.
 fn greet(shared: &Shared) -> Result<(), TpError> {
     let token = |rank: usize, rail: usize| (rank as u64 + 1) << 32 | (rail as u64 + 1);
     let layout = shared.window.layout();
@@ -504,14 +511,19 @@ fn greet(shared: &Shared) -> Result<(), TpError> {
     let (start, mut spins) = (Instant::now(), 0);
     for (index, lane) in shared.lanes.iter().enumerate() {
         let word = shared.window.word(layout.greeting(index));
-        while word.load(Ordering::Acquire) != token(shared.peer(), index) {
-            let mut lane = lock(lane);
+        let mut lane = lock(lane);
+        loop {
+            let arrived = word.load(Ordering::Acquire) == token(shared.peer(), index);
+            if arrived && lane.greeted {
+                break;
+            }
             shared.reap(&mut lane)?;
             if let Some(e) = shared.lost() {
                 return Err(e);
             }
             if start.elapsed() >= shared.options.connect_timeout {
-                return Err(shared.fail(format!("{}: no write of the peer arrived within {:?}", lane.rail.name(), shared.options.connect_timeout)));
+                let what = if arrived { "the peer's adapter has not acknowledged a write" } else { "no write of the peer arrived" };
+                return Err(shared.fail(format!("{}: {what} within {:?}", lane.rail.name(), shared.options.connect_timeout)));
             }
             pause(&mut spins);
         }
@@ -559,6 +571,7 @@ impl Transport for RdmaTransport {
     fn get(&self, src: usize, channel: usize, seq: u64, out: &mut [f32], timeout: Duration) -> Result<(), TpError> {
         let shared = &*self.shared;
         shared.mailbox(src, shared.rank, channel)?;
+        a_message(src, channel, seq)?;
         let (start, mut spins) = (Instant::now(), 0u32);
         loop {
             if shared.aborted() {
@@ -631,6 +644,39 @@ impl Transport for RdmaTransport {
 mod tests {
     use super::super::mock::{self, Delivery, Net};
     use super::*;
+
+    /// A peer that passes the handshake and then names an end that no adapter has. It is refused by name
+    /// before a queue pair or an address is made of it, and nothing is left behind.
+    #[test]
+    fn a_peer_with_an_impossible_end_is_refused() {
+        // Words of `RailEnd::encode`: queue pair, packet number, MTU, and a window at the very end of the
+        // address space, where the address of its first greeting would wrap.
+        let ends: [&[(usize, u32)]; 5] = [&[(0, 1 << 24)], &[(1, u32::MAX)], &[(5, 0)], &[(5, 6)], &[(3, 0xffff_ff80), (4, u32::MAX)]];
+        for changes in ends {
+            let net = Net::new(Delivery::Immediate);
+            let rail = RailSpec { gid_index: Some(mock::GID_INDEX), ..RailSpec::new(net.adapter("honest")) };
+            let options = RdmaOptions::new(rail, &[1]);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let control = TcpTransport::follower(addr, &TcpOptions::new(2, CONTROL_WORDS)).unwrap();
+                    let mut words = [0f32; CONTROL_WORDS];
+                    control.get(0, 0, 1, &mut words, options.connect_timeout).unwrap();
+                    // The leader's own words, but for the end.
+                    changes.iter().for_each(|&(at, value)| words[PREFIX + at] = f32::from_bits(value));
+                    control.put(0, 0, 1, &words).unwrap();
+                    let _ = control.put(0, 1, 1, &[0.0]);
+                    // Until the leader has given up.
+                    let _ = control.get(0, 1, 2, &mut [0.0], options.connect_timeout);
+                });
+                RdmaTransport::leader(&mock::verbs(), &listener, &options)
+            });
+            let why = result.unwrap_err().to_string();
+            assert!(why.contains("the peer names an end that cannot be") && why.contains("honest port 1"), "{changes:x?}: {why}");
+            net.check().unwrap();
+        }
+    }
 
     /// The proxy costs a core only while there is something to post. TP = 1 gets it back after an
     /// abort or a failure, before the transport is dropped.

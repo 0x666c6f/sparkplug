@@ -324,6 +324,7 @@ impl Program {
         const GDP: [&str; 3] = ["gdp.wqkv_gate", "K09", "gdp.o_proj"];
         const DSA: [&str; 6] = ["dsa.qkv_proj", "K11", "dsa.indexer.wq_b", "K11", "K12", "dsa.o_proj"];
         const DRAFT_DSA: [&str; 7] = ["K02", "mtp.dsa.qkv_proj", "K11", "mtp.dsa.indexer.wq_b", "K11", "K12", "mtp.dsa.o_proj"];
+        assert!(lanes.can_stream(), "{lanes:?}: two lanes need a bandwidth above 0, and the experts a finite share of it");
         let blocks = plan.map_or(Geometry::NEMOCHONK_NANO, |p| p.geometry).blocks();
         assert!(plan.is_none_or(|p| p.moe == MoeSplit::Hidden), "only the hidden split gives both ranks the same work in every block");
         let ranks = plan.map(|p| (p, p.exchange_points(&profile.shape).into_iter()));
@@ -468,6 +469,15 @@ impl Lane<'_> {
 }
 
 impl Lanes {
+    /// Whether two lanes have a bandwidth to share, and shares of it that can be computed. If not, a
+    /// step on them would never end, nor would the loop that runs it.
+    fn can_stream(self) -> bool {
+        match self {
+            Lanes::One(_) => true,
+            Lanes::Two { gb_per_s, experts } => gb_per_s > 0.0 && (0.0..f64::INFINITY).contains(&experts),
+        }
+    }
+
     /// GB/s at which the lanes stream when their kernels could at `wanted`: what one lane leaves of
     /// its parts goes to the other.
     fn rates(self, wanted: [f64; 2]) -> [f64; 2] {
@@ -592,6 +602,27 @@ mod tests {
         for lanes in [Lanes::One(Schedule::Overlapped), A011A9B, B809F2A] {
             assert_eq!(synced(&Program::new(&K2, lanes, None)).0, 435);
         }
+    }
+
+    #[test]
+    fn lanes_that_get_nowhere_are_refused() {
+        let two = |gb_per_s, experts| Lanes::Two { gb_per_s, experts };
+        for lanes in [two(0.0, 2.0), two(-1.0, 2.0), two(f64::NAN, 2.0), two(186.3, -1.0), two(186.3, -0.5), two(186.3, f64::INFINITY), two(186.3, f64::NAN)] {
+            assert!(!lanes.can_stream(), "{lanes:?}");
+        }
+        // No part for the experts while the mixer streams, or no limit at all: slow or fast, but a step.
+        for lanes in [ONE_LANE, A011A9B, B809F2A, two(1e-3, 2.0), two(186.3, 0.0), two(f64::INFINITY, 2.0)] {
+            let step = one_spark(&K2, lanes);
+            assert!(step.ms.is_finite() && step.ms > 0.0, "{lanes:?}: {step:?}");
+        }
+        // A link that carries nothing makes a step long, not endless.
+        assert!(two_sparks(&K2, A011A9B, &plan(), Wire { base_ps: 0, bits_per_s: 0.0 }).ms > 1e9);
+    }
+
+    #[test]
+    #[should_panic(expected = "two lanes need a bandwidth above 0")]
+    fn a_step_without_bandwidth_does_not_run_for_ever() {
+        let _ = one_spark(&K2, Lanes::Two { gb_per_s: 0.0, experts: 2.0 });
     }
 
     #[test]

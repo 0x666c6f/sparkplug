@@ -8,7 +8,7 @@ use std::fmt;
 /// Why a library or a symbol could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DlError {
-    /// None of the names could be loaded; `detail` is the loader's last message.
+    /// None of the names could be loaded; `detail` is what the loader said of each.
     NotFound { tried: Vec<String>, detail: String },
     /// The library is loaded but does not export the symbol.
     MissingSymbol { library: String, symbol: String },
@@ -45,9 +45,13 @@ impl Library {
     /// Loads the first of `candidates` the dynamic loader finds.
     #[cfg(unix)]
     pub fn open(candidates: &[&str]) -> Result<Self, DlError> {
-        let mut detail = String::new();
+        let mut said: Vec<String> = Vec::new();
         for name in candidates {
-            let Ok(c_name) = CString::new(*name) else { continue };
+            // An empty name is the program itself to the loader, and no file name has a NUL in it.
+            let Some(c_name) = CString::new(*name).ok().filter(|name| !name.is_empty()) else {
+                said.push(format!("{name:?} names no library"));
+                continue;
+            };
             // SAFETY: `c_name` is NUL-terminated and outlives the call. RTLD_LOCAL keeps the
             // library's symbols out of the global namespace, RTLD_NOW reports a library with
             // unresolved symbols here instead of at the first call.
@@ -57,16 +61,16 @@ impl Library {
             }
             // SAFETY: `dlerror` returns NULL or a NUL-terminated string owned by the loader,
             // valid until the next loader call on this thread.
-            detail = unsafe {
+            said.push(unsafe {
                 let message = libc::dlerror();
                 if message.is_null() {
-                    String::new()
+                    format!("{name}: no reason given")
                 } else {
                     std::ffi::CStr::from_ptr(message).to_string_lossy().into_owned()
                 }
-            };
+            });
         }
-        Err(DlError::NotFound { tried: candidates.iter().map(|s| (*s).to_string()).collect(), detail })
+        Err(DlError::NotFound { tried: candidates.iter().map(|s| (*s).to_string()).collect(), detail: said.join("; ") })
     }
 
     /// There is no `dlopen` here: every provider is reported missing and the plan is TP = 1.
@@ -122,6 +126,25 @@ mod tests {
             DlError::NotFound { tried, .. } => assert_eq!(tried.len(), 2),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// The first name is the usual one: why it did not load must not get lost behind the last.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_reason_of_every_name_is_kept() {
+        let DlError::NotFound { detail, .. } = Library::open(&["libsparkplug-first.so.9", "libsparkplug-second.so"]).unwrap_err() else { panic!() };
+        assert!(detail.contains("libsparkplug-first.so.9") && detail.contains("libsparkplug-second.so"), "{detail}");
+    }
+
+    /// `dlopen("")` is a handle of the running program, which has every symbol that this one links.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_none_does_not_load_the_program_itself() {
+        for name in ["", "libc\0.so.6"] {
+            let refused = Library::open(&[name]).unwrap_err();
+            assert_eq!(refused, DlError::NotFound { tried: vec![name.into()], detail: format!("{name:?} names no library") });
+        }
+        assert_eq!(Library::open(&["", "libc.so.6"]).unwrap().name(), "libc.so.6", "the next name counts");
     }
 
     #[cfg(target_os = "linux")]

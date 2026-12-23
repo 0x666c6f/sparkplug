@@ -11,8 +11,8 @@
 //!   digest). Any difference refuses the connection on both sides: a fallback, not a warning.
 //!   Accepted connections introduce themselves side by side and without blocking the listener:
 //!   one that says nothing, or half a hello, is dropped after [`TcpOptions::hello_timeout`] and
-//!   costs the ranks nothing meanwhile. A rank whose connection ends before the answer dials
-//!   again.
+//!   costs the ranks nothing meanwhile, and one that its rank has left by the time it is read is
+//!   passed over. A rank whose connection ends before the answer dials again.
 //! - **put** writes one frame — a 32-byte header, then the payload — with one `sendmsg` of two
 //!   buffers: the header on the stack and the caller's values as they lie in memory. Nothing is
 //!   staged or converted on the way out.
@@ -26,7 +26,8 @@
 //!   threads ring, so a long wait costs no core.
 //! - **Faults.** [`Transport::abort`] raises the local flag and sends an abort frame to every
 //!   peer without waiting: a put stuck on a peer that stopped reading sends it when its own
-//!   frame is out. A connection that closes or breaks ends every wait on that peer at once with
+//!   frame is out, and a socket that has no room for it is cut after a moment, which tells the
+//!   peer as well. A connection that closes or breaks ends every wait on that peer at once with
 //!   [`TpError::Unavailable`] — unlike an RDMA write, TCP tells the receiver — while what
 //!   arrived before stays readable with `get` and `peek`. A put to a broken connection fails
 //!   with [`TpError::Unavailable`] too. [`TcpTransport::sever`] cuts every connection, the
@@ -37,7 +38,7 @@
 pub(crate) mod mailbox;
 pub mod wire;
 
-use crate::transport::Transport;
+use crate::transport::{a_message, Transport};
 use crate::TpError;
 use mailbox::{as_bytes, Mailbox};
 use std::io::{self, Read, Write};
@@ -47,7 +48,7 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering::Rel
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use wire::{Header, Hello, Kind, HEADER_BYTES, HELLO_BYTES};
+use wire::{Header, Hello, Kind, HEADER_BYTES, HELLO_BYTES, MAGIC};
 
 /// How a receive thread waits for the next frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,9 +79,9 @@ pub struct TcpOptions {
     /// `connect_timeout` to connect, sends its hello at once, and dials again if it is dropped
     /// all the same.
     pub hello_timeout: Duration,
-    /// How long one write may block (`SO_SNDTIMEO`): a put into a peer that has stopped reading
-    /// fails after this, or after twice this when the first part of the frame still fitted into
-    /// the socket. A peer that reads slowly is not cut off as long as every write moves bytes.
+    /// How long one write may block (`SO_SNDTIMEO`), not zero: a put into a peer that has stopped
+    /// reading fails after this, or after twice this when the first part of the frame still fitted
+    /// into the socket. A peer that reads slowly is not cut off as long as every write moves bytes.
     pub send_timeout: Duration,
     /// Compared in the hello: the caller's hash of what both ranks must share.
     pub digest: [u8; 32],
@@ -135,6 +136,23 @@ pub fn pin_current_thread(cpu: usize) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// The end of a wait. A wait without one, such as [`Duration::MAX`], reaches beyond what an
+/// [`Instant`] can name.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline(Option<Instant>);
+
+impl Deadline {
+    pub(crate) fn after(timeout: Duration) -> Deadline {
+        Deadline(Instant::now().checked_add(timeout))
+    }
+
+    /// What is left of the wait, `None` once it is over.
+    pub(crate) fn left(self) -> Option<Duration> {
+        let Some(end) = self.0 else { return Some(Duration::MAX) };
+        end.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
     }
 }
 
@@ -239,6 +257,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How long an abort frame waits for room in the socket of a peer that has stopped reading. Then the
+/// connection is cut: the peer finds its end behind what was sent before, and its waits end as well.
+const ABORT_PATIENCE: Duration = Duration::from_millis(250);
+
 impl Connection {
     fn new(peer: SocketAddr, stream: Arc<TcpStream>, channels: usize) -> Connection {
         let state = SendState { last: vec![0; channels], broken: None, said_bye: false };
@@ -277,8 +299,19 @@ impl Connection {
                 Err(TryLockError::WouldBlock) => return,
             };
             if self.abort_pending.swap(false, SeqCst) {
+                // Nobody puts after an abort: what follows on this connection is a goodbye.
+                self.let_writes_block_for(ABORT_PATIENCE);
                 let _ = self.send(&mut state, &Header::control(Kind::Abort), &[]);
             }
+        }
+    }
+
+    /// Lowers the bound of every write from here on to `most`, if it is higher.
+    fn let_writes_block_for(&self, most: Duration) {
+        let now = self.stream.write_timeout().ok().flatten();
+        if now.is_none_or(|now| now > most) {
+            // Zero is no timeout to a socket. On an error the old bound holds.
+            let _ = self.stream.set_write_timeout(Some(most.max(Duration::from_millis(1))));
         }
     }
 
@@ -335,6 +368,10 @@ fn send_frame(stream: &TcpStream, header: &[u8], payload: &[u8]) -> io::Result<(
                 continue;
             }
             return Err(e);
+        }
+        if sent == 0 {
+            // Not what a stream socket does with bytes to send, and not something to repeat for ever.
+            return Err(io::ErrorKind::WriteZero.into());
         }
         let mut sent = sent as usize;
         let from_head = sent.min(head.len());
@@ -460,42 +497,70 @@ fn unavailable(what: impl std::fmt::Display) -> TpError {
     TpError::Unavailable(what.to_string())
 }
 
-fn remaining(deadline: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
-}
-
 /// Dials `addr`, says who this rank is and returns the connection with the answer. Tries until
 /// `deadline`: the rank there may not be listening yet, and a connection that ends before the
 /// answer is no refusal, which comes with a hello. The rank was restarted, another process had
 /// its port for a moment, or `ours` reached it late ([`TcpOptions::hello_timeout`]).
-fn dial(addr: SocketAddr, ours: &Hello, deadline: Instant) -> Result<(TcpStream, Hello), String> {
+fn dial(addr: SocketAddr, ours: &Hello, deadline: Deadline) -> Result<(TcpStream, Hello), String> {
     let mut last = String::from("no time to dial");
-    while let Some(left) = remaining(deadline) {
+    while let Some(left) = deadline.left() {
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(1))) {
             Ok(stream) => match exchange_hellos(&stream, ours, deadline) {
-                Ok(answer) => return Hello::decode(&answer).map(|theirs| (stream, theirs)),
+                Ok(answer) => return answer.map(|theirs| (stream, theirs)),
                 Err(why) => last = why,
             },
             Err(e) => last = format!("did not accept a connection in time: {e}"),
         }
-        std::thread::sleep(Duration::from_millis(10).min(remaining(deadline).unwrap_or_default()));
+        std::thread::sleep(Duration::from_millis(10).min(deadline.left().unwrap_or_default()));
     }
     Err(last)
 }
 
-/// Sends `ours` and reads as many bytes back.
-fn exchange_hellos(mut stream: &TcpStream, ours: &Hello, deadline: Instant) -> Result<[u8; HELLO_BYTES], String> {
-    let mut answer = [0u8; HELLO_BYTES];
-    let left = remaining(deadline).ok_or("no time for a hello")?;
-    let read = stream
-        .set_read_timeout(Some(left))
-        .and_then(|()| stream.write_all(&ours.encode()))
-        .and_then(|()| stream.read_exact(&mut answer))
-        .and_then(|()| stream.set_read_timeout(None));
-    match read {
-        Ok(()) => Ok(answer),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err("sent no hello in time".into()),
-        Err(e) => Err(format!("ended the connection before its hello: {e}")),
+/// Sends `ours` and reads the answer, or why this side cannot read it. An error is no answer: the
+/// rank may give one to the next connection.
+fn exchange_hellos(mut stream: &TcpStream, ours: &Hello, deadline: Deadline) -> Result<Result<Hello, String>, String> {
+    let ended = |e: io::Error| format!("ended the connection before its hello: {e}");
+    let ours = ours.encode();
+    stream.write_all(&ours).map_err(ended)?;
+    let (mut answer, mut have) = ([0u8; HELLO_BYTES], 0);
+    while have < HELLO_BYTES {
+        // For every read what is left of the whole time: a peer that sends a byte now and then does
+        // not get more of it.
+        let left = deadline.left().ok_or("sent no hello in time")?;
+        match stream.set_read_timeout(Some(left)).and_then(|()| stream.read(&mut answer[have..])) {
+            Ok(0) => return Err(ended(io::ErrorKind::UnexpectedEof.into())),
+            Ok(n) => have += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err("sent no hello in time".into()),
+            Err(e) => return Err(ended(e)),
+        }
+        if let Err(why) = wire::check_start(&answer[..have]) {
+            return Ok(Err(why));
+        }
+    }
+    stream.set_read_timeout(None).map_err(ended)?;
+    if answer == ours {
+        // A welcome is never what this side said. On one machine TCP connects a socket to itself
+        // when nobody listens on the port and the system picks the same one for the dialer.
+        return Err("sent this rank's own hello back: nobody listens there yet".into());
+    }
+    Ok(Hello::decode(&answer))
+}
+
+/// Whether the peer still holds its end of a connection. Bytes that wait there are left.
+fn is_open(stream: &TcpStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: one writable byte, for the length of the call.
+    let got = unsafe { libc::recv(stream.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    got > 0 || got < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+}
+
+/// Whether `accept` on the listener returns at once.
+fn is_nonblocking(listener: &TcpListener) -> io::Result<bool> {
+    // SAFETY: `F_GETFL` takes no argument and changes nothing.
+    match unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) } {
+        -1 => Err(io::Error::last_os_error()),
+        flags => Ok(flags & libc::O_NONBLOCK != 0),
     }
 }
 
@@ -503,6 +568,17 @@ fn exchange_hellos(mut stream: &TcpStream, ours: &Hello, deadline: Instant) -> R
 /// once, so a listener with more of them than this is being scanned, and the one that has been
 /// quiet the longest makes room.
 const MAX_GREETINGS: usize = 64;
+
+/// What an accepted connection has said so far.
+enum Heard {
+    /// Bytes are missing.
+    Part,
+    Hello(Hello),
+    /// A rank by its magic, but not with a hello this side can read: another version of the format.
+    Foreign(String),
+    /// Nothing of this format, or the connection has ended.
+    Stray,
+}
 
 /// An accepted connection on the way to a whole hello.
 struct Greeting {
@@ -520,23 +596,52 @@ impl Greeting {
     }
 
     /// Takes what has arrived, without waiting and without reading past the hello: frames may
-    /// follow it. `None` while bytes are missing; an error is not a rank of this format at all.
-    fn poll(&mut self) -> Result<Option<Hello>, String> {
+    /// follow it.
+    fn poll(&mut self) -> Heard {
         while self.have < HELLO_BYTES {
             match (&self.stream).read(&mut self.bytes[self.have..]) {
-                Ok(0) => return Err("the connection closed before its hello".into()),
+                Ok(0) => return Heard::Stray,
                 Ok(n) => self.have += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Heard::Part,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.to_string()),
+                Err(_) => return Heard::Stray,
+            }
+            // Another version may have a shorter hello and wait for the answer already.
+            if let Err(why) = wire::check_start(&self.bytes[..self.have]) {
+                return self.unreadable(why);
             }
         }
-        Hello::decode(&self.bytes).map(Some)
+        match Hello::decode(&self.bytes) {
+            // Its rank may have gone, or given this connection up, before the listener was served: a
+            // welcome would vanish, and the place be taken when the rank dials again.
+            Ok(_) if !is_open(&self.stream) => Heard::Stray,
+            Ok(hello) => Heard::Hello(hello),
+            Err(why) => self.unreadable(why),
+        }
     }
+
+    fn unreadable(&self, why: String) -> Heard {
+        if self.bytes.starts_with(&MAGIC) {
+            Heard::Foreign(why)
+        } else {
+            Heard::Stray
+        }
+    }
+}
+
+/// Answers a hello. Blocking from here on, for `put` and the receive thread.
+fn answer(mut stream: &TcpStream, welcome: &Hello) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.write_all(&welcome.encode())
 }
 
 /// Connections by peer rank while a mesh is being built.
 type Streams = [Option<(TcpStream, SocketAddr)>];
+
+/// Whether `peer` has its place and still is at the other end of its connection.
+fn is_there(streams: &Streams, peer: usize) -> bool {
+    streams[peer].as_ref().is_some_and(|(stream, _)| is_open(stream))
+}
 
 impl TcpTransport {
     /// Rank `rank` of `world`: dials ranks `0..rank` at `lower` (in rank order) and accepts ranks
@@ -549,10 +654,14 @@ impl TcpTransport {
         if options.channels == 0 || u32::try_from(options.channels).is_err() || u32::try_from(options.capacity).is_err() || u32::try_from(world).is_err() {
             return Err(TpError::Protocol(format!("{} mailboxes of {} values", options.channels, options.capacity)));
         }
+        if options.send_timeout.is_zero() {
+            // The socket would refuse it only when the peer is connected already.
+            return Err(TpError::Protocol("a send timeout of zero: no write could block at all".into()));
+        }
         if rank + 1 < world && listener.is_none() {
             return Err(TpError::Protocol(format!("rank {rank} of {world} accepts ranks above it and needs a listener")));
         }
-        let deadline = Instant::now() + options.connect_timeout;
+        let deadline = Deadline::after(options.connect_timeout);
         let ours = options.hello(rank, world, false);
         let mut streams: Vec<Option<(TcpStream, SocketAddr)>> = (0..world).map(|_| None).collect();
         for (peer, &addr) in lower.iter().enumerate() {
@@ -572,20 +681,22 @@ impl TcpTransport {
     }
 
     /// Accepts ranks `rank + 1..world` into `streams`, and leaves the listener as it found it.
-    fn accept_above(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Instant, streams: &mut Streams) -> Result<(), TpError> {
+    fn accept_above(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Deadline, streams: &mut Streams) -> Result<(), TpError> {
+        let before = is_nonblocking(listener).map_err(unavailable)?;
         listener.set_nonblocking(true).map_err(unavailable)?;
         let result = Self::rendezvous(rank, world, listener, options, deadline, streams);
-        let restored = listener.set_nonblocking(false);
+        let restored = listener.set_nonblocking(before);
         result.and(restored.map_err(unavailable))
     }
 
-    fn rendezvous(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Instant, streams: &mut Streams) -> Result<(), TpError> {
+    fn rendezvous(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Deadline, streams: &mut Streams) -> Result<(), TpError> {
         let welcome = options.hello(rank, world, true);
         let mut greetings: Vec<Greeting> = Vec::new();
         let mut refused: Option<io::Error> = None;
-        while streams[rank + 1..].iter().any(Option::is_none) {
-            if remaining(deadline).is_none() {
-                let missing: Vec<usize> = (rank + 1..world).filter(|&r| streams[r].is_none()).collect();
+        // A rank that went away while the others were waited for has to come again.
+        while (rank + 1..world).any(|peer| !is_there(streams, peer)) {
+            if deadline.left().is_none() {
+                let missing: Vec<usize> = (rank + 1..world).filter(|&r| !is_there(streams, r)).collect();
                 let why = refused.map_or(String::new(), |e| format!(" (last error of accept: {e})"));
                 return Err(unavailable(format!("ranks {missing:?} did not connect to rank {rank} in time{why}")));
             }
@@ -606,10 +717,16 @@ impl TcpTransport {
             let mut at = 0;
             while at < greetings.len() {
                 match greetings[at].poll() {
-                    Ok(None) if greetings[at].since.elapsed() < options.hello_timeout => at += 1,
+                    Heard::Part if greetings[at].since.elapsed() < options.hello_timeout => at += 1,
                     // A stray client: keep waiting for the real ones.
-                    Ok(None) | Err(_) => drop(greetings.remove(at)),
-                    Ok(Some(theirs)) => {
+                    Heard::Part | Heard::Stray => drop(greetings.remove(at)),
+                    Heard::Foreign(why) => {
+                        let Greeting { stream, addr, .. } = greetings.remove(at);
+                        // Best effort: the peer learns this side's version from the answer.
+                        let _ = answer(&stream, &welcome);
+                        return Err(unavailable(format!("handshake with {addr}: {why}")));
+                    }
+                    Heard::Hello(theirs) => {
                         idle = false;
                         let Greeting { stream, addr, .. } = greetings.remove(at);
                         if let Some(peer) = Self::admit(&welcome, &theirs, &stream, addr, streams)? {
@@ -626,18 +743,18 @@ impl TcpTransport {
     }
 
     /// Answers the hello of an accepted connection and returns the rank it belongs to, or `None`
-    /// if the connection broke before the answer was out.
-    fn admit(welcome: &Hello, theirs: &Hello, mut stream: &TcpStream, addr: SocketAddr, streams: &Streams) -> Result<Option<usize>, TpError> {
-        // Blocking from here on, for `put` and the receive thread. The answer goes out before
-        // anything is compared, so that a mismatched peer learns what this side expects.
-        if stream.set_nonblocking(false).and_then(|()| stream.write_all(&welcome.encode())).is_err() {
+    /// if the connection broke before the answer was out. A rank that is there already may come
+    /// again if its first connection has ended: it was restarted while the others are waited for.
+    fn admit(welcome: &Hello, theirs: &Hello, stream: &TcpStream, addr: SocketAddr, streams: &Streams) -> Result<Option<usize>, TpError> {
+        // Before anything is compared, so that a mismatched peer learns what this side expects.
+        if answer(stream, welcome).is_err() {
             return Ok(None);
         }
         let (rank, peer) = (welcome.rank as usize, theirs.rank as usize);
         if let Some(why) = welcome.mismatch(theirs) {
             return Err(unavailable(format!("handshake with rank {peer} at {addr}: {why}")));
         }
-        if theirs.welcome || peer <= rank || peer >= streams.len() || streams[peer].is_some() {
+        if theirs.welcome || peer <= rank || peer >= streams.len() || is_there(streams, peer) {
             let world = streams.len();
             return Err(unavailable(format!("{addr} introduced itself as rank {peer} (welcome: {}) to rank {rank} of {world}", theirs.welcome)));
         }
@@ -749,13 +866,15 @@ impl TcpTransport {
     /// at most `timeout`, until every peer has said the same. Unlike a plain drop, no peer can
     /// then be cut off while its last message is in flight.
     pub fn close(self, timeout: Duration) -> Result<(), TpError> {
+        let deadline = Deadline::after(timeout);
         for connection in self.connections.iter().flatten() {
+            // A peer that has stopped reading holds the goodbye up no longer than the wait may last.
+            connection.let_writes_block_for(deadline.left().unwrap_or_default());
             connection.bye();
         }
-        let deadline = Instant::now() + timeout;
         let all_ended = || self.shared.inboxes.iter().flatten().all(|inbox| inbox.ended.load(SeqCst));
         while !all_ended() {
-            let Some(left) = remaining(deadline) else { break };
+            let Some(left) = deadline.left() else { break };
             self.shared.bell.sleep_unless(all_ended, left.min(Duration::from_millis(5)));
         }
         let problems: Vec<String> = self
@@ -847,6 +966,7 @@ impl Transport for TcpTransport {
 
     fn get(&self, src: usize, channel: usize, seq: u64, out: &mut [f32], timeout: Duration) -> Result<(), TpError> {
         let inbox = self.inbox(src, channel)?;
+        a_message(src, channel, seq)?;
         let mailbox = &inbox.mailboxes[channel];
         let shared = &*self.shared;
         let start = Instant::now();

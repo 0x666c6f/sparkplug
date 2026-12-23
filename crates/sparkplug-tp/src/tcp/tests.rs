@@ -83,6 +83,7 @@ fn the_protocol_is_checked() {
     assert!(matches!(b.get(0, 0, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))), "size mismatch");
     assert!(matches!(b.get(1, 0, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))), "no mailbox from oneself");
     assert!(matches!(b.get(0, 3, 5, &mut wrong, WAIT), Err(TpError::Protocol(_))));
+    assert!(matches!(b.get(0, 0, 0, &mut [], WAIT), Err(TpError::Protocol(why)) if why.contains("sequence number 0")), "no message to wait for");
     let mut right = [0f32; 1];
     b.get(0, 0, 5, &mut right, WAIT).unwrap();
     assert_eq!(right, [1.0]);
@@ -109,22 +110,20 @@ fn an_abort_crosses_the_link_and_ends_a_wait_on_the_other_side() {
     assert!(a.is_aborted() && b.is_aborted());
 }
 
+/// Pins a buffer of `stream`, `SO_SNDBUF` or `SO_RCVBUF`, to about `bytes`.
+fn pin_buffer(stream: &TcpStream, which: libc::c_int, bytes: libc::c_int) {
+    // SAFETY: the option value is a live `c_int` of the size passed.
+    let status = unsafe {
+        libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, which, (&raw const bytes).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t)
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+}
+
 /// A peer that completes the handshake as rank 1 of two and then never reads, with a receive
 /// buffer pinned small so that the kernel cannot soak up what the leader sends.
 fn silent_peer(addr: SocketAddr, options: &TcpOptions) -> TcpStream {
     let stream = TcpStream::connect(addr).unwrap();
-    let small: libc::c_int = 4096;
-    // SAFETY: the option value is a live `c_int` of the size passed.
-    let status = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&small as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    pin_buffer(&stream, libc::SO_RCVBUF, 4096);
     (&stream).write_all(&options.hello(1, 2, false).encode()).unwrap();
     let mut welcome = [0u8; HELLO_BYTES];
     (&stream).read_exact(&mut welcome).unwrap();
@@ -159,6 +158,56 @@ fn an_abort_does_not_wait_for_a_put_stuck_on_a_peer_that_stopped_reading() {
         assert!(matches!(&result, Err(TpError::Unavailable(_))), "{result:?}");
     });
     assert_eq!(leader.put(1, 0, 2, &[1.0]), Err(TpError::Aborted));
+}
+
+/// Fills the socket to `peer` past the transport until it takes nothing more: no put is in flight.
+fn jam(transport: &TcpTransport, peer: usize) {
+    let stream = &transport.connections[peer].as_ref().unwrap().stream;
+    pin_buffer(stream, libc::SO_SNDBUF, 1 << 14);
+    let (fd, zeros) = (stream.as_raw_fd(), [0u8; 1 << 16]);
+    let mut refused = 0;
+    // Packets on their way to the peer's small buffer make room once or twice more.
+    while refused < 10 {
+        // SAFETY: `zeros` is readable for its length.
+        let sent = unsafe { libc::send(fd, zeros.as_ptr().cast(), zeros.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if sent < 0 {
+            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+            refused += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        } else {
+            refused = 0;
+        }
+    }
+}
+
+/// The last words of a rank to a peer that has stopped reading: nobody holds the send lock, and the
+/// socket has no room. Neither an abort nor a goodbye takes the send timeout for it.
+#[test]
+fn an_abort_and_a_close_do_not_wait_for_room_in_a_full_socket() {
+    let opts = TcpOptions { send_timeout: WAIT, ..options(1, 1) };
+    for ending in ["abort", "close"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (leader, mut silent) = std::thread::scope(|scope| {
+            let peer = scope.spawn(|| silent_peer(addr, &opts));
+            (TcpTransport::leader(&listener, &opts).unwrap(), peer.join().unwrap())
+        });
+        jam(&leader, 1);
+        let start = Instant::now();
+        if ending == "abort" {
+            leader.abort();
+            assert!(leader.is_aborted());
+            drop(leader);
+        } else {
+            let result = leader.close(Duration::from_millis(50));
+            assert!(matches!(&result, Err(TpError::Unavailable(_))), "{result:?}");
+        }
+        assert!(start.elapsed() < WAIT / 6, "the {ending} waited {:?} for a peer that does not read", start.elapsed());
+        // When the peer reads again it finds the end of the connection behind what was sent.
+        pin_buffer(&silent, libc::SO_RCVBUF, 1 << 20);
+        silent.set_read_timeout(Some(WAIT)).unwrap();
+        assert!(silent.read_to_end(&mut Vec::new()).unwrap() > 0, "{ending}");
+    }
 }
 
 #[test]
@@ -443,6 +492,215 @@ fn a_stray_client_does_not_take_the_place_of_a_rank() {
     let mut out = [0f32];
     b.get(0, 0, 1, &mut out, WAIT).unwrap();
     assert_eq!(out, [3.0]);
+}
+
+/// A connection to `addr` whose client has said `hello` and not yet read the answer.
+fn dial_as(addr: SocketAddr, hello: &Hello) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(&hello.encode()).unwrap();
+    stream
+}
+
+/// Both ranks of two meet on `listener`, and a message goes through.
+fn meet_and_exchange(listener: &TcpListener, options: &TcpOptions) {
+    let addr = listener.local_addr().unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::follower(addr, options));
+        (TcpTransport::leader(listener, options), follower.join().unwrap())
+    });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    a.put(1, 0, 1, &[3.0]).unwrap();
+    let mut out = [0f32];
+    b.get(0, 0, 1, &mut out, WAIT).unwrap();
+    assert_eq!(out, [3.0]);
+}
+
+/// A follower that dialed before the leader served its listener, and was gone by then: its whole hello
+/// is there to be read. The follower that lives gets the place.
+#[test]
+fn a_rank_that_has_left_does_not_take_its_place() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = TcpOptions { connect_timeout: WAIT / 6, ..options(1, 1) };
+    for _ in 0..3 {
+        drop(dial_as(listener.local_addr().unwrap(), &options.hello(1, 2, false)));
+    }
+    meet_and_exchange(&listener, &options);
+}
+
+/// Rank 2 of three is let in, dies while rank 1 is still waited for, and is started again.
+#[test]
+fn a_rank_that_comes_again_takes_the_place_of_its_dead_connection() {
+    let options = &TcpOptions { connect_timeout: WAIT / 6, ..options(1, 1) };
+    let listeners = &[(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addrs = &listeners.each_ref().map(|l| l.local_addr().unwrap());
+    // Whoever of the two comes first, the last to come completes the mesh.
+    for late in [1, 2] {
+        let ranks = std::thread::scope(|scope| {
+            let zero = scope.spawn(|| TcpTransport::establish(0, 3, Some(&listeners[0]), &[], options));
+            let mut first_life = dial_as(addrs[0], &options.hello(2, 3, false));
+            first_life.read_exact(&mut [0u8; HELLO_BYTES]).unwrap();
+            drop(first_life);
+            let establish = move |rank: usize| {
+                std::thread::sleep(if rank == late { SHORT } else { Duration::ZERO });
+                TcpTransport::establish(rank, 3, listeners.get(rank), &addrs[..rank], options)
+            };
+            let (one, two) = (scope.spawn(move || establish(1)), scope.spawn(move || establish(2)));
+            [zero, one, two].map(|r| r.join().unwrap().unwrap())
+        });
+        ranks[2].put(0, 0, 1, &[2.0]).unwrap();
+        let mut out = [0f32];
+        ranks[0].get(2, 0, 1, &mut out, WAIT).unwrap();
+        assert_eq!(out, [2.0]);
+    }
+}
+
+/// The version is compared like the rest of a hello: a refusal on both sides, with the reason, and
+/// long before the connect timeout. A later version may have a shorter hello and wait for the answer.
+#[test]
+fn another_version_of_the_format_is_refused_on_both_sides_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = TcpOptions { hello_timeout: WAIT, ..options(1, 1) };
+    let next_version = |welcome: bool| {
+        let mut bytes = options.hello(usize::from(!welcome), 2, welcome).encode();
+        bytes[4] = 2;
+        bytes
+    };
+    let refused = |result: Result<TcpTransport, TpError>, start: Instant| {
+        assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("format version 2, this side speaks 1")), "{result:?}");
+        assert!(start.elapsed() < WAIT / 3, "after {:?}", start.elapsed());
+    };
+    for sent in [HELLO_BYTES, 8] {
+        let mut dialer = TcpStream::connect(addr).unwrap();
+        dialer.write_all(&next_version(false)[..sent]).unwrap();
+        refused(TcpTransport::leader(&listener, &options), Instant::now());
+        let mut answer = [0u8; HELLO_BYTES];
+        dialer.read_exact(&mut answer).unwrap();
+        assert!(Hello::decode(&answer).unwrap().welcome, "the other side learns what this one speaks");
+
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let follower = scope.spawn(|| TcpTransport::follower(addr, &options));
+            let (mut dialed, _) = listener.accept().unwrap();
+            dialed.write_all(&next_version(true)[..sent]).unwrap();
+            refused(follower.join().unwrap(), start);
+        });
+    }
+}
+
+/// A socket connected to itself: bound first, then connected to its own address. The system makes one
+/// when nobody listens on a port of the ephemeral range and it gives a dialer that very port.
+fn self_connected() -> TcpStream {
+    use std::os::fd::FromRawFd;
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: the descriptor is new and gets one owner; every address is a live `sockaddr_in` of `len`
+    // bytes, for which all-zero is valid.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        let stream = TcpStream::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0, "{}", io::Error::last_os_error());
+        assert_eq!(libc::getsockname(fd, (&raw mut addr).cast(), &mut len), 0, "{}", io::Error::last_os_error());
+        assert_eq!(libc::connect(fd, (&raw const addr).cast(), len), 0, "{}", io::Error::last_os_error());
+        stream
+    }
+}
+
+/// A rank that dials before anyone listens can reach itself. Its own hello is not the answer of a rank
+/// that refuses it: it dials again.
+#[test]
+fn a_rank_that_hears_its_own_hello_dials_again() {
+    let options = TcpOptions { connect_timeout: WAIT / 6, ..options(1, 1) };
+    let own = self_connected();
+    assert_eq!(own.local_addr().unwrap(), own.peer_addr().unwrap());
+    let heard = exchange_hellos(&own, &options.hello(1, 2, false), Deadline::after(WAIT));
+    assert!(matches!(&heard, Err(why) if why.contains("own hello")), "{heard:?}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let follower = scope.spawn(|| TcpTransport::follower(addr, &options));
+        let mut echo = listener.accept().unwrap().0;
+        let mut hello = [0u8; HELLO_BYTES];
+        echo.read_exact(&mut hello).unwrap();
+        echo.write_all(&hello).unwrap();
+        TcpTransport::leader(&listener, &options).unwrap();
+        follower.join().unwrap().unwrap();
+    });
+}
+
+/// The connect timeout is for the whole hello, not for each of its bytes.
+#[test]
+fn an_answer_that_trickles_in_does_not_stretch_the_connect_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = TcpOptions { connect_timeout: Duration::from_millis(300), ..options(1, 1) };
+    let welcome = options.hello(0, 2, true).encode();
+    let (result, took) = std::thread::scope(|scope| {
+        let follower = scope.spawn(|| {
+            let start = Instant::now();
+            (TcpTransport::follower(addr, &options), start.elapsed())
+        });
+        let mut dialed = listener.accept().unwrap().0;
+        for byte in welcome {
+            std::thread::sleep(Duration::from_millis(50));
+            // The follower has hung up.
+            if dialed.write_all(&[byte]).is_err() {
+                break;
+            }
+        }
+        follower.join().unwrap()
+    });
+    assert!(matches!(&result, Err(TpError::Unavailable(why)) if why.contains("no hello in time")), "{result:?}");
+    assert!(took >= options.connect_timeout && took < Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
+fn the_listener_is_left_as_it_was_found() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = TcpOptions { connect_timeout: SHORT, ..options(1, 1) };
+    for nonblocking in [true, false] {
+        listener.set_nonblocking(nonblocking).unwrap();
+        assert!(TcpTransport::leader(&listener, &options).is_err(), "nobody dials");
+        assert_eq!(is_nonblocking(&listener).unwrap(), nonblocking);
+    }
+}
+
+/// `Duration::MAX` is "no bound" wherever a duration is taken: no clock overflows on it.
+#[test]
+fn waits_without_end_are_allowed() {
+    const MAX: Duration = Duration::MAX;
+    for spin in [Duration::ZERO, MAX] {
+        let (a, b) = pair(&TcpOptions { connect_timeout: MAX, hello_timeout: MAX, send_timeout: MAX, spin, ..options(1, 1) });
+        let mut out = [0f32];
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| b.get(0, 0, 1, &mut out, MAX));
+            std::thread::sleep(SHORT);
+            a.put(1, 0, 1, &[2.0]).unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+        assert_eq!(out, [2.0]);
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(|| b.close(MAX));
+            a.close(MAX).unwrap();
+            closing.join().unwrap().unwrap();
+        });
+    }
+}
+
+/// Options that cannot work are refused before a peer is dialed or waited for.
+#[test]
+fn a_send_timeout_of_zero_is_refused_at_once() {
+    let options = TcpOptions { send_timeout: Duration::ZERO, ..options(1, 1) };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let start = Instant::now();
+    for result in [TcpTransport::leader(&listener, &options), TcpTransport::follower(listener.local_addr().unwrap(), &options)] {
+        assert!(matches!(&result, Err(TpError::Protocol(why)) if why.contains("send timeout")), "{result:?}");
+    }
+    assert!(start.elapsed() < WAIT / 3);
 }
 
 /// Connections that reach the listener before any rank does and never finish a hello: one says
