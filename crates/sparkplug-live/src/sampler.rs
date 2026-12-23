@@ -4,6 +4,7 @@
 //! locked. Every tick takes in the events and brings the rates up to date; percentiles, memory, rules and history follow once a second.
 use std::collections::BTreeMap;
 
+use sparkplug_core::backend::SPK_MAX_ENTRIES;
 use sparkplug_core::telemetry::DraftSource;
 
 use crate::anomaly::{Kind, Rules, Signs, Stall, Totals};
@@ -24,6 +25,8 @@ use crate::watch::REPEATS;
 const LATE: u64 = 5_000;
 /// Events that the engine holds for a client that does not read; then its stream stands still.
 const HELD_FOR_A_CLIENT: u32 = 4096;
+/// Programs of a shape within a minute that make a usual time, which another one can be too long for.
+const USUAL: u32 = 16;
 /// The totals of `/metrics` whose rise is a sign, in the order of [`Totals`].
 const WATCHED: [&str; 4] =
     ["sparkplug_head_audit_disagreements_total", "sparkplug_panics_total", "sparkplug_streams_stalled_total", "sparkplug_telemetry_records_dropped_total"];
@@ -71,6 +74,8 @@ pub(crate) struct Sensed {
     /// Tokens written, computed and restored, as an engine that records nothing still counts them: those written at the end of each
     /// request, and with the last token of each prompt among the computed.
     pub totals: [u64; 3],
+    /// Those of [`WATCHED`] that the engine's telemetry counts, as they are now: `/metrics` is read less often, and may not be there.
+    pub watched: [Option<u64>; 4],
     pub machine: Machine,
     pub process: Process,
     pub sensors: Option<Sensors>,
@@ -130,6 +135,9 @@ pub(crate) struct Sampler {
     /// When its thread last recorded something, and since when a request has been there for it to work on.
     heard: u64,
     work_since: Option<u64>,
+    /// How long it has recorded nothing since, as far as somebody was there to see it, and when that was last.
+    silence: u64,
+    looked: u64,
     worked: bool,
     decode: Speed,
     prefill: Speed,
@@ -148,13 +156,17 @@ pub(crate) struct Sampler {
     graphs: [u64; 2],
     /// When the last column was made, and the restored tokens until then.
     restored_before: Option<(u64, u64)>,
-    /// [`WATCHED`], each as `/metrics` had it last.
+    /// [`WATCHED`], each as it was last known: not a number before that.
     told: [f64; 4],
 }
 
 impl Sampler {
     pub fn new(f: Fixed) -> Sampler {
-        let Fixed { facts, weights, plan, records, epoch_unix_us } = f;
+        let Fixed { mut facts, weights, plan, records, epoch_unix_us } = f;
+        // One that is no speed is an unknown one: at zero any step would take for ever.
+        for speed in [&mut facts.peak_bytes_per_s, &mut facts.sustained_bytes_per_s] {
+            *speed = speed.filter(|v| v.is_finite() && *v > 0.0);
+        }
         let geometry = plan.geometry();
         let sizes = Sizes { kv_per_position: facts.kv_bytes_per_token, ring_per_slot: facts.ring_bytes_per_slot, epoch_unix_us };
         let build = Build { version: env!("CARGO_PKG_VERSION").into(), git_sha: String::new(), started_unix_ms: epoch_unix_us / 1000 };
@@ -183,6 +195,8 @@ impl Sampler {
             tells_waiting: false,
             heard: 0,
             work_since: None,
+            silence: 0,
+            looked: 0,
             worked: false,
             decode: Speed::default(),
             prefill: Speed::default(),
@@ -196,7 +210,7 @@ impl Sampler {
             stalls: [None; 2],
             graphs: [0; 2],
             restored_before: None,
-            told: [0.0; 4],
+            told: [f64::NAN; 4],
         }
     }
 
@@ -286,12 +300,11 @@ impl Sampler {
         }
         self.step_bytes = self.model.bytes(&p.shape);
         self.decoding.track.push(Run { start: p.start, end: p.end, amount: p.tokens, bytes: self.step_bytes.unwrap_or(0) });
-        let per_us = self.facts.sustained_bytes_per_s.unwrap_or(f64::INFINITY) / SECOND as f64;
-        let keys = (self.model.keys(&p.shape) as f64 / per_us) as u32;
+        let keys = self.model.context_us(&p.shape, p.end - p.start, self.facts.sustained_bytes_per_s);
         for s in p.samples.drain(..) {
             let (streams, k) = (s.streams as u32, s.rows.saturating_sub(1) as u32);
             let usual = self.minute.shapes.iter().find(|x| x.streams == streams && x.k == k && x.source == DraftSource::ALL[s.source as usize].name());
-            if let Some(usual) = usual {
+            if let Some(usual) = usual.filter(|x| x.us.n >= USUAL * streams.min(SPK_MAX_ENTRIES)) {
                 // A longer context than those of the last minute takes its time as well.
                 let explained = usual.best_p50_us.unwrap_or(usual.us.p50).saturating_add(keys);
                 let stall = Stall { streams, k, took: s.took, usual: usual.us.p50.max(explained) };
@@ -370,7 +383,11 @@ impl Sampler {
     /// Hands the last second to the rules.
     fn judge(&mut self, running: usize) {
         let runs = matches!(self.state, EngineState::Ready | EngineState::Busy | EngineState::Draining);
+        // Where the whole process stood still, the engine did not do so alone: of the time since the last look two seconds count.
+        let looked = std::mem::replace(&mut self.looked, self.now);
         let silent = self.work_since.filter(|_| self.records && runs && running > 0).map(|since| self.now.saturating_sub(since.max(self.heard)));
+        let silent = silent.map(|longest| longest.min(self.silence + self.now.saturating_sub(looked).min(2 * SECOND)));
+        self.silence = silent.unwrap_or(0);
         // One that waits for a place waits for the engine as long as there is one, and then for the clients of those that run.
         let [active, queued] = self.table.counts();
         let full = active >= self.facts.max_concurrency.min(self.facts.slots);
@@ -381,10 +398,16 @@ impl Sampler {
         let [this, before] = self.stalls;
         self.stalls = [None, this];
         let stall = before.filter(|_| !captured);
-        // One that is missing this time has not gone back, and does not rise when it is there again.
-        self.told.iter_mut().zip(WATCHED).for_each(|(told, name)| *told = self.page.sum(name).unwrap_or(*told));
+        // One that is missing this time has not gone back, and does not rise when it is there again. One that no page had before is
+        // zero as soon as there is a page with others of them.
+        let page = WATCHED.map(|name| self.page.sum(name));
+        let some = page.iter().any(Option::is_some);
+        for ((told, page), own) in self.told.iter_mut().zip(page).zip(self.sensed.watched) {
+            let last = if some { told.max(0.0) } else { *told };
+            *told = page.unwrap_or(last).max(own.map_or(f64::NAN, |n| n as f64));
+        }
         let [head_wrong, panics, stalled, dropped] = self.told;
-        let totals = Totals { head_wrong, panics, stalled, lost: self.lost as f64 + dropped };
+        let totals = Totals { head_wrong, panics, stalled, lost: self.lost as f64, dropped };
         let drafted = DraftSource::ALL.iter().zip(&self.minute.by_source).filter(|(s, _)| **s != DraftSource::Forced).map(|(_, d)| d.drafted).sum();
         let vram = self.sensed.sensors.as_ref().and_then(|s| s.vram);
         let signs = Signs {

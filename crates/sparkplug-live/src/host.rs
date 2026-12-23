@@ -50,8 +50,11 @@ impl Host {
         Host { root, ticks: if ticks > 0 { ticks as f64 } else { 100.0 } }
     }
 
+    /// What is no UTF-8 is replaced: the kernel cuts the name of a process after 15 bytes, which may be in the middle of a character,
+    /// and the figures behind it are fine.
     fn read(&self, path: &str) -> Option<String> {
-        std::fs::read_to_string(self.root.join(path)).ok()
+        let bytes = std::fs::read(self.root.join(path)).ok()?;
+        Some(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
     pub fn machine(&self) -> Option<Machine> {
@@ -62,7 +65,7 @@ impl Host {
             available: m.available,
             page_cache: m.page_cache,
             dirty: m.dirty,
-            swap_free: field(&text, "SwapFree:").unwrap_or(0) * 1024,
+            swap_free: kib(&text, "SwapFree:"),
             pressure: self.read("proc/pressure/memory").and_then(|t| some_avg10(&t)),
         };
         if let Some((max, left)) = self.container() {
@@ -105,7 +108,6 @@ impl Host {
 
     pub fn process(&self) -> Option<Process> {
         let status = self.read("proc/self/status")?;
-        let kib = |key| field(&status, key).unwrap_or(0) * 1024;
         // The name of the process may hold spaces and brackets; the fields begin behind the last one.
         let stat = self.read("proc/self/stat").unwrap_or_default();
         let fields: Vec<f64> = stat.rsplit(')').next().unwrap_or("").split_ascii_whitespace().skip(1).map(|v| v.parse().unwrap_or(0.0)).collect();
@@ -113,9 +115,9 @@ impl Host {
         let booted = self.read("proc/stat").and_then(|t| field(&t, "btime"));
         let limits = self.read("proc/self/limits").unwrap_or_default();
         Some(Process {
-            resident: kib("VmRSS:"),
-            anonymous: kib("RssAnon:"),
-            virtual_: kib("VmSize:"),
+            resident: kib(&status, "VmRSS:"),
+            anonymous: kib(&status, "RssAnon:"),
+            virtual_: kib(&status, "VmSize:"),
             threads: field(&status, "Threads:").unwrap_or(0),
             cpu_s: (at(14).unwrap_or(0.0) + at(15).unwrap_or(0.0)) / self.ticks,
             started_unix_s: booted.zip(at(22)).map(|(b, start)| b as f64 + start / self.ticks),
@@ -129,7 +131,7 @@ impl Host {
         let text = self.read("proc/self/smaps_rollup").unwrap_or_default();
         let line = |l: &str| {
             let (key, value) = l.split_once(':')?;
-            Some((key.to_string(), value.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024))
+            Some((key.to_string(), value.trim().strip_suffix(" kB")?.parse::<u64>().ok()?.saturating_mul(1024)))
         };
         text.lines().filter_map(line).filter(|(_, v)| *v > 0).collect()
     }
@@ -143,10 +145,15 @@ fn field(text: &str, key: &str) -> Option<u64> {
     })
 }
 
+/// The bytes behind `key`, which the kernel counts in KiB; 0 where it does not say.
+fn kib(text: &str, key: &str) -> u64 {
+    field(text, key).unwrap_or(0).saturating_mul(1024)
+}
+
 /// `some avg10=1.53 avg60=0.87 avg300=0.20 total=11223`
 fn some_avg10(text: &str) -> Option<f64> {
     let some = text.lines().find_map(|l| l.strip_prefix("some "))?;
-    some.split_ascii_whitespace().find_map(|w| w.strip_prefix("avg10=")?.parse().ok())
+    some.split_ascii_whitespace().find_map(|w| w.strip_prefix("avg10=")?.parse().ok()).filter(|p: &f64| p.is_finite())
 }
 
 /// How much of a part of a file is in the page cache. `None` if it cannot be known: to a process that neither owns the file nor may
@@ -292,6 +299,37 @@ mod tests {
         assert_eq!((p.started_unix_s, p.open_fds, p.max_fds), (None, None, None));
         let (_dir, nothing) = tree(&[]);
         assert_eq!((nothing.machine(), nothing.process(), nothing.mappings()), (None, None, vec![]));
+    }
+
+    /// The kernel keeps 15 bytes of a name, and cuts it wherever that is: here in the middle of a character.
+    #[test]
+    fn a_name_that_is_cut_in_the_middle_of_a_character_hides_no_figure() {
+        let (dir, host) = tree(&[("proc/meminfo", GB10)]);
+        let cut = |text: &str, name: &str| {
+            [&text.as_bytes()[..text.find(name).unwrap()], b"z\xc3", &text.as_bytes()[text.find(name).unwrap() + name.len()..]].concat()
+        };
+        std::fs::create_dir_all(dir.path().join("proc/self")).unwrap();
+        std::fs::write(dir.path().join("proc/self/status"), cut(STATUS, "sparkplug")).unwrap();
+        std::fs::write(dir.path().join("proc/self/stat"), cut(STAT, "spark")).unwrap();
+        let p = host.process().expect("a process with an odd name");
+        assert_eq!((p.resident, p.threads, p.cpu_s), (1_402_344 << 10, 47, 60.0));
+    }
+
+    /// Nobody promises that these files are whole. What is no number, or too large for one, breaks nothing.
+    #[test]
+    fn figures_beyond_all_measure_do_not_wrap() {
+        let huge = u64::MAX;
+        let (_dir, host) = tree(&[
+            ("proc/meminfo", "MemTotal: 1024 kB\nMemAvailable: 512 kB\n"),
+            ("proc/pressure/memory", "some avg10=nan avg60=inf\n"),
+            ("proc/self/status", &format!("VmRSS: {huge} kB\nRssAnon: x kB\nVmSize:\nThreads: -3\n")),
+            ("proc/self/smaps_rollup", &format!("Rss: {huge} kB\nPss: {huge}0 kB\n: 5 kB\n")),
+        ]);
+        let m = host.machine().unwrap();
+        assert_eq!((m.total, m.available, m.swap_free, m.pressure), (1 << 20, 512 << 10, 0, None));
+        let p = host.process().unwrap();
+        assert_eq!((p.resident, p.anonymous, p.virtual_, p.threads), (u64::MAX, 0, 0, 0));
+        assert_eq!(host.mappings()[0], ("Rss".into(), u64::MAX));
     }
 
     #[test]

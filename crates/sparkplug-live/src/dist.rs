@@ -91,6 +91,7 @@ struct Cell {
     at: u32,
     next: u32,
     took: u64,
+    keys: u64,
     emitted: u32,
     drafted: u32,
     accepted: u32,
@@ -124,6 +125,8 @@ pub(crate) struct Pace {
     pub source: DraftSource,
     pub median: u32,
     pub best: u32,
+    /// The time that grows with the context, by the model of the step: its mean over the ten seconds.
+    pub keys: u32,
     /// The median of the last minute, all time included.
     pub usual: u32,
 }
@@ -223,6 +226,7 @@ impl Steps {
             let c = &mut self.cells[s.shape()];
             c.n += 1;
             c.took += s.took as u64;
+            c.keys += s.keys as u64;
             c.emitted += s.emitted as u32;
             c.drafted += s.drafted as u32;
             c.accepted += s.accepted as u32;
@@ -255,8 +259,14 @@ impl Steps {
             // The streams of one program share its time: that many steps say one thing.
             if c.n as usize >= BEST_STEPS * (shape.streams as usize).min(SPK_MAX_ENTRIES as usize) {
                 let median = dist(&mut scratch[c.range()], BEST_S as u32).map_or(0, |d| d.p50);
-                *best = if *best == 0 { median } else { median.min(*best) };
-                self.paces.push(Pace { streams: shape.streams, k: shape.k, source: DraftSource::ALL[source], median, best: *best, usual: shape.us.p50 });
+                // What a long context takes is an estimate. Where that is most of the time, the rest is no measure for others.
+                if 4 * c.keys <= c.took {
+                    *best = if *best == 0 { median } else { median.min(*best) };
+                }
+                if *best > 0 {
+                    let (source, keys) = (DraftSource::ALL[source], (c.keys / c.n as u64) as u32);
+                    self.paces.push(Pace { streams: shape.streams, k: shape.k, source, median, best: *best, keys, usual: shape.us.p50 });
+                }
             }
             shape.best_p50_us = (*best > 0).then_some(*best);
         }
@@ -367,10 +377,10 @@ mod tests {
             s.minute((from + seconds) * SECOND);
             s.paces().to_vec()
         };
-        let pace = |median, best, usual| Pace { streams: 1, k: 2, source: DraftSource::Mtp, median, best, usual };
-        assert_eq!(run(&mut s, 0, 10, 18_000, 0), [pace(18_000, 18_000, 18_000)]);
-        assert_eq!(run(&mut s, 10, 20, 23_000, 5_000), [pace(18_000, 18_000, 23_000)]);
-        assert_eq!(run(&mut s, 30, 40, 20_000, 0), [pace(20_000, 18_000, 20_000)]);
+        let pace = |median, best, keys, usual| Pace { streams: 1, k: 2, source: DraftSource::Mtp, median, best, keys, usual };
+        assert_eq!(run(&mut s, 0, 10, 18_000, 0), [pace(18_000, 18_000, 0, 18_000)]);
+        assert_eq!(run(&mut s, 10, 20, 23_000, 5_000), [pace(18_000, 18_000, 5_000, 23_000)]);
+        assert_eq!(run(&mut s, 30, 40, 20_000, 0), [pace(20_000, 18_000, 0, 20_000)]);
         assert_eq!(run(&mut s, 80, 1, 9_000, 0), [], "50 steps are too few to judge by");
     }
 

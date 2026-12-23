@@ -1,13 +1,11 @@
 //! Spans to events. The only file that knows `SpanKind`, how a span packs its arguments, and which kinds are new.
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode, Span, SpanKind, StepShapeWord};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, Mode, Span, SpanKind, StepShapeWord};
+/// Flags of a request, as its first span carries them.
+pub(crate) use sparkplug_core::telemetry::{
+    SUBMITTED_CONSTRAINED as CONSTRAINED, SUBMITTED_IGNORE_EOS as IGNORE_EOS, SUBMITTED_LOGPROBS as LOGPROBS, SUBMITTED_STREAM as STREAM,
+};
 
 use crate::schema::SpanRow;
-
-/// Flags of a request, as its first span carries them.
-pub(crate) const STREAM: u64 = 1;
-pub(crate) const CONSTRAINED: u64 = 2;
-pub(crate) const LOGPROBS: u64 = 4;
-pub(crate) const IGNORE_EOS: u64 = 8;
 
 /// One thing the engine recorded. Times are microseconds since the epoch of its telemetry.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,21 +53,18 @@ pub(crate) struct Step {
     pub source: DraftSource,
 }
 
-/// How a request ended, by the code of its last span.
-const ENDINGS: [&str; 5] = ["stop", "length", "cancelled", "failed", "rejected"];
-
-/// What a span says; `None` for a kind that says nothing here, or that this version does not know.
-///
-/// The codes 7 and 8 are compared as numbers: an engine that does not write them yet has no names for them.
+/// What a span says; `None` for a kind that says nothing here.
 pub(crate) fn event(s: &Span) -> Option<Event> {
     let a = s.args;
     let small = |v: u64| v.min(u32::MAX as u64) as u32;
-    let what = match s.kind as u8 {
-        0 => What::Admitted { prompt: small(a[0]) },
-        1 => What::Restored { cached: small(a[0]), prompt: small(a[2]), cache: CacheOutcome::ALL.get(a[3] as usize).copied().unwrap_or_default() },
-        2 => What::Prefilled { reached: small(a[0].saturating_add(a[1])), rows: small(a[1]) },
-        3 => What::First { positions: small(a[0].saturating_add(1)) },
-        4 => {
+    let what = match s.kind {
+        SpanKind::QueueWait => What::Admitted { prompt: small(a[0]) },
+        SpanKind::Restore => {
+            What::Restored { cached: small(a[0]), prompt: small(a[2]), cache: CacheOutcome::ALL.get(a[3] as usize).copied().unwrap_or_default() }
+        }
+        SpanKind::PrefillChunk => What::Prefilled { reached: small(a[0].saturating_add(a[1])), rows: small(a[1]) },
+        SpanKind::FirstToken => What::First { positions: small(a[0].saturating_add(1)) },
+        SpanKind::DecodeStep => {
             let w = StepShapeWord::unpack(a[1]);
             What::Step(Step {
                 position: small(a[0]),
@@ -82,10 +77,10 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
                 source: DraftSource::ALL.get(a[3] as usize).copied().unwrap_or_default(),
             })
         }
-        5 => What::Tick,
-        7 => What::Submitted { prompt: small(a[0]), max_new: small(a[1]), k: small(a[2]), flags: a[3] },
-        8 => What::Finished { finish: ENDINGS.get(a[0] as usize).copied().unwrap_or("failed"), tokens: small(a[1]), cached: small(a[2]), kv_bytes: a[3] },
-        _ => return None,
+        SpanKind::BatchStep => What::Tick,
+        SpanKind::Submitted => What::Submitted { prompt: small(a[0]), max_new: small(a[1]), k: small(a[2]), flags: a[3] },
+        SpanKind::Finished => What::Finished { finish: Ending::from_code(a[0]).name(), tokens: small(a[1]), cached: small(a[2]), kv_bytes: a[3] },
+        SpanKind::TraceParent => return None,
     };
     Some(Event { request: s.request, slot: s.slot, mode: Mode::from_code(s.mode), start: s.start_us, end: s.start_us.saturating_add(s.dur_us), what })
 }
@@ -135,6 +130,11 @@ mod tests {
         let step = Step { position: 1000, streams: 8, rows: 3, drafted: 2, accepted: 1, emitted: 2, source: DraftSource::Lookup };
         assert_eq!(of(SpanKind::DecodeStep, [1000, word, 40, 2]), What::Step(step));
         assert_eq!(of(SpanKind::BatchStep, [8, 4, 2, 0]), What::Tick);
+        assert_eq!(of(SpanKind::Submitted, [900, 256, 2, STREAM | IGNORE_EOS]), What::Submitted { prompt: 900, max_new: 256, k: 2, flags: 9 });
+        for ending in Ending::ALL {
+            let finish = ending.name();
+            assert_eq!(of(SpanKind::Finished, [ending as u64, 40, 640, 5_940]), What::Finished { finish, tokens: 40, cached: 640, kv_bytes: 5_940 });
+        }
         assert_eq!(event(&span(SpanKind::TraceParent, [1, 2, 3, 1])), None);
         let e = event(&span(SpanKind::BatchStep, [0; 4])).unwrap();
         assert_eq!((e.request, e.slot, e.mode, e.start, e.end), (9, 3, Mode::Speculative, 100, 125));
@@ -154,5 +154,11 @@ mod tests {
         assert_eq!(of(SpanKind::QueueWait, [u64::MAX, 0, 0, 0]), What::Admitted { prompt: u32::MAX });
         assert_eq!(of(SpanKind::PrefillChunk, [u64::MAX, 8, 0, 0]), What::Prefilled { reached: u32::MAX, rows: 8 });
         assert_eq!(of(SpanKind::Restore, [0, 0, 1, 77]), What::Restored { cached: 0, prompt: 1, cache: CacheOutcome::Miss });
+        assert_eq!(of(SpanKind::FirstToken, [u64::MAX, 0, 0, 0]), What::First { positions: u32::MAX });
+        let unknown = What::Finished { finish: "failed", tokens: u32::MAX, cached: 0, kv_bytes: u64::MAX };
+        assert_eq!(of(SpanKind::Finished, [u64::MAX, u64::MAX, 0, u64::MAX]), unknown);
+        let word = StepShapeWord { n_acc: 9, ..StepShapeWord::unpack(u64::MAX) }.pack();
+        let step = Step { position: u32::MAX, streams: 255, rows: 255, drafted: 255, accepted: 9, emitted: 255, source: DraftSource::None };
+        assert_eq!(of(SpanKind::DecodeStep, [u64::MAX, word, 0, u64::MAX]), What::Step(step));
     }
 }

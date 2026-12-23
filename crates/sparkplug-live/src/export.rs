@@ -22,7 +22,7 @@ fn series<V: Display>(out: &mut String, name: &str, kind: &str, help: &str, line
 }
 
 /// The value of a label as it stands between its quotes.
-fn quoted(v: &str) -> Cow<'_, str> {
+pub(crate) fn quoted(v: &str) -> Cow<'_, str> {
     if v.contains(['\\', '"', '\n']) {
         v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").into()
     } else {
@@ -34,9 +34,6 @@ fn quoted(v: &str) -> Cow<'_, str> {
 fn one<V>(v: Option<V>) -> [(String, Option<V>); 1] {
     [(String::new(), v)]
 }
-
-/// What a page has if the series from here are in it.
-pub(crate) const OURS: &str = "\n# TYPE sparkplug_weights_component_bytes ";
 
 /// What does not change while the server runs.
 pub(crate) fn weights(w: &Weights) -> String {
@@ -54,7 +51,7 @@ pub(crate) fn render(out: &mut String, m: &Memory, sensors: Option<&Sensors>, p:
         [("reserved", Some(r.reserved_bytes)), ("used", r.used_bytes)].map(|(kind, v)| (format!("{{component=\"{id}\",kind=\"{kind}\"}}"), v))
     };
     series(out, "sparkplug_memory_bytes", GAUGE, "Memory that the server holds, by what it is for.", m.rows.iter().flat_map(kinds));
-    let headroom = [("excluded", m.available_bytes), ("included", m.available_bytes + m.swap_free_bytes)];
+    let headroom = [("excluded", m.available_bytes), ("included", m.available_bytes.saturating_add(m.swap_free_bytes))];
     let headroom = headroom.map(|(swap, v)| (format!("{{swap=\"{swap}\"}}"), (m.total_bytes > 0).then_some(v)));
     series(out, "sparkplug_memory_headroom_bytes", GAUGE, "Memory that programs can still get, without swap space and with it.", headroom);
     let pressure = m.pressure_avg10.map(|p| p / 100.0);
@@ -181,5 +178,13 @@ mod tests {
         render(&mut out, &memory(), None, &Process::default(), &Rules::default());
         assert!(!out.contains("sparkplug_gpu") && !out.contains("NaN"));
         assert!(!out.contains("process_"), "nor those of a process that cannot be read");
+    }
+
+    /// Nobody promises that the figures of the machine are ones that can be added up.
+    #[test]
+    fn a_headroom_beyond_all_measure_does_not_wrap() {
+        let mut out = String::new();
+        render(&mut out, &Memory { available_bytes: u64::MAX, ..memory() }, None, &Process::default(), &Rules::default());
+        assert!(out.contains(&format!("\nsparkplug_memory_headroom_bytes{{swap=\"included\"}} {}\n", u64::MAX)), "{out}");
     }
 }

@@ -71,7 +71,7 @@ impl TokenWatch {
             self.seen += 1;
         }
         // A loop of p tokens that has a run of n covers n + p tokens.
-        let round = |(i, run): (usize, &u32)| *run > 0 && run + i as u32 + 1 >= (JUDGED as u32).max(ROUNDS * (i as u32 + 1));
+        let round = |(i, run): (usize, &u32)| *run > 0 && run.saturating_add(i as u32 + 1) >= (JUDGED as u32).max(ROUNDS * (i as u32 + 1));
         self.tell(REPEATS, self.runs.iter().enumerate().any(round));
         self.tell(COLLAPSED, self.seen >= JUDGED && !self.different());
     }
@@ -210,6 +210,62 @@ mod tests {
             drop(w);
             all.of_now(&mut told);
             assert_eq!((told.len(), all.all().len()), (0, 0), "the stream has ended");
+        }
+    }
+
+    /// Every verdict against its definition, whatever follows whatever and however many tokens come at once.
+    #[test]
+    fn the_verdicts_are_those_of_a_look_at_the_whole_answer() {
+        let mut dice = crate::testing::Dice(0x2545_F491_4F6C_DD1D);
+        let mut seen = [0; 4];
+        for _ in 0..40 {
+            let (all, mut ids, mut text) = (Verdicts::default(), vec![], vec![]);
+            let mut w = all.watch(1);
+            while ids.len() < 1_200 {
+                let mut some = |n: u64, different: u64| (0..n).map(|_| dice.roll(different) as u32).collect::<Vec<_>>();
+                // Tokens in no order, few or many different ones, or a loop that breaks off somewhere.
+                let part = match some(1, 4)[0] {
+                    0 => some(150, 7),
+                    1 => some(150, 9),
+                    2 => some(40, 5_000),
+                    _ => {
+                        let longest = [7, 70][some(1, 2)[0] as usize];
+                        let period = 1 + some(1, longest)[0] as usize;
+                        let round = some(period as u64, 5_000);
+                        let long = some(1, 5 * period as u64 + 200)[0] as usize;
+                        round.into_iter().cycle().take(long).collect()
+                    }
+                };
+                for piece in part.chunks(1 + dice.roll(40) as usize) {
+                    w.tokens(piece);
+                    ids.extend_from_slice(piece);
+                    let last = |n: usize| ids.len().checked_sub(n).map(|from| &ids[from..]);
+                    let repeats = (1..=64).any(|p| last((4 * p).max(128)).is_some_and(|t| t.iter().zip(&t[p..]).all(|(a, b)| a == b)));
+                    let collapsed = last(128).is_some_and(|t| t.iter().collect::<std::collections::BTreeSet<_>>().len() < 8);
+                    let verdict = w.verdict.load(Relaxed);
+                    assert_eq!((verdict & REPEATS != 0, verdict & COLLAPSED != 0), (repeats, collapsed), "after {} tokens", ids.len());
+                    seen[(verdict & 3) as usize] += 1;
+                }
+                // Text with more or fewer characters that cannot be shown.
+                let one_in = 2 + dice.roll(40);
+                let piece: String = (0..dice.roll(200)).map(|_| if dice.roll(one_in) == 0 { '\u{fffd}' } else { 'é' }).collect();
+                w.text(&piece);
+                text.extend(piece.chars());
+                let bad = text.iter().rev().take(256).filter(|c| **c == '\u{fffd}').count();
+                assert_eq!(w.verdict.load(Relaxed) & UNREADABLE != 0, text.len() >= 256 && bad * 20 > 256, "{bad} of the last 256");
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 50), "each verdict came often: {seen:?}");
+    }
+
+    #[test]
+    fn a_loop_without_end_does_not_wrap() {
+        let mut w = Verdicts::default().watch(9);
+        w.tokens(&[7; 200]);
+        w.runs = [u32::MAX - 1; PERIODS];
+        for _ in 0..3 {
+            w.tokens(&[7]);
+            assert_eq!(w.verdict.load(Relaxed) & REPEATS, REPEATS);
         }
     }
 

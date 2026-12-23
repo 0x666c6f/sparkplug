@@ -41,7 +41,7 @@ const COUNT: usize = 17;
 kinds! {
     EngineFailed "engine_failed" "" "The engine has failed.",
     EngineStuck "engine_stuck" "seconds" "A request waits for the engine, which has recorded nothing for 10 s; for 60 s where every answer has 4,096 steps behind it, because then the engine may wait for clients that do not read.",
-    StepSlow "step_slow" "times the best" "The median step of 10 s, less the time that grows with the context, takes 1.15 times the best median of its shape; 1.30 times with several streams.",
+    StepSlow "step_slow" "times the best" "The median step of 10 s takes 1.15 times the sum of the best median of its shape and twice the time that its context should take; 1.30 times with several streams.",
     StepStall "step_stall" "times the median" "One step takes more than 3 times the median of its shape, and no graph was captured.",
     DraftsWasted "drafts_wasted" "ratio" "At least 500 drafts in 60 s, and 3 points fewer are right than would pay for their rows.",
     MemoryLow "memory_low" "ratio" "Less than 5 % of the memory is available for a minute, or programs wait for memory more than 10 % of the time; critical below 2 %.",
@@ -82,13 +82,16 @@ impl Stall {
     }
 }
 
-/// Totals whose rise is a sign, in the units of their series.
+/// Totals whose rise is a sign, in the units of their series. Not a number is one that nobody knows yet: what it is found to be has not
+/// risen.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Totals {
     pub head_wrong: f64,
     pub panics: f64,
     pub stalled: f64,
+    /// Spans that the sampler missed, and records that a reader of theirs missed.
     pub lost: f64,
+    pub dropped: f64,
 }
 
 /// What the rules look at.
@@ -209,9 +212,10 @@ impl Rules {
     }
 
     fn read(&self, kind: Kind, s: &Signs, before: &Totals) -> Reading {
-        let rise = |now: f64, before: f64, severity, text: &str| {
-            Reading::new(now, None).when(now > before, severity, 0, || format!("{text} ({} since the start).", now as u64))
+        let rise = |total: f64, more: bool, severity, text: &str| {
+            Reading::new(total, None).when(more, severity, 0, || format!("{text} ({} since the start).", total as u64))
         };
+        let now = &s.totals;
         match kind {
             Kind::EngineFailed => Reading::default().when(s.state == Some(EngineState::Failed), Critical, 0, || {
                 "The engine has failed: it takes no more requests, and only a new process brings it back.".into()
@@ -272,17 +276,22 @@ impl Rules {
                 })
             }
             Kind::HeadScreenWrong if self.head_distrusted => {
-                let wrong = s.totals.head_wrong;
+                let wrong = now.head_wrong;
                 Reading::new(wrong, None).when(true, Critical, 0, || {
                     format!("The full head did not confirm {wrong} tokens that the screen let through, {WRONG_HEADS} or more of them within a minute. The server counts as not ready until it is started again.")
                 })
             }
             Kind::HeadScreenWrong => {
-                rise(s.totals.head_wrong, before.head_wrong, Critical, "The full head did not confirm a token that the screen let through")
+                let more = now.head_wrong > before.head_wrong;
+                rise(now.head_wrong, more, Critical, "The full head did not confirm a token that the screen let through")
             }
-            Kind::Panic => rise(s.totals.panics, before.panics, Serious, "A part of the server has panicked; the log says where"),
-            Kind::StreamStalled => rise(s.totals.stalled, before.stalled, Info, "A client did not read its stream"),
-            Kind::SpansLost => rise(s.totals.lost, before.lost, Info, "Records were overwritten before they were read, so some live numbers have a gap"),
+            Kind::Panic => rise(now.panics, now.panics > before.panics, Serious, "A part of the server has panicked; the log says where"),
+            Kind::StreamStalled => rise(now.stalled, now.stalled > before.stalled, Info, "A client did not read its stream"),
+            Kind::SpansLost => {
+                let more = now.lost > before.lost || now.dropped > before.dropped;
+                let all = now.lost + now.dropped.max(0.0);
+                rise(all, more, Info, "Records were overwritten before they were read, so some live numbers have a gap")
+            }
             Kind::WeightsDamaged => Reading::new(s.damaged, None)
                 .when(s.damaged > 0.0, Critical, 0, || format!("{} of the tensors in memory do not match their checksums.", s.damaged as u64)),
             Kind::OutputRepeats | Kind::OutputCollapsed | Kind::OutputUnreadable => Reading::default(), // one for each request
@@ -290,13 +299,17 @@ impl Rules {
     }
 
     /// The shape that is the furthest above its limit. The mix of prompts alone makes the same shape of several streams up to 1.15
-    /// times as slow; the best median is the measure because a server that starts beside a build would learn a slow normal.
+    /// times as slow; the best median is the measure because a server that starts beside a build would learn a slow normal. How fast
+    /// a context is read is known less well than how long it is: it may be half as fast.
     fn slow(&self, paces: &[Pace]) -> Reading {
         let limit = |p: &Pace| if p.streams == 1 { 1.15 } else { 1.30 };
-        let times = |p: &Pace| p.median as f64 / p.best.max(1) as f64;
+        let took = |p: &Pace| p.median.saturating_add(p.keys);
+        let fair = |p: &Pace| p.best.max(1).saturating_add(p.keys.saturating_mul(2));
+        let times = |p: &Pace| took(p) as f64 / fair(p) as f64;
         let Some(worst) = paces.iter().max_by(|a, b| (times(a) / limit(a)).total_cmp(&(times(b) / limit(b)))) else { return Reading::default() };
         Reading::new(times(worst), limit(worst)).when(times(worst) > limit(worst), Warning, 0, || {
-            format!("Steps of {} take {}, {:.2} times their best median of {}.", shape(worst.streams, worst.k), ms(worst.median), times(worst), ms(worst.best))
+            let (of, took, fair) = (shape(worst.streams, worst.k), ms(took(worst)), ms(fair(worst)));
+            format!("Steps of {of} take {took}, {:.2} times the {fair} that their best median and their context allow.", times(worst))
         })
     }
 
@@ -467,7 +480,7 @@ mod tests {
     }
 
     fn pace(streams: u32, median: u32) -> Pace {
-        Pace { streams, k: 1, source: DraftSource::Mtp, median, best: 10_000, usual: median }
+        Pace { streams, k: 1, source: DraftSource::Mtp, median, best: 10_000, keys: 0, usual: median }
     }
 
     fn gpu(throttle: &[&str], others: u32) -> Gpu {

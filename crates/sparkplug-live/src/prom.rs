@@ -136,6 +136,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Dice;
 
     #[test]
     fn a_line_is_a_key_and_a_value() {
@@ -172,6 +173,60 @@ mod tests {
         assert_eq!((p.key("b"), p.key("ne")), (Some("b{x=\"1\"}"), None));
         p.read("");
         assert_eq!(p.len(), 0);
+    }
+
+    /// Series come, go and change places from page to page. What is known then is what the last page says, and whoever has got all the
+    /// changes knows it as well.
+    #[test]
+    fn a_page_after_many_others_reads_like_the_first_one() {
+        let mut dice = Dice(0x2545_F491_4F6C_DD1D);
+        let (mut page, mut viewer) = (Page::default(), BTreeMap::new());
+        for _ in 0..3_000 {
+            let mut keys: Vec<u64> = (0..24).filter(|_| dice.roll(3) > 0).collect();
+            for _ in 0..dice.roll(4) {
+                let n = keys.len() as u64;
+                if n > 0 {
+                    keys.swap(dice.roll(n) as usize, dice.roll(n) as usize);
+                }
+            }
+            let text: String = keys.iter().map(|k| format!("s{}{{x=\"{k}\"}} {}\n", k % 5, dice.roll(3))).collect();
+            page.read(&text);
+            let mut fresh = Page::default();
+            fresh.read(&text);
+            let all = |p: &Page| p.samples.iter().map(|s| (s.key.clone(), s.value)).collect::<Vec<_>>();
+            assert_eq!(all(&page), all(&fresh));
+            assert_eq!(page.len(), keys.len());
+            viewer.extend(page.changed().into_iter().map(|(k, v)| (k.to_string(), v)));
+            assert!(page.all().iter().all(|(k, v)| viewer.get(k) == Some(v)));
+            let sum = |name: &str| page.all().iter().filter(|(k, _)| k.starts_with(name)).map(|(_, v)| v).sum::<f64>();
+            assert_eq!(page.sum("s3").unwrap_or(0.0), sum("s3{"));
+        }
+    }
+
+    /// Lines of all the characters that mean something, in any order, and labels that hold any of them.
+    #[test]
+    fn no_line_is_too_odd_and_no_label_is_lost() {
+        const ODD: [char; 14] = ['a', '{', '}', '"', '\\', '=', ',', ' ', '\t', '\n', '1', '.', 'é', '#'];
+        let mut dice = Dice(0x2545_F491_4F6C_DD1D);
+        let mut any = |longest: u64| -> String {
+            let n = dice.roll(longest);
+            (0..n).map(|_| ODD[dice.roll(14) as usize]).collect()
+        };
+        for _ in 0..20_000 {
+            let line = any(24);
+            if let Some((key, _)) = sample(&line) {
+                assert!(line.trim().starts_with(key) && !key.is_empty(), "{line:?}");
+                label(key, "a");
+            }
+            let mut page = Page::default();
+            page.read(&line);
+            assert!(page.len() <= line.lines().count());
+
+            let (a, b) = (any(9), any(9));
+            let key = format!("n{{ba=\"{}\",a=\"{}\"}}", crate::export::quoted(&b), crate::export::quoted(&a));
+            assert_eq!(sample(&format!("{key} 2.5 7")), Some((key.as_str(), 2.5)));
+            assert_eq!((label(&key, "a"), label(&key, "ba"), label(&key, "b")), (Some(a), Some(b), None));
+        }
     }
 
     /// The requirement: the text of a real engine, every line of it, and labels with every escape there is.
