@@ -771,7 +771,7 @@ impl Ssd {
             if sent.is_empty() {
                 continue;
             }
-            if sent.iter().any(|r| r.committed() == Some(false)) {
+            if sent.iter().any(Receipt::refused) {
                 self.lost(slot as SlotId);
             } else if sent.iter().all(|r| r.committed() == Some(true)) {
                 self.saved(slot as SlotId);
@@ -1037,7 +1037,7 @@ enum Progress {
     WriterIsBehind,
     /// The writer has everything.
     Done,
-    /// The writer could not take a transaction.
+    /// The writer could not take a transaction, or has given one up.
     Lost,
 }
 
@@ -1088,11 +1088,15 @@ impl Spill {
             }
         }
         let Some(&(at, state)) = self.points.front() else { return Ok(Progress::Done) };
+        // The writer has given this one up, or one that it hangs from.
+        if self.txn.as_ref().is_some_and(SpillTxn::refused) || self.sent.iter().any(Receipt::refused) {
+            return Ok(Progress::Lost);
+        }
         if self.txn.is_none() {
             // Below the last KV strip that is there. If they all are, the GDP checkpoint hangs on its
             // own node, and one off the grid brings the strip that leads to it.
             self.next = self.written.min(at - at % grid);
-            self.txn = cache.begin(self.node(self.next));
+            self.txn = cache.begin_sized(self.node(self.next), cache.layout().path_bytes(self.next, at));
             if self.txn.is_none() {
                 return Ok(Progress::WriterIsBehind);
             }

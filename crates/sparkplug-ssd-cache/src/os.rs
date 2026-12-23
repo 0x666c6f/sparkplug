@@ -71,11 +71,14 @@ impl Vfs for OsVfs {
         Ok(Arc::new(OsFile { file: open_with(path, opts, false)?, direct: false }))
     }
 
-    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> bool {
+    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> io::Result<Option<bool>> {
         if cfg!(not(target_os = "linux")) {
-            return false;
+            return Ok(None);
         }
-        let Ok(file) = open_with(path, OpenOpts::READ, true) else { return false };
+        let file = match open_with(path, OpenOpts::READ, true) {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => return Ok(None),
+            opened => opened?,
+        };
         let start = offset / BLOCK * BLOCK;
         let mut buf = AlignedBuf::new((align_up(offset + bytes.len() as u64, BLOCK) - start) as usize);
         let mut n = 0;
@@ -86,10 +89,11 @@ impl Vfs for OsVfs {
                 Ok(0) => break,
                 // Less than a block is the end of the file.
                 Ok(got) => n += got,
-                Err(_) => return false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
             }
         }
-        buf[..n].get((offset - start) as usize..).is_some_and(|there| there.starts_with(bytes))
+        Ok(Some(buf[..n].get((offset - start) as usize..).is_some_and(|there| there.starts_with(bytes))))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -126,6 +130,17 @@ impl Vfs for OsVfs {
     }
 }
 
+/// Calls `call` again for as long as a signal gets in its way.
+#[cfg(target_os = "linux")]
+fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            done => return done,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl OsFile {
     /// `Ok(false)` if the filesystem does not know `mode`.
@@ -134,16 +149,18 @@ impl OsFile {
         if len == 0 {
             return Ok(true);
         }
-        // SAFETY: the descriptor is open for the duration of the call; fallocate touches no memory.
-        let rc = unsafe { libc::fallocate(self.file.as_raw_fd(), mode, offset as libc::off_t, len as libc::off_t) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => Ok(false),
-            _ => Err(e),
-        }
+        uninterrupted(|| {
+            // SAFETY: the descriptor is open for the duration of the call; fallocate touches no memory.
+            let rc = unsafe { libc::fallocate(self.file.as_raw_fd(), mode, offset as libc::off_t, len as libc::off_t) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => Ok(false),
+                _ => Err(e),
+            }
+        })
     }
 }
 
@@ -254,6 +271,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_signal_is_no_answer() {
+        let mut calls = 0;
+        let done = uninterrupted(|| {
+            calls += 1;
+            match calls {
+                1 | 2 => Err(io::Error::from_raw_os_error(libc::EINTR)),
+                n => Ok(n),
+            }
+        });
+        assert_eq!(done.unwrap(), 3);
+        let failed: io::Result<()> = uninterrupted(|| Err(io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(failed.unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn punching_a_hole_returns_its_blocks_and_reads_back_as_zeros() {
         let dir = tempfile::tempdir().unwrap();
         let f = OsVfs.open(&dir.path().join("seg"), OpenOpts::CREATE.direct(true)).unwrap();
@@ -291,25 +324,27 @@ mod tests {
         let mut bytes: Vec<u8> = (0..3 * B + 100).map(|i| (i % 251) as u8).collect();
         f.write_at(0, &bytes).unwrap();
         f.sync_data().unwrap();
-        // Where there is no direct I/O the answer is always no.
-        let can_tell = open_with(&path, OpenOpts::READ, true).is_ok();
+        let has = |offset: usize, bytes: &[u8]| OsVfs.on_drive(&path, offset as u64, bytes).unwrap();
+        // Where there is no direct I/O nobody can tell.
+        let direct = open_with(&path, OpenOpts::READ, true).is_ok();
+        let (yes, no) = (direct.then_some(true), direct.then_some(false));
         for (from, to) in [(0, bytes.len()), (B, 2 * B), (5, 15), (B - 3, 2 * B + 3), (3 * B, bytes.len()), (bytes.len() - 1, bytes.len())] {
-            assert_eq!(OsVfs.on_drive(&path, from as u64, &bytes[from..to]), can_tell, "{from}..{to}");
+            assert_eq!(has(from, &bytes[from..to]), yes, "{from}..{to}");
             let mut others = bytes[from..to].to_vec();
             *others.last_mut().unwrap() ^= 1;
-            assert!(!OsVfs.on_drive(&path, from as u64, &others), "{from}..{to}");
+            assert_eq!(has(from, &others), no, "{from}..{to}");
         }
         // The file ends where it ends, also in the middle of a block.
         for past in [bytes.len(), 4 * B, 9 * B + 1] {
-            assert!(!OsVfs.on_drive(&path, past as u64, &[0]), "{past}");
+            assert_eq!(has(past, &[0]), no, "{past}");
         }
         bytes.push(0);
-        assert!(!OsVfs.on_drive(&path, 3 * BLOCK, &bytes[3 * B..]));
+        assert_eq!(has(3 * B, &bytes[3 * B..]), no);
         // What was written and not flushed gets there first.
         bytes[B..2 * B].fill(7);
         f.write_at(BLOCK, &bytes[B..2 * B]).unwrap();
-        assert_eq!(OsVfs.on_drive(&path, BLOCK, &bytes[B..2 * B]), can_tell);
-        assert!(!OsVfs.on_drive(&dir.path().join("another"), 0, &[1]));
+        assert_eq!(has(B, &bytes[B..2 * B]), yes);
+        assert_eq!(OsVfs.on_drive(&dir.path().join("another"), 0, &[1]).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

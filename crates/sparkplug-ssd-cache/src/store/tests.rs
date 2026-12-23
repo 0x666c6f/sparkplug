@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE, TMP_SUFFIX};
+use crate::format::{manifest_file_name, segment_file_name, DEL_BYTES, EMPTY_FRAME_BYTES, MARKER_FILE, PUT_BYTES, TMP_SUFFIX, TOUCH_BYTES};
 use crate::key::{chain, key_of};
 use crate::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
 use crate::testing::{audit, exact, exact_up_to, fill_node, prompt, restore, spill, Collected};
@@ -101,6 +101,23 @@ fn entry(cache: &SsdPrefixCache, kind: Kind, position: u64) -> Entry {
     let all: Vec<Entry> = cache.entries().into_iter().filter(|e| e.kind == kind && e.position == position).collect();
     assert_eq!(all.len(), 1, "exactly one {} at {position}", kind.name());
     all[0].clone()
+}
+
+/// The restore points, the one that was used last at the end.
+fn by_use(cache: &SsdPrefixCache) -> Vec<Key> {
+    let mut all: Vec<Entry> = cache.entries().into_iter().filter(|e| e.kind == Kind::Checkpoint).collect();
+    all.sort_unstable_by_key(|e| e.tick);
+    all.iter().map(|e| e.key).collect()
+}
+
+/// The restore point that `spill(cache, &path(seed, 4), &[32])` saves.
+fn restore_point(cache: &SsdPrefixCache, seed: u64) -> Key {
+    key_of(cache.root(), &path(seed, 4)[..32], STRIDE as usize)
+}
+
+/// How many bytes of operations the last frame of the manifest has, if it fits in a block.
+fn last_frame(cache: &SsdPrefixCache) -> usize {
+    (cache.stats().manifest_bytes % BLOCK) as usize - EMPTY_FRAME_BYTES
 }
 
 /// The deepest restore of `tokens` from nothing, checked byte for byte; `None` on a miss.
@@ -688,12 +705,283 @@ fn a_path_larger_than_the_budget_is_refused_and_leaves_nothing() {
     // Twelve strips and a GDP checkpoint are 57,344 B: more than everything the budget allows.
     assert_eq!(spill(&cache, &path(2, 12), &[96]), 1);
     let s = cache.stats();
-    assert_eq!((s.txns_refused, s.txns_committed, s.live_bytes), (1, 1, 0), "making room evicted what was there, and it still did not fit");
+    assert_eq!((s.txns_refused, s.txns_committed, s.evicted_checkpoints), (1, 1, 0));
+    assert_eq!((rig.log_bytes(), s.live_bytes), (PATH, PATH), "nothing went for what cannot fit");
+    assert_eq!(restored(&cache, &small), Some(32), "the store still works");
+    // Without a word of how long it is that shows only when nothing is left to evict.
+    let long = path(2, 12);
+    let records = raw_path(&cache, &long, 12, true);
+    let mut txn = cache.begin(cache.root()).unwrap();
+    for some in records.chunks(7) {
+        let mut chunk = cache.chunk().unwrap();
+        for r in some {
+            fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+        }
+        txn.submit(chunk);
+    }
+    let receipt = txn.commit().unwrap();
+    assert!(cache.flush(WAIT));
+    let s = cache.stats();
+    assert_eq!((receipt.committed(), s.txns_refused, s.evicted_checkpoints, s.live_bytes), (Some(false), 2, 1, 0));
     assert_eq!(rig.log_bytes(), 0);
-    assert!(cache.entries().is_empty());
     cache.check().unwrap();
-    assert_eq!(spill(&cache, &small, &[32]), 1, "the store still works");
+    assert_eq!(spill(&cache, &small, &[32]), 1);
     assert_eq!(restored(&cache, &small), Some(32));
+}
+
+#[test]
+fn a_transaction_that_can_never_fit_costs_nothing() {
+    let rig = Rig::new();
+    let other = Rig { sim: rig.sim.clone(), root: rig.root.clone(), ns: ns("a running build") };
+    let (served, _) = other.open(cfg(1 << 20));
+    spill(&served, &path(9, 4), &[32]);
+    // Two conversations fit beside what the other process has, and a third one of the same size takes the place of the
+    // older of them.
+    let (cache, report) = rig.open(cfg(4 * PATH));
+    let talks = [path(1, 4), path(2, 4)];
+    for tokens in &talks {
+        assert_eq!(spill(&cache, tokens, &[32]), 1);
+    }
+    // This one would fit into the budget, but for the other process, whose namespace nobody may touch.
+    let long = path(3, 16);
+    assert!(cache.fits_path(128));
+    for tries in 1..=3 {
+        spill(&cache, &long, &[128]);
+        let s = cache.stats();
+        assert_eq!((s.txns_refused, s.evicted_checkpoints, s.stale_namespaces_removed), (tries, 0, 0));
+    }
+    // Nor does one that is longer than anything can be.
+    let endless = cache.begin_sized(cache.root(), u64::MAX).unwrap();
+    assert!(cache.flush(WAIT));
+    assert!(endless.refused());
+    drop(endless);
+    assert_eq!((cache.stats().txns_refused, cache.stats().evicted_checkpoints), (4, 0));
+    // Its first half has room, and the rest of it is refused beside that.
+    assert_eq!(spill(&cache, &long, &[32, 128]), 2);
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.txns_refused, s.evicted_checkpoints), (3, 5, 1));
+    assert_eq!((restored(&cache, &talks[0]), restored(&cache, &talks[1]), restored(&cache, &long)), (None, Some(32), Some(32)));
+    // Once the other process is gone, its namespace goes first.
+    drop(served);
+    assert_eq!(spill(&cache, &long, &[128]), 1);
+    let s = cache.stats();
+    assert_eq!((s.stale_namespaces_removed, s.txns_refused, s.foreign_bytes), (1, 5, 0), "{report:?}");
+    assert_eq!(restored(&cache, &long), Some(128));
+}
+
+/// A store with six conversations on a filesystem that has room for one more of them above the `reserve`. The manifest
+/// holds storage of `slack` bytes.
+fn six_talks(reserve: u64, slack: u64) -> (Rig, SsdPrefixCache) {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { min_free_bytes: reserve, manifest_slack_bytes: slack, ..cfg(1 << 20) });
+    for seed in 1..=6 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + reserve + PATH);
+    (rig, cache)
+}
+
+#[test]
+fn a_quota_that_is_used_up_is_met_like_the_budget() {
+    let (rig, cache) = six_talks(0, 64 << 10);
+    // The filesystem says that there is plenty, and takes no more than the quota allows.
+    rig.sim.set_quota(true);
+    for seed in 7..=20 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        assert_eq!(restored(&cache, &path(seed, 4)), Some(32), "{seed}");
+        // What there was room for of a chunk that did not fit has gone back.
+        let s = cache.stats();
+        assert_eq!((rig.log_bytes(), s.dead_bytes), (s.live_bytes, 0));
+    }
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.txns_refused, s.write_errors), (20, 0, 0));
+    assert!(cache.writes_enabled());
+    audit(&cache).unwrap();
+    // All of it survives a power cut.
+    let entries = cache.entries().len();
+    let after = Rig { sim: rig.sim.image().materialize(Unsynced::Dropped, DirOps::Undone), ..Rig::new() };
+    let (cache, _) = after.open(cfg(1 << 20));
+    assert_eq!((cache.entries().len(), restored(&cache, &path(20, 4))), (entries, Some(32)));
+}
+
+#[test]
+fn of_a_chunk_that_does_not_fit_nothing_stays() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { manifest_slack_bytes: 64 << 10, ..cfg(1 << 20) });
+    rig.sim.set_quota(true);
+    rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + PATH / 2);
+    // Half of it gets there, and there is nothing to give up for the other half.
+    spill(&cache, &path(1, 4), &[32]);
+    let s = cache.stats();
+    assert_eq!((s.txns_refused, s.write_errors, s.dead_bytes, rig.log_bytes()), (1, 0, 0, 0));
+    rig.sim.set_quota(false);
+    rig.sim.set_capacity(u64::MAX);
+    assert_eq!(spill(&cache, &path(1, 4), &[32]), 1);
+    assert_eq!((restored(&cache, &path(1, 4)), rig.log_bytes()), (Some(32), PATH));
+}
+
+/// A drive that fails even that gets no more writes. What it has taken is there, and counts.
+#[test]
+fn a_part_of_a_chunk_that_cannot_be_cut_off_is_counted() {
+    let rig = Rig::new();
+    let config = SsdCacheConfig { manifest_slack_bytes: 64 << 10, ..cfg(1 << 20) };
+    let (cache, _) = rig.open(config.clone());
+    assert_eq!(spill(&cache, &path(1, 4), &[32]), 1);
+    rig.sim.set_quota(true);
+    rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + PATH / 2);
+    rig.sim.inject(Fault { kind: OpKind::SetLen, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+    spill(&cache, &path(2, 4), &[32]);
+    let s = cache.stats();
+    assert_eq!((s.write_errors, s.writes_disabled, s.evicted_checkpoints), (1, true, 0));
+    assert_eq!((s.live_bytes, s.dead_bytes, rig.log_bytes()), (PATH, PATH / 2, PATH + PATH / 2));
+    drop(cache);
+    // The next open can.
+    let (cache, _) = rig.open(config);
+    assert_eq!((cache.stats().dead_bytes, rig.log_bytes()), (0, PATH));
+    assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+}
+
+/// A store with forty conversations, and nothing left for it.
+fn forty_talks(config: SsdCacheConfig) -> (Rig, SsdPrefixCache) {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { manifest_slack_bytes: 64 << 10, budget_bytes: 4 << 20, ..config });
+    for seed in 1..=40 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    rig.sim.set_quota(true);
+    rig.sim.fill();
+    (rig, cache)
+}
+
+/// Spills a hundred conversations of so many strips that all are refused, each after `prepare`. Returns after which of
+/// them something had been given up, and how many restore points in all.
+fn sacrifices(cache: &SsdPrefixCache, strips: u64, prepare: impl Fn()) -> (Vec<u64>, u64) {
+    let start = cache.stats();
+    let mut evicted = start.evicted_checkpoints;
+    let mut at = vec![];
+    for n in 1..=100 {
+        prepare();
+        spill(cache, &path(1000 + n, strips), &[strips * STRIDE]);
+        let s = cache.stats();
+        assert_eq!((s.txns_refused - start.txns_refused, s.txns_committed), (n, start.txns_committed));
+        if s.evicted_checkpoints > evicted {
+            at.push(n);
+        }
+        evicted = s.evicted_checkpoints;
+    }
+    (at, evicted - start.evicted_checkpoints)
+}
+
+#[test]
+fn a_write_that_never_finds_room_does_not_cost_the_cache() {
+    for (kind, talks_per_segment, strips) in [(OpKind::Write, 100, 4), (OpKind::Create, 40, 4), (OpKind::Write, 100, 12)] {
+        let (rig, cache) = forty_talks(SsdCacheConfig { segment_bytes: talks_per_segment * PATH, ..cfg(0) });
+        // Somebody else is faster, whatever is given up. Of a long conversation the first chunk finds room every time.
+        let long = strips > 4;
+        let refused = || {
+            rig.sim.clear_faults();
+            if long {
+                rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + 2 * PATH);
+            }
+            for i in 0..20 {
+                rig.sim.inject(Fault { kind, path_contains: "seg-".into(), nth: (long && i == 0) as u64, error: std::io::ErrorKind::StorageFull });
+            }
+        };
+        let (at, evicted) = sacrifices(&cache, strips, refused);
+        // The first time a little more goes, to be done with it.
+        assert_eq!((at, evicted), (vec![1, 3, 7, 15, 31, 63], 7 + 5), "{kind:?}, {strips} strips");
+        let s = cache.stats();
+        assert_eq!((s.write_errors, s.writes_disabled), (0, false));
+        assert_eq!((rig.log_bytes(), s.dead_bytes), (s.live_bytes, 0), "{kind:?}, {strips} strips");
+        // There is room again.
+        rig.sim.clear_faults();
+        rig.sim.set_capacity(u64::MAX);
+        assert_eq!(spill(&cache, &path(41, strips), &[strips * STRIDE]), 1);
+        assert_eq!(restored(&cache, &path(41, strips)), Some(strips * STRIDE));
+        assert_eq!(cache.stats().evicted_checkpoints, s.evicted_checkpoints);
+        // And the next time that there is none, nobody has to wait.
+        rig.sim.inject(Fault { kind: OpKind::Write, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::QuotaExceeded });
+        assert_eq!(spill(&cache, &path(42, 4), &[32]), 1);
+        assert_eq!(restored(&cache, &path(42, 4)), Some(32));
+    }
+}
+
+/// Somebody else takes what the store has given back, once, and stays at the limit from then on.
+#[test]
+fn a_lost_race_for_the_last_storage_does_not_end_the_saving() {
+    let (rig, cache) = forty_talks(cfg(0));
+    let before = cache.stats();
+    rig.sim.inject(Fault { kind: OpKind::Write, path_contains: "seg-".into(), nth: 1, error: std::io::ErrorKind::QuotaExceeded });
+    spill(&cache, &path(100, 4), &[32]);
+    assert_eq!((rig.sim.pending_faults(), cache.stats().txns_refused), (0, 1));
+    rig.sim.fill();
+    for seed in 101..=120 {
+        spill(&cache, &path(seed, 4), &[32]);
+    }
+    let s = cache.stats();
+    assert_eq!((s.txns_committed - before.txns_committed, s.txns_refused, s.write_errors), (19, 2, 0), "one had to wait");
+    assert_eq!(restored(&cache, &path(120, 4)), Some(32));
+    audit(&cache).unwrap();
+}
+
+/// Storage comes back with a whole log segment there, and the least recently used restore points are in several of them.
+#[test]
+fn a_quota_is_met_without_hole_punching_too() {
+    let rig = Rig::new();
+    rig.sim.set_punch_supported(false);
+    rig.sim.set_reserve_supported(true);
+    let (cache, _) = rig.open(SsdCacheConfig { segment_bytes: 8 * PATH, manifest_slack_bytes: 64 << 10, ..cfg(4 << 20) });
+    for seed in 1..=40 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    for seed in (1..=40).filter(|seed| seed % 8 < 2) {
+        assert_eq!(restored(&cache, &path(seed, 4)), Some(32));
+    }
+    rig.sim.set_quota(true);
+    rig.sim.fill();
+    for seed in 101..=140 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        assert_eq!(restored(&cache, &path(seed, 4)), Some(32), "{seed}: {:?}", cache.stats());
+    }
+    let s = cache.stats();
+    assert_eq!((s.txns_refused, s.write_errors), (0, 0));
+    assert_eq!(rig.log_bytes(), s.live_bytes + s.dead_bytes);
+}
+
+#[test]
+fn a_filesystem_that_gives_storage_back_late_does_not_cost_the_cache() {
+    let (rig, cache) = six_talks(200_000, 0);
+    assert_eq!(spill(&cache, &path(7, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.live_checkpoints), (0, 7), "there was room for one more");
+    // What is given up from now on does not show before the filesystem's next commit.
+    rig.sim.set_late(true);
+    spill(&cache, &path(8, 4), &[32]);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.txns_refused), (1, 1), "what was lacking has been given up, and not the rest");
+    rig.sim.set_late(false);
+    assert_eq!(spill(&cache, &path(8, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.txns_refused, s.live_checkpoints), (1, 1, 7));
+    assert_eq!(restored(&cache, &path(8, 4)), Some(32));
+}
+
+/// A snapshot of the filesystem holds on to every block that it has seen.
+#[test]
+fn storage_that_never_comes_back_does_not_cost_the_cache() {
+    let reserve = 200_000;
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { min_free_bytes: reserve, ..cfg(4 << 20) });
+    for seed in 1..=40 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + reserve);
+    rig.sim.set_late(true);
+    let (at, evicted) = sacrifices(&cache, 4, || ());
+    assert_eq!((at, evicted), (vec![1, 3, 7, 15, 31, 63], 6));
+    rig.sim.set_late(false);
+    assert_eq!(spill(&cache, &path(41, 4), &[32]), 1);
+    assert_eq!(restored(&cache, &path(41, 4)), Some(32));
 }
 
 #[test]
@@ -1089,6 +1377,31 @@ fn a_late_restore_does_not_drop_what_came_in_place_of_a_damaged_record() {
     }
 }
 
+/// A damaged node goes whoever holds it, and its path may be written again before everybody has let go. Whoever held
+/// the old one has no claim on the new one, and takes away nobody else's.
+#[test]
+fn a_late_restore_does_not_let_go_of_what_another_one_holds() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(2 * PATH + 8192));
+    let tokens = path(1, 4);
+    spill(&cache, &tokens, &[32]);
+    let late = cache.find(&tokens, 0, 34, STRIDE).unwrap();
+    rig.damage(&entry(&cache, Kind::Kv, 8).loc, |rec| rec[300] ^= 1);
+    assert!(restore(&cache, &tokens, 0, 34, STRIDE).unwrap().is_err());
+    assert!(cache.flush(WAIT));
+    assert_eq!((cache.entries().len(), spill(&cache, &tokens, &[32])), (0, 1));
+    let held = cache.find(&tokens, 0, 34, STRIDE).unwrap();
+    drop(late);
+    // Three more paths come and go in the room that is left.
+    for seed in 2..5 {
+        spill(&cache, &path(seed, 4), &[32]);
+    }
+    assert_eq!(cache.stats().evicted_checkpoints, 2);
+    let mut got = Collected::default();
+    assert_eq!(held.run(&tokens, &mut got), Ok(32));
+    exact(&cache, &tokens, 0, 32, &got).unwrap();
+}
+
 /// The writer may be busy for a while, or have no room to record a deletion. Until it gets to a bad GDP
 /// checkpoint, lookups pass it by and find what lies deeper.
 #[test]
@@ -1176,6 +1489,179 @@ fn a_manifest_that_cannot_be_read_fails_the_open_and_costs_nothing() {
     }
 }
 
+/// Every transaction has blocks of the manifest to itself. If one of them goes bad, the others were acknowledged all the
+/// same, those that came later too.
+#[test]
+fn a_bad_block_of_the_manifest_costs_the_transaction_it_belongs_to() {
+    let config = SsdCacheConfig { manifest_slack_bytes: 1 << 20, ..cfg(1 << 20) };
+    let rig = Rig::new();
+    let (cache, _) = rig.open(config.clone());
+    let manifest = rig.dir().join(manifest_file_name(1));
+    // The third one goes on from the second, and the sixth from the fifth.
+    let long = |seed: u64| (path(seed, 8), [32, 64]);
+    for (tokens, points) in [(path(1, 4), [32, 32]), long(2), (path(4, 4), [32, 32]), long(5)] {
+        spill(&cache, &tokens, &points);
+    }
+    let there = |cache: &SsdPrefixCache| [path(1, 4), path(2, 8), path(4, 4), path(5, 8)].map(|tokens| restored(cache, &tokens));
+    assert_eq!((there(&cache), cache.stats().txns_committed), ([Some(32), Some(64), Some(32), Some(64)], 6));
+    // Killed here, so that nothing is written behind the last of them.
+    let image = rig.sim.image();
+    drop(cache);
+    let left = [
+        [None, Some(64), Some(32), Some(64)],
+        // What hangs from a transaction that is lost goes with it.
+        [Some(32), None, Some(32), Some(64)],
+        [Some(32), Some(32), Some(32), Some(64)],
+        [Some(32), Some(64), None, Some(64)],
+        [Some(32), Some(64), Some(32), None],
+        [Some(32), Some(64), Some(32), Some(32)],
+    ];
+    for (i, left) in left.into_iter().enumerate() {
+        for zeros in [true, false] {
+            let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+            let mut bytes = rig.sim.read_file(&manifest).unwrap();
+            let len = bytes.len();
+            let block = &mut bytes[(i + 1) * BLOCK as usize..((i + 2) * BLOCK as usize).min(len)];
+            if zeros {
+                block.fill(0);
+            } else {
+                block[40] ^= 1;
+            }
+            rig.sim.overwrite(&manifest, bytes);
+            let (cache, report) = rig.open(config.clone());
+            let state = format!("transaction {i}, zeros: {zeros}");
+            assert_eq!(there(&cache), left, "{state}");
+            // Of the last one nobody can say that it had ever been whole.
+            assert_eq!((report.lost_frames, report.torn_tail), if i < 5 { (1, false) } else { (0, true) }, "{state}");
+            assert_eq!(audit(&cache).unwrap() as u64, report.strips + report.checkpoints, "{state}");
+            assert_eq!((report.live_bytes, rig.log_bytes()), (cache.stats().live_bytes, report.live_bytes), "{state}: what is lost takes no room");
+            // It is saved again, and the next open has nothing to report.
+            for (tokens, points) in [(path(1, 4), [32, 32]), long(2), (path(4, 4), [32, 32]), long(5)] {
+                spill(&cache, &tokens, &points);
+            }
+            drop(cache);
+            let (cache, report) = rig.open(config.clone());
+            assert_eq!((report.lost_frames, report.torn_tail, report.dropped_records), (0, false, 0), "{state}");
+            assert_eq!(there(&cache), [Some(32), Some(64), Some(32), Some(64)], "{state}");
+        }
+    }
+}
+
+#[test]
+fn a_bad_block_of_the_snapshot_costs_a_few_conversations_and_not_all_of_them() {
+    const TALKS: u64 = 40;
+    let rig = Rig::new();
+    let config = SsdCacheConfig { segment_bytes: 1 << 20, ..cfg(64 << 20) };
+    let (cache, _) = rig.open(config.clone());
+    let talks: Vec<Vec<u32>> = (0..TALKS).map(|seed| path(seed, 25)).collect();
+    for tokens in &talks {
+        assert_eq!(spill(&cache, tokens, &[120, 200]), 2);
+    }
+    drop(cache);
+    // Another open writes all of it down as one snapshot.
+    let (_, report) = rig.open(config.clone());
+    let manifest = rig.dir().join(manifest_file_name(report.generation));
+    let (image, whole) = (rig.sim.image(), rig.sim.read_file(&manifest).unwrap());
+    let blocks = whole.len() / BLOCK as usize;
+    assert!(blocks > 30 && report.lost_frames == 0, "{blocks} blocks");
+    for block in 0..=blocks {
+        let rig = Rig { sim: image.materialize(Unsynced::Kept, DirOps::Kept), ..Rig::new() };
+        let mut bytes = whole.clone();
+        bytes[block * BLOCK as usize..].iter_mut().take(BLOCK as usize).for_each(|b| *b = 0);
+        rig.sim.overwrite(&manifest, bytes);
+        let (cache, _) = rig.open(config.clone());
+        let hit = talks.iter().filter(|tokens| restored(&cache, tokens) != Some(200)).count();
+        // Of three frames at most, which are 96 records, and every conversation has 27.
+        assert!((1..=5).contains(&hit), "block {block} costs {hit} conversations");
+    }
+}
+
+/// The header says little that does not follow from where the file is and what it is called.
+#[test]
+fn a_manifest_with_a_bad_header_still_says_what_is_there() {
+    let rig = Rig::new();
+    let config = SsdCacheConfig { manifest_slack_bytes: 1 << 20, ..cfg(1 << 20) };
+    let (cache, _) = rig.open(config.clone());
+    let paths = [1, 2, 3].map(|seed| path(seed, 4));
+    paths.iter().for_each(|p| assert_eq!(spill(&cache, p, &[16, 32]), 2));
+    let records = cache.entries().len();
+    drop(cache);
+    let there = |cache: &SsdPrefixCache| paths.iter().map(|p| restored(cache, p)).collect::<Vec<_>>();
+    // The first generation has them in appended frames, and the second in its snapshot.
+    for generation in 1..3 {
+        let manifest = rig.dir().join(manifest_file_name(generation));
+        let mut bytes = rig.sim.read_file(&manifest).unwrap();
+        bytes[70] ^= 1;
+        rig.sim.overwrite(&manifest, bytes);
+        let (cache, report) = rig.open(config.clone());
+        assert_eq!((report.replayed_generation, report.generation, report.orphan_segments), (Some(generation), generation + 1, 0));
+        assert_eq!((there(&cache), audit(&cache)), (vec![Some(32); 3], Ok(records)));
+    }
+    // A manifest that belongs somewhere else is none, however good it is.
+    let foreign = Rig { sim: rig.sim.clone(), root: rig.root.clone(), ns: ns("b") };
+    drop(foreign.open(SsdCacheConfig { budget_bytes: 64 << 20, ..config.clone() }));
+    let theirs = rig.sim.read_file(&foreign.dir().join(manifest_file_name(1))).unwrap();
+    rig.sim.overwrite(&rig.dir().join(manifest_file_name(3)), theirs);
+    let (cache, report) = rig.open(config);
+    assert_eq!((report.replayed_generation, there(&cache)), (None, vec![None; 3]));
+}
+
+/// A record was deleted and later written again, and of all that the manifest has lost the deletion. Then it names two
+/// records under one name, and the first of them reads as zeros.
+#[test]
+fn of_two_records_under_one_name_the_later_one_counts() {
+    let config = SsdCacheConfig { manifest_slack_bytes: 1 << 20, ..cfg(1 << 20) };
+    // The first strip is found bad, and with it goes the whole path; or a GDP checkpoint, which goes alone.
+    for (bad, again, left) in [((Kind::Kv, 8), &[16][..], 3), ((Kind::Checkpoint, 16), &[16, 32], 6)] {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(config.clone());
+        let tokens = path(1, 4);
+        spill(&cache, &tokens, &[16, 32]);
+        rig.damage(&entry(&cache, bad.0, bad.1).loc, |rec| rec[300] ^= 1);
+        let _ = restore(&cache, &tokens, 0, bad.1.max(16), 1);
+        assert!(cache.flush(WAIT));
+        assert_eq!(cache.stats().corrupt_records, 1);
+        assert_eq!(spill(&cache, &tokens, again), 1);
+        let now: std::collections::BTreeSet<u64> = cache.entries().iter().map(|e| e.seq).collect();
+        assert_eq!((now.len(), audit(&cache)), (left, Ok(left)));
+        let image = rig.sim.image();
+        drop(cache);
+        // The snapshot, two restore points, the deletion, and what was written again.
+        let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+        let manifest = rig.dir().join(manifest_file_name(1));
+        let mut bytes = rig.sim.read_file(&manifest).unwrap();
+        assert_eq!(bytes.len().div_ceil(BLOCK as usize), 5);
+        bytes[3 * BLOCK as usize + 40] ^= 1;
+        rig.sim.overwrite(&manifest, bytes);
+        let (cache, report) = rig.open(config.clone());
+        assert_eq!(report.lost_frames, 1);
+        assert_eq!(cache.entries().iter().map(|e| e.seq).collect::<std::collections::BTreeSet<_>>(), now, "{bad:?}");
+        assert_eq!((restored(&cache, &tokens), audit(&cache)), (again.last().copied(), Ok(left)), "{bad:?}");
+    }
+}
+
+/// A record is known by its number, its log segment and its place in there. A store that has become empty goes on
+/// counting where it was, however often it is opened.
+#[test]
+fn no_number_is_used_twice() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    spill(&cache, &path(1, 4), &[32]);
+    let used: Vec<(u64, u32)> = cache.entries().iter().map(|e| (e.seq, e.loc.segment)).collect();
+    assert_eq!(cache.distrust(0, WAIT), Ok(5));
+    drop(cache);
+    for _ in 0..3 {
+        drop(rig.open(cfg(1 << 20)));
+    }
+    let (cache, _) = rig.open(cfg(1 << 20));
+    assert_eq!(rig.log_bytes(), 0);
+    assert!(used.iter().all(|(seq, _)| *seq < cache.mark()), "the next record gets number {}", cache.mark());
+    spill(&cache, &path(1, 4), &[32]);
+    for e in cache.entries() {
+        assert!(used.iter().all(|(seq, segment)| *seq != e.seq && *segment != e.loc.segment), "record {} in log segment {}", e.seq, e.loc.segment);
+    }
+}
+
 /// A crash can bring back a manifest that a newer one had replaced. It names records that were
 /// deleted since and none that were added, so it does not stand in for the newer one while that
 /// cannot be read.
@@ -1217,6 +1703,40 @@ fn an_older_manifest_does_not_stand_in_for_one_that_cannot_be_read() {
 
 /// Whichever look at the filesystem fails while the store opens — an open, a read, a stat, a
 /// listing — nothing that was committed is lost by it.
+/// The manifest before the last one is still there if it could not be removed. It says what the snapshot of the last one
+/// did, which was taken at its end, and nothing of what was saved since.
+#[test]
+fn an_older_manifest_makes_up_for_a_damaged_snapshot() {
+    for later in [0, 3] {
+        let rig = Rig::new();
+        let config = SsdCacheConfig { manifest_slack_bytes: 8 * BLOCK, ..cfg(1 << 20) };
+        let (cache, _) = rig.open(config.clone());
+        rig.sim.inject(Fault { kind: OpKind::Remove, path_contains: "MANIFEST".into(), nth: 0, error: std::io::ErrorKind::Other });
+        let mut saved = 0;
+        while cache.stats().manifest_rewrites == 0 {
+            saved += 1;
+            assert_eq!(spill(&cache, &path(saved, 4), &[32]), 1);
+        }
+        for seed in saved + 1..=saved + later {
+            assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+            saved = seed;
+        }
+        assert_eq!((cache.stats().manifest_rewrites, cache.stats().evicted_checkpoints), (1, 0));
+        // Killed here: a stop would write one more frame.
+        let rig = Rig { sim: SimFs::resume(&rig.sim.image()), ..Rig::new() };
+        drop(cache);
+        // The first frame of the snapshot goes bad. The others say again what the older one does.
+        let last = rig.dir().join(manifest_file_name(2));
+        assert!(rig.sim.read_file(&last).is_some() && rig.sim.read_file(&rig.dir().join(manifest_file_name(1))).is_some());
+        rig.sim.open(&last, OpenOpts::WRITE).unwrap().write_at(1000, &[7]).unwrap();
+        let (cache, report) = rig.open(config);
+        let there: Vec<u64> = (1..=saved).filter(|&seed| restored(&cache, &path(seed, 4)) == Some(32)).collect();
+        assert_eq!(there, (1..=saved).collect::<Vec<_>>(), "{later} saved since: {report:?}");
+        assert_eq!((report.replayed_generation, report.lost_frames, report.dropped_records), (Some(2), 1, 0));
+        assert_eq!(rig.log_bytes(), saved * PATH);
+    }
+}
+
 #[test]
 fn no_single_failed_look_at_open_loses_an_entry() {
     let rig = Rig::new();
@@ -1288,6 +1808,46 @@ fn a_node_whose_checkpoint_was_dropped_under_a_reader_is_pruned_when_the_reader_
     assert!(cache.entries().is_empty());
     assert_eq!(rig.log_bytes(), 0);
     cache.check().unwrap();
+}
+
+/// A deletion that there is no storage to record waits for some. Nobody finds what it is for.
+#[test]
+fn what_a_reader_lets_go_of_waits_until_its_deletion_can_be_recorded() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { manifest_slack_bytes: 4 * BLOCK, ..cfg(1 << 20) });
+    let talks: Vec<Vec<u32>> = (1..=8).map(|seed| path(seed, 4)).collect();
+    for tokens in &talks {
+        assert_eq!(spill(&cache, tokens, &[32]), 1);
+    }
+    for e in cache.entries().iter().filter(|e| e.kind == Kind::Checkpoint) {
+        rig.damage(&e.loc, |rec| rec[RECORD_HEADER_BYTES + 7] ^= 1);
+    }
+    // Somebody else has all the room there is, and takes what a deletion gives back. So each one uses up some of the storage
+    // that the manifest has in hand. Another reader still holds the strips.
+    rig.sim.fill();
+    rig.sim.set_rival(1, 1);
+    let mut held = vec![];
+    for tokens in talks.iter().take_while(|_| cache.waiting_deletions() == 0) {
+        held.push(cache.find(tokens, 0, 34, STRIDE).unwrap());
+        assert!(cache.find(tokens, 0, 34, STRIDE).unwrap().run(tokens, &mut Collected::default()).is_err());
+        assert!(cache.flush(WAIT));
+    }
+    let (found, left) = (held.len(), talks.len() - held.len());
+    assert!(found > 1 && left > 0, "{found} of them have been found to be bad");
+    assert_eq!((cache.stats().live_checkpoints as usize, cache.waiting_deletions()), (left + 1, 1));
+    // When it lets go they lead nowhere.
+    drop(held);
+    assert!(cache.flush(WAIT));
+    cache.check().unwrap();
+    let s = cache.stats();
+    assert_eq!((s.live_strips, cache.waiting_deletions(), s.write_errors, s.writes_disabled), (32, found, 0, false));
+    assert!(talks[..found].iter().all(|tokens| cache.find(tokens, 0, 34, STRIDE).is_none()));
+
+    rig.sim.set_rival(0, 0);
+    rig.sim.set_capacity(u64::MAX);
+    assert!(cache.flush(WAIT));
+    cache.check().unwrap();
+    assert_eq!((cache.waiting_deletions(), cache.entries().len(), rig.log_bytes()), (0, 5 * left, PATH * left as u64));
 }
 
 #[test]
@@ -1553,6 +2113,104 @@ fn a_distrust_does_not_wait_forever_for_a_drive_that_hangs() {
     assert!(cache.entries().is_empty());
 }
 
+#[test]
+fn a_flush_does_not_wait_longer_than_it_was_told_to() {
+    let rig = Rig::new();
+    let door = Arc::new(Door::default());
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(door.clone()), ..cfg(1 << 20) });
+    door.close(true);
+    raw_open(&cache, cache.root(), &raw_path(&cache, &path(1, 4), 4, true)).commit().unwrap();
+    door.until(|s| s.writer_is_there);
+    // First the writer does not answer, and then its queue is full.
+    let (answer, answers) = std::sync::mpsc::channel();
+    let asking = cache.clone();
+    let asks = std::thread::spawn(move || (0..40).for_each(|_| answer.send(asking.flush(Duration::from_millis(2))).unwrap()));
+    for i in 0..40 {
+        assert_eq!(answers.recv_timeout(WAIT), Ok(false), "flush {i}");
+    }
+    asks.join().unwrap();
+    door.close(false);
+    assert!(cache.flush(WAIT));
+    assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+}
+
+#[test]
+fn whoever_closes_a_store_waits_for_the_writer_and_whoever_watches_it_does_not() {
+    let rig = Rig::new();
+    let door = Arc::new(Door::default());
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(door.clone()), ..cfg(1 << 20) });
+    door.close(true);
+    raw_open(&cache, cache.root(), &raw_path(&cache, &path(1, 4), 4, true)).commit().unwrap();
+    door.until(|s| s.writer_is_there);
+    // Somebody reads the counters at the moment the engine goes.
+    let monitor = cache.downgrade();
+    let reading = monitor.upgrade().unwrap();
+    let (closed, is_closed) = std::sync::mpsc::channel();
+    let closing = std::thread::spawn(move || {
+        drop(cache);
+        closed.send(()).unwrap();
+    });
+    let early = is_closed.recv_timeout(Duration::from_millis(50));
+    door.close(false);
+    assert!(early.is_err(), "a process that ends now takes the writer with it, whatever that is doing");
+    is_closed.recv_timeout(WAIT).unwrap();
+    closing.join().unwrap();
+    assert_eq!(reading.stats().txns_committed, 1);
+    drop(reading);
+    assert!(monitor.upgrade().is_none());
+    assert_eq!(restored(&rig.open(cfg(1 << 20)).0, &path(1, 4)), Some(32));
+}
+
+/// The engine that turned out to compute wrong things ends, and whoever found that out asks at the same moment.
+#[test]
+fn a_distrust_that_comes_while_the_store_is_closed_is_heard() {
+    let rig = Rig::new();
+    let door = Arc::new(Door::default());
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(door.clone()), ..cfg(1 << 20) });
+    let mark = cache.mark();
+    door.close(true);
+    raw_open(&cache, cache.root(), &raw_path(&cache, &path(1, 4), 4, true)).commit().unwrap();
+    door.until(|s| s.writer_is_there);
+    // Both are in the queue before the writer gets to either.
+    let (done, answer) = std::sync::mpsc::channel();
+    cache.link().tx.send(Msg::Shutdown).unwrap();
+    cache.link().tx.send(Msg::Distrust { since: mark, done }).unwrap();
+    door.close(false);
+    assert_eq!(answer.recv_timeout(WAIT), Ok(Ok(5)));
+    drop(cache);
+    assert_eq!(restored(&rig.open(cfg(1 << 20)).0, &path(1, 4)), None);
+}
+
+/// Ends the writer thread as a defect of the store would: with a panic, right after a commit.
+struct Defect;
+
+impl Observer for Defect {
+    fn committed(&self, _: &[(Kind, Key)]) {
+        panic!("a defect, for a test");
+    }
+}
+
+#[test]
+fn a_writer_that_is_gone_is_not_taken_for_one_that_is_busy() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let (a, b) = (path(1, 4), path(2, 4));
+    assert_eq!(spill(&cache, &a, &[32]), 1);
+    drop(cache);
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(Arc::new(Defect)), ..cfg(1 << 20) });
+    let receipt = raw_open(&cache, cache.root(), &raw_path(&cache, &b, 4, true)).commit().unwrap();
+    assert!(!cache.flush(WAIT));
+    assert_eq!(receipt.committed(), Some(false));
+    // Whoever has something to save hears that it is of no use, and so does the operator.
+    let s = cache.stats();
+    assert_eq!((cache.writes_enabled(), s.writes_disabled, s.write_errors), (false, true, 1));
+    assert!(cache.begin(cache.root()).is_none());
+    assert_eq!(restored(&cache, &a), Some(32), "a restore needs no writer");
+    drop(cache);
+    let (cache, _) = rig.open(cfg(1 << 20));
+    assert_eq!((restored(&cache, &a), restored(&cache, &b)), (Some(32), Some(32)), "it was committed before that");
+}
+
 /// Once the answer is there, no power cut brings a record back that is in doubt. Before that one may be
 /// back, whole. What is beyond doubt is there either way.
 #[test]
@@ -1673,6 +2331,95 @@ fn without_hole_punching_dead_bytes_count_until_their_log_segment_goes() {
 }
 
 #[test]
+fn a_log_segment_that_cannot_be_removed_still_counts() {
+    let rig = Rig::new();
+    rig.sim.set_punch_supported(false);
+    let budget = 4 * PATH + 8192;
+    let (cache, _) = rig.open(cfg(budget));
+    for seed in 1..=4 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    assert_eq!(cache.stats().segments, 2);
+    // To make room for another one the first log segment has to go, and it does not: then the second one does too.
+    rig.sim.inject(Fault { kind: OpKind::Remove, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+    assert_eq!(spill(&cache, &path(5, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_checkpoints, s.live_bytes, s.dead_bytes), (4, PATH, 2 * PATH));
+    assert_eq!(rig.log_bytes(), s.live_bytes + s.dead_bytes);
+    assert!(rig.log_bytes() <= budget && cache.writes_enabled());
+    drop(cache);
+    let (cache, report) = rig.open(cfg(budget));
+    assert_eq!((report.orphan_segments, report.reclaimed_bytes, cache.stats().dead_bytes), (1, 2 * PATH, 0));
+    assert_eq!((rig.log_bytes(), restored(&cache, &path(5, 4))), (PATH, Some(32)));
+}
+
+#[test]
+fn what_an_open_cannot_give_back_is_counted_and_keeps_nobody_out() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let talks = [path(1, 4), path(2, 4), path(3, 4)];
+    for tokens in &talks {
+        assert_eq!(spill(&cache, tokens, &[32]), 1);
+    }
+    drop(cache);
+    // The first one is evicted, and leaves a hole before the second.
+    drop(rig.open(cfg(2 * PATH + 8192)));
+    let image = rig.sim.image();
+    // Three blocks that a crash has left: in a log segment that nothing names, past the end of one, and in that hole.
+    for (kind, segment, at) in [(OpKind::Remove, 9, 0), (OpKind::SetLen, 2, PATH), (OpKind::Punch, 1, 0)] {
+        let rig = Rig { sim: image.materialize(Unsynced::Kept, DirOps::Kept), ..Rig::new() };
+        let segment = rig.dir().join(segment_file_name(segment));
+        rig.sim.open(&segment, OpenOpts::CREATE).unwrap().write_at(at, &[7; 3 * STRIP as usize]).unwrap();
+        rig.sim.inject(Fault { kind, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+        // The first open cannot get rid of them, and the next one can.
+        for left in [3 * STRIP, 0] {
+            let (cache, report) = rig.open(cfg(1 << 20));
+            assert_eq!((report.reclaimed_bytes, cache.stats().dead_bytes, rig.log_bytes()), (3 * STRIP - left, left, 2 * PATH + left), "{kind:?}");
+            assert_eq!(talks.each_ref().map(|tokens| restored(&cache, tokens)), [None, Some(32), Some(32)], "{kind:?}");
+            assert!(cache.writes_enabled());
+        }
+    }
+}
+
+/// A record counts as live again if the frame that deleted it is lost, though its bytes have gone. That must not make up
+/// for bytes that are still there and belong to nobody. Where the frame was the last one, it looks like one that a crash
+/// has torn.
+#[test]
+fn a_lost_deletion_does_not_hide_what_can_be_given_back() {
+    for last in [false, true] {
+        let rig = Rig::new();
+        let config = SsdCacheConfig { segment_bytes: 1 << 20, manifest_slack_bytes: 1 << 20, ..cfg(1 << 20) };
+        let (cache, _) = rig.open(config.clone());
+        for seed in 1..=3 {
+            assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        }
+        // The first two are found to be bad, and are deleted. The drive does not take back the bytes of one of them.
+        let mut ends = [0; 3];
+        for seed in if last { [2, 1] } else { [1, 2] } {
+            let first = key_of(cache.root(), &path(seed, 4)[..STRIDE as usize], STRIDE as usize);
+            rig.damage(&cache.entries().iter().find(|e| e.key == first).unwrap().loc, |rec| rec[300] ^= 1);
+            if seed == 2 {
+                rig.sim.inject(Fault { kind: OpKind::Punch, path_contains: "seg-".into(), nth: 0, error: std::io::ErrorKind::Other });
+            }
+            assert!(matches!(restore(&cache, &path(seed, 4), 0, 32, STRIDE), Some(Err(RestoreError::Corrupt { .. }))));
+            assert!(cache.flush(WAIT));
+            ends[seed as usize] = cache.stats().manifest_bytes;
+        }
+        let s = cache.stats();
+        assert_eq!((s.live_bytes, s.dead_bytes, rig.log_bytes()), (PATH, PATH, 2 * PATH));
+        drop(cache);
+        // The frame that deleted the other one goes bad.
+        let manifest = rig.sim.open(&rig.dir().join(manifest_file_name(1)), OpenOpts::WRITE).unwrap();
+        manifest.write_at(ends[1] - 30, &[7]).unwrap();
+        let (cache, report) = rig.open(config);
+        assert_eq!((report.lost_frames, report.torn_tail, report.checkpoints), (!last as u64, last, 2));
+        assert_eq!((rig.log_bytes(), cache.stats().dead_bytes), (PATH, 0), "last: {last}");
+        assert_eq!(restored(&cache, &path(3, 4)), Some(32));
+        assert!(matches!(restore(&cache, &path(1, 4), 0, 32, STRIDE), Some(Err(RestoreError::Corrupt { .. }))));
+    }
+}
+
+#[test]
 fn a_manifest_that_is_mostly_history_is_rewritten() {
     let rig = Rig::new();
     // Appended frames each start a block: the manifest has four of them before it is rewritten.
@@ -1723,6 +2470,158 @@ fn a_filesystem_with_nothing_left_does_not_stop_the_writing() {
     assert_eq!(run(true), (30, 0, false, [None, Some(32)]));
     // A filesystem that holds nothing for a file cannot take the first deletion. What is there can be read.
     assert_eq!(run(false), (0, 1, true, [None, Some(32)]));
+}
+
+#[test]
+fn deletions_are_recorded_in_pieces_that_there_is_storage_for() {
+    let rig = Rig::new();
+    let slack = 64 << 10;
+    // What a frame may hold by the configuration takes more than the manifest has in hand.
+    let config = SsdCacheConfig { manifest_slack_bytes: slack, chunk_bytes: 1 << 20, segment_bytes: 8 << 20, deletions_per_frame: 1 << 12, ..cfg(64 << 20) };
+    let (cache, _) = rig.open(config);
+    let long = path(1, 1200);
+    assert_eq!(spill(&cache, &long, &[9600]), 1);
+    assert!(1201 * 56 > slack);
+    // Nothing is left, and all of the long conversation has to go for the next one.
+    rig.sim.fill();
+    assert_eq!(spill(&cache, &path(2, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.evicted_strips, s.evicted_checkpoints, s.write_errors), (1200, 1, 0));
+    assert_eq!(restored(&cache, &path(2, 4)), Some(32));
+}
+
+/// What the first deletions give back is taken by somebody else, and the storage that the manifest holds does not last for
+/// all of them. The rest is not recorded, and a later open may find it again.
+#[test]
+fn a_deletion_that_cannot_be_recorded_leaves_the_record_and_goes_on() {
+    let config = SsdCacheConfig { manifest_slack_bytes: 4 * BLOCK, deletions_per_frame: 2, ..cfg(1 << 20) };
+    let there = |cache: &SsdPrefixCache| [1, 2, 3].map(|seed| restored(cache, &path(seed, 4)));
+    for (then, back) in [("the end", Some(32)), ("saved again", Some(32)), ("in doubt", None)] {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(config.clone());
+        assert_eq!(spill(&cache, &path(1, 4), &[32]), 1);
+        let mark = cache.mark();
+        for seed in 2..=3 {
+            assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        }
+        rig.sim.fill();
+        rig.sim.set_quota(true);
+        rig.sim.set_rival(1, 1);
+        // All three go for the next one: fifteen records in eight frames.
+        spill(&cache, &path(4, 4), &[32]);
+        let s = cache.stats();
+        assert_eq!((s.evicted_checkpoints, s.txns_refused, s.write_errors, s.writes_disabled), (3, 1, 0, false), "{then}");
+        assert_eq!((there(&cache), rig.log_bytes()), ([None; 3], s.dead_bytes), "{then}: what stays is counted");
+        assert!((PATH..3 * PATH).contains(&s.dead_bytes), "{then}: {s:?}");
+        rig.sim.set_rival(0, 0);
+        rig.sim.set_capacity(u64::MAX);
+        match then {
+            "saved again" => {
+                assert_eq!(spill(&cache, &path(3, 4), &[32]), 1);
+                assert_eq!(there(&cache), [None, None, Some(32)]);
+            }
+            // It is not in the index any more, but it may be in the manifest.
+            "in doubt" => assert_eq!(cache.distrust(mark, WAIT), Ok(0)),
+            _ => {}
+        }
+        drop(cache);
+        let (cache, report) = rig.open(config.clone());
+        assert_eq!(there(&cache), [None, None, back], "{then}: {report:?}");
+        assert_eq!(rig.log_bytes(), cache.stats().live_bytes, "{then}");
+        audit(&cache).unwrap();
+    }
+}
+
+/// The next frame that finds storage says it, and that may be the one that a store ends with.
+#[test]
+fn a_use_that_found_no_storage_to_be_recorded_in_is_not_forgotten() {
+    let mut back = 0;
+    for blocks in 1..=9 {
+        let config = SsdCacheConfig { manifest_slack_bytes: blocks * BLOCK, deletions_per_frame: 2, ..cfg(1 << 20) };
+        let rig = Rig::new();
+        let (cache, _) = rig.open(config.clone());
+        for seed in 1..=4 {
+            assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        }
+        rig.sim.fill();
+        rig.sim.set_quota(true);
+        rig.sim.set_rival(1, 1);
+        // The other three go for the next one: fifteen records in eight frames, and the last of these says the use.
+        assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+        spill(&cache, &path(5, 4), &[32]);
+        let s = cache.stats();
+        assert_eq!((s.evicted_checkpoints, s.live_checkpoints, s.txns_refused, s.write_errors), (3, 1, 1, 0), "{blocks} blocks");
+        rig.sim.set_rival(0, 0);
+        rig.sim.set_capacity(u64::MAX);
+        drop(cache);
+        let (cache, _) = rig.open(config);
+        let order = by_use(&cache);
+        assert_eq!(order.last(), Some(&restore_point(&cache, 1)), "{blocks} blocks");
+        // Those whose deletion was not recorded either. They were used before it.
+        back += order.len() - 1;
+    }
+    assert!(back > 0, "the storage in hand never ran out");
+}
+
+/// A deletion takes one frame, and one flush, however much has been used since the last one. What has no room in that frame
+/// is recorded later, and once.
+#[test]
+fn uses_take_no_storage_from_deletions() {
+    let config = SsdCacheConfig { manifest_slack_bytes: 64 << 10, deletions_per_frame: 8, ..cfg(1 << 20) };
+    let rig = Rig::new();
+    let (cache, _) = rig.open(config.clone());
+    for seed in 1..=30 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    for seed in (2..=30).rev() {
+        assert_eq!(restored(&cache, &path(seed, 4)), Some(32));
+    }
+    let flushes = || rig.sim.trace().iter().filter(|(kind, file)| *kind == OpKind::Sync && file.contains("MANIFEST")).count();
+    let before = flushes();
+    let first = cache.entries().into_iter().find(|e| e.kind == Kind::Checkpoint && e.key == restore_point(&cache, 1)).unwrap();
+    rig.damage(&first.loc, |rec| rec[300] ^= 1);
+    // The GDP checkpoint goes at once, and the KV strips when the other reader lets go of them.
+    let held = cache.find(&path(1, 4), 0, 34, STRIDE).unwrap();
+    assert!(restore(&cache, &path(1, 4), 0, 34, STRIDE).unwrap().is_err());
+    assert!(cache.flush(WAIT));
+    assert_eq!((flushes(), last_frame(&cache)), (before + 1, DEL_BYTES + 7 * TOUCH_BYTES));
+    drop(held);
+    assert!(cache.flush(WAIT));
+    assert_eq!((flushes(), last_frame(&cache)), (before + 2, 4 * DEL_BYTES + 4 * TOUCH_BYTES));
+    let order: Vec<Key> = (2..=30).rev().chain(31..=32).map(|seed| restore_point(&cache, seed)).collect();
+    assert_eq!(spill(&cache, &path(31, 4), &[32]), 1);
+    assert_eq!(last_frame(&cache), 5 * PUT_BYTES + 18 * TOUCH_BYTES);
+    assert_eq!(spill(&cache, &path(32, 4), &[32]), 1);
+    assert_eq!(last_frame(&cache), 5 * PUT_BYTES);
+    drop(cache);
+    let (cache, _) = rig.open(config);
+    assert_eq!(by_use(&cache), order);
+}
+
+/// The snapshot has the ticks of everything that was used.
+#[test]
+fn what_a_new_manifest_says_about_uses_is_not_said_again() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { manifest_slack_bytes: 3 * BLOCK, ..cfg(1 << 20) });
+    for seed in 1..=8 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    // A manifest is not replaced as long as a transaction is open.
+    let txn = cache.begin(cache.root()).unwrap();
+    let rewrites = cache.stats().manifest_rewrites;
+    for e in cache.entries().iter().filter(|e| e.kind == Kind::Checkpoint && e.key != restore_point(&cache, 1)) {
+        rig.damage(&e.loc, |rec| rec[300] ^= 1);
+    }
+    for seed in 2..=8 {
+        assert!(restore(&cache, &path(seed, 4), 0, 34, STRIDE).unwrap().is_err());
+        assert!(cache.flush(WAIT));
+    }
+    assert_eq!(restored(&cache, &path(1, 4)), Some(32));
+    drop(txn);
+    assert!(cache.flush(WAIT));
+    assert_eq!((cache.stats().manifest_rewrites, cache.stats().live_checkpoints), (rewrites + 1, 1));
+    assert_eq!(spill(&cache, &path(9, 4), &[32]), 1);
+    assert_eq!(last_frame(&cache), 5 * PUT_BYTES);
 }
 
 #[test]
@@ -1805,6 +2704,99 @@ fn an_open_on_a_full_filesystem_goes_on_with_the_manifest_that_is_there() {
         assert_eq!((report.replayed_generation, report.generation, report.dropped_records), (Some(1), 2, 0), "{left:?}");
         assert_eq!((1..9).map(|seed| restored(&cache, &path(seed, 4))).collect::<Vec<_>>(), there, "{left:?}");
         audit(&cache).unwrap();
+    }
+}
+
+/// The frame that commits a long conversation takes more than the manifest has in hand, and what the conversation
+/// itself takes is all that there was room for.
+#[test]
+fn a_commit_that_there_is_no_storage_for_is_no_reason_to_stop() {
+    let slack = 64 << 10;
+    let config = SsdCacheConfig { manifest_slack_bytes: slack, chunk_bytes: 1 << 20, segment_bytes: 8 << 20, ..cfg(64 << 20) };
+    let long = path(1, 1200);
+    assert!(1201 * 120 > 2 * slack);
+    for (quota, talks) in [(true, 0), (true, 8), (false, 0), (false, 8)] {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(config.clone());
+        for seed in 2..2 + talks {
+            assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        }
+        rig.sim.set_quota(quota);
+        rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + cache.layout().path_bytes(0, 9600));
+        spill(&cache, &long, &[9600]);
+        let s = cache.stats();
+        assert_eq!((s.write_errors, s.writes_disabled), (0, false), "quota: {quota}, {talks} others");
+        // It takes the place of the others. Without them it is refused, and nothing of it stays.
+        let saved = talks > 0;
+        assert_eq!((restored(&cache, &long), s.txns_refused, s.evicted_checkpoints), (saved.then_some(9600), !saved as u64, talks));
+        assert_eq!((rig.log_bytes(), s.dead_bytes), (s.live_bytes, 0));
+        // Then it has to go for the next one itself, and that can be recorded.
+        rig.sim.fill();
+        if saved {
+            assert_eq!(spill(&cache, &path(99, 4), &[32]), 1);
+            assert_eq!((restored(&cache, &path(99, 4)), restored(&cache, &long)), (Some(32), None));
+        }
+        rig.sim.set_capacity(u64::MAX);
+        assert_eq!(spill(&cache, &long, &[9600]), 1);
+        assert_eq!(restored(&cache, &long), Some(9600), "quota: {quota}, {talks} others");
+        assert_eq!(audit(&cache), Ok(cache.entries().len()));
+    }
+}
+
+/// On a full filesystem something has to go for whatever comes next, and that has to be recorded. So a commit does not
+/// use up the storage that the manifest holds.
+#[test]
+fn a_commit_leaves_storage_for_the_next_deletion() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(SsdCacheConfig { manifest_slack_bytes: 4 * BLOCK, chunk_bytes: 256 << 10, segment_bytes: 1 << 20, ..cfg(1 << 20) });
+    for seed in 1..=2 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+    }
+    // Two of the four blocks that it held are left, and the frame of forty-one records takes two.
+    rig.sim.set_capacity(rig.sim.allocated_under(&rig.root) + cache.layout().path_bytes(0, 320));
+    assert_eq!(spill(&cache, &path(3, 40), &[320]), 1);
+    assert_eq!(restored(&cache, &path(3, 40)), Some(320));
+    rig.sim.fill();
+    for seed in 4..=20 {
+        assert_eq!(spill(&cache, &path(seed, 4), &[32]), 1);
+        assert_eq!(restored(&cache, &path(seed, 4)), Some(32), "{seed}: {:?}", cache.stats());
+    }
+    assert!(cache.writes_enabled());
+}
+
+/// However often a restore point was looked up, its frame says it once.
+#[test]
+fn what_is_looked_up_often_takes_no_storage_from_others() {
+    let (rig, cache) = six_talks(0, 64 << 10);
+    rig.sim.set_quota(true);
+    let used = restore_point(&cache, 1);
+    assert!((0..4000).all(|_| cache.has_checkpoint(&used)));
+    assert_eq!(spill(&cache, &path(7, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.evicted_checkpoints, s.txns_refused), (7, 0, 0));
+}
+
+/// What a crash has torn can be longer than what the next process writes in its place. The rest of it then lies between
+/// transactions that were acknowledged.
+#[test]
+fn what_is_saved_over_a_longer_torn_frame_is_there_at_the_next_open() {
+    let (rig, config) = left_full(Left::Whole);
+    let manifest = rig.dir().join(manifest_file_name(1));
+    let file = rig.sim.open(&manifest, OpenOpts::WRITE).unwrap();
+    rig.sim.set_capacity(u64::MAX);
+    file.write_at(crate::format::align_up(file.size().unwrap(), BLOCK), &[7; 5 * BLOCK as usize]).unwrap();
+    rig.sim.fill();
+    let there = |cache: &SsdPrefixCache| (1..11).map(|seed| restored(cache, &path(seed, 4))).collect::<Vec<_>>();
+    let (cache, report) = rig.open(config.clone());
+    assert_eq!((report.generation, report.torn_tail), (1, true), "it goes on with the manifest that is there");
+    for seed in 8..11 {
+        spill(&cache, &path(seed, 4), &[32]);
+        // Killed here, and no power is lost.
+        let next = Rig { sim: SimFs::resume(&rig.sim.image()), ..Rig::new() };
+        let (next, _) = next.open(config.clone());
+        assert_eq!(there(&next), there(&cache), "after restore point {seed}");
+        assert_eq!(there(&next)[seed as usize - 1], Some(32));
+        audit(&next).unwrap();
     }
 }
 
@@ -1904,7 +2896,8 @@ fn what_an_open_on_a_full_filesystem_goes_on_with_is_on_the_drive_first() {
 }
 
 /// The last frame may be a restore point that somebody was told is saved. If the drive has it, an open on a full
-/// filesystem does not write it again: a drive can lose the block that it is writing when the power goes.
+/// filesystem does not write it again: a drive can lose the block that it is writing when the power goes. Nor does it
+/// write what it could not look for.
 #[test]
 fn an_open_on_a_full_filesystem_leaves_alone_what_is_safe() {
     let rig = Rig::new();
@@ -1914,25 +2907,36 @@ fn an_open_on_a_full_filesystem_leaves_alone_what_is_safe() {
     // Killed here: a stop would write one more, with the order of use.
     let image = rig.sim.image();
     drop(cache);
-    let mut cuts = vec![];
-    for op in 0.. {
-        let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
-        rig.sim.fill();
-        rig.sim.crash_at(op);
-        let opened = rig.try_open(config.clone()).map(|(_, report)| report.generation);
-        let Some(cut) = rig.sim.crash_image() else {
-            assert_eq!(opened.unwrap(), 1, "it goes on with the manifest that is there");
-            break;
-        };
-        for seed in 0..20 {
-            let rig = Rig { sim: cut.materialize(Unsynced::Noise(seed), DirOps::Kept), ..Rig::new() };
-            let (cache, _) = rig.open(config.clone());
-            assert_eq!(restored(&cache, &path(1, 4)), Some(32), "a power cut before operation {op} of the open ({:?})", cut.interrupted);
+    // It reads the manifest, and then it looks for the frame, twice if it has to. These reads fail, each counted from the one
+    // that failed before.
+    for (failing, opens) in [(&[][..], true), (&[0], false), (&[1], true), (&[1, 0], false)] {
+        let mut cuts = vec![];
+        for op in 0.. {
+            let rig = Rig { sim: SimFs::resume(&image), ..Rig::new() };
+            rig.sim.fill();
+            for &nth in failing {
+                rig.sim.inject(Fault { kind: OpKind::Read, path_contains: "MANIFEST".into(), nth, error: std::io::ErrorKind::Other });
+            }
+            rig.sim.crash_at(op);
+            let opened = rig.try_open(config.clone()).map(|(_, report)| report.generation);
+            let Some(cut) = rig.sim.crash_image() else {
+                match opened {
+                    Ok(generation) => assert!(opens && generation == 1, "{failing:?}: it goes on with the manifest that is there"),
+                    Err(e) => assert!(!opens && matches!(e, SsdCacheError::Io(_)), "{failing:?}: {e}"),
+                }
+                break;
+            };
+            let when = format!("reads {failing:?} failed, and the power before operation {op} of the open ({:?})", cut.interrupted);
+            for seed in 0..20 {
+                let rig = Rig { sim: cut.materialize(Unsynced::Noise(seed), DirOps::Kept), ..Rig::new() };
+                let (cache, _) = rig.open(config.clone());
+                assert_eq!(restored(&cache, &path(1, 4)), Some(32), "{when}");
+            }
+            cuts.extend(cut.interrupted);
         }
-        cuts.extend(cut.interrupted);
+        let last = manifest_file_name(1);
+        assert_eq!(cuts.iter().any(|(kind, path)| *kind == OpKind::Sync && path.ends_with(&last)), opens, "{failing:?}: {cuts:?}");
     }
-    let last = manifest_file_name(1);
-    assert!(cuts.iter().any(|(kind, path)| *kind == OpKind::Sync && path.ends_with(&last)), "{cuts:?}");
 }
 
 /// The manifest of a server from before it held storage, on a filesystem that is full: a deletion cannot be recorded.
@@ -2009,8 +3013,7 @@ fn a_rewrite_of_the_manifest_that_finds_no_room_is_put_off() {
     assert_eq!((s.manifest_rewrites, s.write_errors, s.writes_disabled), (0, 0, false));
     drop(cache);
     let (cache, _) = rig.open(cfg(1 << 20));
-    let last_used = cache.entries().into_iter().filter(|e| e.kind == Kind::Checkpoint).max_by_key(|e| e.tick).unwrap();
-    assert_eq!(last_used.key, key_of(cache.root(), &path(1, 4)[..32], STRIDE as usize));
+    assert_eq!(by_use(&cache).last(), Some(&restore_point(&cache, 1)));
     assert!(cache.flush(WAIT));
     rig.sim.set_capacity(u64::MAX);
     spill(&cache, &path(13, 4), &[32]);
@@ -2100,6 +3103,57 @@ fn only_a_directory_that_is_ours_or_empty_is_used() {
     // A budget that cannot hold one restore point is a configuration error, not a silent no-op.
     let err = rig.try_open(cfg(STRIP + CKPT - 1)).err().unwrap();
     assert!(matches!(err, SsdCacheError::Config(_)), "{err}");
+}
+
+/// A cache in a directory that is new on several levels.
+fn in_a_new_directory(sim: SimFs) -> Rig {
+    Rig { sim, root: PathBuf::from("/data/caches/ssd"), ..Rig::new() }
+}
+
+/// What was flushed in a directory is gone if a power cut takes the directory. An open that was stopped in the middle
+/// leaves it to the next one to see to that, and says nothing about how far it got.
+#[test]
+fn no_power_cut_takes_a_new_directory_that_something_is_saved_in() {
+    let tokens = path(1, 4);
+    let survives = |sim: SimFs, state: &str| {
+        let rig = in_a_new_directory(sim);
+        let (cache, _) = rig.open(cfg(1 << 20));
+        spill(&cache, &tokens, &[32]);
+        let left = in_a_new_directory(rig.sim.image().materialize(Unsynced::Dropped, DirOps::Undone));
+        assert_eq!(restored(&left.open(cfg(1 << 20)).0, &tokens), Some(32), "{state}");
+    };
+    survives(SimFs::new(), "no open before");
+    let mut stopped = 0;
+    for op in 0.. {
+        let rig = in_a_new_directory(SimFs::new());
+        rig.sim.crash_at(op);
+        drop(rig.try_open(cfg(1 << 20)));
+        let Some(cut) = rig.sim.crash_image() else { break };
+        survives(SimFs::resume(&cut), &format!("the open before was stopped before operation {op} ({:?})", cut.interrupted));
+        stopped += 1;
+    }
+    assert!(stopped >= 15, "{stopped} operations");
+}
+
+/// The directories above belong to others, and to flush them may not be allowed. A drive that fails is another matter.
+#[test]
+fn a_directory_above_that_cannot_be_flushed_is_no_reason_to_stop_unless_the_drive_fails() {
+    use std::io::ErrorKind::{InvalidInput, Other, PermissionDenied, ReadOnlyFilesystem};
+    let flushes = |rig: &Rig| rig.sim.trace().iter().filter(|(kind, _)| *kind == OpKind::SyncDir).map(|(_, dir)| dir.clone()).collect::<Vec<_>>();
+    for (error, goes_on) in [(PermissionDenied, true), (ReadOnlyFilesystem, true), (InvalidInput, true), (Other, false)] {
+        for (above, nth) in [("/data/caches", 0), ("/data", 1), ("/", 2)] {
+            let rig = in_a_new_directory(SimFs::new());
+            rig.sim.inject(Fault { kind: OpKind::SyncDir, path_contains: "/".into(), nth, error });
+            let opened = rig.try_open(cfg(1 << 20)).map(|_| ());
+            assert_eq!(opened.is_ok(), goes_on, "{above}: {error:?}: {opened:?}");
+            assert!(!flushes(&rig).iter().any(|dir| dir == above), "{above} is the one that failed");
+            assert!(rig.sim.list(&rig.root).unwrap().iter().any(|e| e.name == MARKER_FILE) == goes_on, "{above}: {error:?}");
+            // The next open tries again if this one did not get through, and it is no work for the ones after that.
+            let before = flushes(&rig).len();
+            drop(rig.open(cfg(1 << 20)));
+            assert_eq!(flushes(&rig)[before..].iter().any(|dir| dir == above), !goes_on, "{above}: {error:?}");
+        }
+    }
 }
 
 #[test]
