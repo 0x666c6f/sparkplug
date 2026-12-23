@@ -72,6 +72,7 @@ use tree::{common, NodeId, Tree, STRIP};
 mod arena;
 #[cfg(test)]
 mod oracle;
+pub mod paged;
 mod tier;
 mod tree;
 

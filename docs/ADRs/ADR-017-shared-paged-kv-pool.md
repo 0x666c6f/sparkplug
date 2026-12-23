@@ -1,0 +1,586 @@
+# ADR-017: One pool of KV pages for all slots — pages of 256 positions, a page table per slot, prefixes shared and copied on write
+
+**Status:** proposed (2026-12-23). It would supersede two sentences: "Arenas, not pages" of
+[ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md), and rule 2 of
+[ARCHITECTURE.md](../ARCHITECTURE.md) §6. Both stand until the gates of §11 are met.
+
+**Nothing of this runs in the engine.** What exists is the half that needs no GPU: the allocator
+(`crates/sparkplug-core/src/state/paged.rs`) and K11 and K12 for the CPU that read through a page table
+(`crates/sparkplug-core/src/reference/paged.rs`), with their tests. No kernel was changed, no step was timed, and
+today's path is what it was. Tags as in [SPEC.md](../SPEC.md), plus:
+
+| Tag | Meaning |
+|---|---|
+| `[ESTIMATE]` | computed from constants of the code, which the place names; or a projection, with its derivation |
+| `[MEASURED-CPU]` | counted or read on the CPU of the machine this was written on, by a test of this change. It says nothing about a GPU |
+
+The idea is not mine. Another engine for the same model, `nemochonk-engine` (Apache-2.0), keeps its KV rows in
+pages of 256 positions that requests share, with a context of 524,288 by default and up to 1,048,576. I read
+its code and its numbers. Nothing of it was copied: the allocator and the kernels here are written from this
+repository's own, and `NOTICE` does not change.
+
+**Decisions in one paragraph each.**
+
+1. **One pool, and a slot is a page table.** The KV rows and indexer keys of 256 consecutive positions, in all
+   nine KV layers, are one physical page of 1,520,640 B. A slot names its pages in a table of `u32`. Memory
+   then follows the tokens that are held, not slots × the longest context: 4,194,304 positions for all slots
+   together cost 23.20 GiB, which is what eight slots of 524,288 cost today, and a context of 1,048,576 fits
+   beside seven other conversations (§2).
+2. **Pages of 256 positions, not 64.** K11's scan already works on spans of 256 positions, so a page is a span
+   and the scan needs one more load for the 264 it has. With 64 a span would be four pieces, and the loop would
+   change, not an address (§3).
+3. **A prefix that two requests have is there once.** A page has a count of the tables that name it. A fork
+   and a cached prefix name pages and copy nothing. A slot writes at its end and only into pages it alone
+   names, so the only copy is of the page a shared prefix ends in: 1.52 MB at most, in the launch that admits
+   the request (§5).
+4. **A kernel learns one thing:** `row = table[pos >> 8] << 8 | pos & 255`. A slot record without a table
+   means what it means today, bit for bit, and that stays the path of every other model (§4, §10).
+5. **Running out of pages is decided at admission, in FIFO order.** A request has its prompt's pages before it
+   starts. Cached prefixes that nobody uses go first; no request is ever stopped for another one (§6).
+6. **In four stages, each with a gate** (§11). Stage 0 is this change. Stage 1 teaches the kernels and has to
+   show on the GPU that a step is no slower and no bit different. Until then the decision is a proposal.
+
+## 1. Context: what is shared today, and what is not
+
+Four things know about KV rows today. I read all four to see what a pool would replace and what it must not
+build a second time.
+
+| | Holds | Shared between requests? |
+|---|---|---|
+| **Slot arena** (`state/arena.rs`, `Arena::new`) | for each of 9 KV layers two buffers of `capacity_tokens` × 528 B and × 132 B, allocated at start-up | No. One conversation at a time, and room for the longest there can be |
+| **Prefix tree** (`state/tree.rs`) | token ids in strips of 64, and for each node who has its rows: a slot, the RAM tier, or both | It is the index. It owns no row |
+| **RAM tier** (`state/tier.rs`, `--ram-tier`, off by default) | frames of 64 positions (380,160 B + 256 B of ids), and GDP states in 75 frames each | A prefix of two conversations is in the tier once. But it is a copy of what a slot had, and a slot that resumes from it copies it back |
+| **SSD tier** ([ADR-008](ADR-008-ssd-prefix-cache.md)) | the same strips in a log, named by a hash chain | As the RAM tier: once on disk, copied in and out |
+
+So **the lookup is shared already, and the bytes are not.** What is doubled, and what it costs:
+
+- **A fork copies.** `fork` (`state.rs:711`, the copy at `:714`) copies positions `[0, upto)` of every layer from one
+  arena into another. Two requests with the same system prompt of 100,000 tokens hold 594 MB twice, and the
+  second one waits for the copy: 5.3 ms `[ESTIMATE: 2 × 100,000 × 5,940 B ÷ 225 GB/s]`.
+- **The tier copies twice.** Saving a slot's prefix copies strips out of the arena, restoring copies them into
+  one (`tier.rs:327`, `:444`, `:466`). With the tier on, a prefix that a slot holds and the tier keeps is in
+  memory twice.
+- **A slot is as large as the longest context.** A conversation of 3,000 tokens in a slot for 131,072 uses
+  2.3% of its 778.6 MB. Eight slots at 524,288 are 23.20 GiB whether they hold eight long documents or eight
+  greetings; at 1,048,576 they would be 46.41 GiB. This is why ARCHITECTURE.md §6 tells a long-context
+  deployment to lower `--slots`.
+- **The context has a hard limit of 524,288** (`engine/mod.rs:430`, `MAX_CONTEXT_CAP` in
+  `sparkplug-models/src/hybrid.rs:33`), because every slot pays for it.
+
+ADR-006 looked at pages and said no: "Every kernel reads KV rows by position from one contiguous arena ... Sharing
+would put a page table into the step to save copies outside it." Its other objection was to a slot that reads a
+prefix out of another slot: "Two owners of rows of which one is still writing." Both are right about what they
+describe. What has changed is the question. Then it was copies in `acquire`; now it is whether eight slots can
+have a long context at all. The second objection is answered by a rule and not by a copy: a page that two
+tables name is never written (§5). The first is the price, and §10 and §11 say how it is measured before it is
+paid.
+
+**What a pool replaces:** the arenas, the fork's copy, and in its last stage the KV half of the RAM tier.
+**What it leaves alone:** the prefix tree, which stays the one index; GDP states, their rings, their checkpoint
+records and their budget; the SSD log and its names; the scratch; the token histories.
+
+## 2. Memory
+
+Everything here is computed from constants of the code, and every figure is an `[ESTIMATE]` in that sense: no
+process was started to read it.
+
+**Per position** (`geometry.rs:5` `kv_row_bytes`, `:10` `index_key_bytes`; `kv_layers` in
+`sparkplug-models/src/hybrid.rs:411`: eight DSA mixers and the MTP drafter):
+
+| Array | Bytes per position | From |
+|---|---:|---|
+| KV row of one layer: 256 codes of K, 256 of V, 4 scales of 4 B | 528 `[ESTIMATE]` | `2 × 256 + 2 × 4 × ⌈256 ÷ 128⌉` |
+| Indexer key of one layer: 128 codes, 1 scale | 132 `[ESTIMATE]` | `128 + 4` |
+| Eight DSA layers, rows and keys | 5,280 `[ESTIMATE]` | `8 × 660` |
+| The MTP layer, row and key | 660 `[ESTIMATE]` | |
+| **All nine layers** | **5,940** `[ESTIMATE]` | 4,752 B of rows, 1,188 B of keys |
+| Token id, on the host | 4 `[ESTIMATE]` | not device memory |
+| Page table, 256 positions a page | 0.016 `[ESTIMATE]` | `4 B ÷ 256` |
+| Count and free-list entry of a page | 0.031 `[ESTIMATE]` | `8 B ÷ 256` |
+
+**Not per position.** The GDP state is 28,409,856 B whatever the context: 32 mixers × 887,808 B (a recurrent
+state of 786,432 B and a convolution state of 101,376 B). A slot has a ring of four: 113,639,424 B. The
+checkpoint records are 151 under the budget of 4 GiB and 5 beside it: 4,431,937,536 B. A pool does not touch
+any of it (§8).
+
+**A page** of 256 positions is 1,520,640 B `[ESTIMATE: 256 × 5,940]`: per layer 135,168 B of rows (1,056 lines
+of 128 B, and 33 blocks of 4 KiB exactly) and 33,792 B of keys (264 lines).
+
+**Eight slots.** "Scratch" is the 2.79 GiB of ARCHITECTURE.md §6 at 131,072, of which the indexer's scores are
+`256 × context × 4 B` (`hybrid.rs:578`) and grow with the context limit: 0.125, 0.5 and 1.0 GiB. Weights are
+the default recipe's 31,794,925,568 B.
+
+| `[ESTIMATE]`, GiB | 131,072 | 524,288 | 1,048,576 |
+|---|---:|---:|---:|
+| One slot's arena today (B) | 778,567,680 | 3,114,270,720 | 6,228,541,440 |
+| **Today: eight arenas** | **5.80** | **23.20** | **46.41** (not allowed today) |
+| Rings, 8 × 113,639,424 B | 0.85 | 0.85 | 0.85 |
+| Checkpoint records | 4.13 | 4.13 | 4.13 |
+| Scratch | 2.79 | 3.17 | 3.67 |
+| Weights | 29.61 | 29.61 | 29.61 |
+| **Today, total** | **43.18** | **60.95** | **84.66** |
+| Today with `--ram-tier 4G` (722,560 positions if it held rows only) | 47.18 | 64.95 | 88.66 |
+| **Pool for eight full slots** (the worst case: nothing shared, every slot at the limit) | 5.80 | 23.20 | 46.41 |
+| Pages of that pool | 4,096 | 16,384 | 32,768 |
+| **Pool of 2,097,152 positions** (8,192 pages, 12,457,082,880 B) | 11.60 | 11.60 | 11.60 |
+| Total with it | 48.98 | 49.35 | 49.85 |
+| **Pool of 4,194,304 positions** (16,384 pages, 24,914,165,760 B) | 23.20 | 23.20 | 23.20 |
+| Total with it | 60.58 | 60.95 | 61.45 |
+| Page tables of eight slots (B) | 16,384 | 65,536 | 131,072 |
+| Counts and free list, pool of 4,194,304 (B) | 131,072 | 131,072 | 131,072 |
+
+The machine reports 121.6 GiB of memory `[MEASURED-CPU: MemTotal 127,533,224 kB]`, of a nominal 128 GB. Against
+it, a pool of 4,194,304 positions with a context limit of 1,048,576 leaves 60 GiB; eight arenas of 1,048,576
+would leave 37 GiB and hold no more conversations.
+
+What the three rows of pools say:
+
+- **The worst case costs what it costs today.** Eight requests of the longest context with nothing in common
+  need eight arenas' worth of pages. A pool does not make rows smaller. Its overhead over arenas is the
+  tables: 16 KiB a slot at 1,048,576.
+- **The pool is sized by positions, not by the limit.** With 4,194,304 positions the limit can be 524,288 or
+  1,048,576 at the same 23.20 GiB. That pool holds one conversation of 1,048,576 and seven that share the
+  other 3,145,728, or 1,365 conversations of 3,000 tokens (12 pages each), where today there are eight.
+- **A pool of 2,097,152 positions is 5.80 GiB more than today's default** and holds sixteen full contexts of
+  131,072, or two of 1,048,576.
+
+**What sharing saves** is not in the table, because it depends on the traffic: each page of a prefix that `n`
+tables name saves `(n − 1) × 1,520,640 B`. Eight requests over one document of 500,000 tokens hold 1,954 pages
+(2.77 GiB) once, where eight arenas hold it eight times (22.1 GiB `[ESTIMATE: 8 × 500,000 × 5,940 B]`).
+
+**What a page wastes** is the unused end of the last page of each table that ends in a page of its own: half a
+page on average, 760,320 B. Eight slots: 6.1 MB. It matters for many short cached prefixes: a conversation of
+3,000 tokens takes 12 pages, 3,072 positions, so 2.3% of a pool of short conversations is unused ends.
+
+## 3. Page size: 256 positions
+
+Both candidates have a reason. 64 is the grid of ADR-006 and the strip of ADR-008. 256 is what K11's scan uses
+as its span, and what the other engine chose.
+
+| `[ESTIMATE]` | 64 positions | 256 positions |
+|---|---:|---:|
+| Bytes of a page, nine layers | 380,160 | 1,520,640 |
+| Rows of a layer in it | 33,792 B = 264 lines = 8.25 blocks of 4 KiB | 135,168 B = 1,056 lines = 33 blocks |
+| Keys of a layer in it | 8,448 B = 66 lines | 33,792 B = 264 lines |
+| Table entries a slot, at 131,072 / 524,288 / 1,048,576 | 2,048 / 8,192 / 16,384 | 512 / 2,048 / 4,096 |
+| Table of a slot at 1,048,576 | 64 KiB, 512 lines | 16 KiB, 128 lines |
+| Pages, counts and free list of a pool of 4,194,304 | 65,536 pages, 512 KiB | 16,384 pages, 128 KiB |
+| Unused end of a table, on average | 190,080 B | 760,320 B |
+| Conversations of 3,000 tokens in 2,097,152 positions | 697 (47 pages each) | 682 (12 pages each) |
+| The copy when a slot writes into a shared page, at most | 0.38 MB | 1.52 MB |
+| Pieces of one scan item of K11 (256 positions) | 4 | 1 |
+| Table loads of a scan over 1,048,576 positions, a query group | 16,384 | 4,096 |
+| Strips of ADR-008 in a page | 1 | 4 |
+
+**The scan decides.** `k_dsa_scan` (`k11_dsa.cu:387`) takes the context in items of `p.span` positions, which
+is 256 for this model (`k11_dsa.cu:1251`), starting at multiples of the span (`:409`). An item copies its key
+records into shared memory as one run of 128-byte lines from one address (`:434`–`:437`), and scores them
+there. With pages of 256 an item is a page, or its beginning: one table load, and the address is computed as
+before. With pages of 64 an item is four runs from four addresses, each with its own lines and its own offset
+into the staged copy. That is a different loop in the kernel that reads the most bytes of a long context, and
+its gain would be 0.57 MB of unused ends a slot. Models whose keys are wider get a span of 128, which divides
+256 as well.
+
+**Lines and `cp.async`.** The kernels never read a record by its own address: they round it down to its
+128-byte line and copy whole lines (K11's scan), or pieces of 16 bytes at 16-byte addresses (K12's gather,
+`cp_async16` and `spk_ld_gather16`). A page therefore has to begin and end on a line in both arrays, or a
+load would reach into a neighbour's page. Rows need a page of a multiple of 8 positions for that, keys one of
+32 `[ESTIMATE: 528 = 16 × 33, 132 = 4 × 33]`. Both sizes have it. 256 has one thing more: a page's rows of one
+layer are exactly 33 blocks of 4 KiB.
+
+**The grid.** Every multiple of 256 is a multiple of 64. So every fourth grid position is a page boundary, and
+so is every anchor (multiples of 4,096). A checkpoint at a grid position inside a page costs nothing: a slot
+that resumes there shares the pages before it and copies the one it is in (§5).
+
+**The SSD tier** favours neither. Its records are aligned by their own padding, 93 blocks of 4 KiB a strip
+(ADR-008), whatever the arena looks like. A strip lies wholly inside a page in both sizes: strip `i` is in page
+`i >> 2`, from row `(i & 3) × 64`. With 64 a strip *is* a page, which would make the accounting of a spill a
+little simpler and nothing faster.
+
+**Against 256:** four times the unused end, and four times the bytes of the one copy. The copy is 13.5 µs
+against 3.4 µs `[ESTIMATE: 2 × page ÷ 225 GB/s]`, once for a request that resumes inside a page.
+
+The allocator takes any power of two (`PagedPoolConfig::page_tokens`), and the reference kernels any shift. So
+Stage 1 can still time 64 against 256 if the scan turns out to matter less than I think.
+
+## 4. The page table, as a kernel sees it
+
+**One physical page number for all nine layers.** A page is not nine allocations. The pool has eighteen
+arrays, rows and keys of each layer, each of `total_pages × 256` records, and physical page `n` is records
+`[256n, 256n + 256)` of every one of them. So there is one table a slot, one count a page, and one lookup for a
+position whatever the layer. The alternative, a table per layer, would share nothing more: a position's rows
+are written by one step in all layers together.
+
+**What a slot record says.** `SpkSlotView` (`sparkplug_cuda.h:176`) keeps its fields and gets one:
+
+```c
+typedef struct SpkSlotView {
+  void*    kv_rows[16];      /* flat: the slot's arena of the layer. Paged: the pool's array of the layer */
+  void*    index_keys[16];
+  void*    ring;
+  uint64_t capacity_tokens;  /* the most positions of the slot, as today; it bounds the table too */
+  uint32_t kv_layers, ring_entries;
+  uint64_t recurrent_bytes;
+  const uint32_t* page_table; /* NULL: flat. Else entry i is the physical page of positions [i << 8, (i + 1) << 8) */
+} SpkSlotView;               /* 288 B → 296 B */
+```
+
+- `page_table == NULL` is today's meaning of every field, and today's address. It stays the form of the
+  reference backend's slots, of the other models (ADR-014), and of every test that exists.
+- With a table, `kv_rows[l]` and `index_keys[l]` are the same for all slots: the pool's arrays. Position `p` is
+  record `row(p) = (uint64_t)table[p >> 8] << 8 | (p & 255)`, and its address is `kv_rows[l] + row(p) × 528`
+  as before. The shift is a constant of the ABI, `SPK_KV_PAGE_SHIFT`, so it is an immediate in the kernel and
+  no register.
+- A table has `⌈capacity_tokens ÷ 256⌉` entries that mean something, and `capacity_tokens` is checked where it
+  is checked today, so no kernel indexes past a table. An entry that names no page is `0xFFFFFFFF`
+  (`paged::UNMAPPED`). A kernel that meets one declines, as it declines a position past the capacity.
+- The tables of all slots are one allocation of `SPK_MEM_CONTROL`, `[slots][stride]` of `u32`, with a stride
+  that is a multiple of 32 entries. A table therefore starts on a 128-byte line and no two slots share one.
+  `PagedPool::slot_tables` is that array, in that layout: the host copies the lines that changed. 16 KiB a
+  slot at 1,048,576.
+- The pointer is a field of the record and not a kernel parameter, for a reason of this toolchain: a global
+  address that is `parameter + parameter × scale` is what ptxas can lower to a 32-bit `ULEA`
+  (`common.cuh:278`–`:282`, `build.rs:179`). A pointer that was loaded from the record is not in a uniform
+  register.
+- Rows are 2<sup>31</sup> at most, because K12 keeps a selected position's row in an `int32_t` (`spos`). That
+  is a pool of 11,880 GiB. The allocator refuses a larger one.
+
+The ABI changes: `SPK_ABI_VERSION` 1 → 2 (`sparkplug_cuda.h:41`, `backend.rs:17`), `SPK_LAYOUT(SpkSlotView, 296,
+ring, 256)` (`sparkplug_cuda.h:220`), `SpkSlotView::BYTES` and its `from_bytes` and `to_bytes`
+(`backend.rs:413`–`:445`).
+
+## 5. Sharing a prefix, and copying on write
+
+**Counts.** `refcount[page]` is the number of tables that name the page: slots, and *published prefixes*, which
+are page tables that nobody writes through. A page with count 0 is on the free list. The list is a stack, so
+taking and giving a page is one move each.
+
+**Two rules** make sharing safe without a lock and without a copy:
+
+1. A slot writes at its end or behind it, never before. This is true today: K11 appends at
+   `ctl.position + row`, a rollback is a shorter length, and a request that resumes sets the slot's end first.
+2. A slot writes only into pages with count 1. `PagedPool::append` refuses anything else (`PageShared`).
+
+From these: every page that is wholly before a slot's end is read-only for that slot, so it does not matter who
+else names it. The only shared page a slot can come to write into is the one its end lies in, when its end is
+not a page boundary. `PagedPool::prepare_append` sees that case and returns `CowAction::Copy { src_phys,
+dst_phys }`: the slot's table names a fresh page, and the caller copies the old one there before anything
+reads through the table. The old page is what it was, for whoever else names it.
+
+**Who shares what.**
+
+- **A fork** (`fork_slot`): the new slot's table gets the first `⌈n ÷ 256⌉` entries of the other's, and each
+  of those pages one more count. No byte moves. Today's fork copies `n × 5,940` B.
+- **A published prefix** (`publish_prefix`, `share_prefix`, `unpublish_prefix`): the same, with a table that
+  belongs to no slot. It is what a cached prefix is when its slot goes to another conversation: the pages stay,
+  named by the handle, and the prefix tree points at the handle where it points at tier frames today. Two
+  published prefixes of one conversation, one longer than the other, name the same pages.
+- **In-slot checkpoints need nothing.** A slot's own table covers every position before its end. Its GDP
+  checkpoints are restore points into rows it holds anyway.
+
+**The copy.** It is one page at most for a request, 1,520,640 B, and only if the shared prefix ends inside a
+page. It belongs in the launch that admits the request: one kernel, eighteen runs of bytes, 13.5 µs of memory
+traffic `[ESTIMATE: 2 × 1,520,640 B ÷ 225 GB/s]` beside a launch. It can copy the whole page and not only the
+rows before the end: what lies behind a slot's end is never read (K11 scores positions below the row's own,
+K12 reads what K11 selected).
+
+Two slots that share a prefix ending inside a page and both go on each make a copy, where one would do if the
+last one could keep the page. I leave that: the count would have to be read at the moment of writing, and the
+page costs less than the bookkeeping.
+
+**The drafter's rows.** In the other engine the last layer writes the row of the position *before* the
+current one, so its copy-on-write looks at the page of `cur_pos − 1`. Here the MTP layer's row of a position
+is written in the step that computes the position, with the token sampled in that step
+(`engine/step.rs`, `draft_on_demand`), so it lies at the slot's end like the other eight. What corresponds is
+a rule that exists already: a request that drafts does not resume at the very position where it parts from a
+cached conversation, because the drafter's row of the position before was made with the other conversation's
+next token. It resumes at a checkpoint before (`engine/prefix.rs`, `Offer::best`), and writes from there. So
+its end is set below the row it must not keep, and rule 1 covers it. Stage 2 has to prove that with the guard
+(§10.4) and not with this paragraph.
+
+**What isolation means now.** ADR-003 isolates requests by giving each a slot, and ADR-006 by copying. Here it
+is: no request can write a byte another request can read. That is rule 2, the allocator enforces it, and its
+tests break it on purpose to see the refusal (§12).
+
+## 6. Admission, and running out of pages
+
+Today nothing can run out: a slot has its arena. With a pool, pages can. The rule of
+[ADR-003](ADR-003-strict-c1-v1-fifo.md) stays: requests are admitted in the order they came, and a request
+that is running is not stopped for one that is waiting.
+
+**A request has its pages before it starts.** `admit` (`engine/admit.rs:85`) knows the prompt and what the
+pool offers of it. It needs `⌈(prompt + 1) ÷ 256⌉` pages less those of the shared prefix, one more if that
+prefix ends inside a page, and a **decode quantum** of 16 pages (4,096 positions, 24.3 MB). It reserves them
+(`PagedPool::reserve`): what is promised to one slot is not given to another, whatever comes. The prefill then
+cannot fail for want of a page in its middle.
+
+**If they are not there**, in this order:
+
+1. **Published prefixes that no slot uses** are given back, the least valuable first, by the worth the RAM
+   tier computes today (recompute cost over bytes, ADR-006). `prefix_exclusive_pages` says what each would
+   free: a prefix whose pages a running slot names frees nothing and is not touched.
+2. **Idle slots** are emptied, least recently used first, as `acquire` evicts today.
+3. Otherwise the request **waits at the head of the queue**, and those behind it wait too. That is the
+   back-pressure of ADR-003, and `wake` (`admit.rs:184`) tries again when a request ends. Admitting a smaller
+   request past it would starve long prompts.
+
+**A prompt that the pool could never hold**, even empty, is refused before it is queued, as `TooLong` is today
+(`engine/mod.rs:512`).
+
+**Growing while decoding.** A request that uses up its quantum asks for another, between steps. If the pool
+has none after 1 and 2, **that request ends** with `finish_reason: "length"`, as it does at the context limit.
+Nobody else is stopped. I chose this over two alternatives:
+
+| Option | Why not |
+|---|---|
+| Reserve `max_tokens` at admission | A request without `max_tokens` would reserve the rest of the context: eight of them reserve eight arenas, and the pool is today's arenas again |
+| Stop another request and give its pages away | It needs a way to resume a request that was stopped, which the engine does not have, and it breaks ADR-003's promise that an admitted request runs |
+| **A quantum at admission, more between steps, `length` when there is none** | Chosen |
+
+The operator's defence is the size of the pool, and a metric: free pages, reserved pages, pages of published
+prefixes, requests ended for want of pages. `PagedPoolStats` has the free and the reserved pages, the most that were in use, the copies and the number of
+published prefixes.
+
+**All or nothing.** Every operation of the allocator that needs pages takes all of them or changes nothing
+(`OutOfPages { needed, available }`), so a request that cannot be admitted leaves no trace.
+
+## 7. Drafts that are refused
+
+A step writes the rows of a whole window: the verified token and up to K drafts. Today refusing drafts is a
+shorter length; the rows stay where they are and are overwritten. With pages a window can start a new page.
+
+- **The engine maps before it launches and commits after.** `prepare_append(slot, window)` maps the pages of
+  the whole window. After the step, `append(slot, accepted)` moves the end by what was accepted. Rows of
+  refused drafts lie behind the end in pages the slot alone names, and the next step overwrites them. So
+  rollback is still two integers, and a page that a window started stays mapped: the next window needs it
+  anyway.
+- **`rollback_slot_to(slot, committed)`** is for the cases where the end really goes back: a request that is
+  cancelled, a rewind to an earlier message. It sets the end and frees every page that lies wholly behind it;
+  a page others name stays theirs.
+- **No leak either way.** A page mapped for a window is in the slot's table, and a slot's pages are freed when
+  the slot is. A reservation is consumed by the pages it paid for and is not refunded by a rollback, so a
+  request cannot gain pages by drafting.
+- **G-X1 is untouched:** which page a refused row was in has no effect on any row that stays (§9, §12).
+
+## 8. GDP checkpoints, the RAM tier, the SSD tier
+
+**GDP state (ADR-006).** A GDP state is 28,409,856 B that belong to one position of one conversation. It is
+not per position, it is overwritten in place in the ring, and two requests never read the same one while one
+writes. Nothing of it gains from pages, and it stays as it is: rings per slot, checkpoint records under their
+budget, the grid of 64, the retention classes. (It would be 19 pages of 256 `[ESTIMATE: 28,409,856 ÷
+1,520,640 = 18.7]`; I see no reason to put it there.)
+
+What changes is what a checkpoint is good for. A checkpoint at position `c` is a restore point if the KV rows
+of `[0, c)` are there. Today they are in the same slot. With a pool they are in whatever table names them, so:
+
+- a slot that is recycled can leave its prefix as a published prefix **together with** its checkpoint records.
+  The rows cost no copy. The states are copied into frames, as the tier does today;
+- a request that resumes at `c` in another slot shares the pages below `c`, copies at most one, and gets the
+  state from the record. Today that is a copy of `c × 5,940` B.
+
+**The RAM tier** has two kinds of frames today: KV strips and GDP states. In Stage 3 the first kind goes away:
+a cached prefix's rows are a published prefix in the pool, and the tier's budget counts the pages that only
+published prefixes name. The tree, the worth, the order of eviction and the frames of GDP states stay. Saving a
+prefix then copies 28.4 MB a restore point and no rows; restoring it copies the same and at most one page.
+Before Stage 3 the tier works as today, reading and writing rows through the slot's table.
+
+**The SSD tier (ADR-008)** keeps its format, its names and its commit protocol. Its unit is the strip of 64
+positions, and a strip lies inside one page (§3). A spill reads a strip through the table: one lookup, then
+eighteen runs as today (`sparkplug-ssd-cache/src/pool.rs:921`–`:922`). A restore writes strips into pages the
+slot alone names (`:934`–`:935`), four to a page, and the last page may be partly filled like any slot's. The
+hash chain is over tokens, not over addresses, so a log written by today's engine restores into a pool and the
+other way round.
+
+## 9. What stays bit for bit
+
+1. **Flat is today.** With `page_table == NULL` no value and no address changes. The gate of Stage 1 is the
+   existing suites, unchanged, and the step time.
+2. **Paged equals flat, whatever the pages.** A page table changes where a record is, never what is in it or
+   in which order values meet. On the CPU that holds: `reference/paged.rs` against `reference/k11.rs` and
+   `k12.rs`, every output and every stored byte equal, for tables that are in order, reversed, shuffled and
+   scattered (§12) `[MEASURED-CPU]`.
+3. **The stored format does not change.** A KV row is 256 E4M3 codes of K, 256 of V and four power-of-two
+   scales; an indexer key is 128 codes and a scale. A page holds 256 of each, back to back, as an arena does.
+   A page of a pool, read through its table, is byte for byte the same stretch of an arena.
+4. **K11's order.** The scan scores a position from its key and the row's query; the score does not depend on
+   the item it was in. The selection takes the `topk` highest, ties to the higher position, and writes them in
+   ascending order of **position**, not of row in the pool. `sel` stays in positions.
+5. **K12's order.** It sums over the selected positions in the order of `sel`, in chunks of 32, and merges the
+   chunks in a fixed order (`k_smqa_merge`). The translation happens after that order is fixed: where a
+   position's row is read from changes no partial sum. K12 on the GPU is within 1e-4 of the reference today and
+   not equal to it (the header of `k11_dsa.cu`); that does not change. What Stage 1 must show is that K12
+   through a table equals K12 without one, bit for bit, on the GPU.
+6. **G-X1.** A draft that is refused leaves no trace in what follows, and a request computes the same tokens
+   whether or not it shares pages with another. On the CPU: a run with windows of drafts through a pool equals,
+   row for row, a run that never drafted in an arena (§12) `[MEASURED-CPU]`.
+
+## 10. The kernel edits of Stage 1
+
+Lines are those of `crates/sparkplug-cuda/kernels/k11_dsa.cu` at `f061b520b8`. K12 lives in the same file.
+**No `.cu` file is changed by this ADR.** No other kernel computes a KV address: `kv_rows` and `index_keys`
+appear in no other file under `kernels/`.
+
+### 10.1 One helper
+
+`crates/sparkplug-cuda/kernels/common.cuh`, beside `row_at` (`:263`):
+
+```c
+/* The record of position `pos` in a KV array: itself, or through the slot's page table. */
+__device__ __forceinline__ uint64_t spk_kv_row(const SpkSlotView* sv, uint64_t pos) {
+  const uint32_t* t = sv->page_table;
+  return t ? ((uint64_t)t[pos >> SPK_KV_PAGE_SHIFT] << SPK_KV_PAGE_SHIFT) | (pos & ((1u << SPK_KV_PAGE_SHIFT) - 1u)) : pos;
+}
+```
+
+The entry is widened before the shift, so the row is 64 bits from its first use and the address is
+`loaded pointer + loaded value × constant`, which is not the pattern of the `ULEA` miscompile. The SASS check
+of `build.rs` is the gate for that, not this sentence.
+
+### 10.2 K11
+
+| Where | Today | Change |
+|---|---|---|
+| `struct DsaP`, `:78` | | none: the table comes with `p.slot` |
+| `dsa_base`, `:107` | the entry's first position | none: positions stay logical |
+| `k_dsa_append`, `:201`; `pos` at `:210`, `store` at `:213` | `pos < capacity_tokens && kv_layer < kv_layers` | after `:213`: `const uint64_t at = store ? spk_kv_row(sv, pos) : 0;` once a block, and `store &= at >> SPK_KV_PAGE_SHIFT != 0xFFFFFFFF` |
+| KV row, `:265` | `kv_rows[l] + pos * (2·hd + 8·ng)` | `kv_rows[l] + at * (2·hd + 8·ng)` |
+| Key record, `:354` | `index_keys[l] + pos * (idim + 4)` | `index_keys[l] + at * (idim + 4)` |
+| `k_dsa_scan<R>`, `:387`; `chunks` `:405`, `c0` `:409`, `cap` `:412`, `vis0` `:415` | items of `span` positions from `c0`, a multiple of `span` | none: all of it is in positions |
+| The item's keys, `:434`–`:436` | `a = keys + c0 * ikb` | `a = keys + spk_kv_row(sv, c0) * ikb`. `n`, `a0`, `o`, `nl` and the loop over lines follow from `a` as before: an item lies inside one page |
+| `k_dsa_select`, `:501` | reads `scores`, writes `sel`; `capacity_tokens` at `:514` | none |
+| `spk_k_dsa_index`, `:1199`; `p.span` at `:1251` | 256 or 128 | one `SPK_REQUIRE`: `(1u << SPK_KV_PAGE_SHIFT) % p.span == 0` |
+
+### 10.3 K12
+
+| Where | Today | Change |
+|---|---|---|
+| `struct SmqaP`, `:618` | | none |
+| `k_smqa`, `:658`; `cap` `:673`, `kv` `:674` | | none |
+| The chunk's positions, `:694`–`:696` | `ok = (s >= 0 && s < cap) ? s : -1; spos[lane] = ok;` | `spos[lane] = ok < 0 ? -1 : (int32_t)spk_kv_row(sv, ok);` with an unmapped page giving −1. `spos` then holds rows, which is all its readers want |
+| The gather, `:718` | `kv + (uint64_t)s * kvb` | none |
+| `kv_rows_by_sector` `:857` (address `:863`), `kv_rows_by_line` `:881` (address `:887`) | `kv + spos[..] * kvb` | none |
+| `k_smqa_tc`, `:920`; `:974`–`:976` | as `:694`–`:696` | the same change |
+| `k_smqa_merge`, `:1137` | | none |
+| `spk_k_smqa_attend`, `:1300` | | none |
+
+Six lines of kernel change, one helper and one check. The translation is in warp 0 of K12, where the chunk's
+positions are read, so the gather's inner loops do not see it.
+
+### 10.4 Around the kernels
+
+| File | What |
+|---|---|
+| `crates/sparkplug-cuda/include/sparkplug_cuda.h` `:41`, `:176`–`:183`, `:220` | `SPK_ABI_VERSION 2u`; the field; `SPK_KV_PAGE_SHIFT 8`; the layout assertion at 296 B |
+| `crates/sparkplug-core/src/backend.rs` `:17`, `:413`–`:445`, the layout table and its assertions | the mirror of the above |
+| a new kernel, one launch | copies one page in all eighteen arrays, for §5 |
+| `crates/sparkplug-cuda/src/shadow.rs` `:459`–`:460` | the shadow compares a run of rows at `kv_rows[l] + (base + first) * kvb`: by page runs through the table |
+| `crates/sparkplug-core/src/reference/guard.rs` `:155` | a slot owns its allocations today. With a pool it owns pages: a write is the slot's if the page's count is 1 and its table names it |
+| `crates/sparkplug-core/src/reference/tree.rs` `:103` | draft trees copy rows by position: through the table |
+| `crates/sparkplug-ssd-cache/src/pool.rs` `:921`–`:935` | strips are read and written by position: through the table (§8) |
+| `crates/sparkplug-core/src/reference/k11.rs`, `k12.rs` | take the table from the record, as `reference/paged.rs` takes it as an argument today |
+
+### 10.5 What it should cost
+
+No division: the page size is a power of two and a constant, so a translation is a shift, a load of 4 B, a
+shift and an OR. No kernel parameter is added. One pointer is loaded from a record whose other fields are
+loaded already.
+
+| `[ESTIMATE]`, none measured | Translations | Beside |
+|---|---|---|
+| `k_dsa_append` | 1 for a row and layer, in a block that writes 660 B | 256 threads that read `at` instead of `pos`: one more value live across the block |
+| `k_dsa_scan` | 1 for an item | the item's 264 line loads: 0.4% more loads, and 4 B for 33,792 B read |
+| `k_smqa`, `k_smqa_tc` | 1 for a selected position, 32 a chunk, in warp 0 | 5 line loads of 128 B a row: 4 B beside 640 B, and a load that the row's loads wait for |
+
+The table of a slot at 1,048,576 is 16 KiB, and a scan reads it front to back, an entry for 33,792 B of keys:
+it stays in L1 or L2 and is 0.01% of the scan's traffic. K12 is the one to watch. Its positions are scattered,
+so its table loads, as many as the top-k (2,048) a row and layer, hit up to 128 lines of the table, and each row's gather starts one
+dependent load later. If that shows, warp 0 can translate the next chunk while the others gather this one.
+Register pressure is the other thing to read from the build: `k_dsa_scan` is launched with `__launch_bounds__(256,
+R < 4 ? 4 : 2)` and must keep its blocks per SM.
+
+For scale: a long context costs the scan `positions × 132 B` per mixer and step whatever the layout, 3.04 ms a
+step at 524,288 (SPEC.md §4.6) and 6.1 ms at 1,048,576 `[ESTIMATE: (10 × 1,048,576 × 132 B − 7.4 MB) ÷ 225 GB/s]`,
+so about 84 tok/s at c1 where 131,072 has 107 `[ESTIMATE: 111.0 × 19.31 ÷ (19.31 + 6.12)]`. A context of a
+million tokens is paid for in the scan, not in the table.
+
+## 11. Stages and gates
+
+| Stage | What | Go if | Otherwise |
+|---|---|---|---|
+| **0** (this change) | The allocator and the paged K11 and K12 on the CPU, used by nothing | On the CPU: paged equals contiguous bit for bit over every table shape; pages are conserved and counts exact over 150,000 random operations; no operation allocates. **Met** `[MEASURED-CPU]`, §12 | — |
+| **1** | §10: the kernels read through a table. The engine still gives every slot an arena and no table. A test backend gives tables: in order, and shuffled | On the GPU, three things. **Flat:** every existing suite passes unchanged, and the step time at c1 and c8 and the prefill rate are within the run-to-run spread of the ledger. **Paged equals flat:** with a table in order and with a shuffled one, the stored rows, `sel` and K12's output equal the flat run's bit for bit, at lengths below and above the top-k and over a page boundary. **Cost:** a step through a table in order is at most 0.5% slower at c1 and c8, and prefill at most 1% slower; `build.rs` finds no `ULEA` hazard; `k_dsa_scan` keeps its blocks per SM | Keep arenas. Time 64 against 256 only if the scan is what costs. If K12's dependent load is what costs, try the translation one chunk ahead, once |
+| **2** | The pool takes the arenas' place behind a flag that is off: `--kv-pool POSITIONS`. Slots are tables, a fork shares, a recycled slot publishes, admission reserves (§6) | Every test of `state.rs` and its oracle passes with the pool on. G-X1 passes with it. The guard sees no write into a page with a count above 1, with drafts on. A fork of `n` positions copies at most one page, counted. Eight slots at a limit of 524,288 start in 11.6 GiB of KV with a pool of 2,097,152. A soak of 30 minutes ends with free + used = total and no page that no table names. The step time is that of Stage 1 | The flag stays off. The cause decides whether it is the rule of §5 or the admission of §6 that is wrong |
+| **3** | The limit goes to 1,048,576 (`engine/mod.rs:430`, `MAX_CONTEXT_CAP`). The RAM tier's rows become published prefixes, the SSD tier reads and writes through tables (§8). The pool becomes the default, with a default limit of 524,288 | A prompt of 1,048,576 tokens prefills and decodes, and sampled positions equal the reference's. A log written before restores after, and the other way round. `acquire` with the tier on copies no rows: bytes copied a request fall to the GDP states and at most one page. The decode rate at 524,288 and 1,048,576 is reported, as SPEC.md §4.6 reports it today | The pool stays opt-in at 524,288 |
+
+Stage 1 is the one that decides. If a table costs the step more than the gate allows, the answer to this ADR
+is ADR-006's, with a number where it had an argument.
+
+## 12. What is built, and how it is held to account
+
+**The allocator**, `state/paged.rs`: `PagedPool` with a configurable page size (a power of two), page count,
+slot count, table length and number of published prefixes. Counts, a free-list stack, per-slot tables in the
+layout of §4, published prefixes with handles that go stale, reservations, `prepare_append` / `append`,
+`cow_page`, `rollback_slot_to`, `fork_slot`, `release_slot`. It holds no bytes of rows: it says which page, and
+the caller copies. Everything is allocated in `new`. Errors are values of `PagedPoolError`.
+
+- 13 tests `[MEASURED-CPU]`. Among them a model of the pool with a cell of memory for every row: 150,000
+  random operations over five shapes of pool (appends, windows with refused drafts, rewinds, forks,
+  publications, copies, releases, reservations), and after each one every page is free or named by exactly as
+  many tables as its count says, nothing is free twice, every slot and every published prefix reads the values
+  it was given through its table, and a refused operation changed nothing. 8,976 of the operations ended in a
+  copy on write, 8,880 were refused for want of pages, table entries or handles, and three of the five pools
+  were full at some time `[MEASURED-CPU]`.
+- **No allocation:** the test build counts calls of the allocator on the calling thread. Every one of the
+  random operations runs under a check that there was none, and the pool's twelve buffers are where and as
+  long as they were. A control test shows the counter sees an allocation.
+
+**The reference kernels**, `reference/paged.rs`: `dsa_index_paged` and `smqa_attend_paged`, which are
+`reference/k11.rs` and `k12.rs` with one more argument, the table. They call the same helpers in the same
+order.
+
+- 5 tests `[MEASURED-CPU]`, all comparing bytes with the contiguous kernels in the same memory, with two KV
+  layers, a head dimension of two scale groups and a top-k of 8:
+  - 128 runs over page sizes of 1, 4, 8 and 32 positions, lengths below a page, of whole pages and with a
+    partial last page, and tables in order, reversed, shuffled and with gaps: 2,288 rows, 812 that see every
+    position and 1,476 that select, each with `sel`, the head weights, `x_ln` and K12's output equal, every
+    stored row and key equal, and no byte of the pool written outside the slot's pages;
+  - two slots that share a published prefix and part, inside a page, on a page boundary and inside the first
+    page: each equals its own contiguous run, the copies are as many as §5 says (none, one or two), and the
+    published pages are byte for byte what they were;
+  - windows with drafts that are refused, in both styles of §7, while another slot takes and returns pages in
+    between: every window equals the contiguous one, every row that stays equals the row of a run that never
+    drafted, and the pages are where §7 says;
+  - positions in unmapped pages, behind a table and past the capacity are refused.
+- **Do the tests see a wrong kernel?** I broke the paged kernels in five places, one at a time: the append,
+  the scan and the gather each ignoring the table, the copy on write left out, and one bit of the offset
+  dropped. Each turned at least one test red `[MEASURED-CPU]`.
+
+**Not covered:** draft trees (`reference/tree.rs`), which mask and copy rows by position and need the same
+translation; the ring and GDP state, which a pool does not touch; anything on a GPU.
+
+## Considered options
+
+| Option | Why not |
+|---|---|
+| Keep arenas, lower `--slots` for long contexts | What ARCHITECTURE.md §6 says today. It trades conversations for context one to one, and a context of 1,048,576 is 5.80 GiB a slot whatever it holds |
+| Arenas whose memory comes as positions are written | Memory follows use, and no kernel changes, so it can come first and does not exclude this. But nothing is shared: a fork and the tier still copy, and a slot's address range is still that of the longest context |
+| A page table per layer | Nine tables and nine counts for rows that are always written together. Nothing more is shared |
+| Pages of 64 positions | §3: four pieces a scan item |
+| Pages for GDP states too | §8: nothing to share |
+| Copy the whole shared prefix on the first write | Today's fork, later |
+| **One pool, pages of 256 positions for all layers, a table a slot, copy on write of the last page** | Proposed |
+
+## Consequences
+
+- **Good:** memory for KV follows the positions that are held. Eight slots can have a limit of 524,288 or
+  1,048,576 in a pool chosen by the operator; a prefix that many requests share is there once; a fork, a save
+  and a restore copy one page at most where they copy the prefix today.
+- **Bad:** one more load on the path of every KV address, in the two kernels a long context spends its time
+  in. It is unmeasured. Running out of pages is a new way for a request to end (§6). A slot's rows are no
+  longer one stretch of memory, so every host-side reader of rows goes through a table (§10.4), and a
+  debugger sees pages.
+- **Neutral:** the file formats, the names of the SSD tier, the prefix tree and the GDP checkpoints do not
+  change. Other models keep flat slots.
+- **Open:** whether the tier's worth is the right order for giving published prefixes back when the cost of
+  keeping one is pages and no longer copies; the size of the decode quantum; whether a default pool should be
+  sized from the machine's memory. None of them blocks Stage 1.
