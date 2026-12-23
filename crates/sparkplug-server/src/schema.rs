@@ -480,13 +480,29 @@ fn logit_bias(v: Option<&Value>, vocab_size: u32) -> Result<Vec<(TokenId, f32)>,
         return Err(ApiError::invalid_value("logit_bias", "`logit_bias` must be an object mapping token ids to biases in [-100, 100]"));
     };
     let mut out = Vec::with_capacity(entries.len());
+    // Whether a key has zeros in front: only then can two keys be one token.
+    let mut spelled = false;
     for (k, bias) in entries {
-        let id = k.parse::<u32>().ok().filter(|&id| id < vocab_size);
+        // Digits and nothing else: `+5` is no id, though it parses as one.
+        let id = k.parse::<u32>().ok().filter(|&id| id < vocab_size && k.bytes().all(|b| b.is_ascii_digit()));
         let bias = number(bias).filter(|b| (-100.0..=100.0).contains(b));
         match (id, bias) {
             (Some(id), Some(bias)) => out.push((id, bias as f32)),
             (None, _) => return Err(ApiError::invalid_value("logit_bias", format!("`logit_bias` key {k:?} is not a token id below {vocab_size}"))),
             (_, None) => return Err(ApiError::invalid_value("logit_bias", format!("`logit_bias[{k}]` must be a number in [-100, 100]"))),
+        }
+        spelled |= k.len() > 1 && k.starts_with('0');
+    }
+    // The sampler adds up the biases of a token, so what the spellings of one id add up to is held to the range of one.
+    if spelled {
+        let mut by_token = out.clone();
+        by_token.sort_unstable_by_key(|&(id, _)| id);
+        for of_one in by_token.chunk_by(|a, b| a.0 == b.0) {
+            let sum: f64 = of_one.iter().map(|&(_, bias)| f64::from(bias)).sum();
+            if !(-100.0..=100.0).contains(&sum) {
+                let message = format!("the keys of `logit_bias` for token {} add up to {sum}: a token is biased by a number in [-100, 100]", of_one[0].0);
+                return Err(ApiError::invalid_value("logit_bias", message));
+            }
         }
     }
     Ok(out)
@@ -723,6 +739,31 @@ mod tests {
         assert_eq!(rejected(parse(r#"{"messages": []}"#)), invalid("model"));
         assert_eq!(rejected(parse(r#"{"model": 3, "messages": []}"#)), invalid("model"));
         assert_eq!(rejected(parse(r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}"#)), (404, "model_not_found", Some("model".into())));
+    }
+
+    /// The sampler adds up what it is given for a token. A key is digits (`sdk/openapi.json`), so `5` and `05` are one
+    /// token: what they add up to is in the range of one bias.
+    #[test]
+    fn the_keys_of_a_token_add_up_to_one_bias() {
+        let biases = |fields: &str| with(&format!(r#""logit_bias": {fields}"#)).map(|r| r.common.logit_bias);
+        assert_eq!(biases(r#"{"05": 2, "7": -1, "0": 100}"#).unwrap(), vec![(5, 2.0), (7, -1.0), (0, 100.0)]);
+        assert_eq!(biases(r#"{"5": 100, "5": 3}"#).unwrap(), vec![(5, 3.0)], "JSON's own rule: the last one counts");
+        assert_eq!(biases(r#"{"5": 60, "7": 100, "05": 40}"#).unwrap(), vec![(5, 60.0), (7, 100.0), (5, 40.0)]);
+        assert_eq!(biases(r#"{"5": 100, "05": -100, "005": 100, "0005": -100}"#).unwrap().len(), 4);
+        for (beyond, says) in [
+            (r#"{"5": 100, "05": 100}"#, "token 5 add up to 200"),
+            (r#"{"005": 60, "7": 1, "05": 60}"#, "token 5 add up to 120"),
+            (r#"{"00": -100, "9": 100, "0": -0.5}"#, "token 0 add up to -100.5"),
+        ] {
+            let e = biases(beyond).expect_err(beyond);
+            assert_eq!((e.status.as_u16(), e.code, e.param.as_deref()), (400, "invalid_value", Some("logit_bias")), "{beyond}");
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        for signed in [r#"{"+5": 100}"#, r#"{"5": 100, "+5": 100}"#] {
+            let e = biases(signed).expect_err(signed);
+            assert_eq!((e.code, e.param.as_deref()), ("invalid_value", Some("logit_bias")), "{signed}");
+            assert!(e.message.contains("\"+5\" is not a token id"), "{}", e.message);
+        }
     }
 
     #[test]
