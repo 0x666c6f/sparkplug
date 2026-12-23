@@ -126,6 +126,12 @@ All notable changes to this project are documented in this file. The format is b
   the same within 0.001 nat a token; 18 of 22 greedy answers take other tokens, and the harness has not judged the
   answers yet. The SSD prefix cache keeps the state of each setting apart
   ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md) K04, [docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §2.11).
+- `sparkplug-core`: `reference::vision::encode_images_traced` shows the rows of every stage of the vision encoder
+  (`VisionStage`); `encode_images` is unchanged.
+- `sparkplug-format`: example `vision_reference` runs the CPU reference of the vision encoder on a directory of
+  published tensors and compares every stage with files of another implementation.
+- docs: `P6_PIXTRAL_VISION_SPEC.md` now holds the reference against the published code on the published weights,
+  the size of the adapter's two GELUs, the precision a device encoder needs and the reference's CPU times.
 
 ### Changed
 
