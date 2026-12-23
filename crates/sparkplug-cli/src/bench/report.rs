@@ -12,6 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use super::k::K;
+use crate::fail::Fail;
 
 pub const SCHEMA: &str = "sparkplug.bench/1";
 
@@ -291,7 +292,7 @@ impl Table {
     }
 
     pub fn markdown(&self) -> String {
-        let esc = |s: &String| s.replace('|', "\\|");
+        let esc = |s: &String| s.replace('|', "\\|").replace('\n', " ");
         let line = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
         let mut out = String::new();
         if !self.title.is_empty() {
@@ -404,6 +405,8 @@ pub struct Section {
     pub mode: String,
     /// The K it ran at, or `auto` where the engine chose it.
     pub k: Option<K>,
+    /// The trace that was asked for and could not be written whole. The numbers hold without it.
+    pub lost: Option<Fail>,
 }
 
 impl Section {
@@ -464,6 +467,8 @@ pub struct Run<'a> {
     /// Every flag that shaped the run.
     pub config: Value,
     pub stamp: Stamp,
+    /// What ended the run before all of it was measured.
+    pub incomplete: Option<&'a Fail>,
 }
 
 /// A run that has begun.
@@ -572,13 +577,16 @@ fn common_k(sections: &[Section]) -> Option<K> {
 /// The JSON report. A single suite's numbers sit at the top level (as the M1 decode report had
 /// them); `--suite all` keeps each suite's under `suites.<name>`. `gates` and `metrics` are at the
 /// top level either way.
+///
+/// A run that ended early says why under `incomplete`, and has not passed: a suite it did not get to may
+/// have had a gate.
 pub fn build(run: &Run, sections: &[Section]) -> Value {
     let target = sections.first().map(|s| s.target.clone()).unwrap_or_default();
     let gates: Vec<Value> = sections.iter().flat_map(|s| s.gates.iter().map(|g| g.to_json(&s.name))).collect();
     let verdicts: Vec<Verdict> = sections.iter().flat_map(|s| s.gates.iter().map(Gate::verdict)).collect();
     let verdict = if verdicts.contains(&Verdict::Fail) {
         "fail"
-    } else if verdicts.contains(&Verdict::NotJudged) {
+    } else if verdicts.contains(&Verdict::NotJudged) || run.incomplete.is_some() {
         "not_judged"
     } else if verdicts.is_empty() {
         "none"
@@ -604,8 +612,12 @@ pub fn build(run: &Run, sections: &[Section]) -> Value {
     r.insert("gates".into(), json!(gates));
     r.insert("verdict".into(), json!(verdict));
     r.insert("metrics".into(), Value::Object(metrics));
+    if let Some(f) = run.incomplete {
+        r.insert("incomplete".into(), json!({"exit_code": f.code, "why": f.message}));
+    }
     match sections {
-        [one] if run.suite != "all" => {
+        // One section of a run over several K that ended after it stays under its name.
+        [one] if run.suite != "all" && run.incomplete.is_none() => {
             for (key, v) in one.body_json() {
                 r.entry(key).or_insert(v);
             }
@@ -644,6 +656,9 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
     let k = K::from_json(&report["k"]).map_or("—".to_string(), |k| k.to_string());
     head.push(vec!["mode".into(), format!("{} · k {k}", s(&report["mode"]))]);
     head.push(vec!["gates".into(), s(&report["verdict"])]);
+    if let Some(why) = report["incomplete"]["why"].as_str() {
+        head.push(vec!["incomplete".into(), format!("{why} (exit code {})", report["incomplete"]["exit_code"])]);
+    }
     let mut out = format!("# sparkplug bench — suite `{}`\n\n{}\n", s(&report["suite"]), head.markdown());
     let gates: Vec<(&Section, &Gate)> = sections.iter().flat_map(|sec| sec.gates.iter().map(move |g| (sec, g))).collect();
     if !gates.is_empty() {
@@ -758,6 +773,7 @@ pub fn compare(old: &Value, new: &Value, against: &str) -> Comparison {
     if old.get("runtime_profile").is_some() {
         differ("runtime_profile", &old["runtime_profile"], &new["runtime_profile"]);
     }
+    differ("incomplete", &old["incomplete"]["why"], &new["incomplete"]["why"]);
     differ("artifact.uuid", &old["artifact"]["uuid"], &new["artifact"]["uuid"]);
     differ("target.kind", &old["target"]["kind"], &new["target"]["kind"]);
     for key in ["version", "git_sha", "features"] {
@@ -810,7 +826,7 @@ mod tests {
 
     fn run(suite: &str) -> Run<'_> {
         let stamp = Stamp { started_unix: 1_797_724_800, elapsed_s: 1.5, host_load: [json!([3.25, 2.0, 1.0]), Value::Null] };
-        Run { suite, config: json!({"max_tokens": 256, "engine": {"router_min_k": 6}}), stamp }
+        Run { suite, config: json!({"max_tokens": 256, "engine": {"router_min_k": 6}}), stamp, incomplete: None }
     }
 
     #[test]
@@ -903,6 +919,29 @@ mod tests {
         let md = markdown(&all, &[section("decode", "lossless_k0", vec![])], None);
         assert!(md.starts_with("# sparkplug bench — suite `all`") && md.contains("## Suite `decode`") && md.contains("| mode | mixed · k 0 |"), "{md}");
         assert!(md.contains("| load average | 3.25 before · — after |"), "{md}");
+    }
+
+    #[test]
+    fn a_run_that_ended_early_says_why_and_has_not_passed() {
+        let gate = |v: f64| Gate::new("G-D0", "t", vec![Criterion::new("decode", v, Cmp::AtLeast, 60.0, "tok/s")]);
+        let of = |suite: &'static str, sections: &[Section], why: Option<&Fail>| build(&Run { incomplete: why, ..run(suite) }, sections);
+        let (passed, failed) = (section("decode", "lossless_k0", vec![gate(61.0)]), section("decode", "lossless_k0", vec![gate(59.0)]));
+        let why = Fail::new(6, "cold-start: no such file |\nor folder");
+        let whole = of("all", std::slice::from_ref(&passed), None);
+        assert_eq!((whole["verdict"].as_str(), whole.get("incomplete")), (Some("pass"), None));
+        let cut = of("all", std::slice::from_ref(&passed), Some(&why));
+        assert_eq!((cut["verdict"].as_str(), cut["gates"][0]["verdict"].as_str()), (Some("not_judged"), Some("pass")), "the gates it did not get to");
+        assert_eq!(cut["incomplete"], json!({"exit_code": 6, "why": "cold-start: no such file |\nor folder"}));
+        assert_eq!(of("all", &[failed], Some(&why))["verdict"], "fail");
+        assert_eq!(of("all", &[section("prefill", "none", vec![])], Some(&why))["verdict"], "not_judged", "and not `none`");
+        // One K of several: the suite is found where the whole run has it.
+        let one_k = of("decode", &[section("decode-k0", "lossless_k0", vec![])], Some(&why));
+        assert!(one_k["suites"]["decode-k0"]["passes"].is_array() && one_k.get("passes").is_none(), "{one_k}");
+        let row = "| incomplete | cold-start: no such file \\| or folder (exit code 6) |\n";
+        assert!(markdown(&cut, &[passed], None).contains(row) && !markdown(&whole, &[], None).contains("incomplete"));
+        let differs = |old: &Value, new: &Value| compare(old, new, "saved.json").differences.into_iter().find(|d| d.starts_with("incomplete"));
+        assert_eq!(differs(&cut, &whole), Some("incomplete: cold-start: no such file |\nor folder → —".into()));
+        assert_eq!((differs(&cut, &cut), differs(&whole, &whole)), (None, None));
     }
 
     #[test]

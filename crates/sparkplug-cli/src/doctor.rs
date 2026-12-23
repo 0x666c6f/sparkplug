@@ -6,7 +6,6 @@
 //! of the first one that fails: the code `serve` would end with (API_AND_CLI.md §1.3).
 //!
 //! With `--bundle` it looks at a file that a server has written, on whatever machine that was.
-use std::ffi::CString;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::ffi::OsStrExt;
@@ -30,6 +29,7 @@ use sparkplug_ssd_cache::SsdCacheConfig;
 use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK, USAGE};
+use crate::files::{access, writable};
 use crate::memory::{self, size, step_size, Plan};
 use crate::model::{self, PoolArgs};
 use crate::selfcheck::{self, KnownAnswers};
@@ -109,16 +109,6 @@ impl Machine {
         let status = self.read("proc/self/status").unwrap_or_default();
         let effective = status.lines().find_map(|l| u64::from_str_radix(l.strip_prefix("CapEff:")?.trim(), 16).ok());
         effective.unwrap_or(0) >> 14 & 1 == 1
-    }
-}
-
-/// Whether this process may open `path` for `mode` (`access(2)`: nothing is opened).
-fn access(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: `path` is a NUL-terminated string that outlives the call.
-    match unsafe { libc::access(path.as_ptr(), mode) } {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
     }
 }
 
@@ -495,14 +485,8 @@ fn self_check(a: &ServeArgs, m: Option<&Model>) -> Check {
 /// Whether the flight recorder could have its file: `serve` creates it, or empties the one that is there.
 /// Doctor does neither.
 fn trace_out(path: &Path) -> Check {
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let writable = match path.metadata() {
-        Ok(m) if m.is_dir() => Err(std::io::Error::from_raw_os_error(libc::EISDIR)),
-        Ok(_) => access(path, libc::W_OK),
-        Err(_) => access(folder, libc::W_OK | libc::X_OK),
-    };
     let shown = path.display();
-    match writable {
+    match writable(path) {
         Ok(()) => Check::new("trace_out", Status::Ok, format!("{shown} can be written")),
         Err(e) => Check::new("trace_out", Status::Fail(IO), format!("{shown}: {e}"))
             .advise("--trace-out must name a file that the user `serve` runs as can create or write"),

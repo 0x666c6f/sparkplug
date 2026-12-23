@@ -62,7 +62,7 @@ struct Probe {
     skipped: Option<String>,
 }
 
-fn local(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, u64)> {
+fn local(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, Option<Fail>)> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
     let mut m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
     let max_context = m.engine.info().max_context as u64;
@@ -83,8 +83,8 @@ fn local(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, u64)> 
         }
         probes.push(p);
     }
-    m.finish_trace()?;
-    Ok((target::local_info(&m, artifact), probes, max_context))
+    let lost = m.finish_trace().err();
+    Ok((target::local_info(&m, artifact), probes, lost))
 }
 
 fn remote(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, String)> {
@@ -157,10 +157,12 @@ fn off_protocol(a: &BenchArgs, p: &Probe, warm_cache: usize, mode: &str) -> Vec<
 pub fn run(a: &BenchArgs) -> Result<Section> {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) ^ ((std::process::id() as u64) << 32);
     let mut rng = Rng::new(nonce);
+    let mut lost = None;
     let (info, probes, mode) = if a.url.is_some() {
         remote(a, &mut rng)?
     } else {
-        let (info, probes, _) = local(a, &mut rng)?;
+        let (info, probes, trace) = local(a, &mut rng)?;
+        lost = trace;
         let modes: Vec<&String> = probes.iter().flat_map(|p| p.runs.iter().filter_map(|r| r.mode.as_ref())).collect();
         let mode = match modes.first() {
             Some(f) if modes.iter().all(|m| m == f) => (*f).clone(),
@@ -170,7 +172,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         (info, probes, mode)
     };
     let local = info.kind == "local";
-    let mut s = Section { name: "prefill".into(), target: info.clone(), mode: mode.clone(), k: None, ..Section::default() };
+    let mut s = Section { name: "prefill".into(), target: info.clone(), mode: mode.clone(), k: None, lost, ..Section::default() };
     s.headline = format!(
         "sparkplug bench · suite prefill · {} · mode {mode} · never-seen prompts, max_tokens 1 · probes {:?} · {} runs each",
         info.describe(),

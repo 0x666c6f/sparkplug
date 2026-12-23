@@ -17,7 +17,7 @@ pub const GATE_FAILED: u8 = 8;
 pub const DEVICE_FAULT: u8 = 9;
 
 /// A failure with the exit code it maps to.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Fail {
     pub code: u8,
     pub message: String,

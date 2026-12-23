@@ -37,6 +37,8 @@ pub enum Fault {
     IgnoresK,
     /// Every chat completion is a 500.
     Broken,
+    /// Every one after this many.
+    BrokenAfter(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -193,7 +195,7 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
         return error(s, 429, "rate_limit_error", "queue_full", "the queue is full");
     }
     c.max_active_seen.fetch_max(active, Ordering::SeqCst);
-    if o.fault == Fault::Broken {
+    if o.fault == Fault::Broken || matches!(o.fault, Fault::BrokenAfter(n) if c.completions.load(Ordering::SeqCst) >= n) {
         return error(s, 500, "server_error", "internal_error", "broken on purpose");
     }
     c.completions.fetch_add(1, Ordering::SeqCst);
