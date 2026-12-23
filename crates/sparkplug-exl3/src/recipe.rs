@@ -596,6 +596,23 @@ impl Recipe {
         Recipe { ladder: vec![option], option: vec![vec![0u8; EXPERTS]; MOE_BLOCKS.len()] }
     }
 
+    /// Whether every routed expert of every MoE block has a rate: [`MOE_BLOCKS`] rows of [`EXPERTS`] entries of the ladder.
+    /// The fields are public. With a recipe that fails here the other methods panic, or count the experts it has.
+    pub fn check(&self) -> Result<(), Exl3Error> {
+        if self.option.len() != MOE_BLOCKS.len() {
+            return Err(Exl3Error::Budget(format!("a recipe for {} MoE blocks of {}", self.option.len(), MOE_BLOCKS.len())));
+        }
+        for (b, block) in self.option.iter().enumerate() {
+            if block.len() != EXPERTS {
+                return Err(Exl3Error::Budget(format!("MoE block {b} has rates for {} routed experts of {EXPERTS}", block.len())));
+            }
+            if let Some(e) = block.iter().position(|&o| o as usize >= self.ladder.len()) {
+                return Err(Exl3Error::Budget(format!("MoE block {b}, routed expert {e}: option {} of a ladder of {}", block[e], self.ladder.len())));
+            }
+        }
+        Ok(())
+    }
+
     fn record_bytes(&self, b: usize, e: usize) -> u64 {
         self.ladder[self.option[b][e] as usize].record_bytes
     }
@@ -635,15 +652,18 @@ impl Recipe {
 
     /// The codes of `W1` and `W2` of every routed expert of MoE block `b` at `l_bits` state bits: what the directory
     /// of its tensor holds ([`crate::tensor::Directory`]). A block with an expert in W25 or MXFP4 has none, because a
-    /// tensor has one format.
+    /// tensor has one format. Neither has a recipe that fails [`Self::check`], or a block the model does not have: the
+    /// tensor would be one of the experts the recipe happens to hold.
     pub fn block_specs(&self, b: usize, l_bits: u32, codebook: Codebook) -> Result<Vec<(TrellisSpec, TrellisSpec)>, Exl3Error> {
+        self.check()?;
+        let block = self.option.get(b).ok_or_else(|| Exl3Error::Budget(format!("MoE block {b} of {}", MOE_BLOCKS.len())))?;
         let spec = |half_bits: u32| TrellisSpec::new(l_bits, half_bits, SEQ, codebook);
         let of_expert = |&o: &u8| {
             let option = &self.ladder[o as usize];
             let (w1, w2) = option.half_bits.ok_or_else(|| Exl3Error::Spec(format!("{} is not a trellis record", option.name)))?;
             Ok((spec(w1)?, spec(w2)?))
         };
-        self.option[b].iter().map(of_expert).collect()
+        block.iter().map(of_expert).collect()
     }
 
     /// The projection of this recipe at `gb_per_s`.
@@ -714,8 +734,15 @@ pub struct StepSample {
 /// probability, independently of the others, and the records of the drawn experts are added up.
 /// The mean converges to [`Recipe::expert_mb`]; the spread is what the mean hides. Reproducible
 /// from `seed`.
+///
+/// Panics without a step to draw, with a recipe that fails [`Recipe::check`], and with routes that are not a probability
+/// for each of the [`EXPERTS`] routed experts: a step of three experts, or of experts drawn with a probability that is not
+/// a number, which is never, has a mean too.
 pub fn sample_steps(recipe: &Recipe, routes: &RouteModel, steps: usize, seed: u64) -> StepSample {
-    assert!(steps > 0);
+    assert!(steps > 0, "no step to draw");
+    recipe.check().expect("a recipe has a rate for every routed expert");
+    let p = &routes.step_probability;
+    assert!(p.len() == EXPERTS && p.iter().all(|v| (0.0..=1.0).contains(v)), "the routes are not a probability for each of the {EXPERTS} routed experts");
     let mut mb: Vec<f64> = (0..steps as u64)
         .into_par_iter()
         .map(|step| {
@@ -1302,6 +1329,85 @@ mod tests {
         assert!(cold > hot + 100.0, "the 64 rarest experts of a block hold {cold} bpw in sum, the 64 most routed {hot}");
         assert!(insured.artifact_bytes > solved.artifact_bytes + 800_000_000, "bits a step rarely streams are cheap in tok/s and dear in the artifact");
         assert!(insured.expert_mb <= budget + 1e-6);
+    }
+
+    /// A block of 100 rates became the directory of a tensor of 100 records, and an option the ladder does not have a
+    /// panic. A solved recipe has neither, but the fields of a recipe are public.
+    #[test]
+    fn a_recipe_that_leaves_an_expert_without_a_rate_is_refused() {
+        let good = Recipe::uniform(RateOption::trellis(4, 4).unwrap());
+        assert_eq!(good.check(), Ok(()));
+        assert_eq!(good.block_specs(27, 16, Codebook::Inst3).unwrap().len(), EXPERTS);
+        let solved = RecipeProblem { granularity: Granularity::Expert, ..RecipeProblem::new(hybrid_ladder(7, 16).unwrap()) }.solve(expert_mb_at(7.3)).unwrap();
+        assert_eq!(solved.recipe.check(), Ok(()));
+        type Mutation = (&'static str, fn(&mut Recipe));
+        let mutations: [Mutation; 8] = [
+            ("a recipe for 27 MoE blocks of 28", |r| drop(r.option.pop())),
+            ("a recipe for 29 MoE blocks of 28", |r| r.option.push(vec![0; EXPERTS])),
+            ("a recipe for 0 MoE blocks of 28", |r| r.option.clear()),
+            ("MoE block 3 has rates for 100 routed experts of 512", |r| r.option[3].truncate(100)),
+            ("MoE block 27 has rates for 513 routed experts of 512", |r| r.option[27].push(0)),
+            ("MoE block 0 has rates for 0 routed experts of 512", |r| r.option[0].clear()),
+            ("MoE block 5, routed expert 7: option 1 of a ladder of 1", |r| r.option[5][7] = 1),
+            ("MoE block 0, routed expert 0: option 0 of a ladder of 0", |r| r.ladder.clear()),
+        ];
+        for (what, mutate) in mutations {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert_eq!(bad.check(), Err(Exl3Error::Budget(what.into())));
+            // Whichever block is asked for: the recipe is not one.
+            for b in [0, 3, 27] {
+                assert_eq!(bad.block_specs(b, 16, Codebook::Inst3), Err(Exl3Error::Budget(what.into())), "block {b}");
+            }
+        }
+        for b in [28, 29, usize::MAX] {
+            assert_eq!(good.block_specs(b, 16, Codebook::Inst3), Err(Exl3Error::Budget(format!("MoE block {b} of 28"))));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MoE block 9 has rates for 511 routed experts of 512")]
+    fn steps_are_not_drawn_from_a_recipe_with_an_expert_too_few() {
+        let mut recipe = Recipe::uniform(RateOption::w25());
+        recipe.option[9].pop();
+        sample_steps(&recipe, &RouteModel::uniform(), 10, 1);
+    }
+
+    /// Three experts were a step of 148.6 MB where the model streams 1,098.9, and routes that are not numbers one of 0 MB.
+    #[test]
+    fn steps_are_not_drawn_from_routes_that_are_no_probabilities() {
+        let recipe = Recipe::uniform(RateOption::w25());
+        let uniform = RouteModel::uniform().step_probability;
+        let with = |at: usize, value: f64| {
+            let mut p = uniform.clone();
+            p[at] = value;
+            p
+        };
+        let bad = [vec![1.0; 3], vec![], [&uniform[..], &[0.5]].concat(), with(0, f64::NAN), with(511, 1.5), with(200, -0.1), with(7, f64::INFINITY)];
+        for step_probability in bad {
+            let routes = RouteModel { step_probability };
+            let drawn = std::panic::catch_unwind(|| sample_steps(&recipe, &routes, 10, 1));
+            let message = drawn.expect_err("no sample").downcast::<String>().expect("a message");
+            assert_eq!(
+                *message,
+                "the routes are not a probability for each of the 512 routed experts",
+                "{} routes, {:?}",
+                routes.step_probability.len(),
+                routes.step_probability.first()
+            );
+        }
+        // An expert that no step routes, and one that every step does, are routes.
+        let sample = sample_steps(&recipe, &RouteModel { step_probability: with(3, 0.0) }, 50, 1);
+        assert!(sample.mean_mb > 1_000.0 && sample.mean_mb < 1_200.0, "{sample:?}");
+        let sure = sample_steps(&recipe, &RouteModel { step_probability: vec![1.0; EXPERTS] }, 3, 1);
+        assert_eq!(sure.max_mb, ROUTED_EXPERTS as f64 * W25_RECORD_BYTES as f64 / 1e6);
+        assert_eq!((sure.mean_mb, sure.p50_mb, sure.p95_mb), (sure.max_mb, sure.max_mb, sure.max_mb));
+    }
+
+    #[test]
+    #[should_panic(expected = "no step to draw")]
+    fn a_sample_of_no_steps_is_refused() {
+        sample_steps(&Recipe::uniform(RateOption::w25()), &RouteModel::uniform(), 0, 1);
     }
 
     #[test]
