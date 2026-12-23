@@ -45,7 +45,9 @@ host must be readable and testable by people without a GB10.
 - Everything above the FFI builds and tests without a GPU; this is what allowed M0 to be planned while
   the GPU of Spark A was busy.
 - Adding a kernel family means touching exactly three places: a `.cu` file, the header, and the
-  reference implementation.
+  reference implementation. (2026-12-23: and the Rust side of the header: the call and its arguments in
+  `sparkplug-core/src/backend.rs`, the declaration and the launch in `sparkplug-cuda/src/{ffi,device}.rs`, and its
+  tolerances in `shadow.rs`.)
 - The project needs `nvcc` and a C++ toolchain at build time when the `cuda` feature is on.
 - Hand-written kernels are the project's main cost and its main asset; there is no escape hatch to a
   generic library when a kernel is slow.

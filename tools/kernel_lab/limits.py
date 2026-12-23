@@ -186,7 +186,10 @@ def blocks_per_sm(registers, threads, shared):
 # ---- K01, K02 -------------------------------------------------------------------------------------
 
 
-def k01(g, rows):
+def k01(g, rows, window=0):
+    """`window`: a step's rows per entry, whose ids are in its control block; 0 where they come in a buffer."""
+    if window > MAX_WINDOW:
+        raise DoesNotFit(f"K01: {window} rows per entry; a window has at most {MAX_WINDOW}")
     return [launch("k_embed_gather", (ceil_div(g.d_model, 2048), rows), 256)]
 
 
@@ -349,6 +352,8 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16
 
 # ---- K05 ------------------------------------------------------------------------------------------
 
+ROUTER_EXPERTS, ROUTER_ROUTES = 1024, 32  # that a lane's mask holds; and of a row, one a lane
+
 
 def router_gate(g, rows, in_flight=True):
     """The gate for up to eight rows. `in_flight`: False for the builds before 919bb23, whose kernel had twice the
@@ -360,7 +365,9 @@ def router_gate(g, rows, in_flight=True):
 
 def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
     """`gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
-    if rows > 8 and entry_rows and gate_once and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
+    if g.top_k > min(g.experts, ROUTER_ROUTES) or g.experts > ROUTER_EXPERTS:
+        raise DoesNotFit(f"K05: top-{g.top_k} of {g.experts} experts; at most {ROUTER_ROUTES} of {ROUTER_EXPERTS}")
+    if rows > 8 and entry_rows and gate_once and g.d_model % 8 == 0 and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
         out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
     elif rows <= 8 or entry_rows:
         out = [router_gate(g, r, in_flight) for r in split_rows(rows, 8)]
@@ -381,6 +388,7 @@ BATCH_ROWS = 5  # from here on a step's W25 experts of this shape take k06_batch
 BATCH_SHAPE, BATCH_ROUTES = (4096, 768), 8  # the only [n_mid, k_lat] it has; the routes of an expert that share one read
 BATCH_BLOCKS = {1: 4, 2: 1}  # blocks an SM, by stage
 S2_SHAPE = (4096, 768)  # the only [n_mid, k_lat] whose packed scales k08_s2.cu reads
+MOST_ROUTES, MOST_LATENT = 32, 8192  # of a row; and the floats of a row that k_expert_reduce adds up in shared memory
 
 
 def expert_parts(fmt, n_mid, k_lat):
@@ -393,6 +401,13 @@ def expert_parts(fmt, n_mid, k_lat):
     if fmt == MXFP4_S2:  # and the packed scales, up to a page
         record = up(record + 8 * n_mid + 33 * k_lat, 4096)
     return (0, code, code + s1, 2 * code + s1), record
+
+
+def check_experts(what, g, group, routes=MOST_ROUTES):
+    """Refuses experts that are not whole groups of `group` rows and columns, whose latent rows k_expert_reduce cannot
+    hold, or that have more than `routes` a row."""
+    if g.expert_hidden % group or g.expert_latent % group or g.expert_latent > MOST_LATENT or g.top_k > routes:
+        raise DoesNotFit(f"{what}: top-{g.top_k} of experts [{g.expert_hidden}, {g.expert_latent}]")
 
 
 def lines_fit(fmt, n_mid, k_lat):
@@ -423,11 +438,14 @@ def expert_ring(g, rows):
     for. Shorter passes are K07's as before."""
     if rows <= ring_rows(g):
         return k07(g, rows)
+    check_experts("K07 ring", g, 64)
     if (g.expert_hidden, g.expert_latent) != BATCH_SHAPE:
         raise DoesNotFit(f"K07 ring: experts [{g.expert_hidden}, {g.expert_latent}]")
-    groups = 2 * (min(g.experts, rows * g.top_k) + 1)
+    need = 4 * (RING_STAGE + 2 + 2 * (min(g.experts, rows * g.top_k) + 1))
+    if need > LINEAR_SMEM:
+        raise DoesNotFit(f"K07 ring: {g.experts} experts need {need:,} B of shared memory; a block has {LINEAR_SMEM:,}", need, LINEAR_SMEM)
     return [
-        launch("k_expert_ring", g.sm_count, 768, 4 * (RING_STAGE + 2 + groups), LINEAR_SMEM),
+        launch("k_expert_ring", g.sm_count, 768, need, LINEAR_SMEM),
         launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8)),
     ]
 
@@ -454,6 +472,7 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
     packed: MXFP4 experts with S2 planes (--packed-scales), whose kernels k08_s2.cu has for one shape. Records of
     MXFP4_S2 have them in every shape, and in another one the kernels for MXFP4 read the scales they kept."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
+    check_experts("K06/K07" if fmt == W25 else "K08", g, 64 if fmt == W25 else 32)
     if packed and (n_mid, k_lat) != S2_SHAPE:
         raise DoesNotFit(f"K08 S2: experts [{n_mid}, {k_lat}] have no S2 planes")
     s2 = packed or fmt == MXFP4_S2 and (n_mid, k_lat) == S2_SHAPE
@@ -513,8 +532,18 @@ STATE_PER_THREAD, SCAN_THREADS, PREP_WARPS = 8, 1024, 8
 def gdp_threads(g):
     per_row = g.key_dim // STATE_PER_THREAD
     threads = up(g.value_dim * per_row, 32)
-    if g.key_dim % STATE_PER_THREAD or per_row & (per_row - 1) or per_row > 32 or threads > SCAN_THREADS or g.value_dim % 2 or g.d_model % 2:
+    if g.key_dim % STATE_PER_THREAD or per_row & (per_row - 1) or per_row > 32 or threads > SCAN_THREADS or g.d_model % 2:
         raise DoesNotFit(f"K09/K10: key dimension {g.key_dim}, value dimension {g.value_dim} or d_model {g.d_model}")
+    return per_row, threads
+
+
+def k09_threads(g, factor=True):
+    """`gdp_threads` of a geometry that K09 takes, at some number of rows at least."""
+    per_row, threads = gdp_threads(g)
+    if g.value_dim % 2 or g.value_dim > PREP_WARPS * 32:
+        raise DoesNotFit(f"K09: value dimension {g.value_dim}; an even one, of at most {PREP_WARPS * 32}")
+    if factor and g.householder * (g.key_dim + g.value_dim) + 1 > g.value_dim * g.key_dim:
+        raise DoesNotFit("K09: a factor record does not fit a head's state")
     return per_row, threads
 
 
@@ -562,13 +591,11 @@ def k09_layout(g, rows, factor=True):
 
 
 def k09(g, rows, entries=1, factor=True):
-    per_row, threads = gdp_threads(g)
+    per_row, threads = k09_threads(g, factor)
     if rows > GDP_MAX_ROWS:
         raise DoesNotFit(f"K09: {rows} rows per entry; a window has at most {GDP_MAX_ROWS}")
-    if factor and g.householder * (g.key_dim + g.value_dim) + 1 > g.value_dim * g.key_dim:
-        raise DoesNotFit("K09: a factor record does not fit a head's state")
     need = k09_layout(g, rows, factor)[1]
-    if g.value_dim > PREP_WARPS * 32 or need > GDP_SMEM:
+    if need > GDP_SMEM:
         raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need, GDP_SMEM)
     special = per_row == 16 and rows <= 3
     return [launch(f"k_gdp_step<{16 if special else 0},{rows if special else 0}>", (g.gdp_heads, entries), threads, need, GDP_SMEM)]
@@ -602,15 +629,20 @@ def k10(g, rows):
 SCORE_ROWS = 256  # hybrid.rs: the rows of scores the scratch holds
 MAX_CONTEXT = 524288  # hybrid.rs MAX_CONTEXT_CAP; the engine may serve less
 SMQA_DECODE_ROWS, SMQA_CHUNK, SMQA_HEADS = 8, 32, 16
+MAX_HEAD_DIM, MAX_IDX, MAX_IDX_HEADS = 256, 256, 8  # of attention; an indexer's key and head weights together; its heads
 
 
-def k11_entries(rows, entry_rows):
+def check_k11(g, rows, entry_rows):
     if entry_rows and (rows % entry_rows or rows // entry_rows > MAX_ENTRIES):
         raise DoesNotFit(f"K11: {rows // entry_rows} entries; a step has at most {MAX_ENTRIES} (SPK_MAX_ENTRIES)")
+    if g.head_dim > MAX_HEAD_DIM or g.head_dim % 4 or g.idx_dim % 4 or g.idx_heads > MAX_IDX_HEADS or g.idx_dim + g.idx_heads > MAX_IDX:
+        raise DoesNotFit(f"K11: {g.idx_heads} indexer heads of {g.idx_dim}, or head dimension {g.head_dim}")
 
 
 def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
-    k11_entries(rows, entry_rows)
+    check_k11(g, rows, entry_rows)
+    if g.d_model % 64:
+        raise DoesNotFit(f"K11: d_model {g.d_model} is no multiple of 64")
     nout = g.idx_dim + g.idx_heads
     out = []
     for group in split_rows(rows, SCORE_ROWS * max_context // nout):
@@ -629,7 +661,7 @@ def k11_topk(g, rows, start=None, entry_rows=0, pairs=True):
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
 
-    k11_entries(rows, entry_rows)
+    check_k11(g, rows, entry_rows)
     span = 256 if 256 * (g.idx_dim + 4) <= 40 * 1024 else 128
     keys, q = span * (g.idx_dim + 4), g.idx_heads * (g.idx_dim + pairs) * 4
     out, first = [], 0
@@ -656,7 +688,7 @@ def k12(g, rows, parts_floats=None, entry_rows=0):
     """`parts_floats`: the scratch for partial sums; by default what hybrid.rs plans for a batched engine.
     A row of a batch is split over as many blocks as if its entry were the whole call: that split is the
     order of its sums."""
-    if g.head_dim % 4 or g.head_dim > 256 or g.attn_heads > SMQA_HEADS:
+    if g.head_dim % 4 or g.head_dim > MAX_HEAD_DIM or g.attn_heads > SMQA_HEADS:
         raise DoesNotFit(f"K12: {g.attn_heads} heads of {g.head_dim}")
     chunks = ceil_div(g.idx_topk, SMQA_CHUNK)
     if parts_floats is None:
@@ -767,19 +799,23 @@ def k14(g, rows, logits=False):
     return out
 
 
-W2_ROUND, W2_TILE, W2_MAX_ROWS = 32, 256, 16  # l2_sparse_w2.cu kRound, kTile, kMaxRows
+W2_ROUND, W2_TILE, W2_MAX_ROWS, W2_MOST_ROUTES = 32, 256, 16, 32  # l2_sparse_w2.cu kRound, kTile, kMaxRows, kMaxTopK
+W2_MOST_HIDDEN = 4096  # SPK_M2_W2_MAX_MID
 
 
 def l2(g, rows):
     if rows > W2_MAX_ROWS:
         raise DoesNotFit(f"L2: {rows} rows; at most {W2_MAX_ROWS} (kMaxRows)")
+    check_experts("L2", g, 32, W2_MOST_ROUTES)
+    if g.expert_hidden > W2_MOST_HIDDEN:
+        raise DoesNotFit(f"L2: experts [{g.expert_hidden}, {g.expert_latent}]; n_mid is at most {W2_MOST_HIDDEN} (SPK_M2_W2_MAX_MID)")
     smem = 4 * g.expert_hidden + 4 * W2_ROUND * W2_TILE
     return [launch("k_w2_sparse", (rows * g.top_k, ceil_div(g.expert_latent, W2_TILE)), 512, smem), launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8))]
 
 
-def glue(entries):
-    if entries > MAX_ENTRIES:
-        raise DoesNotFit(f"sg_begin: {entries} entries; at most {MAX_ENTRIES} (SPK_SG_MAX_ENTRIES)")
+def glue(entries, drafts=0):
+    if entries > MAX_ENTRIES or drafts >= MAX_WINDOW:
+        raise DoesNotFit(f"sg_begin: {entries} entries, {drafts} drafts; at most {MAX_ENTRIES} (SPK_SG_MAX_ENTRIES) and {MAX_WINDOW - 1}")
     return [launch("k_sg_begin", 1, 32 * entries), launch("k_sg_end", 1, 32 * entries)]
 
 
@@ -797,7 +833,7 @@ LINEARS = "wqkv_gate", "gdp_o_proj", "mlp_w1", "mlp_w2", "shared_w1", "shared_w2
 # entry by entry (device.rs); the plan is one entry's. The engine uses neither L2 nor the glue.
 STEP = (
     {
-        "k01 embed": ("step", lambda g, n, w: k01(g, n * w)),
+        "k01 embed": ("step", lambda g, n, w: k01(g, n * w, w)),
         "k02 resid_norm": ("step", lambda g, n, w: k02(g, n * w)),
     }
     | {f"k03 {name}": ("step", lambda g, n, w, name=name: linear(matrices(g)[name], n * w)) for name in LINEARS}
@@ -817,7 +853,7 @@ STEP = (
         "k14 from logits": ("window", lambda g, n, w: k14(g, w, logits=True)),
         "l1 draft screen": ("entries", lambda g, n, w: l1(g, n, _each(n, 1))),
         "l2 sparse W2": ("entries", lambda g, n, w: l2(g, n)),
-        "step graph glue": ("entries", lambda g, n, w: glue(n)),
+        "step graph glue": ("entries", lambda g, n, w: glue(n, w - 1)),
     }
 )
 
@@ -954,8 +990,8 @@ def k09_table(g, rows):
     """What fills a k_gdp_step block, by the rows of a window. None if K09 has no block for any of them."""
     rows = [r for r in rows if r <= GDP_MAX_ROWS]
     try:
-        gdp_threads(g)
-    except DoesNotFit:  # a geometry it does not take, whatever the rows
+        k09_threads(g)
+    except DoesNotFit:
         rows = []
     if not rows:
         return None
@@ -967,9 +1003,17 @@ def k09_table(g, rows):
     return table(["part of a block, B", *map(str, rows)], lines) + "\nlayouts: " + ", ".join(f"{i}: {what}" for i, what in enumerate(K09_LAYOUTS, 1))
 
 
-# K08 beyond its rows (kDraftRows) falls back to a kernel that adds up in another order (k06_experts.cu, at the top).
-# Only the drafter runs K08, so the text stays what it is.
-LINE_BITS = "not the line kernel, so not the bits a stream gets alone: its drafts can depend on its company"
+# The kernels of the experts add up a row's output in one of three orders (k06_experts.cu, at the top; those of k06_batch.cu
+# and k08_s2.cu keep the order of the kernel that they stand for). Beyond the rows of one, a launcher takes the next.
+SUMS = {
+    **dict.fromkeys(("k_expert_line", "k_expert_batch_w1", "k_expert_batch_w2", "k_s2_line"), "line"),
+    **dict.fromkeys(("k_expert", "k_s2_wide"), "tile"),
+    "k_expert_gemm": "gemm",
+}
+
+
+def sums(launches):
+    return [SUMS[name] for x in launches if (name := x.kernel.partition("<")[0]) in SUMS]
 
 
 def step_table(g, entries, window):
@@ -985,7 +1029,9 @@ def step_table(g, entries, window):
         kernels = Counter(x.kernel for x in launches)
         passes = sum(n for k, n in kernels.items() if k.startswith("k_linear") and k != "k_linear_parts")
         said = [", ".join(f"{n} x {k}" if n > 1 else k for k, n in kernels.items())]
-        said += [f"{passes} passes over the matrix"] * (passes > 1) + [LINE_BITS] * any(k.startswith("k_expert<") for k in kernels)
+        said += [f"{passes} passes over the matrix"] * (passes > 1)
+        if (order := sums(launches)) and order != sums(plan(g, 1, window)):  # K08 is the drafter's alone, so the text stays what it is
+            said.append(f"not the sums of a stream alone, nor its bits: its {'drafts' if name.startswith('k08') else 'text'} can depend on its company")
         lines.append([name, len(launches), "; ".join(said)])
     return f"{entries} x {window}, {entries * window} rows: {refused} of {len(STEP)} launchers refuse\n" + table(["launcher", "launches", "kernels, or why not"], lines, left=3)
 

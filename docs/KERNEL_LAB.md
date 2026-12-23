@@ -1,6 +1,6 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-23. The kernels, their budget and the plan of a step are those of `main` at `02575bf`;
+Status: as built. Date: 2026-12-23. The kernels, their budget and the plan of a step are those of `main` at `359a852`;
 the times were measured on earlier builds, most of them on `6562d82`, and name them.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
@@ -145,6 +145,12 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
 - `test_plan.py` and `test_anatomy.py` make small exports with invented times (`fake_export.py`). They also read
   real ones, fifteen in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
   those tests are skipped.
+- `test_exports.py` damages such exports. Each has to be refused with its reason: a number, a name or a column that is
+  not there, an end before its start, the graphs of two processes, a file that is no export. `plan.py --check` and
+  `anatomy.py` then end with exit status 2. A step that lost its boundary kernel stays in, unless it is the last one.
+- `test_fake_export.py` holds `fake_export.py` to the plan it is given, since the tests of `plan.py` and `anatomy.py`
+  rest on it. `test_lab.py` tests what the tools share: kernel names, tables, the folders of `KLAB_EXPORTS` and the
+  wait for a quiet machine.
 
 The stand-ins, `RECORDER` and `RUNNER`, are C++ inside the tests, since they must link with the launchers and
 the kernels. What a machine lacks is skipped, and the last line then says `OK (skipped=N)`. A `budget.json` that is
@@ -238,12 +244,16 @@ once they are rounded to FP16.
 **The kernel that landed does.** Its source, run on the CPU over whole experts that one, eight and nine routes
 pick, gives every route the line kernel's values bit for bit `[MEASURED-CPU: test_k06_order.py]`. The model takes
 an element of an MMA to be the same wherever its row and its column sit, which NVIDIA does not document. On the
-GB10 it holds: `tests/experts.rs` compares the two kernels there for 1 to 24 rows `[MEASURED: M2_NOTES.md §13]`.
+GB10 it holds: `tests/experts.rs` compared the two kernels there for 1 to 24 rows `[MEASURED: M2_NOTES.md §13]`. Since
+c533a09 the test goes to 32.
 
 ### 3.3 What R4 and R6 saved
 
 Since d97241c a batch of four streams or more makes one draft a stream, so eight streams run 16 rows a step, not
-24. `plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time between
+24. That is the rule of `--k-policy fixed`; `auto`, the default of `serve`, prices the drafts, and comes to the same for
+text of average acceptance ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
+
+`plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time between
 3a718e6 and bbb05c4; the last column is what the step lost in time, in nsys, one run each `[MEASURED: MEASURED.md, R4]`:
 
 | Step | Rows | Needed, MB | Line kernel read, MB | Batch kernel reads, MB | `step_sim` | Measured |
@@ -266,8 +276,8 @@ Since d97241c a batch of four streams or more makes one draft a stream, so eight
 
 ### 3.4 Launches and bytes of a step
 
-`plan.py`, for the steps the engine runs by default, one with a window of eight rows, and the largest one.
-Launches are what the source does; bytes and times are `[ESTIMATE]`s:
+`plan.py`, for the steps the engine runs by default, one with a window of eight rows, and the largest one that was
+timed. Launches are what the source does; bytes and times are `[ESTIMATE]`s:
 
 | Streams × rows | Launches | Weights, MB | As loaded, MB | State, MB | At 225 GB/s | Measured step |
 |---|---:|---:|---:|---:|---:|---:|
@@ -401,5 +411,5 @@ These are capacity checks. Throughput at 16 streams remains unmeasured here.
 ## 4. What is still open
 
 - **Experts per step.** They were counted for three rows of one text and for 9 to 16 rows of several (§3.4). Still a
-  fit are the five to eight rows of one text that a window of K = 4 to 7 has, and 24 rows.
+  fit are the five to eight rows of one text that a window of K = 4 to 7 has, and steps of more than 16 rows.
 - **A budget is not a time.** Registers and spills show that a kernel changed, not what the change costs.

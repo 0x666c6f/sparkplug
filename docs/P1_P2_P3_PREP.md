@@ -28,7 +28,7 @@ The patches are in
 and their commands in [`crates/sparkplug-cuda/prototypes`](../crates/sparkplug-cuda/prototypes/README.md), the audit
 in [PTXAS_SPILL_AUDIT_SM121A.md](PTXAS_SPILL_AUDIT_SM121A.md).
 
-**On `main` of 2026-12-23 (02575bf)** a plain `git apply` takes only the patches for K06 and K08. Those for P2 and P3 were
+**On `main` of 2026-12-23 (359a852)** a plain `git apply` takes only the patches for K06 and K08. Those for P2 and P3 were
 made against 6562d82 and have to be brought up to date first. P3's bit 64 of K02's `ops`, `SPK_RN_HOLD` (§5.2), is
 `SPK_RN_TAP` since 6a232c7.
 
@@ -333,7 +333,7 @@ P1 result needs a baseline of its own: recipe `mxfp4`, the same binary, the swit
    $B small; $B small --rows 3                           # K03, independent of P1
    git apply -R $P/patches/k08-prefill-grid.patch        # unless it is to stay
    ```
-   On 02575bf `build.sh` has to link `k07_ring.cu` and `k08_s2.cu` as well: `k06_experts.cu` calls both (3198d6b, 7e57e95).
+   On 359a852 `build.sh` has to link `k07_ring.cu` and `k08_s2.cu` as well: `k06_experts.cu` calls both (3198d6b, 7e57e95).
 3. **Only then in the engine**, behind a switch and only for MXFP4 experts over more than 8 rows, so that decode and
    the production recipe keep their code. Since c533a09 that is more than 16: K08's line kernels take up to 16 rows.
 4. **A/B/A with one binary**: `bench --suite prefill --warm-passes 4` with the switch off, on, off. If the two outer

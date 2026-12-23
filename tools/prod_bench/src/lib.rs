@@ -1,6 +1,6 @@
 //! prod-bench: an apples-to-apples benchmark and quality-gate harness for any OpenAI-compatible
 //! HTTP server — `sparkplug serve` or the vLLM baseline — that measures every server with the
-//! protocol of the W25 v3 study and reports the gates of SPEC §10.
+//! protocol of the baseline study (vLLM fork at commit f3884eb) and reports the gates of SPEC §10.
 //!
 //! - [`decode`]: c1/c4/c8 decode on the cached 5,633-token bench prompt, 256 tokens with
 //!   `ignore_eos`, decode-only tok/s = 255 · c ÷ (t_last − t_first), TTFT, ITL p50/p95/p99 (G-D1,

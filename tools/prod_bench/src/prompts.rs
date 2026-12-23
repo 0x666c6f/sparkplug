@@ -1,4 +1,4 @@
-//! The prompts of the W25 v3 study, rebuilt byte for byte: the eight "stage-3 suite" prompts of
+//! The prompts of the baseline study (vLLM fork at commit f3884eb), rebuilt byte for byte: the eight "stage-3 suite" prompts of
 //! `run_bench_config.py` (`prompt(i)`: a task, a delivery-service export of `90 + 6 i` JSON rows,
 //! the task again), and the three Needle-at-32K prompts built from their rows.
 //!

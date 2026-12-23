@@ -74,26 +74,26 @@ repository's ([GLOSSARY.md](GLOSSARY.md)):
 
 | Module | What | Tests |
 |---|---|---:|
-| `src/rankview.rs` | the rank-view plan: every tensor role of the artifact with its split, the rows and columns of each rank, the step ledger (streamed bytes per stage at TP = 1 and per rank, exact and in whole lines), launches, exchange points (as ADR-009 first had them, and as the engine's roundings need them), the state partition, resident memory per rank, a digest; NemoChonk-Nano and the tiny fixture | 20 |
-| `src/collective.rs` | `Collectives`: all-reduce, reduce-scatter and all-gather of two ranks, double-buffered, as `post` / `poll` / `wait` over any `Transport`, with or without a seal on every message | 13 |
+| `src/rankview.rs` | the rank-view plan: every tensor role of the artifact with its split, the rows and columns of each rank, the step ledger (streamed bytes per stage at TP = 1 and per rank, exact and in whole lines), launches, exchange points (as ADR-009 first had them, and as the engine's roundings need them), the state partition, resident memory per rank, a digest; NemoChonk-Nano and the tiny fixture | 22 |
+| `src/collective.rs` | `Collectives`: all-reduce, reduce-scatter and all-gather of two ranks, double-buffered, as `post` / `poll` / `wait` over any `Transport`, with or without a seal on every message | 14 |
 | `src/seal.rs` | the seal on a message: a checksum of it, and a witness of what both ranks must have computed alike (§3.1) | 5 |
-| `src/simlink.rs` | `SimFabric`: a two-rank loopback `Transport` in virtual time (picoseconds), one FIFO rail per direction | 3 |
-| `src/rankops.rs` | the CPU reference of what a rank view cuts, on one rank and as one rank of two: row and column splits of a projection, the two-matrix feed-forward network, the latent MoE (router, dispatch, three expert splits, combine), a recurrent-state mixer cut by head, the head with its candidate merge, a chained tiny model with a greedy sampler | 8 |
-| `src/overlap.rs` | the timing simulator: a step as a program of work, posts and waits; a max-plus recurrence and a trace through the real `Collectives`; two schedules; jitter, a slower rank, drawn expert counts, link sensitivity, break-even, gate margins; the tables of ADR-009 | 14 |
-| `src/measured.rs` | the same step on measured kernel times: the launches of a K = 2 and a K = 0 step on a GB10, one lane or the engine's two, one Spark or two (§5.8) | 13 |
+| `src/simlink.rs` | `SimFabric`: a two-rank loopback `Transport` in virtual time (picoseconds), one FIFO rail per direction | 7 |
+| `src/rankops.rs` | the CPU reference of what a rank view cuts, on one rank and as one rank of two: row and column splits of a projection, the two-matrix feed-forward network, the latent MoE (router, dispatch, three expert splits, combine), a recurrent-state mixer cut by head, the head with its candidate merge, a chained tiny model with a greedy sampler | 14 |
+| `src/overlap.rs` | the timing simulator: a step as a program of work, posts and waits; a max-plus recurrence and a trace through the real `Collectives`; two schedules; jitter, a slower rank, drawn expert counts, link sensitivity, break-even, gate margins; the tables of ADR-009 | 16 |
+| `src/measured.rs` | the same step on measured kernel times: the launches of a K = 2 and a K = 0 step on a GB10, one lane or the engine's two, one Spark or two (§5.8) | 15 |
 | `src/step.rs`, `src/fixture.rs`, `src/scalar.rs` | the whole decode step of the engine's tiny fixture on one rank or on one of two: prefill, window, verification, rollback, drafter, with the engine's weights, number formats and roundings (§4.5); rank 0 goes on alone if rank 1 is lost (§4.6) | 8 |
 | `src/mirror.rs` | rank 1's half of the recurrent state on rank 0, every 64 tokens: what a request needs to outlive rank 1 (§4.6) | 6 |
 | `tests/parity.rs` | two ranks on two threads over the in-process `Fabric` against the single-rank reference, operation by operation | 13 |
 | `tests/fixture_step.rs` | the step of the fixture: one rank against values recorded from the engine, two ranks against one | 8 |
-| `tests/fixture_fallback.rs` | in the middle of a generation of the fixture the link is lost, a message is damaged, or the two ranks part: rank 0 against one rank that never had a peer, and against the engine's tokens (§4.6) | 13 (14 with `rdma`) |
+| `tests/fixture_fallback.rs` | in the middle of a generation of the fixture the link is lost, a message is damaged, or the two ranks part: rank 0 against one rank that never had a peer, and against the engine's tokens (§4.6) | 14 (15 with `rdma`) |
 | `examples/tp2_report.rs` | prints the tables of this document and of ADR-009, but for those of §4.5 and §4.6 and the kernel rates of §5.8, which are test results | — |
 
 The other modules — `dl`, `provider`, `transport`, `allreduce`, `session`, `projection`, and what belongs
 to the transports and their benchmark — are described in ADR-009 and in V2_RDMA_TRANSPORT.md.
 
 ```
-cargo test -p sparkplug-tp --locked                         # 214 tests
-cargo test -p sparkplug-tp --features rdma --locked         # 256: also the RDMA data plane, on mock adapters
+cargo test -p sparkplug-tp --locked                         # 257 tests
+cargo test -p sparkplug-tp --features rdma --locked         # 308: also the RDMA data plane, on mock adapters
 cargo clippy -p sparkplug-tp --all-targets --locked -- -D warnings
 cargo run --release -p sparkplug-tp --example tp2_report    # a few seconds; the numbers below
 ```
@@ -128,7 +128,7 @@ to heads), by input columns (the first or second half of each tile's lines), or 
 | `head.lm` | 1 | [262144, 3072] | rows | token ids 0 … 131,071 on rank 0, the rest on rank 1 | 465.6 | 232.8 |
 | `head.q2.codes`, `head.q2.params` | 1 | [262144, 3072] | rows | the same halves | 251.7 | 125.8 |
 | `embed.tok` | 1 | [262144, 3072] | both | a few rows per step, by token id | 1,610.6 | 1,610.6 |
-| `mtp.*` (drafter) | 1 | | as their trunk roles; `mtp.eagle` [3072, 6144] by columns, `mtp.draft_head` [44800, 3072] by rows, `mtp.moe.experts` hidden | | 1,854.6 | 932.0 (957.2) |
+| `mtp.*` (drafter) | 1 | | as their trunk roles; `mtp.eagle` [3072, 6144] by columns, `mtp.draft_head` [44800, 3072] by rows, `mtp.moe.experts` hidden | | 1,854.3 | 932.0 (957.2) |
 | norms, logits, biases | | | both | widened at load, streamed by no step | 1.2 | 1.2 |
 
 - The inventory is WEIGHT_FORMAT.md §8.4 row by row: 666 tensors, 31,754,837,438 B, and with metadata and
@@ -206,7 +206,7 @@ stream the same amount in every row, so one column stands for both. c1, K = 2, i
 | Latent MoE: shared expert | 28 | 407.4 | 0.0 | 203.7 | 203.7 |
 | Dense MLP | 4 | 174.6 | 0.0 | 87.3 | 87.3 |
 | Head: Q2 screen and rescore | 1 | 255.1 | 3.4 | 129.2 | 129.2 |
-| Draft steps | 2 | 358.7 | 25.1 | 191.9 | 193.0 |
+| Draft steps | 2 | 358.7 | 25.1 | 191.9 | 192.9 |
 | **Step** | | **4,049.7** | **249.0** | **2,149.4** | **2,181.6** |
 
 | Step | Launches | Exchanges | Payload per rank, B | TP = 1 MB | Both MB | A rank MB | Whole lines MB |
@@ -252,7 +252,9 @@ not a whole number of lines, both ranks pay for the line. Per rank and K = 2 ste
 - The exchange window holds, per exchange point and bank, a send area, a receive area and two flags, sized
   for 16 trunk rows and 2 draft rows: 62.8 MB, of which the second bank is half (§3.3). With the exchanges
   that §4.5 asks for it is 86.4 MB, and 88.3 MB when all eight slots draft, as they do on `main` since
-  2026-12-22 `[MEASURED-CPU: "the_exchanges_as_run_carry_two_sums_and_the_window_of_the_first_draft"]`.
+  2026-12-22 `[MEASURED-CPU: "the_exchanges_as_run_carry_two_sums_and_the_window_of_the_first_draft"]`. Since
+  c533a09 (2026-12-22) a step program has room for 16 slots and 32 rows; for 16 slots with a draft each the same
+  rule gives 176.7 MB.
 
 ### 2.7 Exchange points
 
@@ -276,8 +278,9 @@ the default, on which §5.1 to §5.7 are computed) and as a step needs it to rou
 | **all** | | **111** | **2,994,688** | **4,100,608** |
 
 The trunk's 101 points keep their index when the draft steps are added. 51 of the 111 (45 of 101 at K = 0)
-are *hard*: the last exchange of a block, the head merge and three of the five of a draft step, where a
-rank has nothing left to do until the sum is there. The other 60 (56) can hide (§5.2).
+are *hard*: the last exchange of a block, the mixer's in front of a dense MLP, the head merge and three of the
+five of a draft step, where a rank has nothing left to do until the sum is there. The other 60 (56) can hide
+(§5.2).
 
 The table counts values alone. The seals of §3.1 add 16 B to each of the 111 messages that a rank sends: 1,776 B
 per K = 2 step.
@@ -297,9 +300,10 @@ per K = 2 step.
   to a timeout. Splitting the exchange this way lets the caller decide what runs between its two halves.
 - Reported, never papered over: a point posted twice or completed before it is posted, values beyond a
   point's capacity, an output of the wrong size, a peer that sent another size, a flag that is already
-  past the one waited for (a lost message), more than 128 points, a world of more than two ranks. After a
-  timeout the point is still posted and can be waited for again; the sticky abort of the transport ends
-  every wait and refuses every post `[MEASURED: collective tests "the_protocol_is_checked",
+  past the one waited for (a lost message), more than 128 points, a capacity that no memory holds, a world of
+  more than two ranks. After a timeout the point is still posted and can be waited for again; the sticky abort
+  of the transport ends every wait and refuses every post `[MEASURED: collective tests
+  "the_protocol_is_checked", "a_capacity_that_no_memory_holds_is_refused",
   "a_dead_peer_times_out_and_an_abort_ends_every_wait"]`.
 - **A message can carry a seal** (`Collectives::sealed`, `src/seal.rs`), four words behind its values:
   `[ values ][ witness, 2 words ][ checksum, 2 words ]`. Every message of the step of §4.5 does. The receiver
@@ -441,9 +445,11 @@ boundary lands on its other side. A [3072, 1536] column split, 48 residual vecto
 | 2 ranges; 4 or 8 ranges reduced pairwise | 0 | 0 | 0 |
 
 A stored value differs by one BF16 step (more only where residual and sum cancel), and one such value in a
-vector is a `rel` past the 1e-5 that K02 is held to against its own reference `[MEASURED: parity test
+vector can be a `rel` past the 1e-5 that K02 is held to against its own reference `[MEASURED: parity test
 "the_bf16_write_after_an_exchange_moves_a_few_values_across_a_rounding_boundary"]`. Synthetic values: the
-rate on the model depends on the ratio of update to residual, which no CPU test here knows.
+rate on the model depends on the ratio of update to residual, which no CPU test here knows. (2026-12-23:
+K02's 1e-5 holds before the store. Of a stored output the harness lets 1% of the values be off by one BF16
+step each, `shadow::Check::Stored`, so what fails there is a value that is further off.)
 
 ### 4.4 What this means for gates G-T2 and G-T5
 
@@ -457,7 +463,7 @@ rate on the model depends on the ratio of update to residual, which no CPU test 
    - The update of a latent MoE block is `latent_up` plus the shared expert. TP = 1 does not only add
      `(s0 + s1) + (r0 + r1)`: it **rounds** `latent_up`, `r0 + r1`, to BF16 before it adds the shared expert.
      A rank that sends one sum of its two partials cannot do that, so this exchange carries the two
-     separately (§4.5): twice the payload of that point, 0.087 ms of rail per K = 2 step.
+     separately (§4.5): twice the payload of that point, 0.086 ms of rail per K = 2 step.
 
    Then G-T2 and G-T5 are exact comparisons: the same tokens by construction, and any difference is a bug.
    `[UNVERIFIED]`: this assumes that a rank's half sum is formed in the order of the same half at TP = 1,
@@ -588,6 +594,10 @@ with what came. The same runs without seals and with them `[MEASURED-CPU: 2026-1
 The tests also damage each message of rank 0, give rank 1 another request, change on one of the ranks what comes
 out of an exchange, and have the mock adapters lose the last packet of a message or flip a bit of it, on either
 rail.
+
+`Decoder::replay`, which runs given tokens and does not generate, has no fallback. A rank on which it fails raises
+the abort flag, so that the other does not wait for it until its timeout `[MEASURED-CPU:
+"a_replay_that_ends_on_one_rank_ends_on_the_other"]`.
 
 **What a seal does not show:**
 
@@ -968,8 +978,8 @@ them, the last two since 2026-12-23.
 | 8 | mirror of 12.6 MB per slot, 1.03 ms of one rail | 14.2 MB, 1.16 ms: a GDP checkpoint record holds the convolution windows too (887,808 B per mixer) | §2.3 |
 | 9 | mirror "over the second rail" | required, not preferred: on the exchanges' rail one mirror stalls a step by 1.06 ms and eight trip the fallback | §5.6 |
 | 10 | restore from the prefix cache at TP = 2: not covered | a GDP checkpoint on the leader holds both halves; restoring a slot must send the follower its half (14.2 MB, 1.16 ms of one rail per restore), or the follower needs its own pool (2.1 GB for 151 GDP checkpoints). The memory plan of §2.6 assumes the first | §2.6 |
-| 11 | G-T2: "within the tolerances of CUDA_KERNELS.md §6" | holds on partial sums and logits by three to five orders of magnitude; fails on a residual at K02's 1e-5 once one BF16 value flips. Name what is compared, or make TP = 1 sum in the rank-root order and compare exactly | §4.3, §4.4 |
-| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 214 tests, 256 with the RDMA data plane | §5.8, §1 |
+| 11 | G-T2: "within the tolerances of CUDA_KERNELS.md §6" | holds on partial sums and logits by three to five orders of magnitude; can fail on a residual at K02's 1e-5 once one BF16 value flips. Name what is compared, or make TP = 1 sum in the rank-root order and compare exactly | §4.3, §4.4 |
+| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 257 tests, 308 with the RDMA data plane | §5.8, §1 |
 | 13 | the exchanges of a draft step carry one row per slot | in the first draft step the Eagle fusion and the mixer carry all 1 + K rows: the engine drafts before the verification says which row counts | §4.5 |
 | 14 | one sum for the update of a latent MoE | **two**: `latent_up` and the shared expert. The engine rounds the first before it adds the second; with one sum a correct TP = 2 emits other tokens on 18 of 32 prompts. With 13: 4,100,608 B per K = 2 step instead of 2,994,688, and 86.4 MB of exchange window instead of 62.8 | §4.5 |
 | 15 | a replay has at most 127 tokens | only if a mirror that is not there when the next one may be due is a fault; and behind a prefill window of more than 64 rows the window counts instead, unless the first token waits for the mirror of the prompt (1.16 ms) | §4.6 |

@@ -90,7 +90,7 @@ word that went to the wrong client would show. All of it goes over real sockets,
 | `a_drain_lets_every_stream_finish` | every slot has a stream in the middle of its answer, six requests wait, more come over new and old connections | c4 1 s, c16 4 s |
 | `a_drain_without_time_tells_every_stream` | the same with no grace: each stream gets what was said and an error event, and no `[DONE]` | c4 1 s, c16 3 s |
 | `a_server_that_closes_answers_what_it_was_asked` | `serve` closes without a drain: it lets nobody in, answers all it was asked, and ends after the last answer | c4 1 s, c16 4 s |
-| `what_is_refused_harms_nobody` | 548 requests: broken JSON, impossible values, schemas that are none, bodies too long by length, in chunks and by a terabyte, chunks that are none, no HTTP at all | beside 137 answers, in 1.4 to 2.9 s |
+| `what_is_refused_harms_nobody` | 548 requests (2026-12-23: 549): broken JSON, impossible values, schemas that are none, bodies too long by length, in chunks and by a terabyte, chunks that are none, no HTTP at all | beside 137 answers, in 1.4 to 2.9 s |
 | `a_request_that_is_nearly_right_is_answered_or_refused` | 4,320 full requests with a mistake or two, in the formats of three models | 1.5 to 2.8 s |
 | three tests about places | the defaults are enough for sixteen clients; a place on its way back is for one request; two requests for many choices leave room for others | 0.3 to 4 s |
 
@@ -130,9 +130,14 @@ and the order of the parts of an answer.
 - **A client that sends a byte now and then** is waited for: `--client-timeout` counts from the last one. Each
   such connection costs little, but nothing limits their number.
 - **Bodies on their way in** are limited one by one and not together: a hundred clients that each send
-  32 MiB fill 3.4 GB of memory **[ESTIMATE]**.
+  32 MiB fill 3.4 GB of memory **[ESTIMATE]**. (2026-12-23: together too, since `bd29c99`. They share room for four
+  bodies of `--max-body-bytes`, beside the first 16 KiB of each and what hyper has read ahead for each connection. A
+  body that finds none waits, unread, until others have been read. One at a time goes on without room, and gets 408
+  if its rest takes longer than `--client-timeout`, or half a minute if there is none. 48 bodies of 1 MiB at the same
+  time took 97 MiB before, and take 15 MiB now.)
 - **A body takes up to 43 times its length while it is read**, if it is all numbers of one digit or tiny objects; a
   long text takes 8 times **[MEASURED-CPU]**, with 8 MiB. Four large ones are read at a time, so the default limit
   of 32 MiB allows 5.7 GB at worst **[ESTIMATE]**. A lower `--max-body-bytes` lowers it in proportion.
 - **A call that the budget cuts** ends with `finish_reason: "tool_calls"` in a chat, as the M3 notes decided. A
-  response says `incomplete`.
+  response says `incomplete`. (2026-12-23: in a chat an answer that is held to a format or to strict tools ends with
+  `length` then.)

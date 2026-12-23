@@ -144,7 +144,8 @@ row 0, such as `SPK_TREE_ROOT`, is not read. A window has at most 64 rows (`MAX_
 ### 3.5 Text that is certain
 
 `{"name": "` is not a choice. `GrammarState::forced` writes the bytes up to the next real choice, and
-`fast_forward` cuts them into the longest tokens that fit, after the drafts that are there already.
+`fast_forward` cuts them, 256 bytes at most, into the longest tokens that fit, after the drafts that are there
+already.
 
 They are **drafts, to be verified like any other.** The text is certain, but how the model would cut it
 into tokens is not, and other tokens would be another context for all that follows. Only a mask with a
@@ -273,8 +274,9 @@ follow with nothing but the name of the argument:
 - **A name is read as the name that was checked.** Muse-Glimmer has `a&b` as `a&amp;b` in a tag. A name that the
   schema does not declare has none of the characters that are special there, so no text of it can be read as
   another one.
-- **What cannot be written is refused** with the place in the schema: a constant with the closing tag in it, or
-  a required member whose name breaks its own tag.
+- **What cannot be written is refused by its name**, as `"a>b" cannot be written in a call of this model`: a
+  declared name that breaks its own tag, and a constant that the tags cannot hold, such as one with the closing tag
+  in it, where a required member may have no other value.
 - Order, names, lengths, bounds and everything else of §4 hold as in JSON, and so do speculation and masks. What
   the vocabulary has of these tags is prepared once per model (`VocabMaskIndex::prepare`).
 
@@ -287,15 +289,17 @@ follow with nothing but the name of the argument:
 | `type` | One, or a list. An `integer` is a number without a fraction |
 | `enum`, `const` | Any values, arrays and objects included. Equal by value: `1.0` is `1`, and the order of members does not matter |
 | `properties`, `required`, `additionalProperties` | `additionalProperties` as a boolean or a schema |
-| `items`, `additionalItems` | One schema for all items, or a list of schemas for the first ones |
+| `propertyNames` | A list of names, however it is written: `enum`, `const`, a reference, or `allOf`, `anyOf` and `oneOf` of these. No other name can occur then. Or what allows any name, or any but the empty one |
+| `items`, `additionalItems`, `prefixItems` | One schema for all items, or a list of schemas for the first ones: in `items`, with `additionalItems` for the others, or as later drafts have it in `prefixItems`, with `items` for the others |
 | `minItems`, `maxItems`, `minLength`, `maxLength` | Lengths count characters (code points), not bytes |
 | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` | Compared as exact decimals |
 | `anyOf`, `oneOf`, `allOf` | Inside each other, next to other keywords, and with references |
+| `not` | Only `{}` and `true`, to which no value conforms: a way to say that there can be none. `false` says nothing |
 | `$ref`, `$defs`, `definitions` | Any place in the same document: `#`, `#/$defs/a`, `#/properties/b/items`. Recursion is fine. What stands next to a `$ref` holds as well, as later drafts have it: Draft 7 ignores it, but nobody writes it for that |
 | `true`, `false` | As a schema, wherever one may stand |
 
 `title`, `description`, `default`, `examples`, `$schema`, `$comment` and the like are accepted and say
-nothing.
+nothing. So is OpenAPI's `discriminator`: the branches of a `oneOf` say by themselves which member tells them apart.
 
 ### 4.2 Refused
 
@@ -306,10 +310,10 @@ output would not be what the schema promises. The error names the keyword and it
 `pattern` is not supported in a constrained output (at #/properties/zip)
 ```
 
-- Of Draft 7: `pattern`, `patternProperties`, `multipleOf`, `uniqueItems`, `contains`, `propertyNames`,
-  `minProperties`, `maxProperties`, `dependencies`, `not`, `if`. Forms that restrict nothing pass, such
-  as `uniqueItems: false`.
-- Of later drafts: `prefixItems`, `unevaluatedProperties`, `dependentRequired` and their like.
+- Of Draft 7: `pattern`, `patternProperties`, `multipleOf`, `uniqueItems`, `contains`, `minProperties`,
+  `maxProperties`, `dependencies`, `if`, and any `propertyNames` or `not` that §4.1 does not have. Forms that
+  restrict nothing pass, such as `uniqueItems: false`.
+- Of later drafts: `unevaluatedProperties`, `dependentRequired`, `minContains`, `$dynamicRef` and their like.
 - References out of the document, an `$id` below the root that is more than a fragment (it would move
   references), and a schema that refers to itself for the same value.
 - A schema that no value conforms to, and one beyond the limits of §4.5.
@@ -332,10 +336,10 @@ leaves one way to write what the schema decides, and **this is what the server u
 | | `complete()` | `canonical()` | Why |
 |---|---|---|---|
 | `whitespace` | any | one space after `,` and `:` | As Python's `json.dumps`, which is how the chat template shows a model its earlier calls |
-| `order` of members | any | as in the schema | More text is certain |
+| `order` of members | any | as in `properties`, and then the names that only a list in `propertyNames` has. An object with such a list and no `properties` is a record: its members come in any order | More text is certain. A list of names is no order |
 | `numbers` | any form | no exponent, no `-0`, an integer without a point | One form per number |
 | `escapes` in names and constants | any | only where needed | Free text may always use escapes |
-| `undeclared` names | as in Draft 7 | none, if the schema has `properties` and no `additionalProperties` | A model should not add what the schema does not name |
+| `undeclared` names | as in Draft 7 | none, if the schema has `properties` and neither `additionalProperties` nor a list of names in `propertyNames` | A model should not add what the schema does not name |
 
 Whatever the options, what passes conforms to the schema. The order of members is that of the schema's
 **text**, so pass the text as the client sent it: `serde_json` would sort it. The server's
@@ -357,9 +361,18 @@ bounded.
 | `allOf`, `anyOf`, `oneOf` inside each other | 200 levels; about 120 if each has three branches | refused |
 | Nesting of the schema's own text | 256 | refused |
 | Nesting of the output (`max_depth`) | 127 | the grammar does not open another container |
-| Work on all nodes together | 2,000,000 places and members looked at | refused |
+| Work on all nodes together | 2,000,000 places, members and constants looked at | refused |
 | Of it, to tell the branches of `oneOf` apart | 200,000 | the `oneOf` is counted at the end of the value (§3.1) |
+| Questions whether a constant or a name conforms | 2,000,000, counted in the same way | refused |
+| Places that such a question goes through | 1,000 inside each other, 200 around the names of an object | refused: "refers to itself" |
+| Pointers to all places of the schema, written out | 32 MB | refused |
 | Memory of the alternatives at one level | 256 KB | that container cannot begin; known in advance by `is_free_of_dead_ends()` |
+
+**Everything counts by its length, and every time it is looked at:** one for a place, a name or a constant, one
+more for every 256 bytes of its text, and for a constant with items or members all that is in it. A reference is
+short, whatever it leads to: without that count a constant of 100,000 numbers behind 20,000 references took 39 s,
+and 4,096 sets of places that come down to the same 20,000 constants took 25 s and 11 GB (at fb6d92d). Schemas like
+these are refused within 0.2 s, and one that is only large still compiles `[MEASURED-CPU]`.
 
 The slowest schemas tried `[MEASURED-CPU]`: a union of 4,000 types with members of their own compiles in
 0.12 s, 100,000 references in a chain (4 MB of text) in 0.11 s, and an `enum` of 100,000 strings in
@@ -374,11 +387,11 @@ Three benchmarks, each with a made-up vocabulary or with that of a `tekken.json`
 
 ### 5.1 Masks
 
-`mask_latency` writes documents token by token under seven grammars, cut as a tokenizer would and also at
-random. It times the mask at every token: the median of 7 batches of 8 calls. "Cold" is a single call
-after 64 MB of other data went through the caches, as after a step of the model. The synthetic vocabulary
-is made from a fixed seed by the splitting rules of BPE tokenizers, and has more tokens with quotes than
-the real ones. A tree is the window of 8 with up to eight more drafts for each place. All numbers
+`mask_latency` writes documents token by token under seven grammars, and a call between the tags of two chat
+formats, cut as a tokenizer would and also at random. It times the mask at every token: the median of 7 batches of
+8 calls. "Cold" is a single call after 64 MB of other data went through the caches, as after a step of the model.
+The synthetic vocabulary is made from a fixed seed by the splitting rules of BPE tokenizers, and has more tokens
+with quotes than the real ones. A tree is the window of 8 with up to eight more drafts for each place. All numbers
 `[MEASURED-CPU]`, at cc95375, with a load of 6 to 25 on 20 cores.
 
 **By vocabulary, in µs:**
@@ -448,7 +461,8 @@ last member, so all 150 stay alive until then.
 | `oneOf` of 150 types | 786 µs | 408 ns | 81 % |
 
 **With thousands of types** a mask takes longer: at most 0.95 ms for a union of 150 types with members of
-their own, and 4.2 ms for one of 4,000 (32,000 tokens).
+their own, and 4.2 ms for one of 4,000 (32,000 tokens). Before a number that may be one of 100,000 constants it
+takes 0.27 ms, at 9d4c290 `[MEASURED-CPU]`.
 
 **Arguments between tags** (§3.9) cost what the same arguments cost as JSON. The call of "tool: search" as each
 of the two formats writes it, at adef490, at a load of 33 and with a quiet memory (64 MB written in 2.4 ms)
@@ -509,6 +523,7 @@ of 25 for the row of today's sampler `[MEASURED-CPU]`:
 
 `step_latency` lets a thread stand in for the device. It is busy for as long as a step takes there
 `[MEASURED: M2_NOTES.md at eb5799b]`, and writes to memory all the while, so the host works with cold caches.
+Sixteen streams took two programs then, of eight entries each; since c533a09 one program takes up to sixteen.
 The host makes the masks for three rows per stream, after the step or during it. Then it copies the rows of
 logits it samples from, a megabyte each, and draws the tokens. The hard schema is a union of 4,000 types.
 Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
@@ -533,7 +548,7 @@ Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 ## 6. How it was tested
 
-The crate has 195 tests, and six more with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
+The crate has 207 tests, and six more with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
 about 20 seconds. The judge in the random tests is
 a JSON reader and a validator in `tests/common` that share no code with the crate. The schemas are random
 too: nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes,
@@ -565,6 +580,11 @@ passed:
 | What is certain in it is all that can come | 5,622,426 tokens of text, 298,497 control tokens; 1,900,511 places with a choice |
 | An engine writes the same answers with drafts and without | 18,000 answers; 531,312 tokens in 224,673 steps |
 
+Since then the compiler has learned `prefixItems`, `propertyNames` and `not` (§4.1), and to count by length (§4.5).
+What it makes of the other words is the same: for 554,220 random schemas, under four sets of options, as JSON and
+between the tags of two formats, the errors, obstacles, masks and certain text at 35 million places are those of the
+commit before 9d4c290.
+
 How often each token comes is tested by itself: 60,000 draws in each of ten cases against the probabilities
 worked out by hand, for the draw under a mask and for the rule of ADR-015.
 
@@ -574,7 +594,7 @@ ends of number ranges, refusals with their messages, hostile schemas on a stack 
 payloads as OpenAI's guide, Pydantic and Zod write them. Wave 6 added the edges of what clients send:
 objects and arrays in each other, `enum` values that begin alike or look like patterns, cut characters,
 members in every order, empty and null values, tools whose names begin alike, and every refused keyword in
-13 places. `full_vocabulary` checks masks and times with 262,144 tokens, with cold caches too.
+15 places. `full_vocabulary` checks masks and times with 262,144 tokens, with cold caches too.
 
 To see whether the tests notice mistakes, faults were put into the code on purpose, one at a time: 39 in
 Wave 5, 76 in Wave 6 (11 in the sampler's shortcut, 12 in the masks of a step, 15 for the edges, 38 in
@@ -672,9 +692,9 @@ What a step does with it:
   drafters achieve. `/metrics` does not show `redrawn` yet. It has the drafts of a window that ends with certain text
   under `source="forced"` (`draft_tokens_total`, `draft_tokens_accepted_total`), those before that text included.
 
-The engine lane tests its hook with constraints made for the tests (C-1 to C-7, and ISO-7 to ISO-10). Six more
-tests were written here before that hook was seen, for a trait of the same shape, and pass on it
-(`crates/sparkplug-models/tests/constraint.rs`): what a request says does not depend on K, on the head, on who
+The engine lane tests its hook with constraints made for the tests (C-1 to C-7, ISO-7 to ISO-9 and ISO-11). Six more
+tests were written here before that hook was seen, for a trait of the same shape, and pass on it (CO-1 to CO-6 in
+`crates/sparkplug-models/tests/constraint.rs`): what a request says does not depend on K, on the head, on who
 samples or on its neighbours, and a dead end fails one request alone.
 
 ### 7.3 The server
@@ -770,7 +790,7 @@ nothing to object to changes nothing, and the screen's usual list serves it.
 | The mask of a row | bit `t % 64` of the 64-bit word `t / 64` is token `t`, words little-endian, which is also bit `t % 32` of the 32-bit word `t / 32`. Bits from `vocab` on are not looked at |
 | Its size | `mask_stride` = `vocab.div_ceil(64) * 8` bytes, rounded up to 64: **32,768 for 262,144 tokens** |
 | The masks of a window | row `r` at `ctl.mask + r * ctl.mask_stride`, for `r` in `0 ..= k_drafts`. Rows after these are padding and have none |
-| The buffer | `step entries × (1 + the largest K) × mask_stride` bytes of `MemClass::Control`, made at start: 2 MB for eight entries of eight rows. An entry's place in it never changes |
+| The buffer | `step entries × (1 + the largest K) × mask_stride` bytes of `MemClass::Control`, made at start: 4 MB for sixteen entries of eight rows, though a program has no more than 32 rows at a time. An entry's place in it never changes |
 | In the control block, written by the host | out of `pad0`: `mask: Dev` at offset 208, 0 for a request without a constraint, and `mask_stride: u32` at 216 |
 | In the control block, written by K14 | out of `pad1`: `refused: u32` at 384, `unserved: u32` at 388, `dead: u32` at 392, with bit `r` for row `r`, and `mask_count: [u32; 8]` at 396, the length of the second list |
 | `flags_out` | two new bits: `CTL_MASK_UNSERVED` = 8 and `CTL_DEAD_END` = 16 |
@@ -899,7 +919,7 @@ host       launch | masks into the buffer | launch  |        waits         | the
 | M-2 | The second draw is the host's | random masks of 1, 16, 2,000 and 250,000 of 262,144 tokens, and all but the first draw; T 0, 0.6 and 1, with `top_k` and `top_p`: the token of `RowSampler::token_among` from the full logits |
 | M-3 | An empty mask ends one entry alone | in row 0, 1 and K: the tokens before it stand, and the bytes of the other entries do not change |
 | M-4 | The edges of the mask | tokens 0, 63, 64 and `vocab − 1`; a vocabulary that is no multiple of 64, with garbage in the bits behind it |
-| M-5 | An answer is the same with the mask on the device and without | the engine, at every K, for 1 to 8 streams, with the screen and with the full head, next to unconstrained ones |
+| M-5 | An answer is the same with the mask on the device and without | the engine, at every K, for 1 to 16 streams, with the screen and with the full head, next to unconstrained ones |
 | M-6 | The screen is exact for refused rows as well | the audit: at least 10,000 refused rows of a real model's answers, by the rule of §8.5 and by the second list, against the full head. **No token may differ.** Report the largest `e[a] − e[t]` found, since 4.7 is assumed and not measured `[ASSUMPTION]` |
 | M-7 | The time | a step with a refusal at most 0.1 ms longer than one without; a masked step without a refusal at most 0.03 ms longer than an unmasked one |
 

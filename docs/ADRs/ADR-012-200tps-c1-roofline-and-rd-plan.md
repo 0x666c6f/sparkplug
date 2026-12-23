@@ -64,6 +64,10 @@ change that order: it says what is worth building after it.
 shape, L1 and L3 are in the step and L2 and L4 are not, and `--mtp-k` goes up to 7. "Today" in this document is
 2026-12-21.
 
+**2026-12-23:** the TP = 2 figures here, and those that `tools/roofline_200tps.py` checks itself against, follow
+ADR-009 as first written: 12.18 ms and 175.9 tok/s for c1 at K = 2. ADR-009 as revised has 12.31 ms and 174.1 tok/s
+with the launch order of TP = 1, and 11.68 ms and 183.5 tok/s with a better one `[ESTIMATE]`.
+
 **What is specified.** K = 2 with the MTP block: 4,049.7 MB, 526 launches, 19.31 ms, **111.0 tok/s** at
 225 GB/s `[ESTIMATE: SPEC.md §4.3]`; 116.0 with levers L1–L4. [ADR-009](ADR-009-tp2-connectx7-gpu-rdma.md)
 projects 175.9 for TP = 2, and [ADR-010](ADR-010-exl3-trellis-quantization.md) 113.2 for routed experts

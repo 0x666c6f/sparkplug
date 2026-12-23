@@ -45,6 +45,10 @@ released files and without them; clippy and the format check are clean. Times ar
 a load of 10 to 50. In brackets is the CPU time, which hardly depends on that. The 179 tests from before took 103 s
 at a load of about 10.
 
+**2026-12-23:** the table is that of 2026-12-22. `muse_program.rs` has 12 tests now, the new one on the codes of the INT4
+release, and `qwen4_program.rs` 22, the new ones on the recipe `nvfp4` and on the drafts of Qwen4's own draft layer. All
+of `sparkplug-models` has 421, four of them ignored in cargo's test profile; two of these run in a release build.
+
 Qwen4 runs from the recipe `fp8`: the numbers of the FP8 release as they are, experts in FP8 and the rest in BF16.
 W6 held its program to the reference with FP32 rows only. A device keeps rows in BF16, so the reference model can now
 round where a device does (`Model::with_rows`), and the program is held to it bit for bit in both formats.
