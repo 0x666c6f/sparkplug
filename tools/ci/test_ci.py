@@ -157,6 +157,24 @@ class Stages(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"^AssertionError: (\S+) is wrong$", out, re.M)), sorted(IN_TOOLS))
         self.assertIn("the ledger was checked", out)
 
+    def test_directly_under_tools_every_suite_runs_and_there_may_be_none(self):
+        # Whether or not this tree has one there.
+        none = {suite: None for suite in SUITES if re.fullmatch("tools/[^/]+", suite)}
+        for files, passes, ran in (
+            ({}, True, []),
+            ({"tools/test_x.py": GOOD}, True, ["tools/test_x.py: Ran 1 test"]),
+            ({"tools/test_x.py": GOOD, "tools/test_y.py": FAILS}, False, ["tools/test_x.py: Ran 1 test", "tools/test_y.py"]),
+        ):
+            with self.subTest(list(files)):
+                status, out = self.ci("tools", files={**none, **files})
+                listed = re.findall(r"^-- (tools/test_.*?)(?: in \S+)?$", out, re.M)
+                self.assertEqual((status == 0, sorted(listed)), (passes, ran), out)
+        # Where there have to be some, it is a failure that there are none.
+        others = ["tests", "tools/p4_p5_proto", "tools/prod_bench", "tools/step_sim"]
+        gone = {suite: None for suite in SUITES if os.path.dirname(suite) in others}
+        status, out = self.ci("tools", files={**none, **gone})
+        self.assertEqual((status, sorted(re.findall(r"^-- (.*)/test_\*\.py$", out, re.M))), (1, others), out)
+
     def test_one_failure_in_a_stage_is_enough(self):
         first, last = "tools/kernel_lab/test_anatomy.py", "tools/kernel_lab/test_report.py"
         for name, text, stages in (

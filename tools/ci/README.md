@@ -33,6 +33,7 @@ It needs Python, git and `patch`, no Rust, no model and no network but the loopb
 | [`tools/p4_p5_proto/test_*.py`](../p4_p5_proto) | the [prototypes](../../docs/P4_P5_SPECS.md) of P4 and P5: what runs them, the translation of their kernels for the CPU, the tables of what they save |
 | [`tools/step_sim/test_*.py`](../step_sim), [`tools/prod_bench/test_*.py`](../prod_bench) | the simulator of a step, and the ledger |
 | [`test_ci.py`](test_ci.py), [`test_analysis.py`](test_analysis.py) | `ci.sh` on toy trees, and the scripts in `tools/` on toy checkpoints and a toy compiler |
+| [`tools/test_*.py`](..) | those scripts too. There may be no suite directly under `tools/`; one that is added there runs without a change to `ci.sh` |
 
 Some tests need more: `g++`, `rustc`, `curl`, `systemd-analyze` or `promtool`. Where it is missing they skip, and the log
 lists them. `CARGO_BUILD_JOBS` files run at a time, four if it is not a positive number.

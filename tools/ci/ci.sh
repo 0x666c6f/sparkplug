@@ -85,9 +85,14 @@ stage() {
     # nvcc and recordings, so that this stage does the same on every machine, and without the two for which that is too
     # little: test_l2_hints.py has nothing left then, and test_k06_order.py takes half a minute. `kernels` runs all of them.
     tools)
-      local code=0
+      local code=0 direct
+      # Directly under tools/ there may be no suite. Only there: any other pattern that finds none is taken for the name
+      # of a file, and fails.
+      shopt -s nullglob
+      direct=(tools/test_*.py)
+      shopt -u nullglob
       printf '%s\0' tests/test_*.py tools/ci/test_ci.py tools/kernel_lab/test_{plan,anatomy,report,limits,exports,fake_export,lab}.py \
-        tools/p4_p5_proto/test_*.py tools/step_sim/test_*.py tools/ci/test_analysis.py tools/prod_bench/test_*.py |
+        "${direct[@]}" tools/p4_p5_proto/test_*.py tools/step_sim/test_*.py tools/ci/test_analysis.py tools/prod_bench/test_*.py |
         NVCC=/nvcc-is-for-the-kernels-stage KLAB_EXPORTS='' xargs -0 -n 1 -P "$jobs" bash -c 'python_tests "$1"' _ || code=1
       python3 -IB tools/prod_bench/ledger.py check || code=1
       return $code
