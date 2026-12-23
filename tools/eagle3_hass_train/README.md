@@ -35,7 +35,30 @@ Each input line accepts `{"id": "...", "messages": [...]}` or `{"id": "...", "pr
 - **Resuming**: the same command goes on with the prompts whose ids the output does not have. The start of a record that a killed collector left is removed first. Two collectors cannot write to one output. Records without the reasoning, as this tool once wrote them, count as done, so begin a new file instead of going on with such a one.
 - **Errors**: 408, 425, 429, 5xx, a broken connection and an answer that is no completion are tried again, up to `--max-retries` times, each after the time that `Retry-After` asks for (a minute at most). Any other refusal is final and is reported with the server's message. The exit code is 1 if a prompt has no trajectory, and 2 if the arguments or files do not allow a run.
 
-## 2. Binary Mmap Shard Format (`.e3hs`)
+## 2. From Trajectories to Shards
+
+The trunk makes the taps and the teacher's logits itself: `sparkplug export-taps` runs every sequence through it once more and writes SPK3TAPS shards. Two tools stand around that command.
+
+### 2.1 `taps_input.py`: trajectories to the input of `export-taps`
+
+```bash
+python3 tools/eagle3_hass_train/taps_input.py \
+  --trajectories trajectories.jsonl \
+  --server http://127.0.0.1:8000 \
+  --output taps_input.jsonl
+```
+
+`export-taps --input` reads one JSON object per line with exactly one of `token_ids`, `tokens`, `prompt` or `text`. A text is tokenised as with `run --raw`, which makes no special token of it, so a conversation written as text is not what the trunk read. This writes `{"token_ids": [...]}` and nothing else per line, and beside it `taps_input.jsonl.manifest.jsonl`, which has for each line where the trajectory is in its file, its id, its length, how many of its tokens are the prompt, and the SHA-256 of the ids.
+
+- **Where the ids come from**: the `/tokenize` of the server that gave the answers, which lays a conversation out by the code of its chat endpoint. It is asked for the conversation up to the answer, and for the conversation with the answer as a message to go on with (`continue_final_message`). The second must begin with the first, and what follows is what the trunk wrote, without the end-of-sequence token of a finished answer: that token is for the last row to predict. Reasoning goes in as a thinking part, left open when the answer was cut off while it reasoned.
+- **What is checked**: the `prompt_tokens` and `completion_tokens` that the server counted when it answered. A trajectory whose sequence has other lengths was not laid out as it was generated, and is an error with its line number. So is a line that is no trajectory, an answer that ends in tool calls (the server lays those out in no message to go on with), and a sequence longer than the model's context. Then nothing is written. `--bad skip` leaves such trajectories out and names each on stderr, and `--counts ignore` does not look at the counts.
+- **What is not**: the text of an answer is tokenised again. Where the trunk wrote a piece of text in other tokens than the tokeniser makes of it, the sequence differs from the sampled one, and that shows only if the number of tokens changes. The export is consistent either way, since taps and teacher are made for the ids that are written.
+- **Cutting**: `--max-tokens N` cuts longer sequences to their first N tokens and says how many tokens that takes. Without it no sequence is cut.
+- A record with `token_ids` and `prompt_tokens` of its own is taken at its word, and such a file needs no `--server`.
+
+No real server was asked while this was written: the tests run against a stand-in with the layout rules of `crates/sparkplug-server`.
+
+## 3. Binary Mmap Shard Format (`.e3hs`)
 
 `dataset.py` provides `ShardWriter` and `MmapShardDataset` for prefill-extracted trajectories:
 
@@ -52,7 +75,7 @@ A shard whose sequences have a `prompt_len` is of version 2. One without is of v
 
 The writer refuses what the format would change without a word (a negative or fractional id, a logit beyond FP16) and values that are not finite, apart from that `-inf`. The reader refuses a file whose size or offsets are not what its header says. `train()` also checks the tap layers, that all ids are in the vocabulary, that each row has its best token first, and that this is a guess at the next token and not at the row's own or the one after the next.
 
-## 3. Train
+## 4. Train
 
 A run on shards needs what the drafter reads of the trunk that made them, as `FrozenTrunkHooks`: the embedding, the LM head (`head_ids` names the token of each row of a shortlist), the router biases and the routed experts. Nothing here loads these from a file yet, so such a run starts from Python:
 
@@ -119,7 +142,7 @@ Both are counted over all chains of the validation set that have a row of the tr
 - `val_alpha[j]`: the share of the chains whose draft at pass `j` is the target's best token, whatever came before.
 - `val_E_L_K{k}`: 1 + the mean number of drafts accepted before the first refusal, among the first `k`. The product of `val_alpha` is something else (ADR-013 §2.2).
 
-## 4. Graft Into a `.splug` Artifact
+## 5. Graft Into a `.splug` Artifact
 
 ```bash
 sparkplug convert \
@@ -132,7 +155,7 @@ sparkplug convert --verify nemochonk-nano-eagle3.splug
 sparkplug convert --inspect nemochonk-nano-eagle3.splug --json | jq .provenance.eagle3
 ```
 
-## 5. Run Unit Tests
+## 6. Run Unit Tests
 
 ```bash
 pytest tools/eagle3_hass_train
