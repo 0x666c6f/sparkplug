@@ -426,5 +426,5 @@ them changes a version 1 interface. All five have one, and each track says what 
    the routed experts on a second stream are in the step and timed on the device ([M2_NOTES.md](M2_NOTES.md) §9, §12).
    Three things are in the engine and have not run on a GPU: lookup drafts beside those of the MTP block
    (`--drafter hybrid`), and from [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) a drafter with three taps
-   and packed scales for the MXFP4 experts (`--packed-scales`). `tools/eagle3_hass_train` trains such a drafter, but
-   `sparkplug export-taps`, which is to record the trunk for it, captures nothing yet.
+   and packed scales for the MXFP4 experts (`--packed-scales`). `tools/eagle3_hass_train` trains such a drafter, and
+   `sparkplug export-taps` records the trunk for it. Nothing turns its shards into the trainer's own files yet.

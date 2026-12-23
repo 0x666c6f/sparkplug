@@ -328,8 +328,13 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
                  sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} {lossy}\n\
                  sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\nsparkplug_decode_step_seconds_count {steps}\n\
                  sparkplug_mtp_drafted_total{{position=\"0\"}} {}\nsparkplug_mtp_drafted_total{{position=\"1\"}} {}\n\
-                 sparkplug_mtp_accepted_total{{position=\"0\"}} 0\nsparkplug_mtp_accepted_total{{position=\"1\"}} 0\n",
-                drafted[0], drafted[1]
+                 sparkplug_mtp_accepted_total{{position=\"0\"}} 0\nsparkplug_mtp_accepted_total{{position=\"1\"}} 0\n\
+                 sparkplug_router_routes_total {}\nsparkplug_router_rows_total {}\n",
+                drafted[0],
+                drafted[1],
+                // Every step routes its rows in 4 blocks, each row to 7 experts and now and then to 8.
+                steps * 4 * 7 + steps / 2,
+                steps * 4
             );
             respond(&mut s, 200, "text/plain; version=0.0.4", &text)
         }

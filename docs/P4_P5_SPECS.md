@@ -335,8 +335,10 @@ The kernels are `kernels/k07_ring.cu` and `kernels/k08_s2.cu` of `crates/sparkpl
   less than `rows`, they refuse such a call instead of writing behind `h`, and so does the reference backend, so that a
   CPU test would see one. The engine makes none: a step's rows always have their slots, and only recipes whose trunk is
   W25 shrink `h`. This and the start-up zeroing of §1.3 are the only changes that hold with the switches off.
-- The memory plan does not know the ring. `sparkplug doctor`, the check `serve` makes before it loads the weights and
-  `sparkplug_memory_plan_bytes` count 622 MiB more scratch than the engine then takes.
+- The memory plan knows the ring: the check `serve` makes before it loads the weights and
+  `sparkplug_memory_plan_bytes` count the scratch that the engine then takes. `sparkplug doctor` makes no device and
+  goes by `sparkplug_cuda::EXPERT_RING`, which is what the CUDA backend answers `expert_ring()` with. (Until
+  2026-12-23 the plan left the ring out and had 622 MiB too much.)
 
 **Beside the patches of [P1_P2_P3_PREP.md](P1_P2_P3_PREP.md)**, in `crates/sparkplug-cuda/prototypes/patches`. All of
 them and both leads went onto 6562d82 together, in either order, and gave one tree. It passed clippy, the type check of
