@@ -1057,7 +1057,9 @@ fn a_tool_that_a_call_cannot_name_is_refused() {
             assert_eq!(refused(format, name), None, "{name}");
         }
         for name in ["", " get", "get ", "\n"] {
-            assert_eq!(refused(format, name), Some(format!("{name:?} cannot be written in a call of this model (at #)")));
+            // The name is in no schema, so the refusal points into none.
+            assert_eq!(refused(format, name), Some(format!("{name:?} cannot be written in a call of this model")));
+            assert_eq!(AnswerRules::new(index(), format.marks()).tool(name, None).err().map(|e| e.pointer), Some(String::new()));
         }
     }
     // What is special in the one format need not be in the other.

@@ -356,6 +356,14 @@ impl<'a> Compiler<'a> {
         Err(SchemaError { pointer: pointer.into(), reason: Reason::TooComplex })
     }
 
+    /// `text` cannot be written between tags. The place is that of the first of `nodes` whose schema has one: a
+    /// member's own, and where that has none, the object's.
+    fn unwritable(&self, text: &str, nodes: &[u32]) -> SchemaError {
+        let places = nodes.iter().filter_map(|node| self.sets.get(*node as usize)).flat_map(|set| &set.0);
+        let pointer = places.map(|p| self.schemas.pointer(*p)).find(|p| !p.is_empty()).unwrap_or("#");
+        SchemaError { pointer: pointer.into(), reason: Reason::Unwritable(text.into()) }
+    }
+
     fn spend(&mut self, work: usize, on: &[Place]) -> Result<(), SchemaError> {
         self.work += work;
         if self.work > MAX_WORK {
@@ -977,7 +985,6 @@ impl<'a> Compiler<'a> {
         let height = |node: u32| if node == NONE { NONE } else { heights[node as usize] };
         let kinds: Vec<u8> = drafts.iter().map(|draft| draft.leaves.iter().fold(0, |kinds, leaf| kinds | leaf.kinds(height))).collect();
         let kinds_of = |node: u32| if height(node) == NONE { 0 } else { kinds[node as usize] };
-        let unwritable = |text: &str| SchemaError { pointer: "#".into(), reason: Reason::Unwritable(text.into()) };
         let mut draft = drafts[root as usize].clone();
         // What is no object is not written between tags. Its leaf keeps the place that the formula has for it,
         // and lets nothing pass.
@@ -1002,23 +1009,24 @@ impl<'a> Compiler<'a> {
 
         // What a schema spells out has one form in the JSON of a value, which may have the tag in it.
         let never = tags.never_in_json();
-        let nested = drafts.iter().flat_map(|draft| &draft.leaves);
-        let names = nested.clone().filter_map(|leaf| leaf.object.as_ref()).flat_map(|object| object.names.iter().map(|(name, _, _)| *name));
-        let mut texts = names.chain(nested.flat_map(|leaf| leaf.constants.iter().copied()));
-        if let Some(text) = texts.find(|text| !never.is_empty() && contains(text.as_bytes(), never)) {
-            return Err(unwritable(text));
+        let nested = || (0u32..).zip(drafts.iter()).flat_map(|(at, draft)| draft.leaves.iter().map(move |leaf| (at, leaf)));
+        let objects = nested().filter_map(|(at, leaf)| leaf.object.as_ref().map(|object| (at, object)));
+        let names = objects.flat_map(|(at, object)| object.names.iter().map(move |(name, node, _)| (*name, [*node, at])));
+        let mut texts = names.chain(nested().flat_map(|(at, leaf)| leaf.constants.iter().map(move |constant| (*constant, [at, at]))));
+        if let Some((text, nodes)) = texts.find(|(text, _)| !never.is_empty() && contains(text.as_bytes(), never)) {
+            return Err(self.unwritable(text, &nodes));
         }
 
         let mut copies = HashMap::new();
         for object in draft.leaves.iter_mut().filter_map(|leaf| leaf.object.as_mut()) {
             for (name, node, required) in &mut object.names {
                 if tags.spelled(name).is_none() {
-                    return Err(unwritable(name));
+                    return Err(self.unwritable(name, &[*node, root]));
                 }
                 let (bare, is_left) = self.bare(drafts, heights, *node, Kinds(tagged.kinds[name]), tags, &mut copies)?;
                 if *required && height(*node) != NONE && !is_left {
                     let mut constants = drafts[*node as usize].leaves.iter().flat_map(|leaf| &leaf.constants);
-                    return Err(unwritable(constants.next().unwrap_or(name)));
+                    return Err(self.unwritable(constants.next().unwrap_or(name), &[*node, root]));
                 }
                 *node = bare;
             }

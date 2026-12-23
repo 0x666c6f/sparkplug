@@ -267,7 +267,7 @@ impl AnswerRules {
     /// is still read as the arguments of one call: any text, or between tags any names and texts.
     ///
     /// # Errors
-    /// If a call in this format cannot name the tool.
+    /// If a call in this format cannot name the tool. The error has no place in a schema: its pointer is empty.
     ///
     /// # Panics
     /// If the grammar is not one of arguments as this format writes them: one of
@@ -276,7 +276,8 @@ impl AnswerRules {
     pub fn tool(mut self, name: &str, arguments: Option<Arc<Grammar>>) -> Result<AnswerRules, SchemaError> {
         let layout = self.marks.layout;
         if !layout.can_name(name) {
-            return Err(SchemaError { pointer: "#".into(), reason: Reason::Unwritable(name.into()) });
+            // The name is the caller's, and in no schema.
+            return Err(SchemaError { pointer: String::new(), reason: Reason::Unwritable(name.into()) });
         }
         let arguments = match (arguments, layout.tags()) {
             (None, Some(tags)) => Some(self.any_texts.get_or_insert_with(|| Arc::new(Grammar::tagged_texts(tags))).clone()),

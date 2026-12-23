@@ -439,6 +439,11 @@ fn a_constant_is_followed_no_further_than_the_stack_goes() {
     };
     assert_eq!(followed(990, 190), Ok(()));
     assert_eq!([followed(1010, 1), followed(1, 210)], [Err(Reason::Circular), Err(Reason::Circular)]);
+    // Where that ends at a schema that is only `false`, which has no place of its own, the refusal still names one.
+    let names = links('n', 201, "false", |names| format!(r#"{{"anyOf": [{names}]}}"#));
+    let ends_at_false = format!(r##"{{"type": "object", "propertyNames": {{"$ref": "#/definitions/n201"}}, "definitions": {{{names}}}}}"##);
+    let refused = with_little_stack(ends_at_false, |r| r.map(|_| ()).map_err(|e| e.to_string()));
+    assert_eq!(refused, Err("the schema refers to itself for the same value (at #)".to_string()));
 }
 
 #[test]

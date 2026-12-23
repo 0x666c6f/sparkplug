@@ -21,6 +21,19 @@ fn start(schema: &str, options: GrammarOptions) -> GrammarState {
     GrammarState::new(&Arc::new(Grammar::json_schema(schema, &options).unwrap_or_else(|e| panic!("{e}: {schema}"))))
 }
 
+/// The deepest nesting that the options can ask for is a limit like any other: the bracket behind its last level is
+/// refused, and not counted as one more.
+#[test]
+fn the_largest_depth_that_can_be_asked_for_is_a_limit_too() {
+    let deepest = u16::MAX as usize;
+    let mut state = start("{}", GrammarOptions { max_depth: u16::MAX, ..GrammarOptions::canonical() });
+    assert!(state.advance(&vec![b'['; deepest]));
+    for more in [&b"["[..], b"{", b"[]", b"1,["] {
+        assert!(!state.fork().advance(more), "{}", more.escape_ascii());
+    }
+    assert!(state.advance(b"1") && state.advance(&vec![b']'; deepest]) && state.end());
+}
+
 /// The tokens that may follow, as text.
 fn following(index: &VocabMaskIndex, state: &mut GrammarState) -> HashSet<Vec<u8>> {
     let mut mask = vec![0; index.words()];
