@@ -37,6 +37,13 @@ pub const W25_ARTIFACT_BYTES: u64 = 31_794_925_568;
 
 /// Bytes of an artifact whose routed experts are records of `record_bytes`, everything else as in `w25-int4-mxfp8`.
 /// Saturates at `u64::MAX`.
+///
+/// It counts the records and nothing around them, so for most sizes it is a **lower bound**. The routed experts of a
+/// MoE block are a section of their own, which ends on a 2 MiB boundary (WEIGHT_FORMAT.md §2), and a tensor of trellis
+/// records begins with a directory of 4,096 bytes ([`crate::tensor`]). The 512 records of W25 and of MXFP4 fill whole
+/// sections and have no directory: for them the figure is exact. For any other size the file is larger, by less than
+/// 2 MiB and the directory for each of the 28 MoE blocks, 58.8 MB at most. A budget that has to hold the file, such
+/// as the memory the weights are pinned in, needs that much room beside this figure.
 pub fn artifact_bytes(record_bytes: u64) -> u64 {
     (W25_ARTIFACT_BYTES - EXPERT_COUNT * W25_RECORD_BYTES).saturating_add(EXPERT_COUNT.saturating_mul(record_bytes))
 }
@@ -192,6 +199,28 @@ mod tests {
         // Routed experts are read by halves: a saving of s MB is s/2 per rank.
         let lighter = sparkplug_tp::projection::Step { split_mb: step.split_mb - 100.0, ..step };
         assert!((lighter.tp2_ms(PRACTICAL_GB_S, &LINK) - tp2_step_ms_saving(100.0, PRACTICAL_GB_S)).abs() < 5e-4);
+    }
+
+    /// `artifact_bytes` is the sum of the records. It was read as the size of the file, which it is only where the records
+    /// of a MoE block fill whole sections.
+    #[test]
+    fn the_artifact_bytes_are_a_lower_bound_by_less_than_a_section_for_each_block() {
+        const SECTION: u64 = 2 << 20;
+        let blocks = EXPERT_COUNT / 512;
+        // The file, with every block's records in a section of their own behind a directory of `directory` bytes.
+        let file = |record_bytes: u64, directory: u64| artifact_bytes(0) + blocks * (directory + 512 * record_bytes).next_multiple_of(SECTION);
+        assert_eq!((file(W25_RECORD_BYTES, 0), artifact_bytes(W25_RECORD_BYTES)), (W25_ARTIFACT_BYTES, W25_ARTIFACT_BYTES));
+        assert_eq!(file(MXFP4_RECORD_BYTES, 0), artifact_bytes(MXFP4_RECORD_BYTES));
+        let directory = crate::tensor::directory_bytes(512);
+        assert_eq!(directory, 4_096);
+        let mut most = 0;
+        for h in 4..=8 {
+            let record = TrellisExpert::record_size(EXPERT, &TrellisSpec::recipe(h).unwrap());
+            let beside = file(record, directory) - artifact_bytes(record);
+            assert!(beside >= blocks * directory && beside < blocks * (SECTION + directory), "h {h}: {beside} bytes beside the records");
+            most = most.max(beside);
+        }
+        assert!(most > 0 && blocks * (SECTION + directory) < 58_900_000, "{most} bytes at most on this ladder");
     }
 
     /// The byte-budget table of ADR-010, row by row.
