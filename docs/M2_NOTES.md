@@ -24,7 +24,8 @@ The step runs levers L1 and L3. Its routed experts run on a second stream beside
 ("What is left").
 
 M1's gates on the same code: G-D0 passes on tok/s, with 72.4 decode tok/s, but its bandwidth clause is still
-not met. G-P1 passes at 1.624 s and G-P2 at 2.235 s, the latter by 4%, which a busy host loses (§1).
+not met. G-P1 passes at 1.624 s and G-P2 at 2.235 s, the latter by 4%, which a busy host loses (§1). Since #121
+they take 1.35 and 1.84 s, a fifth less than the gates allow (§1, at the end).
 
 Through the server, up to eight decoding slots (sixteen since c533a09) advance in one step program on the
 device. On distinct prompts
@@ -92,6 +93,33 @@ code makes 117.1 and that of 6562d82 118.0 (§14). On earlier commits:
 
 The commits from 2762403 to e9a437f do not change what a cold prefill does, apart from its end: since c4dafdd the
 prompt's last token is the first decode step (§9). G-P2's margin, 4% on a calm host, does not survive a busy one.
+
+**Cold prefill since #121.** K04, K07 and K10 do less work for a row ([CUDA_KERNELS.md](CUDA_KERNELS.md), at these
+kernels and in §5), with the bits they had. `bench --suite prefill`, a process a run, the builds in turn, median and range:
+
+| Load | Build | Passes | SM clock, MHz | 5,960 tokens, gate 1.703 s | 8,139 tokens, gate 2.325 s |
+|---|---|---:|---|---|---|
+| 2.4–5.7 | 6562d82 | 8 | 2,294, 2,366 | 1.692 s (1.647–1.734) | 2.292 s (2.253–2.353) |
+| | 77b4f0eba0 | 4 | 2,366 | 1.662 s (1.653–1.673) | 2.271 s (2.263–2.277) |
+| | 42eaa2d3e4 | 4 | 2,359 | 1.673 s (1.671–1.679) | 2.269 s (2.261–2.278) |
+| | **#121** | 8 | 2,314, 2,340 | **1.346 s (1.315–1.422)** | **1.839 s (1.816–1.897)** |
+| 4.4–11.7 | 77b4f0eba0 | 14 | 2,275–2,372 | 1.681 s (1.657–1.718) | 2.303 s (2.262–2.416) |
+| | 42eaa2d3e4 | 11 | 2,099–2,346 | 1.688 s (1.660–1.699) | 2.312 s (2.279–2.667) |
+| | **#121** | 14 | 2,314–2,333 | **1.347 s (1.324–1.558)** | **1.840 s (1.827–1.858)** |
+
+- **The code had not become slower.** 6562d82, which passed with 1.624 and 2.235 s, takes as long as `main` does now
+  when the two run in turn. Prompts of 12 to 4,096 tokens take 9 to 20 % less time than before as well.
+- **The time follows the GPU's clock.** Over 25 runs of four builds with the older kernels (the three of the table and
+  48252ffb38), at loads of 2 to 60, a pass of 8,139 tokens took 5.2 to 5.6 billion SM cycles, while the clock was at
+  1,970 to 2,370 MHz and the time at 2.27 to 2.66 s. Those kernels need 2,310 MHz to pass the gates, today's 1,840.
+- **The clock follows the CPU.** Over 41 runs (all builds, sampled every 25 ms) it falls by about 21 MHz for each CPU core
+  in use, from 2,426 MHz for none: a correlation of −0.95. The chip's temperature, 62 to 83 °C, tells next to nothing
+  (−0.03). With all 20 cores at work that leaves some 2,010 MHz, and a pass takes about 16% longer than beside four of
+  them; the kernels before these had 4 to 5% to spare. The load average says less than the cores in use: it still counts
+  what ran a minute ago.
+- **Why it does is a conclusion.** A prefill draws 80 to 90 W on a calm host and 50 to 68 W beside a busy CPU, a decode
+  step 64 W at 2,480 MHz. That fits one budget for the whole chip, of which NVIDIA gives only the sum
+  ([140 W](https://docs.nvidia.com/dgx/dgx-spark/hardware.html)). The driver names no reason for the lower clock.
 
 **Kernel parity on the same code** (`bench --suite parity --residency registered --mtp-k 2 --max-tokens 6`).
 Every launch of a K = 2 generation ran on the device and on the reference backend over the same memory:

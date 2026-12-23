@@ -110,8 +110,9 @@ class Launches(unittest.TestCase):
                     self.assertEqual(plan.drafts_made(fake_export.play(Step(Shape(*shape), build))), shape[2], shape)
 
     def test_recorded_prefill(self):
+        """In these passes each of the 32 mixers still had a launch for its records and one for the recurrence."""
         for rows, mtp, start, launches in [(4960, True, 0, 865), (4961, False, 0, 858), (33, False, 4961, 626), (5294, True, 0, 881), (5953, True, 0, 929), (7253, True, 0, 1009)]:
-            self.assertEqual(len(Prefill(rows, mtp, start).launches), launches, rows)
+            self.assertEqual(len(Prefill(rows, mtp, start).launches) + 32, launches, rows)
 
     def test_calls_do_not_depend_on_the_streams(self):
         """A step program is one list of calls, however many slots it serves; only their launches grow."""
@@ -562,7 +563,7 @@ class AgainstAnExport(unittest.TestCase):
                     self.assertEqual(plan.prefill_passes(kernels), ([(rows, rows % 2 == 0, len(kernels))], Counter()))
         self.assertEqual(plan.prefill_passes(fake_export.eager(Prefill(4961, start=-256)))[0], [])  # and none before the text
         two = fake_export.eager(Prefill(1024)) + fake_export.eager(Prefill(1024, start=1536), at=10**5, correlation=10**4)
-        self.assertEqual(plan.prefill_passes(two[:641] + two[642:])[0], [(1024, True, 641)])  # the second lacks a kernel
+        self.assertEqual(plan.prefill_passes(two[:609] + two[610:])[0], [(1024, True, 609)])  # the second lacks a kernel
 
     def test_refuses_an_export_without_the_boundary(self):
         kernels = [k for k in self.steps((1, 2, 2)) if k.name != "k_head_order"]

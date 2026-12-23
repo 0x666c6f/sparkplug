@@ -53,26 +53,34 @@ struct Inputs {
 }
 
 fn inputs(rows: usize) -> Inputs {
+    scaled_inputs(rows, 1.0)
+}
+
+/// `inputs` with the activations `u` and the conv window times `loud`.
+fn scaled_inputs(rows: usize, loud: f32) -> Inputs {
     let g = G;
     let width = (g.conv_channels() + g.o_dim()) as usize;
     let f = |i: usize, s: f32| ((i * 2654435761) % 1000) as f32 / 1000.0 * s - s / 2.0;
     let gen = |n: usize, off: usize, s: f32, bias: f32| bf16_slice_to_f32(&f32_to_bf16_bytes(&(0..n).map(|i| bias + f(i + off, s)).collect::<Vec<_>>()));
     Inputs {
-        u: gen(rows * width, 0, 2.0, 0.0),
+        u: gen(rows * width, 0, 2.0 * loud, 0.0),
         x: gen(rows * D, 7, 1.0, 0.0),
         decay_beta: gen((g.heads + g.heads * g.householder) as usize * D, 3, 0.1, 0.0),
         conv: gen(g.conv_channels() as usize * 4, 5, 1.0, 0.0),
         decay_params: gen(2 * g.heads as usize, 11, 1.0, 0.0),
         o_norm: gen(g.o_dim() as usize, 0, 0.2, 1.0),
         s0: (0..(g.recurrent_bytes() / 4) as usize).map(|i| f(i + 13, 0.2)).collect(),
-        window: gen(g.conv_channels() as usize * 3, 17, 2.0, 0.0),
+        window: gen(g.conv_channels() as usize * 3, 17, 2.0 * loud, 0.0),
     }
 }
 
 /// The inputs on a backend, a non-zero state in ring entry 0, and every buffer a launch needs.
 fn setup<B: Backend>(b: &mut B, rows: usize) -> Setup {
+    setup_with(b, rows, inputs(rows))
+}
+
+fn setup_with<B: Backend>(b: &mut B, rows: usize, i: Inputs) -> Setup {
     let g = G;
-    let i = inputs(rows);
     let (u, x, decay_beta, conv) = (bf16(b, &i.u), bf16(b, &i.x), bf16(b, &i.decay_beta), bf16(b, &i.conv));
     let (dp, on) = (bf16(b, &i.decay_params), bf16(b, &i.o_norm));
     let out = put(b, &vec![0u8; rows * g.o_dim() as usize * 2], MemClass::Scratch);
@@ -134,10 +142,32 @@ fn gated_reads(records: &[u8], rows: usize) -> Vec<f32> {
     y
 }
 
+/// Where a pass starts, the ring entry it leaves its state in, and how loud its activations are.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    start: u64,
+    ring_out: u32,
+    loud: f32,
+}
+
+impl Case {
+    const PLAIN: Case = Case { start: 0, ring_out: 1, loud: 1.0 };
+
+    /// The row after which the state is that of the first grid position past `start`.
+    fn grid_row(&self) -> usize {
+        63 - (self.start % 64) as usize
+    }
+}
+
 /// One prefill pass over all rows from entry 0 into entry 1, checkpoint at position 64.
 fn prefill<B: Backend>(b: &mut B, rows: usize) -> Run {
+    prefill_case(b, rows, Case::PLAIN)
+}
+
+/// One prefill pass from entry 0, with a checkpoint at the first grid position.
+fn prefill_case<B: Backend>(b: &mut B, rows: usize, case: Case) -> Run {
     let g = G;
-    let s = setup(b, rows);
+    let s = setup_with(b, rows, scaled_inputs(rows, case.loud));
     let bitmap = put(b, &1u128.to_le_bytes(), MemClass::Control);
     let cks = put(b, &vec![0u8; g.state_bytes() as usize], MemClass::State);
     let a = s.a;
@@ -152,10 +182,10 @@ fn prefill<B: Backend>(b: &mut B, rows: usize) -> Run {
         o_norm_weight: a.o_norm_weight,
         slot: a.slot,
         ring_in: 0,
-        ring_out: 1,
+        ring_out: case.ring_out,
         checkpoint_bitmap: bitmap,
         checkpoint_out: cks,
-        start_position: 0,
+        start_position: case.start,
         rows: rows as u32,
         heads: g.heads,
         key_dim: g.key_dim,
@@ -166,7 +196,7 @@ fn prefill<B: Backend>(b: &mut B, rows: usize) -> Run {
     };
     b.launch(&KernelCall::GdpPrefill(&pa)).unwrap();
     Run {
-        state: read(b, s.ring + g.state_bytes(), g.state_bytes()),
+        state: read(b, s.ring + case.ring_out as u64 * g.state_bytes(), g.state_bytes()),
         checkpoint: read(b, cks, g.state_bytes()),
         out: read(b, a.out, rows as u64 * g.o_dim() as u64 * 2),
         y: gated_reads(&read(b, a.records, rows as u64 * g.record_bytes()), rows),
@@ -174,13 +204,17 @@ fn prefill<B: Backend>(b: &mut B, rows: usize) -> Run {
 }
 
 /// The same rows one decode step at a time, advancing ring_base as verify_commit does. The
-/// checkpoint is the state after row 63.
+/// checkpoint is the state at the first grid position.
 fn decode<B: Backend>(b: &mut B, rows: usize) -> Run {
+    decode_case(b, rows, Case::PLAIN)
+}
+
+fn decode_case<B: Backend>(b: &mut B, rows: usize, case: Case) -> Run {
     let g = G;
-    let s = setup(b, rows);
+    let s = setup_with(b, rows, scaled_inputs(rows, case.loud));
     let width = (g.conv_channels() + g.o_dim()) as u64;
     let n = ENTRIES as u64;
-    let (mut at64, mut y) = (vec![], vec![]);
+    let (mut at_grid, mut y) = (vec![], vec![]);
     for r in 0..rows as u64 {
         let c = SpkStepCtl { ring_base: (r % n) as u32, ..Default::default() };
         b.write(s.ctl, &c.to_bytes()).unwrap();
@@ -188,13 +222,13 @@ fn decode<B: Backend>(b: &mut B, rows: usize) -> Run {
         b.launch(&KernelCall::GdpDecode(&step)).unwrap();
         // Also the sync before the next step rewrites ctl.
         y.extend(gated_reads(&read(b, s.a.records, g.record_bytes()), 1));
-        if r == 63 {
-            at64 = read(b, s.ring + ((r + 1) % n) * g.state_bytes(), g.state_bytes());
+        if r as usize == case.grid_row() {
+            at_grid = read(b, s.ring + ((r + 1) % n) * g.state_bytes(), g.state_bytes());
         }
     }
     Run {
         state: read(b, s.ring + (rows as u64 % n) * g.state_bytes(), g.state_bytes()),
-        checkpoint: at64,
+        checkpoint: at_grid,
         out: read(b, s.a.out, rows as u64 * g.o_dim() as u64 * 2),
         y,
     }
@@ -284,6 +318,34 @@ fn p11_prefill_is_bit_identical_to_repeated_decode_steps_on_the_device() {
         }
         assert!(read(&mut b, s.ring + base as u64 * G.state_bytes(), G.state_bytes()) == d.state, "windows of {window} rows: the state");
         assert!(read(&mut b, s.a.out, rows as u64 * G.o_dim() as u64 * 2) == d.out, "windows of {window} rows: the outputs");
+    }
+}
+
+/// P-11 where a window's kernel (`k_gdp_prep_scan`) does something else than on the plain window: chunks that start off the
+/// grid or hold less than 16 rows, activations past ±64, whose SiLU takes the plain functions (at `loud` 100 one conv output in
+/// twelve and one output gate in three; at 1e30 every norm overflows), and a pass that leaves its state in the entry it starts from.
+#[test]
+fn p11_holds_off_the_grid_for_loud_activations_and_into_the_same_entry() {
+    let mut b = CudaBackend::new().expect("backend");
+    let cases = [
+        (16, Case { start: 48, ..Case::PLAIN }),
+        (17, Case { start: 63, ..Case::PLAIN }),
+        (31, Case { start: 7, ring_out: 0, ..Case::PLAIN }),
+        (70, Case { start: 1_000_001, ring_out: 0, ..Case::PLAIN }),
+        (70, Case { start: 15, loud: 100.0, ..Case::PLAIN }),
+        (40, Case { start: 33, loud: 1e4, ring_out: 0 }),
+        (33, Case { loud: 1e30, ..Case::PLAIN }),
+    ];
+    for (rows, case) in cases {
+        let (p, d) = (prefill_case(&mut b, rows, case), decode_case(&mut b, rows, case));
+        assert!(p.state == d.state, "{rows} rows, {case:?}: the final state differs");
+        assert!(p.out == d.out, "{rows} rows, {case:?}: the outputs differ");
+        assert!(p.y.iter().zip(&d.y).all(|(a, b)| a.to_bits() == b.to_bits()), "{rows} rows, {case:?}: the gated reads differ");
+        if case.grid_row() < rows {
+            assert!(p.checkpoint == d.checkpoint, "{rows} rows, {case:?}: the checkpoint differs");
+        } else {
+            assert!(p.checkpoint.iter().all(|&v| v == 0), "{rows} rows, {case:?}: a checkpoint of a position that the pass does not reach");
+        }
     }
 }
 

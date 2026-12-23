@@ -35,6 +35,11 @@ RULES = {
     "griddepcontrol.wait;": ";",
     "griddepcontrol.launch_dependents;": ";",
     "prefetch.global.L2 [%0];": "(void)({0});",
+    "ex2.approx.ftz.f32 %0, %1;": "{0} = emu::ex2({1});",
+    "rcp.approx.ftz.f32 %0, %1;": "{0} = emu::rcp({1});",
+    "rsqrt.approx.ftz.f32 %0, %1;": "{0} = emu::rsqrt({1});",
+    "cvt.rn.f16x2.f32 %0, %1, %2;": "{0} = emu::f16x2({1}, {2});",
+    "cvt.rn.bf16x2.f32 %0, %1, %2;": "{0} = emu::bf16x2({1}, {2});",
     "createpolicy.fractional.L2::evict_first.b64 %0, 1.0;": "{0} = 0;",
     "createpolicy.fractional.L2::evict_last.b64 %0, 1.0;": "{0} = 0;",
     "ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];":

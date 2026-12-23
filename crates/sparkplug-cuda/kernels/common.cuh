@@ -54,8 +54,86 @@ __device__ __forceinline__ float clamped_relu2_f32(float x, float scale) {
   return r * r;
 }
 
+/* `s · tanhf(max(x, 0) / s)`, what both functions above square, for an `s` that is a power of two: the steps of tanhf on
+ * values that keep the factor s. A power of two moves exponents only, so every step rounds as its counterpart in tanhf
+ * does and the result is the same bit for bit, in less than half the instructions: the division, the scaling back, the
+ * sign and a compare are gone. tanhf(u) is 1 − 2 / (2^(2.88539·u) + 1) from u = 0.6 on, and u + u·z·P(z) with z = u² below.
+ * `set` says whether it takes a scale. For the ten it takes, all 2^32 values of x gave the bits of the functions above
+ * (CUDA 13.0); tests/prefill.rs holds the prefill's activation to the step kernels' over every BF16. */
+struct ClampP {
+  float ex, two, s, from, c0, c1, c2, c3;
+  __host__ bool set(float scale) {
+    bool power = false;
+    for (float q = 0.5f; q <= 256.0f; q *= 2.0f) power = power || q == scale;
+    s = power ? scale : 0.0f;
+    const float i = power ? 1.0f / scale : 0.0f, i2 = i * i;
+    ex = 0x1.715476p+1f * i;
+    two = -2.0f * s;
+    from = 0x1.333334p-1f * s;
+    c0 = 0x1.01e104p-6f * i2 * i2 * i2 * i2;
+    c1 = -0x1.ac795cp-5f * i2 * i2 * i2;
+    c2 = 0x1.10b282p-3f * i2 * i2;
+    c3 = -0x1.5553dap-2f * i2;
+    return power;
+  }
+};
+__device__ __forceinline__ float clamp_tanh(float x, const ClampP& c) {
+  x = fmaxf(x, 0.0f);
+  float e, q;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * c.ex));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(q) : "f"(e + 1.0f));
+  const float z = x * x;
+  float t = fmaf(z, c.c0, c.c1);
+  t = fmaf(t, z, c.c2);
+  t = fmaf(t, z, c.c3);
+  t = t * z;
+  return x >= c.from ? fmaf(q, c.two, c.s) : fmaf(t, x, x);
+}
+
+/* Two FP32 values as a pair, `lo` in the low half: FP16 as f32_to_f16 rounds them, and BF16 as f32_to_bf16 does unless one
+ * is a NaN, whose payload this conversion drops. */
+__device__ __forceinline__ uint32_t pack_f16(float lo, float hi) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+__device__ __forceinline__ uint32_t pack_bf16_finite(float lo, float hi) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+__device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
+  if (lo != lo || hi != hi) return (uint32_t)f32_to_bf16(lo) | ((uint32_t)f32_to_bf16(hi) << 16);
+  return pack_bf16_finite(lo, hi);
+}
+
+/* clamped_relu2_bf16 of two values rounded to BF16, as a pair. A NaN gives 0 whatever its payload. */
+__device__ __forceinline__ uint32_t clamped_relu2_pair(float lo, float hi, const ClampP& c) {
+  const uint32_t x = pack_bf16_finite(lo, hi);
+  const uint32_t r = pack_bf16_finite(clamp_tanh(__uint_as_float(x << 16), c), clamp_tanh(__uint_as_float(x & 0xFFFF0000u), c));
+  const float a = __uint_as_float(r << 16), b = __uint_as_float(r & 0xFFFF0000u);
+  return pack_bf16_finite(__fmul_rn(a, a), __fmul_rn(b, b));
+}
+
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf(float x) { return x * sigmoidf(x); }
+
+/* 1.0f / y for |y| from 2^-60 to 2^100, sqrtf(y) for y in that range and siluf(x) for |x| < 64, without the branch to a slow
+ * path that the compiler puts into every division and square root: a loop over many values then stays one block, whose
+ * latencies overlap. A division and a square root are correctly rounded and so are these, hence the same bits (checked for every
+ * float of the ranges). Outside them a caller takes the plain functions. */
+__device__ __forceinline__ float rcp_in_range(float y) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
+  return __fmaf_rn(r, __fmaf_rn(-y, r, 1.0f), r);
+}
+__device__ __forceinline__ float sqrt_in_range(float y) {
+  float r;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
+  const float s = __fmul_rn(y, r);
+  return __fmaf_rn(__fmaf_rn(-s, s, y), __fmul_rn(0.5f, r), s);
+}
+__device__ __forceinline__ float silu_in_range(float x) { return x * rcp_in_range(1.0f + expf(-x)); }
 
 /* ---- tensor core --------------------------------------------------------------------------- */
 

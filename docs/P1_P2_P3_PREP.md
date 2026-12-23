@@ -23,6 +23,11 @@ notes named, as they are in `main` 9563432 (gates on 6562d82), `[ESTIMATE]` arit
 3. `proto_bench check`, `rate` and `small`. They need no artifact. If `mxf4` is slower than FP16 there, P1 is finished
    for this chip.
 
+**Since #121** both gates have about 20% to spare ([M2_NOTES.md](M2_NOTES.md) §1), and W2 is another kernel: it spills
+52 and 36 bytes instead of 188 and 172, with 10 accesses to the stack in its loop of 192 MMAs instead of 36.
+`k06-w2-no-spill.patch` still applies and takes away those 10, too; 32 and 16 bytes are left `[MEASURED-COMPILE]`. It has
+not been timed.
+
 The patches are in
 [`crates/sparkplug-cuda/prototypes/patches`](../crates/sparkplug-cuda/prototypes/patches/README.md), the prototypes
 and their commands in [`crates/sparkplug-cuda/prototypes`](../crates/sparkplug-cuda/prototypes/README.md), the audit
