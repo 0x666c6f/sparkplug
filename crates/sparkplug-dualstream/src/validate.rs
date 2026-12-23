@@ -156,7 +156,8 @@ pub fn check(p: &Program) -> Result<Report, Rejected> {
         return Ok(r);
     }
     let mut found: Vec<String> = r.violations.iter().take(MOST).map(|v| v.explain(p)).collect();
-    if let Some(more @ 1..) = r.violations.len().checked_sub(MOST) {
+    // The validator keeps no more than its own number of them, and counts the others.
+    if let Some(more @ 1..) = r.found().checked_sub(MOST) {
         found.push(format!("and {more} more"));
     }
     Err(Rejected::Unsafe(found))
@@ -480,6 +481,13 @@ mod tests {
             assert_eq!(crate::sources(&p), Err(Rejected::Unsafe(found)));
         }
         assert_eq!(words(&racing(100)).last().unwrap(), "and 21808 more");
+        // More than the validator keeps of them: the ones that it only counted are among the others as well. They were not,
+        // and 67,500 findings were said to be 65,536.
+        let p = racing(150);
+        let r = validate(&p);
+        assert_eq!((r.violations.len(), r.more, r.found()), (65_536, 3 * 150 * 150 - 65_536, 67_500));
+        let found = words(&p);
+        assert_eq!((found.len(), found.last().unwrap().as_str()), (MOST + 1, "and 59308 more"));
         // As many findings as there are words for, and one more: waits for what nothing records, which come first.
         for (waits, more) in [(MOST - 3 * 52 * 52, None), (MOST + 1 - 3 * 52 * 52, Some("and 1 more"))] {
             let mut p = racing(52);
