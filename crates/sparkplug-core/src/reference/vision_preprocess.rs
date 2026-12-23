@@ -4,8 +4,10 @@
 //!
 //! The sizes and the token run are exact: they are integer arithmetic and one rounding. The pixels
 //! follow the same steps (white behind transparency, an area resize in FP32, CLIP normalization in
-//! FP32). The resize is my own implementation of the area rule; it gave OpenCV's values to the bit on
-//! the pictures `docs/P6_PIXTRAL_VISION_SPEC.md` lists, which also says what is open.
+//! FP32). The resize is my own implementation of the area rule. It gave OpenCV's values to the bit on
+//! x86-64. OpenCV's build for aarch64 fuses each multiplication with the addition that follows it,
+//! which this code does not: there a quarter of the values differ in their last bits, by at most
+//! 7e-5 on the scale of 0 to 255. `docs/P6_PIXTRAL_VISION_SPEC.md` has the measurements.
 //!
 //! Decoding a file is not done here: the functions take 8-bit RGB or RGBA rows, top to bottom.
 

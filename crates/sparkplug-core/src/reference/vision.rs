@@ -580,6 +580,23 @@ pub fn vision_language_adapter(
     Ok(linear(&h, w_out, text_hidden, text_hidden))
 }
 
+/// A point of the forward pass at which [`encode_images_traced`] shows what it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionStage {
+    /// What the patch convolution returns for all pictures, `[patches, hidden]`, before `ln_pre`.
+    PatchEmbedding,
+    /// After `ln_pre`: what the first block reads.
+    PreNorm,
+    /// The residual after block `n`, counted from 1.
+    Layer(usize),
+    /// After `pre_mm_projector_norm`: what the merger reads.
+    ProjectorNorm,
+    /// What the merging layer returns, `[image tokens, hidden]`: the adapter's input.
+    Merged,
+    /// The adapter's result, `[image tokens, text_hidden_size]`: what [`encode_images`] returns.
+    Adapter,
+}
+
 /// The whole encoder for one batch of pictures: the embedding of every image token of every
 /// picture, `[image tokens, text_hidden_size]`, pictures in order and each row by row, which is the
 /// order of the `[IMG]` tokens in the prompt.
@@ -587,6 +604,17 @@ pub fn vision_language_adapter(
 /// Patch convolution per picture; `ln_pre`; the blocks, each `x += attention(norm(x))` and then
 /// `x += ffn(norm(x))`; `pre_mm_projector_norm`; the patch merger per picture; the adapter.
 pub fn encode_images(cfg: &VisionEncoderConfig, weights: &VisionEncoderWeights, images: &[VisionImageInput]) -> Result<Vec<f32>, String> {
+    encode_images_traced(cfg, weights, images, &mut |_, _| {})
+}
+
+/// [`encode_images`], which shows `see` the rows of every [`VisionStage`] in the order of the pass:
+/// what a device encoder, or another implementation, is compared with layer by layer.
+pub fn encode_images_traced(
+    cfg: &VisionEncoderConfig,
+    weights: &VisionEncoderWeights,
+    images: &[VisionImageInput],
+    see: &mut dyn FnMut(VisionStage, &[f32]),
+) -> Result<Vec<f32>, String> {
     weights.validate(cfg)?;
     let grids = images.iter().map(|image| patch_grid(cfg, image)).collect::<Result<Vec<_>, _>>()?;
     let (d, eps) = (cfg.hidden_size, cfg.norm_eps as f32);
@@ -596,15 +624,19 @@ pub fn encode_images(cfg: &VisionEncoderConfig, weights: &VisionEncoderWeights, 
         for image in images {
             patches.extend(patch_embed_conv2d(cfg, &weights.patch_conv, image)?);
         }
+        see(VisionStage::PatchEmbedding, &patches);
         rmsnorm(&patches, &weights.ln_pre, eps)?
     };
-    for layer in &weights.layers {
+    see(VisionStage::PreNorm, &x);
+    for (n, layer) in weights.layers.iter().enumerate() {
         let attention = multi_image_attention(cfg, layer, &rmsnorm(&x, &layer.attention_norm, eps)?, &grids)?;
         add_into(&mut x, &attention);
         let ffn = swiglu_ffn(cfg, layer, &rmsnorm(&x, &layer.ffn_norm, eps)?)?;
         add_into(&mut x, &ffn);
+        see(VisionStage::Layer(n + 1), &x);
     }
     let x = rmsnorm(&x, &weights.pre_mm_projector_norm, eps)?;
+    see(VisionStage::ProjectorNorm, &x);
 
     let mut merged = Vec::new();
     let mut first = 0;
@@ -613,7 +645,10 @@ pub fn encode_images(cfg: &VisionEncoderConfig, weights: &VisionEncoderWeights, 
         merged.extend(patch_merge_2d(picture, d, (rows, cols), cfg.spatial_merge_size, &weights.merging_layer)?);
         first += rows * cols;
     }
-    vision_language_adapter(&merged, &weights.adapter_w_in, &weights.adapter_w_out, d, cfg.text_hidden_size, cfg.projector_gelu_tanh_approximate)
+    see(VisionStage::Merged, &merged);
+    let out = vision_language_adapter(&merged, &weights.adapter_w_in, &weights.adapter_w_out, d, cfg.text_hidden_size, cfg.projector_gelu_tanh_approximate)?;
+    see(VisionStage::Adapter, &out);
+    Ok(out)
 }
 
 /// Puts the encoder's rows where the prompt has `[IMG]`: the n-th `image_token_id` of `token_ids`
@@ -1168,6 +1203,58 @@ mod tests {
         assert!(swiglu_ffn(&no_heads, &w.layers[0], &[0.0; 64]).is_err());
         assert!(patch_grid(&no_patch, &fixture_images()[0]).is_err());
         assert!(patch_embed_conv2d(&no_patch, &w.patch_conv, &fixture_images()[0]).is_err());
+    }
+
+    /// Every stage is shown once, in the order of the pass, and each is what the step of its name
+    /// makes of the stage before it.
+    #[test]
+    fn a_traced_pass_shows_every_stage() {
+        let cfg = tiny();
+        let w = VisionEncoderWeights::synthetic(&cfg, WEIGHT_SEED);
+        let images = fixture_images();
+        let grids = [(2, 4), (2, 2), (4, 6)];
+        let (d, eps) = (cfg.hidden_size, cfg.norm_eps as f32);
+        let mut seen: Vec<(VisionStage, Vec<f32>)> = Vec::new();
+        let out = encode_images_traced(&cfg, &w, &images, &mut |stage, rows| seen.push((stage, rows.to_vec()))).unwrap();
+        let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(bits(&out), bits(&encode_images(&cfg, &w, &images).unwrap()));
+
+        use VisionStage::*;
+        assert_eq!(seen.iter().map(|(stage, _)| *stage).collect::<Vec<_>>(), [PatchEmbedding, PreNorm, Layer(1), Layer(2), ProjectorNorm, Merged, Adapter]);
+        let rows = |stage: VisionStage| seen.iter().find(|(s, _)| *s == stage).map(|(_, rows)| rows.as_slice()).unwrap();
+        assert_eq!([PatchEmbedding, PreNorm, Layer(1), Layer(2), ProjectorNorm].map(|s| rows(s).len()), [36 * d; 5]);
+        assert_eq!((rows(Merged).len(), rows(Adapter).len()), (9 * d, 9 * cfg.text_hidden_size));
+
+        let conv: Vec<f32> = images.iter().flat_map(|image| patch_embed_conv2d(&cfg, &w.patch_conv, image).unwrap()).collect();
+        assert_eq!(bits(rows(PatchEmbedding)), bits(&conv));
+        assert_eq!(bits(rows(PreNorm)), bits(&rmsnorm(&conv, &w.ln_pre, eps).unwrap()));
+        for (n, layer) in w.layers.iter().enumerate() {
+            let mut x = rows(if n == 0 { PreNorm } else { Layer(n) }).to_vec();
+            let attention = multi_image_attention(&cfg, layer, &rmsnorm(&x, &layer.attention_norm, eps).unwrap(), &grids).unwrap();
+            add_into(&mut x, &attention);
+            let ffn = swiglu_ffn(&cfg, layer, &rmsnorm(&x, &layer.ffn_norm, eps).unwrap()).unwrap();
+            add_into(&mut x, &ffn);
+            assert_eq!(bits(rows(Layer(n + 1))), bits(&x), "block {}", n + 1);
+            assert_ne!(bits(rows(Layer(n + 1))), bits(rows(if n == 0 { PreNorm } else { Layer(n) })));
+        }
+        assert_eq!(bits(rows(ProjectorNorm)), bits(&rmsnorm(rows(Layer(2)), &w.pre_mm_projector_norm, eps).unwrap()));
+        let mut merged = Vec::new();
+        let mut first = 0;
+        for (rows_p, cols_p) in grids {
+            merged.extend(patch_merge_2d(&rows(ProjectorNorm)[first * d..][..rows_p * cols_p * d], d, (rows_p, cols_p), 2, &w.merging_layer).unwrap());
+            first += rows_p * cols_p;
+        }
+        assert_eq!(bits(rows(Merged)), bits(&merged));
+        assert_eq!(
+            bits(rows(Adapter)),
+            bits(&vision_language_adapter(rows(Merged), &w.adapter_w_in, &w.adapter_w_out, d, cfg.text_hidden_size, true).unwrap())
+        );
+        assert_eq!(bits(rows(Adapter)), bits(&out));
+
+        // Nothing is shown of a pass that cannot start.
+        let mut count = 0;
+        assert!(encode_images_traced(&cfg, &w, &[VisionImageInput::synthetic(8, 12, 3, 1)], &mut |_, _| count += 1).is_err());
+        assert_eq!(count, 0);
     }
 
     /// Image rows go to `[IMG]` and nowhere else.
