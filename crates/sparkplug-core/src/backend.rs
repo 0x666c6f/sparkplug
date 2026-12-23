@@ -160,7 +160,8 @@ pub struct SpkWeight {
     pub stride_bytes: u64,
     pub sub_offsets: [u64; 4],
     /// The WHT64 sign mask of W25 experts. For MXFP4 experts 0, or the device address of their S2
-    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those.
+    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those. For MXFP4_S2 experts, whose
+    /// records have the packed scales in them, the offset of those in a record.
     pub aux: u64,
 }
 

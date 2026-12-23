@@ -26,6 +26,21 @@ pub const fn compiled_with_cuda() -> bool {
     cfg!(feature = "cuda")
 }
 
+/// Bytes that K06 … K08 stream of an expert, those of far rows not counted. It is the whole record, but for
+/// format 22: of that one, both planes of codes and the packed scales, or the `MXFP4` part, which the kernels
+/// for other geometries than [4096, 768] read (`spk_s2_takes` in `kernels/k08_s2.cu`).
+#[cfg(any(feature = "cuda", test))]
+fn expert_bytes(w: &sparkplug_core::backend::SpkWeight) -> u64 {
+    if w.format != sparkplug_core::weights::TensorFormat::Mxfp4S2 as u32 {
+        return w.stride_bytes;
+    }
+    let at = sparkplug_core::layouts::ExpertGeom { n_mid: w.n as usize, k_lat: w.k as usize }.mxfp4_s2_offsets();
+    match (w.n, w.k) {
+        (4096, 768) => w.n as u64 * w.k as u64 + at.end - at.words,
+        _ => at.words,
+    }
+}
+
 /// Wall time of one kernel family's launches in profiling mode, each measured with a stream
 /// synchronisation after it (so launch and sync overheads are inside), and the weight bytes those
 /// launches streamed.
@@ -135,7 +150,7 @@ impl CudaBackend {
                 let mut n = [0u8; 4];
                 match self.inner.read(a.groups, &mut n) {
                     Ok(()) => {
-                        (i32::from_le_bytes(n).max(0) as u64 * a.experts.stride_bytes, Some(format!("{fam} experts fmt{} rows {}", a.experts.format, a.rows)))
+                        (i32::from_le_bytes(n).max(0) as u64 * expert_bytes(&a.experts), Some(format!("{fam} experts fmt{} rows {}", a.experts.format, a.rows)))
                     }
                     Err(_) => (0, None),
                 }
@@ -308,5 +323,27 @@ mod tests {
         assert!(!compiled_with_cuda());
         assert!(matches!(CudaBackend::new(), Err(BackendError::Unsupported(_))));
         assert!(matches!(CudaBackend::probe(), Err(BackendError::Unsupported(_))));
+    }
+
+    /// ADR-013 §4.2: 3,203,840 bytes of a record of 3,403,776, where `MXFP4` has 3,342,336.
+    #[test]
+    fn an_expert_of_format_22_is_streamed_without_the_scales_it_has_twice() {
+        use sparkplug_core::backend::SpkWeight;
+        use sparkplug_core::layouts::ExpertGeom;
+        use sparkplug_core::weights::TensorFormat::{Mxfp4, Mxfp4S2, W25Q2};
+        let of = |format: sparkplug_core::weights::TensorFormat, n_mid: usize, k_lat: usize| {
+            let g = ExpertGeom { n_mid, k_lat };
+            let stride_bytes = match format {
+                Mxfp4S2 => g.mxfp4_s2_offsets().record,
+                Mxfp4 => g.mxfp4_sub_offsets().1,
+                _ => g.w25_sub_offsets().1,
+            };
+            let w = SpkWeight { format: format as u32, n: n_mid as u32, k: k_lat as u32, stride_bytes, ..Default::default() };
+            (stride_bytes, expert_bytes(&w))
+        };
+        assert_eq!(of(Mxfp4S2, 4096, 768), (3_403_776, 3_203_840));
+        assert_eq!([of(Mxfp4, 4096, 768), of(W25Q2, 4096, 768)], [(3_342_336, 3_342_336), (1_769_472, 1_769_472)]);
+        // Without a kernel for the packed scales, the MXFP4 record inside is what is read.
+        assert_eq!(of(Mxfp4S2, 256, 64), (24_576, of(Mxfp4, 256, 64).0));
     }
 }

@@ -15,8 +15,10 @@
 //! Record 3,403,776 B = 831 pages, so expert `e` still starts on a page and one latent MoE is
 //! 512 × 3,403,776 B = exactly 831 × 2 MiB. Keeping the `MXFP4` planes whole makes the record a
 //! superset: `sub_offsets` are the `MXFP4` ones, the `LOSSLESS_FROM_SOURCE` flag keeps its meaning
-//! (the checkpoint bytes are there), and the first 3,342,336 bytes of each record are what `K08`
-//! reads today. A kernel built for S2 reads 3,203,840 B per expert instead of 3,342,336 (−4.14 %).
+//! (the checkpoint bytes are there), and the first 3,342,336 bytes of each record are one that any
+//! `MXFP4` kernel reads. `K08`'s kernels for S2 (`kernels/k08_s2.cu`) read 3,203,840 B per expert
+//! instead (−4.14 %). The reference backend decodes these records too, with a decoder of its own
+//! (`ExpertGeom::mxfp4_s2_exponents`), to which the tests hold [`decode_exponents`].
 use sparkplug_core::layouts::{mxfp4_matrix_decode, ExpertGeom};
 use sparkplug_core::weights::{TensorDesc, TensorFormat};
 use sparkplug_format::FormatError;
@@ -25,7 +27,6 @@ use crate::scales::{pack_w1_row, pack_w2_row, w1_exponent, w1_is_fallback, w2_ex
 
 /// The `.splug` format code of an MXFP4-S2 expert tensor.
 pub const FORMAT_ID: u16 = TensorFormat::Mxfp4S2 as u16;
-const PAGE: u64 = 4096;
 
 /// Byte layout of one record for a geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,12 +48,8 @@ pub struct Layout {
 impl Layout {
     pub fn new(geom: ExpertGeom) -> Layout {
         let (sub_offsets, mxfp4_bytes) = geom.mxfp4_sub_offsets();
-        let (n, k) = (geom.n_mid as u64, geom.k_lat as u64);
-        let s1_words = mxfp4_bytes;
-        let s2_bases = s1_words + 8 * n;
-        let s2_deltas = s2_bases + k;
-        let s2_end = s2_deltas + k * W2_LANES as u64;
-        Layout { geom, sub_offsets, mxfp4_bytes, s1_words, s2_bases, s2_deltas, s2_end, record_bytes: s2_end.div_ceil(PAGE) * PAGE }
+        let at = geom.mxfp4_s2_offsets();
+        Layout { geom, sub_offsets, mxfp4_bytes, s1_words: at.words, s2_bases: at.bases, s2_deltas: at.deltas, s2_end: at.end, record_bytes: at.record }
     }
 
     /// Bytes per expert a kernel that decodes through the S2 region streams when no row falls
