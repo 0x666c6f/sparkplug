@@ -710,6 +710,8 @@ impl World {
         self.count("sampler_steps_total{site=\"host\"}", all * 0.07);
         self.count("constraint_masks_total", all * 0.12);
         self.count("constraint_mask_seconds_total", all * 0.12 * 38e-6);
+        // One in forty of the tokens of a fixed form was not allowed at first.
+        self.count("constraint_redrawn_total", all * 0.12 * 0.025);
         self.count("trace_export_spans_total{result=\"accepted\"}", all);
         self.count("trace_export_spans_total{result=\"rejected\"}", 0.0);
         self.count("trace_export_spans_total{result=\"dropped\"}", 0.0);

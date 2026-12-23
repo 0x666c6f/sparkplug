@@ -1149,14 +1149,17 @@ function drafts(d) {
 
 function masks(d) {
   const at = key => d.series[`sparkplug_constraint_${key}`];
-  $('s-masks-card').hidden = !(at('masks_total') > 0);
+  // Each count has its rows, and a server has the card for the ones that it reports: the tokens drawn again are counted
+  // from the start, 0 of them too, and the masks only where there were some. Where nobody counts, a 0 says nothing.
+  const [masked, redrawn] = [known(at('masks_total')), known(at('redrawn_total')) && (records(d) || at('redrawn_total') > 0)];
+  $('s-masks-card').hidden = !(redrawn || at('masks_total') > 0);
   if ($('s-masks-card').hidden) return;
   const per = d.counted.rise('sparkplug_constraint_masks_total') > 0 ? key => d.counted.rise(`sparkplug_constraint_${key}`) : at;
   const each = ratio(per('mask_seconds_total'), per('masks_total'));
   put('s-masks', facts([
-    ['Time for a token', us(each && 1e6 * each)],
-    ['Tokens with a fixed form', fixed(at('masks_total')), 'since the start'],
-    known(at('redrawn_total')) && ['Drawn again', fixed(at('redrawn_total')), 'since the start'],
+    masked && ['Time for a token', us(each && 1e6 * each)],
+    masked && ['Tokens with a fixed form', fixed(at('masks_total')), 'since the start'],
+    redrawn && ['Drawn again', fixed(at('redrawn_total')), 'since the start'],
   ]));
 }
 
