@@ -305,6 +305,60 @@ fn bad_arguments_print_the_usage_and_exit_2() {
     assert!(text(&help.stderr).starts_with("usage: sparkplug-tp-bench"));
 }
 
+/// Each of these was accepted, and the run went on without it: `--posting proxy --idle 220` gave the rows of
+/// TCP, and `--transport mock --spin-us 50` rows that say `"spin_us":50` of waits that only ever spin.
+#[test]
+fn an_option_that_the_run_would_not_use_is_refused() {
+    const PLAN: [&str; 6] = ["--json", "--sizes", "4", "--iters", "20", "--timeout-ms"];
+    for (args, names) in [
+        (&["--transport", "mock", "--spin-us", "50"][..], "--spin-us"),
+        (&["--transport", "mock", "--recv", "block"], "--recv"),
+        (&["--transport", "rdma-mock", "--recv", "spin"], "--recv"),
+        (&["--transport", "rdma-mock", "--spin-us", "forever"], "--spin-us"),
+        (&["--posting", "proxy"], "--posting"),
+        (&["--posting", "direct"], "--posting"),
+        (&["--idle", "220"], "--idle"),
+        (&["--transport", "mock", "--idle", "0"], "--idle"),
+        (&["--rail", "mlx5_0"], "--rail"),
+        (&["--peer-rail", "mlx5_0"], "--peer-rail"),
+        (&["--transport", "mock", "--rail", "mlx5_0"], "--rail"),
+        (&["--transport", "rdma-mock", "--rail", "mlx5_0"], "--rail"),
+        (&["--transport", "rdma-mock", "--peer-rail", "mlx5_0"], "--peer-rail"),
+        (&["--transport", "mock", "--pin", "0,1"], "--pin: the second CPU"),
+        (&["--transport", "mock", "--peer-pin", "0,1"], "--peer-pin: the second CPU"),
+        (&["--transport", "rdma-mock", "--pin", "0,1"], "--pin: the second CPU"),
+        (&["--transport", "rdma-mock", "--posting", "direct", "--peer-pin", "0,1"], "--peer-pin: the second CPU"),
+        // Before, these two went on to wait for a rank 1, and to dial a rank 0.
+        (&["--listen", "127.0.0.1:0", "--peer-pin", "0"], "--peer-pin"),
+        (&["--connect", "127.0.0.1:9", "--listen", "127.0.0.1:0"], "--listen and --connect"),
+    ] {
+        let out = run(&[args, &PLAN[..], &["2000"]].concat());
+        let why = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {why}");
+        assert!(why.starts_with(&format!("sparkplug-tp-bench: {names}")) && why.contains("usage: sparkplug-tp-bench"), "{args:?}: {why}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+    }
+    // What a run does use is taken as before: wherever the option stands, and with the other rank's share of it.
+    for args in [
+        &["--spin-us", "50", "--recv", "block", "--pin", "0,0", "--peer-pin", "0,0"][..],
+        &["--pin", "0", "--transport", "mock", "--peer-pin", "0"],
+        &["--idle", "3", "--pin", "0,0", "--posting", "proxy", "--peer-pin", "0,0", "--transport", "rdma-mock"],
+        &["--transport", "rdma-mock", "--posting", "direct", "--idle", "3", "--pin", "0", "--peer-pin", "0"],
+    ] {
+        let out = run(&[args, &PLAN[..], &["30000"]].concat());
+        // Without the feature there is no rdma-mock, and a machine may keep CPU 0 from this process: both are said.
+        let refused = text(&out.stderr).contains("rebuild with `--features rdma`") || text(&out.stderr).contains("pinning");
+        assert!(out.status.success() || refused, "{args:?}: {}", text(&out.stderr));
+        assert!(!text(&out.stderr).contains("usage:"), "{args:?}: {}", text(&out.stderr));
+        if out.status.success() {
+            let rows = rows(&out);
+            assert_eq!(rows.len(), 2, "{args:?}: {rows:?}");
+            let tcp = !args.contains(&"--transport");
+            assert!(rows.iter().all(|row| field(row, "spin_us") == if tcp { "50" } else { "null" }), "{args:?}: {rows:?}");
+        }
+    }
+}
+
 /// The binary, like the library, links no provider (tests/no_link_dependency.rs): the dynamic
 /// section names libc and its kin only, with or without the `rdma` feature.
 #[test]

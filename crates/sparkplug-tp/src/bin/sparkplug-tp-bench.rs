@@ -53,7 +53,9 @@ receive thread polls (spin) and a wait spins for as long as it lasts. Memory doe
 The second CPU of a pin is the receive thread's (tcp) or the proxy's (rdma --posting proxy).
 --rail defaults to the first ConnectX-7 port that is up. With --posting proxy a thread watches the
 doorbells and posts, as for a CUDA graph; --idle adds mailboxes that it watches for nothing (a step
-graph has 222 in all).";
+graph has 222 in all).
+An option that the run would not use is refused: the rows would be those of another run than the one
+asked for. --peer-pin and --peer-rail are for the rank that this command starts.";
 
     /// ADR-009's exchanges at c1 — a flag's worth, the head's candidates, the latent sum, a mixer or MLP
     /// update (G-T1), a draft step's exchanges together — and an update at c4, K = 2; then two sizes
@@ -150,7 +152,9 @@ graph has 222 in all).";
             Some((k, v)) if k.starts_with("--") => vec![k.to_string(), v.to_string()],
             _ => vec![w.clone()],
         });
+        let mut given: Vec<String> = Vec::new();
         while let Some(word) = words.next() {
+            given.push(word.clone());
             let mut value = |name: &str| words.next().ok_or_else(|| format!("{name} needs a value"));
             let bad = |name: &str, v: &str| format!("{name}: cannot use {v:?}");
             match word.as_str() {
@@ -225,7 +229,46 @@ graph has 222 in all).";
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
-        Ok(args)
+        unused(&args, &given).map_or(Ok(args), Err)
+    }
+
+    /// Whether a run has a second thread per rank that the second CPU of a pin is for: the receive thread
+    /// of TCP, the proxy of the RDMA data plane.
+    fn has_second_thread(args: &Args) -> bool {
+        match args.network {
+            Network::Tcp => true,
+            Network::Mock => false,
+            Network::Rdma | Network::RdmaMock => args.proxy,
+        }
+    }
+
+    /// The first of the options `given` that this run has no use for, and why. Such a run went on without the
+    /// option and gave the rows of another configuration than the one that was asked for.
+    fn unused(args: &Args, given: &[String]) -> Option<String> {
+        let has = |name: &str| given.iter().any(|g| g == name);
+        let network = args.network.name();
+        if has("--listen") && has("--connect") {
+            return Some("--listen and --connect: a run is one rank or the other".into());
+        }
+        let own_run = args.role != Role::Spawn;
+        let stray = [
+            ("--recv", args.network != Network::Tcp, "is for the receive thread of --transport tcp"),
+            ("--spin-us", args.network != Network::Tcp, "is for the waits of --transport tcp"),
+            ("--posting", !args.network.is_rdma(), "is for --transport rdma and rdma-mock"),
+            ("--idle", !args.network.is_rdma(), "is for --transport rdma and rdma-mock"),
+            ("--rail", args.network != Network::Rdma, "names the adapter of --transport rdma"),
+            ("--peer-rail", args.network != Network::Rdma, "names the adapter of the rank that --transport rdma starts"),
+            ("--peer-rail", own_run, "is for the rank that this command starts: with --listen or --connect each rank has its own --rail"),
+            ("--peer-pin", own_run, "is for the rank that this command starts: with --listen or --connect each rank has its own --pin"),
+        ];
+        if let Some((name, _, why)) = stray.into_iter().find(|&(name, stray, _)| stray && has(name)) {
+            return Some(format!("{name} {why}; this run is {network}{}", if own_run { ", one rank of two" } else { "" }));
+        }
+        let second = [("--pin", args.pin), ("--peer-pin", args.peer_pin)].into_iter().find(|(_, pin)| pin[1].is_some() && !has_second_thread(args));
+        second.map(|(name, _)| {
+            let which = if args.network.is_rdma() { " with --posting direct" } else { "" };
+            format!("{name}: the second CPU is for a receive thread (tcp) or a proxy thread (--posting proxy), and {network}{which} has neither")
+        })
     }
 
     fn cases(args: &Args) -> Vec<Case> {
@@ -248,13 +291,13 @@ graph has 222 in all).";
             args.patterns.iter().map(|p| p.name()).collect::<Vec<_>>().join(","),
             "--sizes".into(),
             args.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
-            "--recv".into(),
-            if args.recv == RecvMode::Spin { "spin".into() } else { "block".into() },
-            "--spin-us".into(),
-            if args.spin == Duration::MAX { "forever".into() } else { args.spin.as_micros().to_string() },
             "--timeout-ms".into(),
             args.timeout.as_millis().to_string(),
         ];
+        if args.network == Network::Tcp {
+            out.extend(["--recv".into(), if args.recv == RecvMode::Spin { "spin".into() } else { "block".into() }]);
+            out.extend(["--spin-us".into(), if args.spin == Duration::MAX { "forever".into() } else { args.spin.as_micros().to_string() }]);
+        }
         if let Some(n) = args.iters {
             out.extend(["--iters".into(), n.to_string()]);
         }
@@ -323,7 +366,7 @@ graph has 222 in all).";
         let (us, network) = (|ns: f64| ns / 1_000.0, args.network.name());
         if args.json {
             let recv = if args.network == Network::Tcp { format!("\"{}\"", if args.recv == RecvMode::Spin { "spin" } else { "block" }) } else { "null".into() };
-            let spin = if args.spin == Duration::MAX { "null".to_string() } else { args.spin.as_micros().to_string() };
+            let spin = if args.network != Network::Tcp || args.spin == Duration::MAX { "null".to_string() } else { args.spin.as_micros().to_string() };
             let (posting, idle) =
                 if args.network.is_rdma() { (format!("\"{}\"", posting_name(args)), args.idle.to_string()) } else { ("null".into(), "null".into()) };
             println!(
