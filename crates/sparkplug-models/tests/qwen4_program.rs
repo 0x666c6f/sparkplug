@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use common::dense::{argmax, logprobs, same_bits, AsDevice};
 use common::fixed;
-use common::qwen4::{artifact, stock, BOTH, SEED};
+use common::qwen4::{artifact, fp8, BOTH, SEED};
 use common::slots::apart;
 use serde_json::{json, Value};
 use sparkplug_core::arch::*;
@@ -47,7 +47,7 @@ fn list() -> Vec<TokenId> {
     (0..256).map(|i| 2 * i + 1).collect()
 }
 
-/// The stock artifact again, converted with a list of tokens for its draft layer.
+/// The FP8 artifact again, converted with a list of tokens for its draft layer.
 fn listed() -> &'static Arc<MemStore> {
     static LISTED: OnceLock<Arc<MemStore>> = OnceLock::new();
     LISTED.get_or_init(|| {
@@ -72,9 +72,9 @@ fn released_widths() -> &'static [Arc<MemStore>; 2] {
     })
 }
 
-/// The program of the stock artifact: the trunk, and two drafts a step.
+/// The program of the FP8 artifact: the trunk, and two drafts a step.
 fn arch() -> Qwen4Arch {
-    drafting(stock())
+    drafting(fp8())
 }
 
 /// The program of any artifact, with all the drafts its draft layer can make.
@@ -87,9 +87,9 @@ fn trunk_of(store: &MemStore) -> Qwen4Arch {
     Qwen4Arch::from_store(store).unwrap()
 }
 
-/// The program of the stock artifact as it opens.
+/// The program of the FP8 artifact as it opens.
 fn trunk() -> Qwen4Arch {
-    trunk_of(stock())
+    trunk_of(fp8())
 }
 
 /// 150 tokens with four ends of text among them. The first 44 are those of
@@ -126,10 +126,10 @@ fn say(store: &MemStore, e: Elem, tokens: &[TokenId], sparse: usize) -> Said {
     Said { model, streams, logits, rows, groups }
 }
 
-/// What the stock model says of [`tokens`], with rows of `e`.
+/// What the FP8 model says of [`tokens`], with rows of `e`.
 fn said(e: Elem) -> &'static Said {
     static SAID: [OnceLock<Said>; 2] = [OnceLock::new(), OnceLock::new()];
-    SAID[(e == Elem::Bf16) as usize].get_or_init(|| say(stock(), e, &tokens(), LAST_SPARSE))
+    SAID[(e == Elem::Bf16) as usize].get_or_init(|| say(fp8(), e, &tokens(), LAST_SPARSE))
 }
 
 /// What the reference's draft layer makes of a text. Of every token but the last: its streams after it,
@@ -160,10 +160,10 @@ fn guess(store: &MemStore, said: &Said, tokens: &[TokenId], list: Option<&[Token
     out
 }
 
-/// What the stock model's draft layer makes of [`tokens`].
+/// What the FP8 model's draft layer makes of [`tokens`].
 fn guessed() -> &'static Guessed {
     static GUESSED: OnceLock<Guessed> = OnceLock::new();
-    GUESSED.get_or_init(|| guess(stock(), said(Elem::F32), &tokens(), None))
+    GUESSED.get_or_init(|| guess(fp8(), said(Elem::F32), &tokens(), None))
 }
 
 /// One slot of the program, driven directly.
@@ -178,7 +178,7 @@ struct Slot {
 
 impl Slot {
     fn new(arch: Qwen4Arch, elem: Elem) -> Slot {
-        Slot::of(stock(), arch, elem)
+        Slot::of(fp8(), arch, elem)
     }
 
     /// A slot of the model in `store`, which has to outlive it.
@@ -445,9 +445,9 @@ fn rows_in_bf16_are_close() {
     assert_eq!((g[0].kv_row_bytes, g[0].index_key_bytes), (2 * g[1].kv_row_bytes, 2 * g[1].index_key_bytes));
 }
 
-/// An engine over the stock artifact, with a prefix cache.
+/// An engine over the FP8 artifact, with a prefix cache.
 fn engine(arch: Arc<dyn ModelArch>, slots: u32, max_prefill_rows: u32, host: Option<HostDrafterFactory>) -> Engine {
-    engine_of(stock().clone(), arch, slots, max_prefill_rows, host)
+    engine_of(fp8().clone(), arch, slots, max_prefill_rows, host)
 }
 
 fn engine_of(weights: Arc<MemStore>, arch: Arc<dyn ModelArch>, slots: u32, max_prefill_rows: u32, host: Option<HostDrafterFactory>) -> Engine {
@@ -478,9 +478,9 @@ fn answer(events: &[Event]) -> (Vec<TokenId>, u32) {
     (emitted_tokens(events), cached.unwrap())
 }
 
-/// The stock model's greedy continuation of `prompt` by the reference, and its scores of every token of it.
+/// The FP8 model's greedy continuation of `prompt` by the reference, and its scores of every token of it.
 fn greedy(prompt: &[TokenId], n: usize) -> (Vec<TokenId>, Vec<Vec<f32>>) {
-    greedy_of(stock(), prompt, n)
+    greedy_of(fp8(), prompt, n)
 }
 
 /// The same of the model in `store`.
@@ -507,7 +507,7 @@ fn greedy_of(store: &MemStore, prompt: &[TokenId], n: usize) -> (Vec<TokenId>, V
 fn the_engine_serves_it() {
     let prompt = &tokens()[..70];
     let (want, scores) = greedy(prompt, 12);
-    let arch = model_from_store(stock().as_ref(), &RouterConfig::default()).unwrap();
+    let arch = model_from_store(fp8().as_ref(), &RouterConfig::default()).unwrap();
     for rows in [512, 7] {
         let e = engine(arch.clone(), 1, rows, None);
         let events = e.submit(GenerateRequest { logprobs: Some(4), ..fixed(prompt, 12) }).unwrap().collect_blocking();
@@ -915,7 +915,7 @@ fn speculation_changes_no_token() {
     let prompt = &tokens()[..70];
     let want = greedy(prompt, ANSWER).0;
     let runs = [(1, OWN, 512), (2, OWN, 7), (1, RIGHT, 7), (2, RIGHT, 512), (1, MIXED, 512), (2, MIXED, 512), (2, MIXED, 7)];
-    speculates(stock(), &cold(stock()), prompt, &want, &runs);
+    speculates(fp8(), &cold(fp8()), prompt, &want, &runs);
 }
 
 /// And so it does on NVIDIA's release.
@@ -962,7 +962,7 @@ fn speculation_changes_no_drawn_token() {
         let want = ask(engine(Arc::new(bf16()), 1, 512, None), 0);
         let text = [prompt, &want].concat();
         for k in [1, 2] {
-            assert_eq!(ask(scripted(stock(), bf16(), 512, text.clone(), MIXED), k), want, "K = {k}, {sampling:?}, {logprobs:?}");
+            assert_eq!(ask(scripted(fp8(), bf16(), 512, text.clone(), MIXED), k), want, "K = {k}, {sampling:?}, {logprobs:?}");
         }
     };
     let runs = [(SamplingParams::greedy(), None), (drawn.clone(), None), (drawn, Some(2)), (wide, None)];
@@ -1030,7 +1030,7 @@ fn it_needs_every_tensor_of_the_recipe() {
         assert_eq!(set.len(), list.len());
         set
     };
-    for store in [stock(), nvfp4()] {
+    for store in [fp8(), nvfp4()] {
         let held: Listed = store.tensors().iter().map(|t| (t.role, block(t.layer), t.format, t.dims().to_vec())).collect();
         assert_eq!(needed(&arch(), store.recipe()), held);
     }
@@ -1074,9 +1074,9 @@ fn what_it_does_not_run_is_refused() {
     let open = |store: &MemStore, router: &RouterConfig| refusal(model_from_store(store, router).map(|_| ()));
     let said = open(&MemStore::from_bytes(&artifact(RecipeId::INT4_FP8)).unwrap(), &RouterConfig::default());
     assert!(said.contains("tiny_qwen4 in int4-fp8") && said.contains("a release's own weights (recipes fp8 and nvfp4)"), "{said}");
-    let said = open(stock(), &RouterConfig { min_k: 2, ..Default::default() });
+    let said = open(fp8(), &RouterConfig { min_k: 2, ..Default::default() });
     assert!(said.contains("runs all routes"), "{said}");
-    model_from_store(stock().as_ref(), &RouterConfig { pruning: false, ..Default::default() }).unwrap();
+    model_from_store(fp8().as_ref(), &RouterConfig { pruning: false, ..Default::default() }).unwrap();
 
     // Parameters the arguments of a launch have no room for.
     type Edit = fn(&mut Config);
@@ -1108,7 +1108,7 @@ fn what_it_does_not_run_is_refused() {
         let pool = PoolConfig { slots: 1, capacity_tokens: CAPACITY, checkpoint_budget: 0, turn_keep: 0 };
         let pool = Box::new(HostStatePool::new(arch_.state_geometry(), pool, &mut device).unwrap());
         let cfg = EngineConfig { max_context: CAPACITY as u32, ..Default::default() };
-        Engine::open(cfg, EngineParts { arch: arch_, weights: stock().clone(), backend: Box::new(device), pool }).err().unwrap().to_string()
+        Engine::open(cfg, EngineParts { arch: arch_, weights: fp8().clone(), backend: Box::new(device), pool }).err().unwrap().to_string()
     };
     assert!(on_device(false).contains("tiny_qwen4 needs the dense GQA kernels (K15, K16)"));
     let said = on_device(true);
@@ -1152,6 +1152,6 @@ fn what_it_does_not_run_is_refused() {
     let plain = Qwen4Arch::from_config(plain).unwrap();
     assert_eq!((plain.spec().max_k, plain.state_geometry()), (0, trunk().state_geometry()));
     assert!(refusal(plain.with_drafts(1).map(|_| ())).contains("1 drafts a step (at most 0)"));
-    let said = refusal(arch().bind(stock().as_ref(), &s.scratch, RecipeId::INT4_FP8).map(|_| ()));
+    let said = refusal(arch().bind(fp8().as_ref(), &s.scratch, RecipeId::INT4_FP8).map(|_| ()));
     assert!(said.contains("binding recipe int4-fp8 to an artifact of recipe fp8"), "{said}");
 }
