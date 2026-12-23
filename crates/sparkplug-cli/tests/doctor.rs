@@ -309,8 +309,11 @@ fn a_three_tap_drafter_is_supported() {
     let dir = tempfile::tempdir().unwrap();
     let (exit, v) = doctor(&[s(&three_tap_artifact(dir.path())), "--port", "0"]);
     let a = check(&v, "artifact");
-    assert_eq!((exit, a["status"].as_str(), a["data"]["unfused_drafter"].as_bool()), (0, Some("ok"), Some(false)), "{v}");
+    assert_eq!((exit, a["status"].as_str()), (0, Some("ok")), "{v}");
     assert_eq!(a["data"]["three_tap"], true);
+    // Every program runs the fusion of such a drafter, and none can be said to run without it: the field that said so was
+    // `false` for every artifact since then.
+    assert!(a["data"].get("unfused_drafter").is_none(), "{a}");
     assert!(a["detail"].as_str().unwrap().contains("3-tap"), "{a}");
 }
 

@@ -201,7 +201,7 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let detail = if three_tap { format!("{detail}, 3-tap EAGLE-3 drafter") } else { detail };
     let check = Check::new("artifact", Status::Ok, detail);
     let uuid = sparkplug_format::checksum::hex(&art.header.uuid);
-    let data = json!({"path": path, "arch": arch, "recipe": recipe, "uuid": uuid, "weights_bytes": payload, "unfused_drafter": false, "three_tap": three_tap});
+    let data = json!({"path": path, "arch": arch, "recipe": recipe, "uuid": uuid, "weights_bytes": payload, "three_tap": three_tap});
     (check.data(data), Some(m))
 }
 
