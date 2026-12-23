@@ -1152,6 +1152,20 @@ class ProbeVerdictTest(unittest.TestCase):
                   mock.patch.object(kit.Target, "health", lambda _self: next(health))):
                 self.assertEqual(probe.wait_idle(target) is not None, idle, replies)
 
+    def test_rest_that_is_heard_of_too_late_is_not_rest_in_time(self):
+        """The time was looked at before /healthz was asked, not after: an answer that took longer than all the time
+        there is counted as rest, and `aborts` passed with "slots still taken 15 s later" untold."""
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+
+        def late(_self):
+            time.sleep(0.4)
+            return {"active": 0, "queue_depth": 0}
+
+        with mock.patch.object(probe, "DRAIN_TIMEOUT", 0.2), mock.patch.object(kit.Target, "health", late):
+            self.assertIsNone(probe.wait_idle(target))
+        with mock.patch.object(probe, "DRAIN_TIMEOUT", 5), mock.patch.object(kit.Target, "health", late):
+            self.assertAlmostEqual(probe.wait_idle(target), 0.4, delta=0.3)
+
     def test_a_server_that_goes_silent_when_clients_hang_up_has_not_come_to_rest(self):
         fine, left, hung_up = finished(), kit.ChatStream(status=200, left=True), []
 
