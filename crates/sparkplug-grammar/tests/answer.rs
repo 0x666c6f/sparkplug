@@ -541,7 +541,7 @@ fn is_json(json: &Json, part: &[u32]) -> bool {
 fn arguments(rng: &mut Rng, format: Format) -> Json {
     let Some(form) = format.form() else { return json(rng) };
     loop {
-        let schema = if rng.one_in(3) { parameters(rng) } else { serde_json::from_str(rng.pick(&ARGUMENTS)).unwrap() };
+        let schema = if rng.one_in(3) { parameters(rng) } else { serde_json::from_str(rng.pick::<&str>(&ARGUMENTS)).unwrap() };
         let options = if rng.one_in(3) { GrammarOptions::complete() } else { GrammarOptions::canonical() };
         let Ok(grammar) = Grammar::tagged_arguments(&schema.to_string(), &GrammarOptions { max_depth: 5, ..options }, form.tags) else { continue };
         let grammar = Arc::new(grammar);

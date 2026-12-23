@@ -24,7 +24,7 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
         ModelArch       │     WeightStore │              Backend │                         ◄── seam S2
    ┌────────────────────▼───┐  ┌──────────▼───────────┐  ┌───────▼───────────────────┐
    │ sparkplug-models       │  │ sparkplug-format     │  │ sparkplug-cuda            │
-   │ NemoChonkNano          │  │ .splug reader/writer │  │ build.rs · 14 × .cu       │
+   │ NemoChonkNano          │  │ .splug reader/writer │  │ build.rs · kernels/*.cu   │
    │ TinyFixture            │  │ converter · Tekken   │  │ extern "C" · CudaBackend  │
    └────────────────────────┘  └──────────┬───────────┘  └───────────────────────────┘
                                           │  .splug file                                   ◄── seam S3
@@ -42,8 +42,8 @@ CUDA symbol; everything above the FFI compiles and tests on a machine without a 
 | S2 | `Backend` (14 launcher calls + runtime calls) | `CudaBackend` | `ReferenceBackend` |
 | S3 | the `.splug` format behind `WeightStore` | `MmapStore` | `MemStore` |
 
-Further trait seams, also with two adapters each: `ModelArch` (`NemoChonkNano`, `TinyFixture`),
-`StatePool` (`DeviceStatePool`, `HostStatePool`), `Sampler` (`GraphSampler`, `HostSampler`),
+Further trait seams, with two adapters or more each: `ModelArch` (`HybridArch`, `DenseArch`,
+`Qwen4Arch`), `StatePool` (`HostStatePool`, `SsdStatePool`), `Sampler` (`GraphSampler`, `HostSampler`),
 `Tokenizer` (`Tekken`, `ByteTokenizer`).
 
 ---
@@ -53,10 +53,14 @@ Further trait seams, also with two adapters each: `ModelArch` (`NemoChonkNano`, 
 ```
 sparkplug/
 ├── Cargo.toml                       # workspace, edition 2021, resolver 2
-├── LICENSE                          # Apache-2.0
+├── LICENSE  NOTICE                  # Apache-2.0, and what comes from other projects
 ├── README.md
 ├── docs/
-├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/ (CPU-only, stdlib-only)
+├── deploy/                          # systemd/ observability/ soak/
+├── sdk/                             # openapi.json python/
+├── tests/golden/                    # what prompts and tokens are held to
+├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/, step_sim/ (CPU-only, stdlib-only),
+│                                    # prod_bench/, sparkplug-eval/, ci/
 └── crates/
     ├── sparkplug-core/
     │   └── src/
@@ -67,56 +71,69 @@ sparkplug/
     │       ├── sampler.rs           # Sampler, SamplingParams, HostSampler, GraphSampler
     │       ├── backend.rs           # Backend, KernelCall, *Args (#[repr(C)]), StepCtl
     │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer
-    │       ├── engine/              # mod.rs fifo.rs request.rs prefill.rs step.rs metrics.rs
-    │       └── reference/           # ReferenceBackend: k01.rs … k14.rs
+    │       ├── engine/              # mod.rs fifo.rs admit.rs request.rs prefill.rs batch.rs step.rs host.rs metrics.rs
+    │       ├── telemetry/           # the span ring, histograms, the JSONL sink
+    │       └── reference/           # ReferenceBackend: k01.rs … k16.rs
     ├── sparkplug-diag/
     │   └── src/                     # lib.rs tar.rs gzip.rs redact.rs shelf.rs spans.rs host.rs panics.rs
     │                                # read.rs examine.rs report.rs
     ├── sparkplug-format/
     │   └── src/
     │       ├── lib.rs  header.rs  tables.rs  checksum.rs
-    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs q2.rs
+    │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs nvfp4.rs packed_int4.rs q2.rs
     │       ├── reader.rs            # MmapStore (residency tiers)     memstore.rs  # MemStore
     │       ├── tekken.rs  toktab.rs # the tokenizer over META_TOKTAB  tokenizer_json.rs  # Hugging Face's file
     │       ├── chat/                # muse.rs qwen4.rs: the prompts of the models without Mistral's format
-    │       └── convert/             # safetensors.rs chw25.rs plan.rs write.rs verify.rs
+    │       └── convert/             # safetensors.rs plan.rs write.rs verify.rs inspect.rs
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
-    │   ├── include/sparkplug_cuda.h # the whole C interface (§5)
-    │   ├── shim/rt.cpp              # the only file that calls the CUDA runtime API
-    │   ├── kernels/                 # 14 files, one per kernel family + common/*.cuh
-    │   │   ├── embed_gather.cu  resid_norm.cu  linear_decode.cu  linear_prefill.cu
-    │   │   ├── router_topk.cu   w25_decode.cu  w25_prefill.cu    mxfp4_moe.cu
-    │   │   ├── gdp_decode.cu    gdp_prefill.cu dsa_index.cu      smqa_attend.cu
-    │   │   └── head_screen.cu   sample_verify.cu
-    │   └── src/                     # ffi.rs backend.rs graph.rs state_pool.rs
+    │   ├── include/                 # the whole C interface (§5): sparkplug_cuda.h, sparkplug_m2.h (the step graph),
+    │   │                            # sparkplug_s2.h (packed scales)
+    │   ├── shim/rt.cpp              # memory, registration, copies, graph capture; a kernel file only launches
+    │   ├── kernels/                 # one .cu file or more for a kernel family (Kxx of CUDA_KERNELS.md); what they share
+    │   │   │                        # is in .cuh files
+    │   │   ├── k01_embed.cu         k02_resid_norm.cu
+    │   │   ├── k03_linear.cu        k03_batch.cu        # K03, K04
+    │   │   ├── k05_router.cu
+    │   │   ├── k06_experts.cu       k06_batch.cu        # K06, K07, K08
+    │   │   ├── k07_ring.cu          k08_s2.cu           # --expert-ring, --packed-scales
+    │   │   ├── k09_decode.cu        k10_prefill.cu
+    │   │   ├── k11_dsa.cu                               # K11, K12
+    │   │   ├── k13_head.cu          k13_screen.cu
+    │   │   ├── k14_sample.cu        step_graph_ffi.cu   # sampling; the step graph's own kernels
+    │   │   ├── l1_draft_screen.cu   l2_sparse_w2.cu     l4_fused.cu   # levers of ROADMAP.md §5
+    │   │   └── stream.cu                                # the residency probe, the loader's bulk copy
+    │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph.rs levers.rs shadow.rs
     ├── sparkplug-models/
     │   └── src/
-    │       ├── nemochonk_nano/      # spec.rs bind.rs prefill.rs decode.rs mtp.rs
-    │       └── tiny_fixture.rs
+    │       ├── lib.rs               # model_from_store: the program that an artifact's architecture names
+    │       ├── hybrid.rs            # HybridArch: NemoChonk-Nano, the tiny fixture
+    │       ├── dense.rs  dflash.rs  # DenseArch: dense GQA models, Muse-Glimmer and its drafter
+    │       └── qwen4/               # Qwen4Arch: Qwen4 MoE
     ├── sparkplug-server/
-    │   └── src/                     # routes.rs schema.rs template.rs reasoning.rs toolcall.rs
-    │                                # sse.rs metrics.rs errors.rs
+    │   └── src/                     # lib.rs schema.rs template/ prompt.rs parser.rs response_format.rs chat.rs
+    │                                # completions.rs responses.rs tokenize.rs outbox.rs metrics.rs errors.rs
     ├── sparkplug-otlp/
     │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs
-    └── sparkplug-cli/
-        └── src/                     # main.rs serve.rs run.rs convert.rs bench/
+    ├── sparkplug-cli/
+    │   └── src/                     # main.rs cli/ config.rs serve.rs run.rs convert.rs doctor.rs bench/
+    └── …                            # the other crates: the table in README.md, "Workspace Architecture"
 ```
 
 | Crate | Interface (what callers must know) | Hides |
 |---|---|---|
 | `sparkplug-core` | `Engine::open/submit/stats/health/shutdown`; the six traits; `KernelCall` | FIFO admission, slot table and batch planning, request state machine, prefill planning, step loop, MTP bookkeeping, prefix-cache policy, checkpoint retention, telemetry (ADR-007); the CPU oracle |
 | `sparkplug-diag` | `write(parts, meta, redactor, out)`; `Shelf::put`; `count_panics`; `read`, `examine`, `Report` | the bundle of a server that somebody has to understand: tar and gzip without a compressor, what is private and goes, the newest five on disk, the limits for a file from elsewhere, the rules over its trace and snapshot |
-| `sparkplug-format` | `MmapStore::open(path, ResidencyPolicy)`; `convert(ConvertPlan)`; `Tekken::from_store` | every byte offset, alignment, checksum, quantizer, tile packing, residency tiering, `madvise`/`mmap` calls |
-| `sparkplug-cuda` | `CudaBackend::new(DeviceSelect)`; `DeviceStatePool::new` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
-| `sparkplug-models` | `NemoChonkNano::from_params(&[u8])`; `TinyFixture::new(seed)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
-| `sparkplug-server` | `serve(Arc<Engine>, Arc<dyn Tokenizer>, ServerConfig)`; `ChatDialect::render` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
+| `sparkplug-format` | `MmapStore::open(path, ResidencyPolicy)`; `convert(&ConvertOptions)`; `Tekken::from_store` | every byte offset, alignment, checksum, quantizer, tile packing, residency tiering, `madvise`/`mmap` calls |
+| `sparkplug-cuda` | `CudaBackend::new()` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
+| `sparkplug-models` | `model_from_store(&dyn WeightStore, &RouterConfig)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
+| `sparkplug-server` | `serve(TcpListener, AppState, shutdown)`; `router(AppState)` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
 | `sparkplug-otlp` | `Exporter::start(Arc<Telemetry>, ExporterConfig)`, `finish(grace)` | OpenTelemetry traces from the span ring, OTLP over HTTP with JSON, batching, retries, a bounded queue (ADR-007) |
 | `sparkplug-cli` | the `sparkplug` binary | argument parsing, wiring, bench suites, exit codes |
 
-**External dependencies** (deliberately few): `tokio`, `hyper`/`axum`, `serde`/`serde_json`, `clap`,
-`memmap2`, `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead), `rayon`
-(converter only), `tracing`. Build-time: `cc` to drive `nvcc`. No Python, no PyTorch, no bindgen (the C
+**External dependencies** (deliberately few): `tokio`, `axum`, `serde`/`serde_json`, `clap`, `libc`
+(`mmap`, `mlock2`, `madvise`), `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead),
+`rayon`, `tracing`. Build-time: `cc` to drive `nvcc`. No Python, no PyTorch, no bindgen (the C
 header is small enough to mirror by hand and is checked by size/offset assertions generated in `build.rs`).
 
 **Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
@@ -227,6 +244,9 @@ pub trait ModelArch: Send + Sync + 'static {
 pub trait BoundArch: Send {
     /// One prefill pass over `rows.len ≤ max_prefill_rows` positions starting at `rows.start`.
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// Programs that isolate each segment can share the projections of a packed pass.
+    fn packs_prefill(&self) -> bool;
+    fn emit_prefill_pass(&self, pass: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// One decode step, or one part of it when the sampler runs on the host.
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// Where a program leaves the full head's logits and the sampled tokens.
@@ -266,8 +286,9 @@ pub struct PrefillRows { pub start: Position, pub len: u32, pub checkpoints: Gri
 the trunk and the head; `DraftOnly` is everything after sampling, from the tokens the host wrote to
 `ProgramOutputs::sampled`; `HeadOnly` is the full head alone over the final hidden vectors the trunk
 left, for a step whose Q2 screen overflowed. `Drafter::Track` keeps the MTP block's KV rows whole in a
-step that wants no drafts; `PrefillRows.mtp` does the same for a prefill pass, whose id buffer then holds
-one id more than the pass has rows ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2).
+step that wants no drafts. `PrefillRows.mtp` does the same for one prefill segment. A single segment
+uses one extra id ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2). A packed pass with MTP puts a second
+array after the input ids. Each row there holds the next token of its own prompt, including at a split.
 
 `StateGeometry` is what makes the trait honest about version 2: a Qwen3-MoE or Llama adapter reports
 `recurrent_bytes = 0` and `checkpoint_grid = 1`, and the prefix cache degenerates to plain KV-prefix
@@ -326,9 +347,9 @@ pub struct SlotLease { pub slot: SlotId, pub restored_to: Position, pub shared_p
 pub enum CheckpointKind { Tail, Turn, Anchor }
 ```
 
-Adapters: `DeviceStatePool` (arenas in GPU-addressable unified memory) and `HostStatePool` (plain heap
-memory for the reference backend). The retention and matching *policy* is shared code in
-`sparkplug-core::state`; adapters only provide memory.
+Adapters: `HostStatePool` (arenas from the backend's own allocator: device memory on CUDA, plain heap
+memory on the reference backend) and `SsdStatePool` (`sparkplug-ssd-cache`), which puts the SSD prefix cache
+behind another pool. The retention and matching *policy* is in `sparkplug-core::state`.
 
 ### 3.5 `Sampler`
 
@@ -347,8 +368,9 @@ pub trait Sampler: Send {
 }
 ```
 
-Adapters: `GraphSampler` (kernel family K14; `sample` is never called) and `HostSampler` (reads FP32
-logits in place from unified memory — no copy). The engine picks `GraphSampler` when it `supports` the
+Adapters: `GraphSampler` (kernel family K14; `sample` is never called) and `HostSampler`, which samples
+from FP32 logits in host memory: the head writes them to device memory, and `HostHead::read`
+(`engine/host.rs`) copies them, a megabyte a row. The engine picks `GraphSampler` when it `supports` the
 request and the Q2 screen is eligible, otherwise `HostSampler` with `HeadMode::Full` and a split step.
 Both draw the uniform variate for position `p` from Philox4x32-10 keyed by the request seed with counter
 `p`, so the two adapters produce the same token from the same distribution and seed.
@@ -855,23 +877,22 @@ A request that a free slot is there for is therefore never refused because the e
 it. A slot is given back before the last event of its request goes out, so as many clients as the right
 side says, each with one request at a time, never see a 429.
 
-There is no priority and no pre-emption. The fairness rule is the tick:
+Each tick has at most one prefill pass followed by one decode step for every decoding request,
+including those whose prompts ended in this tick. The requests that have waited longest decode
+in the first program (§9).
 
-1. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
-   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does;
-2. if anything decodes, a pass for each of the shortest other prompts, as long as it ends the prompt and
-   the passes of the tick are together worth at most `interleaved_prefill_rows`. A pass is worth its rows
-   and 192 more, for what it costs whatever its length;
-3. one decode step for every decoding request, those included whose prompt ended in this tick, in as few
-   programs as their needs allow (§9). The requests that have waited longest are in the first program, so
-   nobody waits for more programs than there are others.
+The first segment alternates between the oldest request and the one with the fewest rows left.
+The hybrid and plain dense GQA programs fill the remaining rows with the shortest ready prompts
+first. A prompt can span ticks. The whole pass shares `max_prefill_rows` (8,192 by default), further
+limited to `interleaved_prefill_rows` (1,024 by default) while any stream decodes. A segment stops
+at a prefix another request needs. If its checkpoints cannot fit in the remaining staging records,
+the scheduler defers that segment to a later tick.
 
-The pass of rule 1 goes by turns to the request admitted first and to the one with the fewest rows left.
-So a stream's next token waits for one short pass at most, or for a few that take about as long, however
-many prompts arrive; prompts of one length are read one after the other, in arrival order; a short prompt
-behind a long one waits for about one pass; short ones that arrive together, such as follow-up turns whose
-history is cached, do not each wait for another step of every stream; and no prompt starves, because the
-first in line has every other turn at least.
+The pass shares projections and expert launches. Each segment has a separate slot record and
+absolute position range for attention, rotary embeddings and KV writes. Recurrent scans use the
+segment's own ring entries and bitmap and write disjoint checkpoint records. After one sync, the
+engine commits each segment to its lease. The final prompt token stays in its own first decode
+window. Statistics count the pass once and each request records its own range of rows.
 
 A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
 next tick and its slot released, whether or not it had a turn.

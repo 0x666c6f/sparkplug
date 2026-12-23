@@ -376,7 +376,7 @@ mod tests {
         let mut resumed = 0;
         for i in 0..2_000u64 {
             let source = ix.len().saturating_sub(12);
-            let copied = ix.token(source).filter(|_| i > 40 && !rng.below(9).is_multiple_of(4));
+            let copied = ix.token(source).filter(|_| i > 40 && rng.below(9) % 4 != 0);
             let t = copied.unwrap_or(rng.below(30) as TokenId);
             let want = match ix.longest_match() {
                 Some(m) if m.len >= 2 && ix.token(m.source) == Some(t) => Mark::Copied,

@@ -421,8 +421,8 @@ impl StatePool for Watched {
         self.pool.checkpoint_staging()
     }
 
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
-        self.pool.absorb_checkpoints(lease, positions, sink)
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.pool.absorb_checkpoints_at(lease, record, positions, sink)
     }
 
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {

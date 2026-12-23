@@ -48,8 +48,11 @@ Convert the weights once. This step needs no GPU:
 
 ```sh
 target/release/sparkplug convert --from-safetensors <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin> \
-    --shortlist <shortlist_union_fr_44800.json> -o nemochonk-nano.splug --verify
+    --shortlist <shortlist.json> -o nemochonk-nano.splug
 ```
+
+It verifies the artifact before it gives it its name. The [README](../README.md#where-the-inputs-come-from) says where the
+inputs come from.
 
 ## 3. Install
 

@@ -199,8 +199,8 @@ enum Fault {
     /// In the same program, from the first launch that takes slot records up to the head, two
     /// entries have changed places: control blocks and records, which agree with each other.
     Places(usize, usize),
-    /// The `pass`-th prefill pass finds the record of `slot`.
-    Prefill { pass: usize, slot: SlotId },
+    /// The prefill segment for `source` finds the record of `slot`.
+    Prefill { source: SlotId, slot: SlotId },
 }
 
 /// By then every slot has stepped, and none is done.
@@ -231,11 +231,10 @@ struct Watch {
     /// The request that decoded last in each slot.
     last: HashMap<SlotId, u64>,
     program: Program,
-    /// Step programs, by their number of entries; those that the host samples though K14 could sample some of their
-    /// entries; and prefill passes.
+    /// Step programs by their number of entries, and those that the host samples though K14 could sample some of their
+    /// entries.
     programs: BTreeMap<usize, usize>,
     shared: usize,
-    passes: usize,
     blank_padding: bool,
     /// The rows of the programs that no entry verified.
     padding: usize,
@@ -258,8 +257,7 @@ fn block(b: &SharedBackend, ctl: Dev, entry: usize) -> SpkStepCtl {
 impl Watch {
     fn launch(&mut self, call: &KernelCall<'_>, b: &mut SharedBackend) -> Result<(), BackendError> {
         match call {
-            KernelCall::EmbedGather(a) if a.streams != 0 && a.ids != 0 => self.passes += 1,
-            KernelCall::EmbedGather(a) if a.streams != 0 => self.begin(a.ctl, step_entries(call).unwrap() as usize, b),
+            KernelCall::EmbedGather(a) if a.streams != 0 && a.ids == 0 => self.begin(a.ctl, step_entries(call).unwrap() as usize, b),
             KernelCall::HeadScreen(a) if a.ctl != 0 && !self.program.head_done => self.pad(a, b)?,
             _ => {}
         }
@@ -418,7 +416,12 @@ impl Watch {
             Some(Fault::Record { launch, entry, by }) if due && ctl != 0 && p.state_launches == launch + 1 => {
                 (entry, (block(b, p.ctl, entry).slot_id + by) % self.views.len() as SlotId)
             }
-            Some(Fault::Prefill { pass, slot }) if records != 0 && ctl == 0 && self.passes == pass + 1 => (0, slot),
+            Some(Fault::Prefill { source, slot }) if records != 0 && ctl == 0 => {
+                if b.read_bytes(records, SpkSlotView::BYTES) != self.views[source as usize].to_bytes() {
+                    return Ok(None);
+                }
+                (0, slot)
+            }
             Some(Fault::Places(x, y)) if due => {
                 let head = matches!(call, KernelCall::HeadScreen(a) if a.ctl != 0 && !p.head_done);
                 if head || (ctl != 0 && p.state_launches == 1) {
@@ -587,7 +590,6 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         program: Program::default(),
         programs: BTreeMap::new(),
         shared: 0,
-        passes: 0,
         blank_padding: s.blank_padding,
         padding: 0,
         fault,
@@ -1259,7 +1261,7 @@ fn iso4_a_launch_with_another_slots_record_is_found() {
 /// slot it is for.
 fn quiet_faults(slots: u32) -> [Fault; 4] {
     let (last, entry) = (slots as usize - 1, slots.min(MAX_STEP_BATCH) as usize - 1);
-    [Fault::Places(0, 1), Fault::Places(entry / 2, entry), Fault::Prefill { pass: last, slot: 0 }, Fault::Prefill { pass: 2, slot: 1 }]
+    [Fault::Places(0, 1), Fault::Places(entry / 2, entry), Fault::Prefill { source: last as SlotId, slot: 0 }, Fault::Prefill { source: 2, slot: 1 }]
 }
 
 /// ISO-5: what the guard cannot see, the comparison finds.

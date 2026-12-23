@@ -573,7 +573,7 @@ mod shipped {
                 backend.read(ctl_at, &mut b).unwrap();
                 let j = ((a.argmax_out - ctl_at - SpkStepCtl::window_id_offset(1)) / 4) as usize;
                 let at = SpkStepCtl::from_bytes(&b).position as usize + 1 + j - start;
-                let good = at >= 350 || (j == 0 && at.is_multiple_of(3));
+                let good = at >= 350 || (j == 0 && at % 3 == 0);
                 let Some(&t) = truth.get(at) else { return };
                 backend.write(a.argmax_out, &(if good { t } else { (t + 1) % 512 }).to_le_bytes()).unwrap();
                 c.lock().unwrap().push((at, j));

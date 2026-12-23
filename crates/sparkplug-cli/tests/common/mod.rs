@@ -57,6 +57,12 @@ pub fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// The commit that `--version` names.
+pub fn revision() -> String {
+    let version = stdout(&run(&["--version"]));
+    version.split_once("(git ").and_then(|(_, rest)| rest.split_once(';')).unwrap().0.into()
+}
+
 /// A tiny checkpoint and the artifact the CLI converted from it (once per test binary).
 pub struct Fixture {
     pub dir: tempfile::TempDir,

@@ -374,10 +374,17 @@ fn b11_a_round_runs_one_long_prefill_pass_between_two_steps() {
     let want = alone(&requests);
     assert_eq!(side_by_side(&r, &on, &requests), want);
     let log = log.lock().unwrap();
-    // The first request was read as the first in line; the shortest is next, then by turns.
+    // The shortest comes next, with the first 64 - short rows of the long one.
     let (first, short) = (prompts[0].len() as u32 - 1, prompts[2].len() as u32 - 1);
     let passes: Vec<u32> = log.iter().copied().filter(|&rows| rows > 0).collect();
-    assert_eq!(passes, [first, short, 64, 64, 64, 64, 64, 64, 15]);
+    assert_eq!(passes, [first, 64, 64, 64, 64, 64, 64, 15 + short]);
+    let mut spans = vec![];
+    r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
+    let long: Vec<_> = spans.iter().filter(|s| s.kind == SpanKind::PrefillChunk && s.request == 2).map(|s| (s.args[0], s.args[1])).collect();
+    let split = 64 - u64::from(short);
+    assert_eq!(long[..2], [(0, split), (split, 64)]);
+    assert!(long.windows(2).all(|p| p[0].0 + p[0].1 == p[1].0));
+    assert_eq!(long.last().map(|(start, rows)| start + rows), Some(399));
     assert!(!log.windows(2).any(|w| w[0] > 0 && w[1] > 0), "two passes without a step between them: {log:?}");
 }
 
@@ -626,7 +633,10 @@ fn b17_slots_that_are_drawn_side_by_side_get_what_they_get_alone() {
             assert_eq!(got, want, "K = {k}, request {i}");
         }
         let largest = largest_programs(&r, 8);
-        assert!(largest.len() > 5 && largest.iter().all(|&n| n == 8), "K = {k}: {largest:?}");
+        // One prefill pass brings in the last seven. So in the first round of all eight only the first request has drafts,
+        // and K14's two may have a program of their own there: that costs less than windows as long as its own for all.
+        let settled = &largest[usize::from(k > 0)..];
+        assert!(settled.len() > 5 && settled.iter().all(|&n| n == 8), "K = {k}: {largest:?}");
         let redrawn = |r: &Rig| r.engine.stats().redrawn;
         assert!(redrawn(&r) > 5 && redrawn(&r) == redrawn(&one_by_one), "K = {k}: {} and {}", redrawn(&r), redrawn(&one_by_one));
     }

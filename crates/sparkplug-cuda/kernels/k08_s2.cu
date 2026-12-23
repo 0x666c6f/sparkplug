@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): the packed scales of MXFP4 experts.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* k08_s2.cu — K08 over experts whose scales are packed (MXFP4-S2, k08_s2.cuh; ADR-013 §4), and the kernels
  * that pack them when a model is loaded.
  *

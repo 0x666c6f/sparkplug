@@ -3,8 +3,7 @@
 //! A server that starts on a machine whose memory something else has filled may come up and answer nonsense
 //! (docs/M2_NOTES.md §11, item 5). So `serve` holds its plan against what is available before it takes any of
 //! it, and `doctor` says the same without starting.
-use sparkplug_core::backend::{SpkSlotView, SpkStepCtl};
-use sparkplug_core::engine::EngineConfig;
+use sparkplug_core::engine::{control_bytes, EngineConfig};
 use sparkplug_core::profile::ResolvedProfile;
 use sparkplug_core::speculation::{program_rows, Operands};
 use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
@@ -57,13 +56,14 @@ impl Plan {
         // The records of the budget, those a prefill pass writes, and the empty one.
         let records = (p.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
         let (entries, max_program_rows) = step;
-        let entries = e.step_batch.min(entries).clamp(1, p.max_concurrency.min(slots).max(1));
+        let active_slots = p.max_concurrency.min(slots).max(1);
+        let entries = e.step_batch.min(entries).clamp(1, active_slots);
         // The largest window: the MTP drafter's or the host's.
         let mut cfg = EngineConfig::default();
         e.drafts.configure(&mut cfg, p.k_policy);
         let k = spec.max_k.max(cfg.host_drafts.max_k.min(spec.max_window_k));
         let limits = Limits { max_prefill_rows: p.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context };
-        let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (p.max_prefill_rows as u64 + 1) * 4 + 16;
+        let control = control_bytes(active_slots, entries, p.max_prefill_rows);
         Plan {
             weights: store.artifact().payload_span(),
             slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
