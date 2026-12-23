@@ -2,6 +2,8 @@
 //! moment on that the test says.
 mod common;
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -14,10 +16,11 @@ use sparkplug_core::engine::request::emitted_tokens;
 use sparkplug_core::engine::GenerateRequest;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::AfterLaunch;
-use sparkplug_core::Tokenizer;
+use sparkplug_core::{EngineError, Tokenizer};
 use sparkplug_server::{Checked, Guard, KnownAnswer, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 
 const PATH: &str = "/selfcheck";
 
@@ -154,6 +157,158 @@ async fn a_server_checks_itself_at_intervals() {
     armed.store(true, SeqCst);
     let why = tokio::time::timeout(STUCK, guard.condemned()).await.expect("nobody notices");
     assert!(why.starts_with("the self-check failed: the answer to the prompt "), "{why}");
+    checks.abort();
+}
+
+/// `what` of a guard, for as long as the test runs.
+fn meanwhile<F: Future<Output = Infallible> + Send>(guard: &Arc<Guard>, what: impl FnOnce(Arc<Guard>) -> F + Send + 'static) -> JoinHandle<Infallible> {
+    let guard = guard.clone();
+    tokio::spawn(async move { what(guard).await })
+}
+
+async fn check_after_faults(guard: Arc<Guard>) -> Infallible {
+    guard.check_after_faults().await
+}
+
+/// Asks for an answer and is told that its logits were not numbers.
+async fn ends_in_a_numeric_fault(rig: &Rig, text: &str) {
+    let (status, v) = rig.post(&chat_for(text, 9, false)).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "numeric_fault"), "{v}");
+    assert_eq!((&v["error"]["message"], &v["error"]["type"]), (&json!("non-finite logits"), &json!("server_error")));
+}
+
+/// The engine ends a request whose logits are not numbers, and goes on. Whether it still gives the right answers is
+/// known a moment later, although nobody has asked and no interval is over. The answers were right three times: then
+/// it is the engine that gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numeric_fault_is_followed_by_a_check_at_once() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let next = armed.clone();
+    let o = EngineOptions { after: Some(no_numbers(move |_| next.swap(false, SeqCst))), ..Default::default() };
+    let rig = guarded(server_config(), o, checking);
+    let guard = rig.state.guard().clone();
+    let checks = meanwhile(&guard, check_after_faults);
+    assert!(!guard.owes_a_check());
+    for n in 1..=3 {
+        armed.store(true, SeqCst);
+        ends_in_a_numeric_fault(&rig, &format!("hello {n}")).await;
+        until("a check has passed", || !guard.owes_a_check()).await;
+        assert_eq!(guard.trusted(), Some(10 * n), "one check for each");
+        let (status, _, body) = call(&rig.app, get("/healthz")).await;
+        assert!(status == StatusCode::OK && body.contains("\"ready\""), "{body}");
+        assert_eq!(rig.post(&chat_for("hello", 9, false)).await.0, StatusCode::OK);
+    }
+    let m = rig.metrics().await;
+    for line in
+        ["sparkplug_self_checks_total{result=\"passed\"} 3\n", "sparkplug_self_checks_total{result=\"wrong\"} 0\n", "sparkplug_numeric_faults_total 3\n"]
+    {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+    armed.store(true, SeqCst);
+    ends_in_a_numeric_fault(&rig, "hello again").await;
+    let fault = tokio::time::timeout(STUCK, rig.engine.failed()).await.expect("the engine goes on");
+    assert!(matches!(&fault, EngineError::Device(m) if m.starts_with("non-finite logits, again and again")), "{fault:?}");
+    assert_eq!(call(&rig.app, get("/healthz")).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(guard.verdict().is_none(), "the engine has said so itself");
+    checks.abort();
+}
+
+/// The fault was the first sign of a device that does not compute right any more. The check finds that out, and nobody
+/// gets another token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numeric_fault_of_a_device_that_computes_wrong_ends_the_server() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let (mut wrong, on, mut told) = (wrong_once(&armed), armed.clone(), false);
+    let mut fault = no_numbers(move |ctl| ctl.slot_id == 1 && on.load(SeqCst) && !std::mem::replace(&mut told, true));
+    let after: AfterLaunch = Box::new(move |call, backend| {
+        wrong(call, backend);
+        fault(call, backend);
+    });
+    let rig = guarded(server_config(), EngineOptions { slots: 4, max_concurrency: 4, after: Some(after), ..Default::default() }, checking);
+    let guard = rig.state.guard().clone();
+    let checks = meanwhile(&guard, check_after_faults);
+    let (app, request) = (rig.app.clone(), chat(&chat_for("hello", 900, true)));
+    let open = tokio::spawn(async move { call(&app, request).await });
+    until("a stream is open", || rig.engine.stats().steps > 0).await;
+    armed.store(true, SeqCst);
+    ends_in_a_numeric_fault(&rig, "somebody else").await;
+    let why = tokio::time::timeout(STUCK, guard.condemned()).await.expect("nobody notices");
+    assert!(why.starts_with("the self-check failed: the answer to the prompt ") && why.contains(" of 24 is "), "{why}");
+    let (_, _, streamed) = tokio::time::timeout(STUCK, open).await.expect("the stream hangs").unwrap();
+    let events = sse_events(&streamed);
+    let Some(SseEvent::Data(last)) = events.last() else { panic!("{streamed}") };
+    assert_eq!(error_code(last), "device_fault", "{streamed}");
+    assert!(guard.is_wrong() && guard.trusted() == Some(0));
+    checks.abort();
+}
+
+/// A device that has no numbers for anything: the prompts of the check, which had some once, end like the request
+/// before them. That is as wrong as an answer can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_known_answer_that_ends_in_a_numeric_fault_is_wrong() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let on = armed.clone();
+    let o = EngineOptions { after: Some(no_numbers(move |_| on.load(SeqCst))), ..Default::default() };
+    let rig = guarded(server_config(), o, checking);
+    let guard = rig.state.guard().clone();
+    let checks = meanwhile(&guard, check_after_faults);
+    armed.store(true, SeqCst);
+    ends_in_a_numeric_fault(&rig, "hello").await;
+    let why = tokio::time::timeout(STUCK, guard.condemned()).await.expect("nobody notices");
+    assert_eq!(why, "the self-check failed: the answer to the prompt \"counting\" is wrong: it ends after 0 of 24 tokens: non-finite logits");
+    checks.abort();
+}
+
+/// Whoever waits for the check may have to stop, as a server does that is told to: the check is due until it has been
+/// made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_was_cut_short_is_made_again() {
+    let (armed, held) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (next, hold, mut start) = (armed.clone(), held.clone(), prefill_start());
+    let o = EngineOptions {
+        after: Some(no_numbers(move |_| next.swap(false, SeqCst) && !hold.swap(true, SeqCst))),
+        // The first prompt after the fault is one of the check's.
+        pause_on: Some(Box::new({
+            let held = held.clone();
+            move |c| start(c) && held.swap(false, SeqCst)
+        })),
+        ..Default::default()
+    };
+    let rig = guarded(server_config(), o, checking);
+    let guard = rig.state.guard().clone();
+    let first = meanwhile(&guard, check_after_faults);
+    armed.store(true, SeqCst);
+    ends_in_a_numeric_fault(&rig, "hello").await;
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    until("the engine is at the first prompt, and has been asked for all of them", || rig.engine.stats().submitted == 1 + 3).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    rig.gate.release();
+    assert!(guard.owes_a_check() && guard.trusted() == Some(0));
+    // The server shuts down: no client is served any more, but the check is.
+    guard.close();
+    let second = meanwhile(&guard, check_after_faults);
+    until("the check has passed", || !guard.owes_a_check()).await;
+    assert_eq!((guard.trusted(), guard.verdict()), (Some(20), None));
+    second.abort();
+}
+
+/// Without known answers nobody can tell what a fault means. It is the request's, until there are too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numeric_fault_without_known_answers_ends_its_request_and_nothing_else() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let next = armed.clone();
+    let rig = real(server_config(), EngineOptions { after: Some(no_numbers(move |_| next.swap(false, SeqCst))), ..Default::default() });
+    let guard = rig.state.guard().clone();
+    let checks = meanwhile(&guard, check_after_faults);
+    for _ in 0..3 {
+        armed.store(true, SeqCst);
+        ends_in_a_numeric_fault(&rig, "hello").await;
+        assert!(!guard.owes_a_check(), "there is nothing to ask");
+        assert_eq!(rig.post(&chat_for("hello", 9, false)).await.0, StatusCode::OK);
+    }
+    assert_eq!((guard.verdict(), rig.engine.stats().submitted), (None, 6));
     checks.abort();
 }
 

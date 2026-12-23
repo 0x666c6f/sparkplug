@@ -244,6 +244,9 @@ pub trait ModelArch: Send + Sync + 'static {
 pub trait BoundArch: Send {
     /// One prefill pass over `rows.len ≤ max_prefill_rows` positions starting at `rows.start`.
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// Programs that isolate each segment can share the projections of a packed pass.
+    fn packs_prefill(&self) -> bool;
+    fn emit_prefill_pass(&self, pass: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// One decode step, or one part of it when the sampler runs on the host.
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// Where a program leaves the full head's logits and the sampled tokens.
@@ -283,8 +286,9 @@ pub struct PrefillRows { pub start: Position, pub len: u32, pub checkpoints: Gri
 the trunk and the head; `DraftOnly` is everything after sampling, from the tokens the host wrote to
 `ProgramOutputs::sampled`; `HeadOnly` is the full head alone over the final hidden vectors the trunk
 left, for a step whose Q2 screen overflowed. `Drafter::Track` keeps the MTP block's KV rows whole in a
-step that wants no drafts; `PrefillRows.mtp` does the same for a prefill pass, whose id buffer then holds
-one id more than the pass has rows ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2).
+step that wants no drafts. `PrefillRows.mtp` does the same for one prefill segment. A single segment
+uses one extra id ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2). A packed pass with MTP puts a second
+array after the input ids. Each row there holds the next token of its own prompt, including at a split.
 
 `StateGeometry` is what makes the trait honest about version 2: a Qwen3-MoE or Llama adapter reports
 `recurrent_bytes = 0` and `checkpoint_grid = 1`, and the prefix cache degenerates to plain KV-prefix
@@ -321,8 +325,11 @@ pub trait StatePool: Send {
     fn geometry(&self) -> &StateGeometry;
     /// Finds the slot with the longest common token prefix, chooses a restore point, restores GDP state
     /// into the ring, and returns a lease. Never fails for lack of a match: it returns a cold lease.
-    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend)
+    /// A request that `drafts` resumes only where the prefix has the drafter's KV rows.
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend)
         -> Result<SlotLease, StateError>;
+    /// How much of a slot's history, from its first token on, has the drafter's KV rows.
+    fn drafted(&self, slot: SlotId) -> Position;
     /// Records that positions `< upto` of the leased slot are final, with their token ids.
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position);
     /// Which grid positions inside `[start, start+len)` the pool wants a GDP checkpoint for.
@@ -330,7 +337,7 @@ pub trait StatePool: Send {
     /// Stores the GDP state currently in ring entry `ring_entry` as the checkpoint at grid position `at`.
     fn store_checkpoint(&mut self, lease: &mut SlotLease, at: Position, kind: CheckpointKind,
                         ring_entry: u8, sink: &mut dyn Backend) -> Result<(), StateError>;
-    /// Ends the lease. `Outcome::Faulted` evicts the slot.
+    /// Ends the lease. `Outcome::Faulted` evicts the slot, and whatever was copied out of it (§9.4).
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
     /// One bounded unit of the work the pool keeps for idle time (ADR-008); by default there is none.
     /// Returns how long the engine may wait for a request before it calls again, `None` if nothing is left.
@@ -812,8 +819,9 @@ Rules:
 `/healthz` is 200 only in `Ready` and `Busy`. `Failed` is terminal: the process exits non-zero after
 flushing error responses; there is no in-process recovery from a CUDA fault.
 
-A *fault* is a device error, a numeric fault (§9.4) or a panic on the engine thread; the engine does not
-tell them apart. The thread has one way out for all of them: it moves the engine to `Failed`, which no
+A *fault* of the engine is a device error, a panic on the engine thread, or numeric faults that keep coming; a
+single numeric fault ends the request whose it is, and the engine goes on (§9.4). The thread has one way out
+for all of the engine's: it moves the engine to `Failed`, which no
 later transition replaces (a drain included), closes the queue, and gives every request — active,
 waiting, or halfway through its admission — its `Failed` event. A thread that ended in any other way
 without being asked to leaves the engine `Failed` too, so `/healthz` never reports an engine nobody runs.
@@ -872,23 +880,22 @@ A request that a free slot is there for is therefore never refused because the e
 it. A slot is given back before the last event of its request goes out, so as many clients as the right
 side says, each with one request at a time, never see a 429.
 
-There is no priority and no pre-emption. The fairness rule is the tick:
+Each tick has at most one prefill pass followed by one decode step for every decoding request,
+including those whose prompts ended in this tick. The requests that have waited longest decode
+in the first program (§9).
 
-1. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
-   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does;
-2. if anything decodes, a pass for each of the shortest other prompts, as long as it ends the prompt and
-   the passes of the tick are together worth at most `interleaved_prefill_rows`. A pass is worth its rows
-   and 192 more, for what it costs whatever its length;
-3. one decode step for every decoding request, those included whose prompt ended in this tick, in as few
-   programs as their needs allow (§9). The requests that have waited longest are in the first program, so
-   nobody waits for more programs than there are others.
+The first segment alternates between the oldest request and the one with the fewest rows left.
+The hybrid and plain dense GQA programs fill the remaining rows with the shortest ready prompts
+first. A prompt can span ticks. The whole pass shares `max_prefill_rows` (8,192 by default), further
+limited to `interleaved_prefill_rows` (1,024 by default) while any stream decodes. A segment stops
+at a prefix another request needs. If its checkpoints cannot fit in the remaining staging records,
+the scheduler defers that segment to a later tick.
 
-The pass of rule 1 goes by turns to the request admitted first and to the one with the fewest rows left.
-So a stream's next token waits for one short pass at most, or for a few that take about as long, however
-many prompts arrive; prompts of one length are read one after the other, in arrival order; a short prompt
-behind a long one waits for about one pass; short ones that arrive together, such as follow-up turns whose
-history is cached, do not each wait for another step of every stream; and no prompt starves, because the
-first in line has every other turn at least.
+The pass shares projections and expert launches. Each segment has a separate slot record and
+absolute position range for attention, rotary embeddings and KV writes. Recurrent scans use the
+segment's own ring entries and bitmap and write disjoint checkpoint records. After one sync, the
+engine commits each segment to its lease. The final prompt token stays in its own first decode
+window. Statistics count the pass once and each request records its own range of rows.
 
 A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
 next tick and its slot released, whether or not it had a turn.
@@ -961,7 +968,8 @@ On `acquire(prompt)`:
 2. Choose the slot with the largest restore point (step 3). If there is none, take a free or
    least-recently-used slot and start cold (`restore point = 0`).
 3. **Restore point** `R` = the largest checkpoint position `≤ min(H, prompt.len − 1)`. At least one
-   prompt token is always recomputed, because the last prompt token's logits are needed.
+   prompt token is always recomputed, because the last prompt token's logits are needed. For a request that
+   drafts, `R` also stays within the part that has the drafter's KV rows: a request at K = 0 writes none.
 4. **In place or fork.** If the best slot is leased by another active request, its prefix is always
    *forked* into a free slot (KV rows `[0, R)` plus the checkpoint at `R`), never shared in place — the
    64-token prefix cache is shared across slots without aliasing mutable state. Otherwise, if
@@ -1138,7 +1146,7 @@ loop {
     backend.run_graph(graph)?;                 // cudaGraphLaunch
     backend.sync()?;                           // cudaStreamSynchronize
     let out = ctl.read_out();                  // unified memory: a plain read
-    if out.flags & NUMERIC_FAULT != 0 { return fault(); }
+    if out.flags & NUMERIC_FAULT != 0 { return fail_this_request(); }      // §9.4: the others go on
     if out.flags & SCREEN_OVERFLOW != 0 { redo_head_full(&mut out)?; }      // rare; counted
     pool.commit(&mut lease, &out.emit_ids[..out.n_emit], out.context_len);
     maybe_store_checkpoint(&out)?;             // §8.2, when a grid position was crossed and accepted
@@ -1174,11 +1182,38 @@ keep — the definition under which the restriction is exact bit for bit
 
 ### 9.4 Faults
 
-Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
-every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`
-(§7.1). The head a prefill ends with raises it as a step's does, so no request — the one-token warm-up of
-`serve --warmup` among them — is given a token sampled from logits that are not numbers. A
-failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
+**A device fault is the engine's.** Any non-zero `SpkStatus` fails every active request with
+`EngineError::Device`, evicts their slots, and moves the engine to `Failed` (§7.1). Such an error names no
+entry, and what it leaves in the memory of the device is anybody's guess.
+
+**A numeric fault is its request's.** A kernel that sees a non-finite value in logits or state raises
+`NUMERIC_FAULT` in the control block of the entry it belongs to. The entries of a program share neither rows
+nor state, so what it computed for the others is what they would have had without this one. The engine ends the
+request with `EngineError::Numeric` and goes on:
+
+- **Nothing of the window is said or kept.** No request — the one-token warm-up of `serve --warmup` among
+  them — is given a token sampled from logits that are not numbers. A prefill pass has no head: what went wrong
+  there shows in the request's first step, before its first token. The flag stays up when another program runs
+  over the same window (the full head after a screen, the drafts made behind a step), and the host raises it
+  too, for logits that it reads to sample from them, to audit the screen or to make up for it.
+- **Nothing of the slot is used again.** It is released as `Faulted`: history, KV rows, state ring and
+  checkpoints go. Nobody knows in which row it began, so whatever was copied out of the slot while the request
+  ran goes too: the slots that began with a copy of its rows, and the RAM tier, whole, if any of them got there.
+  A request that runs on such a copy keeps its slot, because its own logits say whether it is sound. But nobody
+  else resumes from it, it is cleared when that request ends, and it is never written to the SSD. What the
+  faulted request had resumed from itself stays where it is.
+- **The known answers are asked for at once.** The engine cannot know whether it was the prompt or the device.
+  `Engine::numeric_faults` tells of every such end, and `serve` then makes a self-check with all its prompts
+  together, beside the requests that go on (`Guard::check_after_faults`). One wrong answer, or one that ends in a
+  numeric fault itself, ends the server with exit code 9. A server that drains does this before it stops its
+  engine. Without known answers (`--self-check`) only the next rule holds.
+- **Faults that keep coming are the engine's.** Three are forgiven within 5 minutes. With the fourth the engine is
+  `Failed`, as after a device fault, whatever the self-checks said: they do not see a fault that spares their
+  prompts. What goes wrong once can hit several requests, all that run or all that have read the same document;
+  so a fault counts only if its request was admitted after the last one that counted. The limit lets a client
+  try a bad prompt again, which most do twice by themselves, and is the time in which systemd counts restarts.
+
+**A failed capture** (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
 warning. As built (§9.3), the default graph is no exception: starting does not depend on a capture, no
 warning is logged, and there is no `--allow-eager`.
 

@@ -35,6 +35,8 @@ pub(super) struct Node {
     pub slots: u32,
     /// The frame of the RAM tier with the KV rows of the strip.
     pub frame: Option<u32>,
+    /// Whether that frame has the drafter's KV rows too. If so, the frames of all strips before have them.
+    pub drafted: bool,
     /// Set where a request can resume from the RAM tier.
     pub point: Option<Point>,
 }
@@ -77,7 +79,7 @@ pub(super) fn common(a: &[TokenId], b: &[TokenId]) -> usize {
 
 impl Tree {
     pub fn new(slots: usize) -> Tree {
-        let root = Node { parent: ROOT, end: 0, tokens: Box::default(), children: vec![], slots: 0, frame: None, point: None };
+        let root = Node { parent: ROOT, end: 0, tokens: Box::default(), children: vec![], slots: 0, frame: None, drafted: false, point: None };
         Tree { nodes: vec![Some(root)], free: vec![], paths: vec![vec![]; slots] }
     }
 
@@ -93,7 +95,7 @@ impl Tree {
         }
         debug_assert!((1..=STRIP).contains(&strip.len()) && self[parent].end % STRIP as Position == 0);
         let end = self[parent].end + strip.len() as Position;
-        let node = Node { parent, end, tokens: strip.into(), children: vec![], slots: 0, frame: None, point: None };
+        let node = Node { parent, end, tokens: strip.into(), children: vec![], slots: 0, frame: None, drafted: false, point: None };
         let id = match self.free.pop() {
             Some(id) => {
                 self.nodes[id as usize] = Some(node);
@@ -196,6 +198,11 @@ impl Tree {
         (0..).zip(&self.nodes).filter(|(_, n)| n.as_ref().is_some_and(|n| n.point.is_some())).map(|(id, _)| id)
     }
 
+    /// The strips the RAM tier holds.
+    pub fn held(&self) -> impl Iterator<Item = NodeId> + '_ {
+        (0..).zip(&self.nodes).filter(|(_, n)| n.as_ref().is_some_and(|n| n.frame.is_some())).map(|(id, _)| id)
+    }
+
     /// Every node but the root.
     #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Node)> {
@@ -226,6 +233,7 @@ impl Tree {
             assert!(n.tokens.len() == STRIP || n.slots == 0 && n.children.is_empty(), "only a leaf of the RAM tier is short");
             assert!(n.point.is_none() || n.frame.is_some(), "a restore point has its KV rows");
             assert!(n.frame.is_none() || n.parent == ROOT || up.frame.is_some(), "node {id}: the RAM tier holds the whole path");
+            assert!(!n.drafted || n.frame.is_some() && (n.parent == ROOT || up.drafted), "node {id}: the drafter's rows have no gap");
             assert!(seen.insert(self.prefix(id)), "node {id}: one node per prefix");
         }
         let in_use = self.nodes.iter().filter(|n| n.is_some()).count();

@@ -55,6 +55,39 @@ fn a_restarted_engine_resumes_the_prompt_and_the_next_turn_where_the_last_one_le
     assert_eq!(e.ssd().store.lookups, before);
 }
 
+/// A slot without the drafter's KV rows is saved for the requests that need none. One that drafts does not find it,
+/// and what it computes itself is there for all.
+#[test]
+fn a_request_that_drafts_does_not_restore_a_prefix_without_the_drafters_rows() {
+    /// One request of an engine that has only the drive, which then has what the request leaves too.
+    fn run(e: Engine, drafts: bool, prompt: &[TokenId], response: &[TokenId]) -> (Engine, Position) {
+        let mut e = Engine { drafts, ..e.restart() };
+        let resumed = e.request(prompt, response);
+        assert_eq!(e.ssd().restores, (resumed > 0) as u64);
+        e.idle();
+        (e, resumed)
+    }
+    let (prompt, response) = (stream(1, 300), stream(2, 100));
+    let next = cat(&[&prompt, &response, &stream(3, 100)]);
+    let mut e = Engine::new();
+    for (drafts, prompt, resumes_at) in [
+        (false, &prompt, 0),
+        (false, &prompt, 299),
+        (true, &prompt, 0),
+        (true, &prompt, 299),
+        (false, &prompt, 299),
+        // The next turn is computed without: with drafts it goes on from the turn before.
+        (false, &next, 384),
+        (false, &next, 499),
+        (true, &next, 384),
+        (true, &next, 499),
+    ] {
+        let (next, resumed) = run(e, drafts, prompt, &response);
+        assert_eq!(resumed, resumes_at, "drafts: {drafts}, {} tokens", prompt.len());
+        e = next;
+    }
+}
+
 #[test]
 fn a_restore_may_be_longer_than_a_prefill_pass() {
     let mut setup = Setup::default();
@@ -277,6 +310,29 @@ fn a_faulted_slot_is_never_written() {
     e.release(r, Outcome::Cancelled);
     e.idle();
     assert_eq!(e.restore_points(), [256, 299]);
+}
+
+/// Nor is a slot that began with a copy of it, whether its request had ended by then or ends later, and well.
+#[test]
+fn what_was_copied_from_a_faulted_request_is_never_written() {
+    let mut setup = Setup::default();
+    setup.pool.slots = 4;
+    let mut e = Engine::with(setup);
+    let doc = stream(1, 300);
+    let with = |id: u32| cat(&[&doc, &stream(id, 50)]);
+    let mut bad = e.acquire(&with(2), UseAndStore).unwrap();
+    while e.pass(&mut bad).unwrap() {}
+    assert_eq!(e.request(&with(3), &stream(4, 70)), 256);
+    let runs = e.acquire(&with(5), UseAndStore).unwrap();
+    assert_eq!((runs.restored, e.ssd().unsaved_slots), (256, 1), "one waits to be written");
+    e.finish(bad, &stream(6, 5), Outcome::Faulted);
+    e.finish(runs, &stream(7, 70), Outcome::Ok);
+    e.idle();
+    assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![], 0));
+    // Whoever reads the document again starts from the first token, and is written.
+    assert_eq!(e.request(&with(3), &stream(4, 70)), 0);
+    e.idle();
+    assert_eq!(e.restore_points(), [320, 349, 384]);
 }
 
 #[test]
@@ -889,8 +945,8 @@ fn idle_work_of_the_inner_pool_is_not_forgotten() {
         fn geometry(&self) -> &StateGeometry {
             self.0.geometry()
         }
-        fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-            self.0.acquire(prompt, policy, sink)
+        fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+            self.0.acquire_for(prompt, policy, drafts, sink)
         }
         fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
             self.0.commit(lease, tokens, upto)
@@ -914,8 +970,8 @@ fn idle_work_of_the_inner_pool_is_not_forgotten() {
         fn checkpoint_staging(&self) -> Dev {
             self.0.checkpoint_staging()
         }
-        fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
-            self.0.absorb_checkpoints(lease, positions, sink)
+        fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+            self.0.absorb_checkpoints_at(lease, record, positions, sink)
         }
         fn release(&mut self, lease: SlotLease, outcome: Outcome) {
             self.0.release(lease, outcome)
@@ -928,6 +984,9 @@ fn idle_work_of_the_inner_pool_is_not_forgotten() {
         }
         fn history(&self, slot: SlotId) -> Vec<TokenId> {
             self.0.history(slot)
+        }
+        fn drafted(&self, slot: SlotId) -> Position {
+            self.0.drafted(slot)
         }
         fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
             self.0.checkpoints(slot)

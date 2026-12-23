@@ -1,5 +1,5 @@
 //! `sparkplug serve --self-check` as a process: known answers from a file, asked for before the server
-//! listens, on request, at intervals and before a drain.
+//! listens, on request, at intervals, after a numeric fault and before a drain.
 //!
 //! What goes wrong here are the weights. The reference backend reads them where the artifact is mapped, so
 //! a test that writes to the file changes what the running server computes. Nothing fails, and no checksum
@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use common::{bin, chat, chat_with, code, exchange, fixture, http_post, long_answer, metric, request, run, s, status, stderr, stdout, turn, Server};
+use common::{
+    bin, byte_token, chat, chat_with, code, exchange, fixture, http_post, long_answer, metric, request, run, s, spoil, status, stderr, stdout, turn, Server,
+};
 use serde_json::{json, Value};
 
 const SIGTERM: i32 = 15;
@@ -198,6 +200,101 @@ fn a_server_that_goes_wrong_ends_with_exit_code_9() {
     until("it has checked itself again", || page(&srv, "sparkplug_self_checks_total{result=\"passed\"}") >= 2.0);
     turn(&t.artifact);
     assert_found_out(&mut srv, "at intervals");
+}
+
+/// A byte that is in none of the known prompts and answers: the weights that read it can go bad, and a check passes.
+fn rare(t: &Tiny) -> u8 {
+    let file = read(&t.answers);
+    let known = file["prompts"].as_array().unwrap();
+    let has = |p: &Value, b: u8| p["text"].as_str().unwrap().as_bytes().contains(&b) || p["tokens"].as_array().unwrap().contains(&json!(byte_token(b)));
+    (b'!'..=b'~').find(|&b| !b.is_ascii_alphanumeric() && !known.iter().any(|p| has(p, b))).expect("they have everything in them")
+}
+
+/// Asks for an answer to so many words and `b`.
+fn ask_about(addr: &str, words: usize, b: u8) -> (u16, String) {
+    let text = format!("{}{}", "hello ".repeat(words), char::from(b));
+    let body = json!({"model": "nemochonk-nano", "max_tokens": 9, "temperature": 0, "messages": [{"role": "user", "content": text}]});
+    http_post(addr, "/v1/chat/completions", &body.to_string())
+}
+
+fn assert_numeric_fault((status, body): (u16, String)) {
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, &v["error"]["code"], &v["error"]["message"]), (500, &json!("numeric_fault"), &json!("non-finite logits")), "{v}");
+}
+
+/// The logits of a request are not numbers: it ends, whoever is served beside it notices nothing, and a moment later the
+/// server knows that its answers are still right. Only if that goes on does somebody have to start another one.
+#[test]
+fn a_request_without_numbers_ends_alone_and_the_server_checks_itself() {
+    let t = recorded();
+    let mut srv = serve(&t, &["--self-check-interval", "0"]);
+    let (addr, asked) = (srv.addr.clone(), long_answer(2_500, false));
+    let beside = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &asked));
+    until("somebody is served", || page(&srv, "sparkplug_active_requests") == 1.0);
+    let b = rare(&t);
+    spoil(&t.artifact, b);
+    for n in 1..=3 {
+        assert_numeric_fault(ask_about(&srv.addr, 3, b));
+        until("it has checked itself", || page(&srv, "sparkplug_self_checks_total{result=\"passed\"}") == f64::from(1 + n));
+        assert_eq!((page(&srv, "sparkplug_numeric_faults_total"), srv.get("/healthz").0), (f64::from(n), 200));
+    }
+    assert!(!beside.is_finished(), "it was not beside all of them");
+    let (status, body) = beside.join().unwrap();
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, &v["choices"][0]["message"]["content"]), (200, &json!("a".repeat(2_500))));
+
+    assert_numeric_fault(ask_about(&srv.addr, 3, b));
+    let exit = srv.wait(STUCK);
+    let log = srv.log.join("\n");
+    assert_eq!(exit, Some(9), "{log}");
+    // Of the fourth it may not get to say so: the engine ends with it.
+    assert!((3..=4).contains(&log.matches("the logits of a request were not numbers").count()), "{log}");
+    assert!(log.contains("sparkplug: the engine failed: non-finite logits, again and again") && !log.contains("\nstopped"), "{log}");
+}
+
+/// The same is the first that is seen of an engine that computes wrong: nobody has asked for a check, and no interval is
+/// over.
+#[test]
+fn a_request_without_numbers_gives_a_wrong_engine_away() {
+    let t = recorded();
+    let mut srv = serve(&t, &["--self-check-interval", "0"]);
+    let b = rare(&t);
+    turn(&t.artifact);
+    chat(&srv, "Nobody has noticed yet.");
+    spoil(&t.artifact, b);
+    assert_numeric_fault(ask_about(&srv.addr, 3, b));
+    assert_found_out(&mut srv, "after a numeric fault");
+}
+
+/// The server is told to stop while that request runs. It ends with 0 only if it still gives the right answers: they are
+/// asked for before the engine stops, which takes no request after that, also where nothing is saved.
+#[test]
+fn a_numeric_fault_in_a_drain_is_looked_into_before_the_end() {
+    for (wrong, saves) in [(false, false), (false, true), (true, false), (true, true)] {
+        let how = format!("wrong {wrong}, --ssd-cache {saves}");
+        let t = recorded();
+        let cache = t.dir.path().join("prefixes");
+        let flags = if saves { vec!["--self-check-interval", "0", "--ssd-cache", s(&cache)] } else { vec!["--self-check-interval", "0"] };
+        let mut srv = serve(&t, &flags);
+        let b = rare(&t);
+        spoil(&t.artifact, b);
+        if wrong {
+            turn(&t.artifact);
+        }
+        let addr = srv.addr.clone();
+        let last = std::thread::spawn(move || ask_about(&addr, 500, b));
+        until("it is in the engine", || page(&srv, "sparkplug_active_requests") + page(&srv, "sparkplug_numeric_faults_total") > 0.0);
+        srv.signal(SIGTERM);
+        if wrong {
+            assert_found_out(&mut srv, &how);
+        } else {
+            let exit = srv.wait(STUCK);
+            let log = srv.log.join("\n");
+            assert_eq!(exit, Some(0), "{how}:\n{log}");
+            assert!(log.matches("self-check passed").count() >= 2 && log.contains("\nstopped"), "{how}:\n{log}");
+        }
+        assert_numeric_fault(last.join().unwrap());
+    }
 }
 
 /// A server that is shut down because its answers look odd must not leave them to the next one.

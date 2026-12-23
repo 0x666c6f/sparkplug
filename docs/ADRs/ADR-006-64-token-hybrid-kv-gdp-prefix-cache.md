@@ -222,12 +222,15 @@ size to begin with is then 4 GiB: it saves nine tenths of the recompute of 24 co
 
 ### Consequences
 
-- A fork, and the RAM tier with it, copies the drafter's KV rows as they are. A request that drafted nothing
-  has written none, so what resumes from its prefix may have some drafts rejected at first. Verification
-  keeps the tokens right.
+- Only a request that drafts writes the drafter's KV rows. Every slot and every strip of the RAM tier knows
+  whether it has them (`StatePool::drafted`). A request that drafts resumes no further than they go and
+  computes the rest again, rows included; one at K = 0 resumes anywhere. A strip that the tier has without them
+  is copied once more when a slot that has them loses it, into the same frame.
 - The tier may give up what a slot still holds, because the slot hands it over again when it loses it. Two
   losses are not handed over: a slot whose request faulted, whose bytes nobody can trust, and the
   checkpoints that the budget evicts while a request runs.
+- A request that faults may have lost something to the tier before, or somebody who had copied from it. The tier
+  does not know which of its strips are whose, so it then gives up all it has (ARCHITECTURE.md §9.4).
 - Memory: the budget, in full, from the start; the memory plan names it, in the log and as
   `sparkplug_memory_plan_bytes{part="ram_tier"}`. `HostStatePool::ram_tier_monitor`
   reads the counters from any thread, and `TierStats::render_prometheus` writes them to `/metrics` as

@@ -12,6 +12,7 @@ mod constraint;
 pub mod costs;
 mod dictation;
 mod draft;
+mod fault;
 mod fifo;
 mod host;
 pub mod k;
@@ -36,6 +37,7 @@ pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
+pub use step::control_bytes;
 
 use crate::arch::ModelArch;
 use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
@@ -145,7 +147,7 @@ pub struct EngineConfig {
     /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
     /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
-    /// `max_prefill_rows`: one pass, or a few short prompts that take no longer.
+    /// `max_prefill_rows`, shared by all segments of the pass.
     pub interleaved_prefill_rows: u32,
     /// K07 through a ring (`--expert-ring`; off): a prefill pass keeps the hidden activations of a few
     /// chunks of routes instead of those of every route, in 19 MB of scratch that stay in the device's
@@ -255,8 +257,9 @@ impl ModelInfo {
     }
 }
 
-/// Engine lifecycle (ARCHITECTURE.md §7.1). `Failed` is terminal: a device error, a numeric fault or
-/// a panic on the engine thread ends the engine, and only a new process brings it back.
+/// Engine lifecycle (ARCHITECTURE.md §7.1). `Failed` is terminal: a device error, a panic on the engine
+/// thread or numeric faults that keep coming end the engine, and only a new process brings it back. A
+/// single numeric fault ends the request it is in (§9.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Starting,
@@ -290,6 +293,8 @@ pub(crate) struct Shared {
     fault: OnceLock<EngineError>,
     /// Notified when it does ([`Engine::failed`]).
     failure: tokio::sync::Notify,
+    /// Notified with every request that ends in a numeric fault ([`Engine::numeric_faults`]).
+    numeric: tokio::sync::Notify,
     pub stats: Mutex<EngineStats>,
     pub log: Mutex<TransitionLog>,
     pub next_id: AtomicU64,
@@ -310,6 +315,7 @@ impl Shared {
             health: AtomicU8::new(Health::Starting.code()),
             fault: OnceLock::new(),
             failure: tokio::sync::Notify::new(),
+            numeric: tokio::sync::Notify::new(),
             stats: Mutex::new(EngineStats::default()),
             log: Mutex::new(TransitionLog::default()),
             next_id: AtomicU64::new(1),
@@ -359,6 +365,22 @@ impl Shared {
             let woken = self.failure.notified();
             if let Some(e) = self.fault.get() {
                 return e.clone();
+            }
+            woken.await;
+        }
+    }
+    /// A request ends in a numeric fault. To be called before it hears of that: who looks because of it finds it counted.
+    pub fn count_numeric_fault(&self) {
+        self.stat(|s| s.numeric_faults += 1);
+        self.numeric.notify_waiters();
+    }
+    async fn numeric_faults(&self, seen: u64) -> u64 {
+        loop {
+            // As in `failed`: a fault between the look and the wait is not missed.
+            let woken = self.numeric.notified();
+            let now = locked(&self.stats).numeric_faults;
+            if now > seen {
+                return now;
             }
             woken.await;
         }
@@ -557,6 +579,13 @@ impl Engine {
     /// one (API_AND_CLI.md §1.3).
     pub async fn failed(&self) -> EngineError {
         self.shared.failed().await
+    }
+
+    /// Resolves with [`EngineStats::numeric_faults`] once that is more than `seen`: a request has ended because its
+    /// logits were not numbers, and the engine goes on. Whoever can tell whether the device still computes the right
+    /// tokens has reason to look now (ARCHITECTURE.md §9.4).
+    pub async fn numeric_faults(&self, seen: u64) -> u64 {
+        self.shared.numeric_faults(seen).await
     }
 
     /// The engine's telemetry (default on): histograms, counters, the span ring.
@@ -773,6 +802,29 @@ mod tests {
             let within = Duration::from_secs(10);
             assert_eq!(tokio::time::timeout(within, early).await.expect("the waiter was not woken").unwrap(), fault("injected"));
             assert_eq!(tokio::time::timeout(within, sh.failed()).await, Ok(fault("injected")));
+        });
+    }
+
+    /// Unlike a failure it happens again: whoever has seen so many waits for the next one.
+    #[test]
+    fn a_numeric_fault_wakes_whoever_has_not_seen_it() {
+        let sh = shared();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let within = Duration::from_secs(10);
+            for seen in 0..3 {
+                let early = sh.clone();
+                let early = tokio::spawn(async move { early.numeric_faults(seen).await });
+                tokio::task::yield_now().await;
+                assert!(!early.is_finished(), "nothing has happened since fault {seen}");
+                let engine = sh.clone();
+                std::thread::spawn(move || engine.count_numeric_fault()).join().unwrap();
+                assert_eq!(tokio::time::timeout(within, early).await.expect("the waiter was not woken").unwrap(), seen + 1);
+            }
+            // Whoever was busy hears of all of them at once, and of the engine's health nothing.
+            assert_eq!(tokio::time::timeout(within, sh.numeric_faults(0)).await, Ok(3));
+            let stats = locked(&sh.stats).clone();
+            assert_eq!((stats.numeric_faults, stats.failed, sh.health()), (3, 0, Health::Starting));
         });
     }
 

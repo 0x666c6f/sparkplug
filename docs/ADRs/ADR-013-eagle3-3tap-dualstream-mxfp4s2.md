@@ -573,7 +573,8 @@ order.
 
 ### 8.4 Taps and fusion
 
-The hybrid program uses four additional launches per trunk pass that feeds the drafter. The
+The hybrid program uses four additional launches per trunk pass that feeds the drafter. In a packed
+prefill pass the last two, slot 2 and the projection, run once for each run of prompts that feeds it. The
 implementation in `sparkplug-cuda/kernels/eagle3.cu` preserves the FP32 addition order of
 `forward.rs`. Each activation row has its own projection work. The single weight pass in §2.5
 is a budget assumption, and G-TAP2 and G-TAP3 remain open.
@@ -586,7 +587,8 @@ is a budget assumption, and G-TAP2 and G-TAP3 remain open.
 - Standalone K02 operation `SPK_RN_TAP` (64, since 32 is `SPK_RN_SUM`) writes one unit-normalized
   third of each row. Slots 0 and 1 read `xa` immediately after the mixer reads of blocks 3 and 21
   for the stock taps. They survive host sampling and head retries. Slot 2 reads `fin` in
-  `mtp_append`, leaving the target head's input intact.
+  `mtp_append`, leaving the target head's input intact. A run that begins inside a packed pass
+  reads `fin` and its rows of `mtp_hcat` from there on.
 - K03 and K04 dispatch `SPK_EPI_ADD_ROUNDED_BF16` to the same projection kernel for each format.
   It rounds the dot to BF16, adds `fin` in FP32, then rounds again. Only trunk rows reach
   `mtp_append`. Chained drafts keep calling `mtp_input` with the block's own output.

@@ -15,6 +15,9 @@
 //!   and flushing are the writer thread's, and nothing here waits for it. A slot counts as saved
 //!   when the writer has answered that its restore points are durable.
 //!
+//! Not every slot has the drafter's KV rows ([`StatePool::drafted`]). Restore points without them are
+//! filed under another name ([`bare`]), where only a request that does not draft looks for one.
+//!
 //! Everything else passes straight through: a decode step and a prefill pass do not know that the
 //! SSD prefix cache exists. It can only help. Whatever goes wrong with the drive, `acquire` returns
 //! the inner pool's lease or a better one, never an error of its own.
@@ -24,6 +27,7 @@
 //! after its lease ended in a fault, and none at all once the device has failed a call. Doubt can also
 //! come late, from a device that computes wrong things and reports no error. For that there is
 //! [`SsdMonitor::distrust`], which takes back what was written.
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -43,7 +47,7 @@ use crate::format::strip_start;
 use crate::key::{chain, child_key};
 use crate::store::{add, set, WeakSsdPrefixCache};
 use crate::{
-    Chunk, Key, Kind, Layout, Namespace, NamespaceBuilder, OpenReport, Receipt, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdCacheError,
+    Chunk, Key, Kind, Layout, Namespace, NamespaceBuilder, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdCacheError,
     SsdPrefixCache, Stats,
 };
 
@@ -167,24 +171,23 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         self.inner.geometry()
     }
 
-    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-        let Some(ssd) = &mut self.ssd else { return self.inner.acquire(prompt, policy, sink) };
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        let Some(ssd) = &mut self.ssd else { return self.inner.acquire_for(prompt, policy, drafts, sink) };
         ssd.epoch += 1;
-        let mut lease = ssd.checked(self.inner.acquire(prompt, policy, sink))?;
+        let mut lease = ssd.checked(self.inner.acquire_for(prompt, policy, drafts, sink))?;
         ssd.taken(&lease, policy);
         if policy != CachePolicy::Bypass {
-            ssd.restore(&mut self.inner, prompt, &mut lease, sink);
+            ssd.restore(&mut self.inner, prompt, drafts, &mut lease, sink);
         }
         ssd.started(&lease, prompt.len() as Position);
         Ok(lease)
     }
 
-    fn beyond_slots(&self, prompt: &[TokenId], at: Position) -> Option<Position> {
-        // As in `acquire`: first the pool below, then what the drive has above that.
-        let ram = self.inner.beyond_slots(prompt, at);
-        let limit = (prompt.len() as Position).saturating_sub(1);
-        let found = self.ssd.as_ref().and_then(|ssd| ssd.cache.find(prompt, ram.unwrap_or(at), limit, ssd.min_gain));
-        found.map(|found| found.position()).or(ram)
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
+        // As in `acquire_for`: first the pool below, then what the drive has above that.
+        let ram = self.inner.beyond_slots(prompt, at, drafts);
+        let found = self.ssd.as_ref().and_then(|ssd| ssd.find(prompt, drafts, ram.unwrap_or(at)));
+        found.map(|(found, _)| found.position()).or(ram)
     }
 
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
@@ -221,8 +224,8 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         self.inner.checkpoint_staging()
     }
 
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
-        let absorbed = self.inner.absorb_checkpoints(lease, positions, sink);
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        let absorbed = self.inner.absorb_checkpoints_at(lease, record, positions, sink);
         let Some(ssd) = &mut self.ssd else { return absorbed };
         ssd.epoch += 1;
         ssd.checked(absorbed)
@@ -272,6 +275,10 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
 
     fn history(&self, slot: SlotId) -> Vec<TokenId> {
         self.inner.history(slot)
+    }
+
+    fn drafted(&self, slot: SlotId) -> Position {
+        self.inner.drafted(slot)
     }
 
     fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
@@ -625,20 +632,29 @@ impl Ssd {
 
     // ---- restore -------------------------------------------------------------------------------
 
+    /// The deepest restore point worth reading for a prompt of which `ram` tokens are there, and the name
+    /// the prompt goes by where it was found.
+    fn find<'a>(&self, prompt: &'a [TokenId], drafts: bool, ram: Position) -> Option<(Restore, Cow<'a, [TokenId]>)> {
+        // The last token of the prompt is always computed: its logits are needed.
+        let limit = (prompt.len() as Position).saturating_sub(1);
+        let find = |name: Cow<'a, [TokenId]>| Some((self.cache.find(&name, ram, limit, self.min_gain)?, name));
+        let whole = find(prompt.into());
+        let other = if drafts { None } else { find(bare(prompt.to_vec()).into()) };
+        [other, whole].into_iter().flatten().max_by_key(|(found, _)| found.position())
+    }
+
     /// Takes a fresh lease as far as the SSD prefix cache can. If anything fails, the lease stays
     /// what the inner pool made it: the KV rows written by then lie past the end of its history,
     /// and its GDP state was not touched.
-    fn restore<P: StatePool>(&mut self, inner: &mut P, prompt: &[TokenId], lease: &mut SlotLease, backend: &mut dyn Backend) {
+    fn restore<P: StatePool>(&mut self, inner: &mut P, prompt: &[TokenId], drafts: bool, lease: &mut SlotLease, backend: &mut dyn Backend) {
         let ram = lease.restored_to;
-        // The last token of the prompt is always computed: its logits are needed.
-        let limit = (prompt.len() as Position).saturating_sub(1);
-        let Some(found) = self.cache.find(prompt, ram, limit, self.min_gain) else { return };
+        let Some((found, name)) = self.find(prompt, drafts, ram) else { return };
         let at = found.position();
         let view = inner.slot_view(lease);
         let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
         let state = view.ring + entry as u64 * self.geometry.recurrent_bytes;
         let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state, start: 0, end: 0 };
-        if let Err(error) = found.run(prompt, &mut slot) {
+        if let Err(error) = found.run(&name, &mut slot) {
             self.device_failed |= matches!(error, RestoreError::Sink(_));
             add(&self.counters.failed_restores, 1);
             tracing::warn!(position = at, %error, "SSD prefix cache: restore failed; the prompt is computed instead");
@@ -802,11 +818,7 @@ impl Ssd {
             held.into_iter().filter(|&(at, kind, _)| kept(at, kind) && self.cache.fits_path(at)).map(|(at, _, dev)| (at, dev)).collect();
         points.sort_unstable();
         let end = points.last()?.0 as usize;
-        let mut tokens = inner.history(slot);
-        if tokens.len() < end {
-            return None;
-        }
-        tokens.truncate(end);
+        let tokens = filed(inner, slot, end)?;
         let root = self.cache.root();
         let keys: Vec<Key> = chain(root, &tokens, grid as usize).collect();
         let written = self.cache.present(&keys) as Position * grid;
@@ -827,6 +839,25 @@ impl Ssd {
             epoch: self.epoch,
         })
     }
+}
+
+/// The name on the drive of a prefix without the drafter's KV rows: its tokens, the first with the top bit
+/// flipped, which no token of a vocabulary has set.
+fn bare(mut tokens: Vec<TokenId>) -> Vec<TokenId> {
+    if let Some(first) = tokens.first_mut() {
+        *first ^= 1 << 31;
+    }
+    tokens
+}
+
+/// The name of the first `end` tokens of a slot, if it has that many.
+fn filed<P: StatePool>(inner: &P, slot: SlotId, end: usize) -> Option<Vec<TokenId>> {
+    let mut tokens = inner.history(slot);
+    if tokens.len() < end {
+        return None;
+    }
+    tokens.truncate(end);
+    Some(if inner.drafted(slot) < end as Position { bare(tokens) } else { tokens })
 }
 
 // ---- copies ------------------------------------------------------------------------------------
@@ -961,7 +992,7 @@ impl RestoreSink for SlotSink<'_> {
 /// An idle slot on its way to the SSD.
 struct Spill {
     slot: SlotId,
-    /// Its history up to the deepest restore point.
+    /// Its history up to the deepest restore point, as it is filed ([`filed`]).
     tokens: Vec<TokenId>,
     /// The prefix key of every grid position of `tokens`.
     keys: Vec<Key>,
@@ -1011,7 +1042,8 @@ impl Spill {
 
     fn is_still_there<P: StatePool>(&self, inner: &P) -> bool {
         let held = inner.checkpoints(self.slot);
-        self.points.iter().all(|&(at, dev)| held.iter().any(|c| c.0 == at && c.2 == dev)) && inner.history(self.slot).starts_with(&self.tokens)
+        self.points.iter().all(|&(at, dev)| held.iter().any(|c| c.0 == at && c.2 == dev))
+            && filed(inner, self.slot, self.tokens.len()).as_ref() == Some(&self.tokens)
     }
 
     /// The chunk being filled, if another record of `kind` fits, or a fresh one. `None` while the

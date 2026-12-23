@@ -24,7 +24,7 @@ struct Round {
     programs: Vec<Vec<u64>>,
 }
 
-/// One prefill pass.
+/// One prompt segment in a prefill pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pass {
     request: u64,
@@ -68,17 +68,13 @@ fn rounds(r: &Rig) -> Vec<Round> {
     out
 }
 
-/// `(request, rows)` of every prefill pass.
+/// `(request, rows)` of every prefill segment.
 fn passes(rounds: &[Round]) -> Vec<(u64, u64)> {
     rounds.iter().flat_map(|r| &r.passes).map(|p| (p.request, p.rows)).collect()
 }
 
-/// What a prefill pass costs whatever its length, in rows (ARCHITECTURE.md §7.3).
-const PASS: u64 = 192;
-
-/// What a stream is promised: a step in every round from its first to its last. Between two of them the
-/// engine runs one prefill pass of at most `limit` rows, or several short ones that together are worth no
-/// more, and no more step programs than there are for the others.
+/// Every stream gets a step per round, with at most one shared budget of prefill
+/// rows between steps and no more step programs than the others need.
 fn assert_fair(rounds: &[Round], limit: u64) {
     let everyone: BTreeSet<u64> = rounds.iter().flat_map(Round::streams).collect();
     for id in everyone {
@@ -93,9 +89,8 @@ fn assert_fair(rounds: &[Round], limit: u64) {
             let (programs, others) = (w[0].programs.len() - 1 - before + after, w[0].programs.len().max(w[1].programs.len()) - 1);
             assert!(programs <= others, "request {id} waited for {programs} programs, and there are {others} others: {w:?}");
             let passes = &w[1].passes;
-            assert!(passes.iter().all(|p| p.rows <= limit), "request {id} waited for a pass of more than {limit} rows: {passes:?}");
-            let worth: u64 = passes.iter().map(|p| p.rows + PASS).sum();
-            assert!(passes.len() <= 1 || worth <= limit, "request {id} waited for {} prefill passes: {passes:?}", passes.len());
+            let rows: u64 = passes.iter().map(|p| p.rows).sum();
+            assert!(rows <= limit, "request {id} waited for {rows} rows with a limit of {limit}: {passes:?}");
         }
     }
 }
@@ -162,8 +157,8 @@ fn s1_a_stream_waits_for_one_short_pass_between_two_tokens() {
         assert_eq!(emitted_tokens(&stream.collect_blocking()), alone(&[fixed(&r.prompt("the stream that was here first"), 90)])[0]);
         let rounds = rounds(&r);
         assert_fair(&rounds, 48);
-        // 1 pass for the stream; the prompts of 100 … 280 tokens take 3, 3, 4, 4, 5, 6 and 6.
-        assert_eq!(passes(&rounds).len(), 1 + 31);
+        // The stream's pass, then 1,323 prompt rows in passes of 48.
+        assert_eq!(r.engine.stats().prefill_passes, 1 + 1_323u64.div_ceil(48));
         assert!(rounds.iter().any(|r| r.programs.len() == 1 && r.programs[0].len() == 8), "the eight never decoded together");
     }
 }
@@ -194,8 +189,7 @@ fn s2_a_prompt_that_keeps_nobody_waiting_is_read_in_full_passes() {
     second.collect_blocking();
     assert_eq!(passes(&rounds(&r))[1..], [(2, 64), (2, 64), (2, 21)]);
 
-    // And one pass at a time, though three of these would fit: whoever gets a first token is a stream
-    // from then on, and waits like one.
+    // Without a stream, the short prompts and the long one's remainder fit one full pass.
     let on = Arc::new(AtomicBool::new(true));
     let pause_on = Some(armed(&on, prefill_start()));
     let r = rig_with(RigOptions { slots: 8, max_prefill_rows: 640, interleaved_prefill_rows: Some(400), pause_on, ..Default::default() });
@@ -207,7 +201,11 @@ fn s2_a_prompt_that_keeps_nobody_waiting_is_read_in_full_passes() {
     gs.into_iter().for_each(|g| drop(g.collect_blocking()));
     let rounds = rounds(&r);
     assert_fair(&rounds, 400);
-    assert_eq!(passes(&rounds)[..3], [(1, 640), (2, 12), (1, 359)]);
+    let mut expected = vec![(1, 640)];
+    expected.extend((2..=8).map(|id| (id, 12)));
+    expected.push((1, 359));
+    assert_eq!(passes(&rounds), expected);
+    assert_eq!(r.engine.stats().prefill_passes, 2);
 }
 
 /// S-3: a short prompt does not wait for the whole of a long one ahead of it, and the short ones
@@ -228,8 +226,10 @@ fn s3_a_short_prompt_passes_a_long_one_without_stopping_it() {
         let before = order[..at].iter().filter(|&&x| x == long_id).count();
         assert!(before <= n + 1, "short prompt {n} waited for {before} passes of the long one: {order:?}");
     }
-    let until = order.iter().rposition(|&x| x == long_id).unwrap();
-    assert!(order[..until].windows(2).all(|w| w.contains(&long_id)), "the long prompt lost two turns in a row: {order:?}");
+    let rounds = rounds(&r);
+    let reads_long = |r: &Round| r.passes.iter().any(|p| p.request == long_id);
+    let until = rounds.iter().rposition(reads_long).unwrap();
+    assert!(rounds[1..=until].windows(2).all(|w| w.iter().any(reads_long)), "the long prompt lost two rounds in a row: {order:?}");
 }
 
 /// S-4: prompts of one length that arrive together get their first tokens one after the other in
@@ -243,7 +243,7 @@ fn s4_equal_prompts_are_read_one_after_the_other() {
     gs.into_iter().for_each(|g| drop(g.collect_blocking()));
     stream.collect_blocking();
     let mut order: Vec<u64> = passes(&rounds(&r)).iter().map(|p| p.0).skip(1).collect();
-    assert_eq!(order.len(), 4 * 7);
+    assert_eq!(r.engine.stats().prefill_passes, 1 + (4 * 199u64).div_ceil(32));
     order.dedup();
     assert_eq!(order, ids);
 }
@@ -470,9 +470,9 @@ fn mixed_traffic(slots: u32, k: u8) {
 /// stream once for each prompt ahead of it.
 #[test]
 fn s9_short_prompts_that_arrive_together_share_a_round() {
-    for (slots, shares) in [(4, vec![3]), (8, vec![5, 2]), (16, vec![5, 5, 5])] {
+    for slots in [4, 8, 16] {
         let (r, stream, go) = held_stream(RigOptions { slots, max_concurrency: Some(slots), default_k: 2, ..Default::default() }, 60);
-        // Five passes of 11 rows are worth 1,015 of the 1,024.
+        // All the short prompts together fit in one pass, even beyond the decode entry limit.
         let requests: Vec<_> = (1..slots as usize).map(|i| fixed(&distinct(&r, i, 12), 20)).collect();
         answers(&r, go, &requests);
         stream.collect_blocking();
@@ -480,7 +480,8 @@ fn s9_short_prompts_that_arrive_together_share_a_round() {
         assert_fair(&rounds, 1_024);
         // Without the first round, which read the stream's own prompt.
         let shared: Vec<usize> = rounds[1..].iter().map(|r| r.passes.len()).filter(|&n| n > 0).collect();
-        assert_eq!(shared, shares, "at c{slots}");
+        assert_eq!(shared, [slots as usize - 1], "at c{slots}");
+        assert_eq!(r.engine.stats().prefill_passes, 2);
     }
 }
 
