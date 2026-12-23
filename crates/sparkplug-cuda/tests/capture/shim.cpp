@@ -1,3 +1,4 @@
+#include "memory.h"
 #include "../../shim/rt.cpp"
 
 extern "C" void fail_next_begin() { fail_begin = true; }
