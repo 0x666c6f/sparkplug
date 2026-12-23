@@ -249,7 +249,7 @@ pub(crate) mod tests {
     pub(crate) const GEOMETRY: StateGeometry =
         StateGeometry { kv_layers: 9, kv_row_bytes: 528, index_key_bytes: 132, recurrent_bytes: 28_409_856, checkpoint_grid: 64, ring_entries: 4 };
 
-    /// The index of the stock artifact.
+    /// The index of the NemoChonk-Nano artifact of recipe `w25-int4-mxfp8`.
     pub(crate) fn nemochonk() -> Vec<TensorDesc> {
         let formats: Vec<TensorFormat> = (0..64).filter_map(TensorFormat::from_u16).collect();
         let mut out = vec![];
@@ -286,10 +286,10 @@ pub(crate) mod tests {
 
     pub(crate) fn facts() -> EngineFacts {
         static FACTS: OnceLock<EngineFacts> = OnceLock::new();
-        FACTS.get_or_init(stock).clone()
+        FACTS.get_or_init(nemochonk_facts).clone()
     }
 
-    fn stock() -> EngineFacts {
+    fn nemochonk_facts() -> EngineFacts {
         // Later versions of the engine have more fields than this test names.
         let mut info = crate::testing::engine().info().clone();
         (info.name, info.backend) = ("nemochonk-nano".into(), "CUDA".into());
@@ -307,7 +307,7 @@ pub(crate) mod tests {
 
     /// The table of the design, to the byte.
     #[test]
-    fn the_stock_weights_add_up_by_component() {
+    fn the_weights_of_nemochonk_add_up_by_component() {
         let w = weights();
         assert_eq!((w.bytes, w.tensors, w.integrity.matched_at_start), (31_754_837_438, 666, 666));
         let mut sums: BTreeMap<&str, u64> = BTreeMap::new();

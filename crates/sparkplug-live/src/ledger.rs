@@ -390,15 +390,15 @@ pub(crate) mod tests {
     use sparkplug_core::weights::{TensorDesc, WeightStore};
     use sparkplug_core::{ArchError, ArchId, ArchSpec, BoundArch, RecipeId, ScratchMap, ScratchPlan, TensorReq};
 
-    /// The stock model as far as its memory goes. Its scratch is made up, but grows with the same settings as the real one.
-    struct Stock(ArchSpec);
+    /// NemoChonk-Nano as far as its memory goes. Its scratch is made up, but grows with the same settings as the real one.
+    struct Nano(ArchSpec);
 
-    fn stock() -> Arc<dyn ModelArch> {
+    fn nano() -> Arc<dyn ModelArch> {
         let spec = crate::testing::arch().spec().clone();
-        Arc::new(Stock(ArchSpec { max_context: 131_072, n_blocks: 40, max_k: 2, ..spec }))
+        Arc::new(Nano(ArchSpec { max_context: 131_072, n_blocks: 40, max_k: 2, ..spec }))
     }
 
-    impl ModelArch for Stock {
+    impl ModelArch for Nano {
         fn id(&self) -> ArchId {
             ArchId::NEMOCHONK_NANO
         }
@@ -457,9 +457,9 @@ pub(crate) mod tests {
         MemoryPlan::new(arch, payload_span, true, a.slots, a.checkpoint_budget, limits)
     }
 
-    /// The plan of the stock model with so many slots, made when 120 GiB were free.
-    pub(crate) fn stock_plan(slots: u32) -> MemoryPlan {
-        MemoryPlan { available_before: Some(120 << 30), ..plan(stock(), PAYLOAD_SPAN, &Flags { slots, ..DEFAULTS }) }
+    /// The plan of NemoChonk-Nano with so many slots, made when 120 GiB were free.
+    pub(crate) fn nano_plan(slots: u32) -> MemoryPlan {
+        MemoryPlan { available_before: Some(120 << 30), ..plan(nano(), PAYLOAD_SPAN, &Flags { slots, ..DEFAULTS }) }
     }
 
     fn ledger(plan: MemoryPlan) -> Ledger {
@@ -484,7 +484,7 @@ pub(crate) mod tests {
     fn the_device_rows_are_the_doctors_plan_to_the_byte() {
         let small = Flags { slots: 3, max_concurrency: 2, step_batch: 8, max_context: 16_384, checkpoint_budget: 1 << 20, max_prefill_rows: 512 };
         let wide = Flags { slots: 16, max_concurrency: 16, step_batch: 4, checkpoint_budget: 9_000_000_000, max_prefill_rows: 4_096, ..DEFAULTS };
-        for arch in [stock(), crate::testing::arch()] {
+        for arch in [nano(), crate::testing::arch()] {
             for flags in [DEFAULTS, small, wide] {
                 let page = Page::default();
                 let rows = ledger(plan(arch.clone(), PAYLOAD_SPAN, &flags)).rows(&readings(&page));
@@ -498,12 +498,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// The figures of the design for the stock model with the default flags.
+    /// The figures of the design for NemoChonk-Nano as `w25-int4-mxfp8` with the default flags.
     #[test]
-    fn the_stock_model_has_the_rows_of_the_design() {
+    fn nemochonk_has_the_rows_of_the_design() {
         let mut page = Page::default();
         page.read("sparkplug_ram_tier_budget_bytes 8e9\nsparkplug_ram_tier_used_bytes 5e8\nsparkplug_ssd_prefix_cache_budget_bytes 0\n");
-        let mut plan = plan(stock(), PAYLOAD_SPAN, &DEFAULTS);
+        let mut plan = plan(nano(), PAYLOAD_SPAN, &DEFAULTS);
         plan.files.push(FileRow { id: "artifact_cache".into(), path: "/none".into(), range: 0..31_794_925_568 });
         plan.available_before = Some(120 << 30);
         let l = ledger(plan);
@@ -523,7 +523,7 @@ pub(crate) mod tests {
         let device: u64 = m.rows.iter().filter(|r| r.place == Place::Device || r.id == "staging").map(|r| r.reserved_bytes).sum();
         assert_eq!(m.unexplained_bytes, Some((50i64 << 30) - device as i64 - (400 << 20)));
 
-        let needed = |flags: &Flags| doctor(stock().as_ref(), PAYLOAD_SPAN, flags).iter().sum::<u64>() + 8_000_000_000;
+        let needed = |flags: &Flags| doctor(nano().as_ref(), PAYLOAD_SPAN, flags).iter().sum::<u64>() + 8_000_000_000;
         let v: Value = serde_json::from_str(&l.json(&m, &[("Rss".into(), 5)])).unwrap();
         assert_eq!(v["planned_bytes"], needed(&DEFAULTS));
         assert_eq!((&v["one_more_slot_bytes"], &v["mappings"]["Rss"], &v["schema"]), (&892_207_104u64.into(), &5.into(), &1.into()));
@@ -538,7 +538,7 @@ pub(crate) mod tests {
     #[test]
     fn the_rows_of_the_reference_backend_are_in_the_process() {
         let page = with_ram_tier(0);
-        let l = ledger(MemoryPlan { on_device: false, available_before: Some(71 << 30), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
+        let l = ledger(MemoryPlan { on_device: false, available_before: Some(71 << 30), ..plan(nano(), PAYLOAD_SPAN, &DEFAULTS) });
         let m = l.memory(readings(&page));
         assert!(m.rows.iter().all(|r| r.place != Place::Device && r.id != "shim" && r.id != "staging"));
         assert_eq!(m.rows[0], MemoryRow { id: "weights".into(), place: Place::PageCache, reserved_bytes: PAYLOAD_SPAN, used_bytes: None });
@@ -553,7 +553,7 @@ pub(crate) mod tests {
         tensors.push(TensorDesc { role: 0xAC, layer: 1, bytes: TABLE, ..tensors[0].clone() });
         let (w, page) = (Weights::of(&tensors, 40, 0), Page::default());
         let row = |on_device| {
-            let plan = MemoryPlan { on_device, ..plan(stock(), PAYLOAD_SPAN + TABLE, &DEFAULTS) };
+            let plan = MemoryPlan { on_device, ..plan(nano(), PAYLOAD_SPAN + TABLE, &DEFAULTS) };
             Ledger::new(plan, &facts(), &w).rows(&readings(&page)).swap_remove(0)
         };
         assert_eq!((row(true).reserved_bytes, row(true).used_bytes), (PAYLOAD_SPAN, Some(31_754_837_438)));
@@ -563,7 +563,7 @@ pub(crate) mod tests {
     #[test]
     fn a_gpu_with_memory_of_its_own_holds_the_rows_there() {
         let page = Page::default();
-        let l = ledger(MemoryPlan { available_before: Some(71 << 30), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
+        let l = ledger(MemoryPlan { available_before: Some(71 << 30), ..plan(nano(), PAYLOAD_SPAN, &DEFAULTS) });
         let vram = Some(Vram { total_bytes: 80 << 30, used_bytes: 45 << 30, free_bytes: 35 << 30 });
         let m = l.memory(Readings { vram, ..readings(&page) });
         assert_eq!((m.vram, m.unexplained_bytes), (vram, Some((1i64 << 30) - (16 << 20) - (400 << 20))));
@@ -574,14 +574,14 @@ pub(crate) mod tests {
     fn what_fits_is_asked_of_the_memory_that_holds_the_rows() {
         let small = Flags { slots: 2, max_concurrency: 2, max_context: 8_192, checkpoint_budget: 1 << 30, ..DEFAULTS };
         let span = 12 << 30;
-        let l = ledger(plan(stock(), span, &small));
+        let l = ledger(plan(nano(), span, &small));
         let page = Page::default();
         let machine = Machine { total: 512 << 30, available: 400 << 30, ..Default::default() };
         let (total, held) = (24u64 << 30, l.reserved(0) - SPK_STAGING_BYTES);
         let vram = Some(Vram { total_bytes: total, used_bytes: held, free_bytes: total - held });
         let m = l.memory(Readings { machine, vram, ..readings(&page) });
         let v: Value = serde_json::from_str(&l.json(&m, &[])).unwrap();
-        let needed = |flags: &Flags| doctor(stock().as_ref(), span - weights().in_file(), flags).iter().sum::<u64>();
+        let needed = |flags: &Flags| doctor(nano().as_ref(), span - weights().in_file(), flags).iter().sum::<u64>();
         let fits = |slots, max_context| needed(&Flags { slots, max_context, ..small }) + total / 20 <= total;
         let slots = v["fits"]["slots"].as_u64().unwrap() as u32;
         assert!(fits(slots, 8_192) && !fits(slots + 1, 8_192) && (3..64).contains(&slots), "{slots}");
@@ -592,7 +592,7 @@ pub(crate) mod tests {
     /// `/proc` and the driver may say anything: no sum with their figures wraps.
     #[test]
     fn a_memory_beyond_all_measure_has_room_for_everything() {
-        let (page, l) = (with_ram_tier(0), ledger(stock_plan(8)));
+        let (page, l) = (with_ram_tier(0), ledger(nano_plan(8)));
         for bytes in [u64::MAX, 1 << 63] {
             let machine = Machine { total: bytes, available: bytes, ..Default::default() };
             let process = Process { anonymous: bytes, ..Default::default() };
@@ -612,7 +612,7 @@ pub(crate) mod tests {
         let fine = || readings(&page);
         let no_process = || Readings { process: Process::default(), ..fine() };
         let no_machine = || Readings { machine: Machine::default(), ..fine() };
-        let mut l = ledger(stock_plan(8));
+        let mut l = ledger(nano_plan(8));
         for unread in [no_process(), no_machine()] {
             assert_eq!(l.memory(unread).unexplained_bytes, None);
         }
@@ -639,7 +639,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_ram_tier_that_fills_is_no_memory_that_grows() {
-        let mut l = ledger(stock_plan(8));
+        let mut l = ledger(nano_plan(8));
         let without = l.memory(readings(&Page::default())).unexplained_bytes.unwrap();
         for minute in 0..40 {
             // It fills within a quarter of an hour, and is empty again at the end.
@@ -653,14 +653,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_start_with_little_memory_left_is_tight() {
-        let start = |before: u64| ledger(MemoryPlan { available_before: Some(before), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
+        let start = |before: u64| ledger(MemoryPlan { available_before: Some(before), ..plan(nano(), PAYLOAD_SPAN, &DEFAULTS) });
         let total = 128u64 << 30;
-        let needed = doctor(stock().as_ref(), PAYLOAD_SPAN, &DEFAULTS).iter().sum::<u64>() + total / 20;
+        let needed = doctor(nano().as_ref(), PAYLOAD_SPAN, &DEFAULTS).iter().sum::<u64>() + total / 20;
         let none = Page::default();
         assert_eq!(start(needed).tight_start(total, &none), None);
         assert_eq!(start(needed - 1).tight_start(total, &none), Some((needed - 1, needed)));
         assert_eq!(start(needed).tight_start(total, &with_ram_tier(0)), Some((needed, needed + 8_000_000_000)));
-        assert_eq!(ledger(plan(stock(), PAYLOAD_SPAN, &DEFAULTS)).tight_start(total, &none), None, "nobody looked");
+        assert_eq!(ledger(plan(nano(), PAYLOAD_SPAN, &DEFAULTS)).tight_start(total, &none), None, "nobody looked");
     }
 
     /// Minutes of `at(minute)` MiB, all with requests.

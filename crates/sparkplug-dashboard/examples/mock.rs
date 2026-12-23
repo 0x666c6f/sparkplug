@@ -1148,7 +1148,7 @@ impl World {
             add("attention", &all, "MXFP8_T16", 4, 70_000_000);
             add("norms", &all, "RAW_F32", 2, 156_250);
         } else {
-            // As in the index of the stock artifact.
+            // As in the index of the NemoChonk-Nano artifact of recipe `w25-int4-mxfp8`.
             let gdp: Vec<u32> = (0..40).filter(|b| !DSA.contains(b)).collect();
             add("experts", &MOE, "W25Q2", 1, 905_969_664);
             add("drafter_experts", &[40], "MXFP4", 1, 1_711_276_032);
