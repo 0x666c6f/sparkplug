@@ -372,6 +372,19 @@ class Scenarios(Named):
         self.assertTrue(named)
         self.assertLessEqual(named, {rule["alert"] for rule in rules})
 
+    def test_every_alert_fires_in_one_of_them(self):
+        # A rule that is only ever seen silent may be one that cannot fire, and one that is only seen firing may always fire.
+        # So each scenario looks once at a time when nothing fires, and what is expected to fire stands in exp_samples.
+        firing, fire = 'ALERTS{alertstate="firing"}', set()
+        for case in re.split(r"^  - name: ", self.text, flags=re.M)[1:]:
+            name = case.splitlines()[0]
+            looks = re.findall(r"expr: '([^\n]*)'\n +exp_samples: \[(.*)\]", case) + re.findall(r"expr: '([^\n]*)', exp_samples: \[(.*)\]", case)
+            self.assertEqual(len(looks), len(re.findall(r"\bexp_samples:", case)), f"{name}: a look that this test cannot read")
+            expected = [found for expr, found in looks if firing in expr]
+            self.assertIn("", expected, f"{name}: nothing is ever silent")
+            fire.update(alert for found in expected for alert in re.findall(r'alertname="(\w+)"', found))
+        self.assertEqual({rule["alert"] for rule in rules} - fire, set())
+
     def test_every_rule_finds_what_it_looks_at(self):
         there = [(selector.name, {label: value for label, _, value in selector.matchers}) for _, selector in self.given]
         without = set()
@@ -379,8 +392,8 @@ class Scenarios(Named):
             for selector in promql.Query(rule["expr"]).selectors:
                 if not any(name == selector.name and takes(selector, labels) for name, labels in there):
                     without.add(rule["alert"])
-        # A rule that no scenario has the series for is never tried. There is one, which compares an hour with the day before it.
-        self.assertEqual(without, {"SparkplugStepSlower"})
+        # A rule that no scenario has the series for is never tried.
+        self.assertEqual(without, set())
 
 
 class Texts(unittest.TestCase):
