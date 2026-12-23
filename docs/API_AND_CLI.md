@@ -1192,7 +1192,10 @@ With `"stream": true` the answer is the API's named events, and no `data: [DONE]
 read (with the usage of the prompt), then per block `content_block_start`, `content_block_delta` (`thinking_delta` and a
 last `signature_delta`, `text_delta`, `input_json_delta`) and `content_block_stop`, then `message_delta` with
 `stop_reason`, `stop_sequence` and `usage.output_tokens`, then `message_stop`. While the request waits for its first
-token, `event: ping` takes the place of the comment of §6.3. An error in the middle is a last `event: error`.
+token, `event: ping` takes the place of the comment of §6.3. An error in the middle is a last
+`event: error`, at once: the block that is open gets no `content_block_stop`, and there is no `message_delta` or
+`message_stop`. Anthropic's documentation does not say whether an open block is closed first; its SDKs raise the error
+where it stands and read no further.
 
 **The cache.** The prefix cache works without `cache_control`: every request leaves its prompt in its slot (unless
 `x_cache` says otherwise) and the next one goes on from the longest prefix of which a slot has a checkpoint: the end of a
