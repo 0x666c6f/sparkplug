@@ -347,9 +347,10 @@ the same places. The replay measures how much that is, and its texts can be as l
 
 **What it does not say.** How long a step takes: that is for the device. What `--mtp-k` leaves to the
 engine: its default prices K step by step, and a walk has one K. What the Q2 screen of the draft head (L1)
-misses: the replay takes the exact argmax. And a shard has the taps of a prefill, which on a device may
-differ from a step's in the last bits. No shard of the real trunk exists yet either. `sparkplug export-taps`
-writes them (§8.4), but its capture has not run on a GPU.
+misses: the replay takes the exact argmax. And a shard has the taps of a prefill, which on a device differ
+from a step's by more than the last bits: on a GB10 by 3.4% at layer 20 and 2.6% at layer 39 (relative L2 norm,
+the mean of 155 rows of NemoChonk-Nano, up to 31% in one row), with the same best token in every row
+`[MEASURED]`. `sparkplug export-taps` writes the shards of the real trunk (§8.4).
 
 **2026-12-23:** `walk_priced` prices K too. What it cannot say is which K the engine picks where other streams share the
 program, or where the draft head has its Q2 screen. Since ba361fc the screen says how likely each draft is right, and the
@@ -708,7 +709,8 @@ is a budget assumption, and G-TAP2 and G-TAP3 remain open.
   normalizes. Then it has K13 make the full logits of `fin`, four rows a launch and without a control block. It
   refuses to capture a graph, so the engine runs its steps launch by launch. Nothing in `sparkplug-cuda` knows of
   it. On the reference backend a shard has the bits that an engine without the capture computes token by token,
-  taps and logits. The device has not run it.
+  taps and logits. On a GB10 the launches of the capture are within the tolerances of `--backend shadow`, and a
+  shard has the same bits with one stream and with two, and from one run to the next `[MEASURED]`.
 
 ### 8.5 MXFP4-S2 in K08 (`kernels/k08_s2.cu`; the entry point is in `kernels/k06_experts.cu`)
 

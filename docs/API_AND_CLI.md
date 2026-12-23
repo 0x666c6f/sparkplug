@@ -466,7 +466,15 @@ The engine itself reads the sequences, each as a request of its own that starts 
 nothing from the prefix cache. The taps are the three vectors that the engine's own 3-tap drafter reads: what the
 mixers of the blocks behind the first two layers read, and the final readout. The predictions are those of the full
 head on that readout. So a shard has the bits of an engine that was started with the same flags, on the reference
-backend and on a device alike, and the artifact needs no drafter. The capture has not run on a GPU yet.
+backend and on a device alike, and the artifact needs no drafter.
+
+On a GB10 the capture of NemoChonk-Nano gives the same bits from one run to the next and with `--no-dual-stream`,
+and every launch of three short sequences is within the tolerances of `--backend shadow`. A row takes 18,820 bytes
+with the 64 predictions of the default, 17.5 GiB for a million tokens, and sequences of thousands of tokens are
+written at about 1,100 tokens a second. All rows of a sequence but its last are rows of a prefill pass. A decode step
+makes the same row with other kernels, so what the drafter of a running engine reads differs from a shard by about
+3 % at layers 20 and 39 and 0.2 % at layer 2 (relative L2 norm, the mean of 155 rows), and by up to 31 % in a single
+row. The best token is the same in all 155.
 
 The model and the whole input are checked before the weights are loaded, and the input is held in memory. A
 sequence has at most `--max-context` − 1 tokens: the engine keeps room for one token of an answer.
@@ -487,10 +495,17 @@ sequence has at most `--max-context` − 1 tokens: the engine keeps room for one
 It prints a line for each shard and one with the totals. A shard gets its name when it is full, so an export that
 fails leaves whole shards only: the sequences of the shard that was being written go with it.
 
+With `--backend shadow` every launch of the capture runs on the device and on the reference backend, the K13 launches
+that make the predictions too. After each sequence the export asks what was compared: a comparison out of tolerance, or
+a kernel family that the device does not run, ends it with 9 before that sequence is written. The table of
+`bench --suite parity` and its verdict go to stderr at the end, whatever the end is. The reference backend takes about
+five seconds for a row of this model, so this is for a few short sequences.
+
 Exit codes: 2 for a line that is none of the above or does not fit the context, for `--taps` that do not end at
 the last layer, and for a model without taps (a dense one, Qwen4); 3 for an artifact that cannot be used; 4 for a
 backend that this build or this machine does not have; 6 for I/O, which includes an `--output` with a shard in it;
-9 for a capture that fails, with the line of its sequence.
+9 for a capture that fails and for a comparison of `--backend shadow` that is out of tolerance, with the line of its
+sequence.
 
 ---
 
