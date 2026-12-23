@@ -181,21 +181,28 @@ impl Mem {
     }
 
     pub fn read(&self, addr: Dev, len: usize) -> Result<Vec<u8>, BackendError> {
+        // A length from a descriptor: it is held to the region before anything of that size is asked for.
+        self.check(addr, len as u64, false)?;
         let mut out = vec![0u8; len];
-        self.read_into(addr, &mut out)?;
+        Self::copy_out(addr, &mut out);
         Ok(out)
     }
 
     /// [`Self::read`] into `out`: the host's reads of the control block allocate nothing.
     pub fn read_into(&self, addr: Dev, out: &mut [u8]) -> Result<(), BackendError> {
         self.check(addr, out.len() as u64, false)?;
+        Self::copy_out(addr, out);
+        Ok(())
+    }
+
+    /// Copies `out.len()` bytes at `addr`, a range that [`Self::check`] has passed.
+    fn copy_out(addr: Dev, out: &mut [u8]) {
         if !out.is_empty() {
-            // SAFETY: the range lies inside a live region (checked above); regions are either owned
+            // SAFETY: the range lies inside a live region (checked by the caller); regions are either owned
             // by this table or adopted under the caller's lifetime guarantee. We copy, so no
             // reference to the region outlives this call.
             unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         }
-        Ok(())
     }
 
     pub fn write(&mut self, addr: Dev, data: &[u8]) -> Result<(), BackendError> {
