@@ -44,7 +44,7 @@ typedef int32_t SpkStatus;
 enum { SPK_OK = 0, SPK_E_CUDA = 1, SPK_E_UNSUPPORTED = 2, SPK_E_OOM = 3,
        SPK_E_INVALID = 4, SPK_E_CAPTURE = 5, SPK_E_FAULT = 6 };
 
-typedef struct SpkRt    SpkRt;      /* opaque: context, one stream, capture state, last error */
+typedef struct SpkRt    SpkRt;      /* opaque: context, the stream and its side stream, capture state, last error */
 typedef struct SpkGraph SpkGraph;   /* opaque: cudaGraph_t + cudaGraphExec_t */
 
 typedef struct SpkDeviceInfo {
@@ -94,7 +94,8 @@ enum { SPK_MAX_ENTRIES = 16,                            /* entries of one step p
        SPK_STEP_ROWS = 32 };                            /* and its rows, all entries' windows of up to 8 together */
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
-/* Runtime functions (16: the 15 of ARCHITECTURE.md §5.2 and the residency probe's streaming read). */
+/* Runtime functions (20, ARCHITECTURE.md §5.2: the 15 as designed, the three of the dual stream, the
+ * residency probe's streaming read and the CRC32C of a device copy). */
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);
 SpkStatus   spk_rt_create(uint32_t flags, SpkRt** out);
 void        spk_rt_destroy(SpkRt* rt);
@@ -378,7 +379,7 @@ typedef struct SpkSampleArgs {
   uint32_t entry_rows;                                /* an entry may hold fewer drafts than rows - 1 */
 } SpkSampleArgs;
 
-/* Launchers (14). */
+/* Launchers (16: one for each of the 14 kernel families, and the two of the EAGLE-3 drafter). */
 SpkStatus spk_k_embed_gather  (SpkRt*, const SpkEmbedGatherArgs*);    /* K01 */
 /* EAGLE-3 specializations of K02 and K03/K04. TAP writes to the selected slot
  * (out_a) at pitch 3*d_model. ADD_ROUNDED_BF16 adds fin after BF16 projection. */

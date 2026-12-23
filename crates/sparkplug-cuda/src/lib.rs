@@ -1,4 +1,4 @@
-//! sparkplug-cuda: the CUDA backend behind the 30-function C interface of
+//! sparkplug-cuda: the CUDA backend behind the 36-function C interface of
 //! `include/sparkplug_cuda.h` (ARCHITECTURE.md §5).
 //!
 //! The `cuda` feature is opt-in. Without it (the default) the crate still compiles the header
