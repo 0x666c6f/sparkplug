@@ -40,7 +40,8 @@
 //! its window with the tokens sampled from them, so a row the verification refuses is a row the next
 //! step writes again. The second draft comes from the draft layer's own streams, one position on, and
 //! leaves nothing either. A request that does not speculate leaves the layer without rows, as the
-//! hybrid does: a later request that goes on from its prefix drafts worse there, and says the same.
+//! hybrid does: a later request that drafts resumes only as far as the layer has rows and computes the
+//! rest again (`sparkplug_core::state`), and says the same.
 //!
 //! **Windows.** A window can also hold tokens the host drafted ([`Qwen4Arch::with_window`]). It costs a
 //! ring entry a row.

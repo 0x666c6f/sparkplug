@@ -239,7 +239,8 @@ impl DenseArch {
             max_window_k: max_k,
             bos: dims.bos,
             eos: dims.eos[0],
-            // Muse-Glimmer's chat format is not one this engine renders.
+            // Muse-Glimmer's chat format is no `ChatDialect`: `serve` renders it by the artifact's own format
+            // (`sparkplug_format::chat`), and `run` and `bench` render no chat format.
             dialect: if dims.block.is_some() { ChatDialect::Raw } else { ChatDialect::MistralV15 },
         };
         DenseArch { id, spec, dims, screen, packed }
