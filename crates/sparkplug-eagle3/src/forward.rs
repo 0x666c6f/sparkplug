@@ -6,23 +6,26 @@
 //! The CPU reference of the 3-tap drafter (ADR-013 §2.3): taps → fusion → the MTP block → the head.
 //!
 //! The fusion follows spark.cu v7's kernels (BF16 at every buffer, FP32 inside); the block follows
-//! sparkplug's own reference kernels for the MTP draft step (`hybrid.rs` `mtp_append`,
-//! `mtp_attend`, `mtp_draft`; `reference/k02,k03,k05,k06,k12`), rounding where they round:
+//! sparkplug's own reference kernels for the MTP draft step (`hybrid.rs` `mtp_append`, `mtp_attend`,
+//! `mtp_ffn`, `mtp_head`; `reference/k02,k03,k05,k06,k11,k12,k13`), rounding where they round:
 //!
 //! | Value | Rounded to | As in |
 //! |---|---|---|
 //! | `[norm_e(emb) ‖ norm_h(h)]`, block input `x`, `qkv`, attention, `r1` | BF16 | K02 pair, K03, K12 |
+//! | the K and V of a row, and its indexer key | FP8, a power-of-two scale per 128 values | K11 |
 //! | router logits | FP32 | K05 |
 //! | latent `lat_a` (MXFP4 experts take FP16) | FP16 | K03 `Epi::Half` |
 //! | expert hidden `h = relu²_clamped(W1·a)·¼` | FP16 | K06/K08 |
 //! | `Σ slots (W2·h)·w·4`, latent norm, `latent_up + r1`, shared, output, `out_norm` | BF16 | K06, K03 |
 //!
-//! Attention is dense MQA over BF16 K/V rows: DSA's top-k selects every position while the
-//! drafter's context is within `topk` (2,048) — the regime of every test here — and the indexer
-//! (frozen, not in the overlay) only matters beyond it. sparkplug's K11 stores the rows in FP8;
-//! that quantization is the block's, unchanged by EAGLE-3, and K11/K12's own parity tests own it.
+//! Attention is MQA over the rows that the DSA indexer selects: all of them while the context has no more
+//! than `idx_topk` (2,048), then the `idx_topk` with the highest scores. The indexer is frozen: it is in the
+//! base, and not in a drafter's file.
+//!
+//! So [`draft`] is the engine's drafter to the bit, as the reference kernels run it. `tests/engine.rs`
+//! compares the two: what the engine stores of every row, and the output and the logits of every draft.
 use sparkplug_core::layouts::GroupMatrix;
-use sparkplug_core::numerics::{clamped_relu2_bf16, clamped_relu2_f32, round_bf16, round_f16, sigmoid};
+use sparkplug_core::numerics::{clamped_relu2_bf16, clamped_relu2_f32, e4m3_to_f32, f32_to_e4m3, round_bf16, round_f16, sigmoid};
 
 use crate::arch::Eagle3Arch;
 
@@ -78,6 +81,18 @@ pub struct Expert {
     pub w2: Vec<f32>,
 }
 
+/// The block's DSA indexer: which rows of a long context a row attends to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Indexer {
+    /// The queries `[idx_heads · idx_dim, d]`.
+    pub wq: Mat,
+    /// `wk ‖ wp` `[idx_dim + idx_heads, d]`: the key of a row, and what each head counts for it.
+    pub wk_wp: Vec<f32>,
+    /// LayerNorms, weight and bias: of the input that the queries read `[d]`, and of the keys `[idx_dim]`.
+    pub q_norm: [Vec<f32>; 2],
+    pub k_norm: [Vec<f32>; 2],
+}
+
 /// The MTP block's weights (the overlay's 24 tensors plus the frozen ones it reads).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockWeights {
@@ -91,6 +106,7 @@ pub struct BlockWeights {
     pub eagle: Mat,
     /// `wq ‖ wk ‖ wv` `[q + 2·head_dim, d]`.
     pub qkv: Mat,
+    pub indexer: Indexer,
     pub o_proj: Mat,
     pub gate: Mat,
     pub router_bias: Vec<f32>,
@@ -175,23 +191,30 @@ pub fn fuse(fc: &Mat, taps: &Taps, fin: &[f32], eps: f32) -> Vec<f32> {
     bf16(add(&f, fin))
 }
 
-/// The drafter's KV rows (BF16 values; see the module note on FP8).
+/// What the drafter's context keeps of a row, as K11 stores it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvRow {
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    /// The indexer's key.
+    pub key: Vec<f32>,
+}
+
+/// The drafter's context: a row for every position.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DraftKv {
-    pub k: Vec<Vec<f32>>,
-    pub v: Vec<Vec<f32>>,
+    pub rows: Vec<KvRow>,
 }
 
 impl DraftKv {
     pub fn len(&self) -> usize {
-        self.k.len()
+        self.rows.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.k.is_empty()
+        self.rows.is_empty()
     }
     pub fn truncate(&mut self, n: usize) {
-        self.k.truncate(n);
-        self.v.truncate(n);
+        self.rows.truncate(n);
     }
 }
 
@@ -228,44 +251,114 @@ pub fn argmax(v: &[f32]) -> usize {
     best
 }
 
-/// Dense MQA of one query row over every KV row, per K12: scores `k·q / √hd`, softmax, weighted V.
-fn attend(q: &[f32], kv: &DraftKv, heads: usize, hd: usize) -> Vec<f32> {
+/// `x` as FP8 with one scale gives it back. The scale is K11's: the power of two at or above the largest
+/// magnitude over 448, and 1 for zeros.
+fn fp8(x: &[f32]) -> Vec<f32> {
+    let amax = x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let s = f32::from_bits(((amax / 448.0).to_bits() + 0x7F_FFFF) & 0x7F80_0000);
+    let s = if s == 0.0 || !s.is_finite() { 1.0 } else { s };
+    x.iter().map(|v| e4m3_to_f32(f32_to_e4m3(v / s)) * s).collect()
+}
+
+/// The dot product in the order that K11 defines for `wk_wp`, whose results become state: 64 strided
+/// sums, neighbours added, then pairwise with strides 16 to 1.
+fn dot_lanes64(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0.0f32; 64];
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        s[i % 64] += x * y;
+    }
+    let mut v: [f32; 32] = std::array::from_fn(|l| s[2 * l] + s[2 * l + 1]);
+    for stride in [16, 8, 4, 2, 1] {
+        v = std::array::from_fn(|l| v[l] + v[l ^ stride]);
+    }
+    v[0]
+}
+
+fn layer_norm(x: &[f32], [w, b]: &[Vec<f32>; 2]) -> Vec<f32> {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let r = 1.0 / (var + 1e-6).sqrt();
+    x.iter().zip(w.iter().zip(b)).map(|(v, (g, bias))| (v - mean) * r * g + bias).collect()
+}
+
+/// K11's top-k: the rows of `context` that the last of them attends to, in order. Of two that score alike
+/// it is the later one.
+fn select<'a>(w: &DrafterWeights, row: &Entered, context: &[&'a KvRow]) -> Vec<&'a KvRow> {
+    let (ix, dim) = (&w.block.indexer, w.arch.idx_dim);
+    if context.len() <= w.arch.idx_topk {
+        return context.to_vec();
+    }
+    let q = bf16(ix.wq.matvec(&row.x_ln));
+    let score = |key: &[f32]| q.chunks(dim).zip(&row.head_w).map(|(q, w)| w * dot(q, key).max(0.0)).sum::<f32>();
+    let mut order: Vec<(f32, usize)> = context.iter().enumerate().map(|(i, r)| (score(&r.key), i)).collect();
+    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(b.1.cmp(&a.1)));
+    order.truncate(w.arch.idx_topk);
+    order.sort_unstable_by_key(|&(_, i)| i);
+    order.into_iter().map(|(_, i)| context[i]).collect()
+}
+
+/// MQA of one query row over `rows`, per K12: scores `k·q / √hd`, softmax, weighted V.
+fn attend(q: &[f32], rows: &[&KvRow], heads: usize, hd: usize) -> Vec<f32> {
     let scale = 1.0 / (hd as f32).sqrt();
     let mut out = vec![0.0f32; heads * hd];
     for h in 0..heads {
         let qh = &q[h * hd..(h + 1) * hd];
-        let sc: Vec<f32> = kv.k.iter().map(|k| k.iter().zip(qh).map(|(x, y)| x * y).sum::<f32>() * scale).collect();
+        let sc: Vec<f32> = rows.iter().map(|r| dot(&r.k, qh) * scale).collect();
         let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let p: Vec<f32> = sc.iter().map(|v| (v - mx).exp()).collect();
         let z: f32 = p.iter().sum();
-        for (i, v) in kv.v.iter().enumerate() {
-            for c in 0..hd {
-                out[h * hd + c] += p[i] / z * v[c];
+        for (p, r) in p.iter().zip(rows) {
+            for (o, v) in out[h * hd..(h + 1) * hd].iter_mut().zip(&r.v) {
+                *o += p / z * v;
             }
         }
     }
     out
 }
 
-/// One row through the MTP block: the pair `(token, hidden)` → block input → attention (its K/V row
-/// appended to `kv`) → latent MoE and shared expert → `out_norm` → head.
-pub fn block(w: &DrafterWeights, kv: &mut DraftKv, token: u32, hidden: &[f32]) -> BlockOut {
-    let (a, b) = (&w.arch, &w.block);
+/// A row that has entered the block: what the rest of it goes on with, and what the context keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entered {
+    /// The block's input, and the queries of its attention.
+    pub x: Vec<f32>,
+    pub q: Vec<f32>,
+    /// For the indexer: the input its queries are made of, and what each of its heads counts.
+    pub x_ln: Vec<f32>,
+    pub head_w: Vec<f32>,
+    pub kv: KvRow,
+}
+
+/// The first part of the block, which needs no context: the pair `(token, hidden)` → block input → the row
+/// that K11 appends. For the rows of a prompt it is all that the engine runs.
+pub fn enter(w: &DrafterWeights, token: u32, hidden: &[f32]) -> Entered {
+    let (a, b, ix) = (&w.arch, &w.block, &w.block.indexer);
     let (d, hd, q) = (a.d_model, a.head_dim, a.dsa_q());
     let emb = &w.embed[token as usize * d..(token as usize + 1) * d];
     let mut pair = bf16(rms_norm(emb, &b.norm_e, a.eps));
     pair.extend(bf16(rms_norm(hidden, &b.norm_h, a.eps)));
     let x = bf16(b.eagle.matvec(&pair));
-    // Attention.
     let xa = bf16(rms_norm(&x, &b.attn_norm, a.eps));
-    let qkv = bf16(b.qkv.matvec(&xa));
-    kv.k.push(qkv[q..q + hd].to_vec());
-    kv.v.push(qkv[q + hd..q + 2 * hd].to_vec());
-    let att = bf16(attend(&qkv[..q], kv, a.heads, hd));
-    let r1 = bf16(add(&b.o_proj.matvec(&att), &x));
+    let mut qkv = bf16(b.qkv.matvec(&xa));
+    let stored = |x: &[f32]| x.chunks(128).flat_map(fp8).collect::<Vec<f32>>();
+    let (k, v) = (stored(&qkv[q..q + hd]), stored(&qkv[q + hd..]));
+    qkv.truncate(q);
+    let mut key: Vec<f32> = ix.wk_wp.chunks(d).map(|r| dot_lanes64(r, &xa)).collect();
+    let hs = 1.0 / ((a.idx_dim as f32).sqrt() * (a.idx_heads as f32).sqrt());
+    let head_w = key.split_off(a.idx_dim).iter().map(|v| v * hs).collect();
+    let key = fp8(&layer_norm(&key, &ix.k_norm));
+    Entered { x, q: qkv, x_ln: bf16(layer_norm(&xa, &ix.q_norm)), head_w, kv: KvRow { k, v, key } }
+}
+
+/// The rest of the block: attention over `context`, whose last row is this one's, then latent MoE and
+/// shared expert → `out_norm` → head.
+pub fn leave(w: &DrafterWeights, row: &Entered, context: &[&KvRow]) -> BlockOut {
+    let (a, b, x) = (&w.arch, &w.block, &row.x);
+    let att = bf16(attend(&row.q, &select(w, row, context), a.heads, a.head_dim));
+    let r1 = bf16(add(&b.o_proj.matvec(&att), x));
     // The FFN: shared expert on the normed residual, routed experts on the normed block input.
     let shared_x = bf16(rms_norm(&r1, &b.ffn_norm, a.eps));
-    let routed_x = bf16(rms_norm(&x, &b.shortcut_norm, a.eps));
+    let routed_x = bf16(rms_norm(x, &b.shortcut_norm, a.eps));
     let routes = select_routes(&b.gate.matvec(&routed_x), &b.router_bias, a.top_k, a.routed_scale);
     let lat_a: Vec<f32> = b.latent_down.matvec(&routed_x).into_iter().map(round_f16).collect();
     let (nm, kl) = (a.expert.n_mid, a.expert.k_lat);
@@ -288,6 +381,13 @@ pub fn block(w: &DrafterWeights, kv: &mut DraftKv, token: u32, hidden: &[f32]) -
     BlockOut { normed, logits, token }
 }
 
+/// One row through the whole block, its KV row appended to `kv`.
+pub fn block(w: &DrafterWeights, kv: &mut DraftKv, token: u32, hidden: &[f32]) -> BlockOut {
+    let row = enter(w, token, hidden);
+    kv.rows.push(row.kv.clone());
+    leave(w, &row, &kv.rows.iter().collect::<Vec<_>>())
+}
+
 /// One trunk row as the drafter pairs it: the token sampled from it, its readout and its taps.
 #[derive(Debug, Clone, Copy)]
 pub struct TrunkRow<'a> {
@@ -305,26 +405,31 @@ pub fn trunk_hidden(w: &DrafterWeights, row: &TrunkRow) -> Vec<f32> {
     }
 }
 
-/// A step's drafting: the trunk rows (in order; the last is the commit row) through the block, then
-/// `k − 1` chained passes on the block's own output. Returns the `k` draft passes. The chained
-/// passes' KV rows are dropped afterwards: they lie beyond the context, and the next window
-/// writes those positions again from what was sampled (`hybrid.rs` `mtp_more_drafts`).
+/// The drafts behind a trunk row that has entered the block and is the last of `context`, as many as are
+/// taken. The first is the block's output for the row. Every other one pairs the draft before it with the
+/// output that made it, and its KV row is the chain's alone: it lies beyond the context, and the next window
+/// writes that position again from what was sampled (`hybrid.rs` `mtp_more_drafts`).
+pub fn chain<'a>(w: &'a DrafterWeights, row: &'a Entered, context: &'a [&'a KvRow]) -> impl Iterator<Item = BlockOut> + 'a {
+    let (mut own, mut last) = (Vec::<KvRow>::new(), None::<BlockOut>);
+    std::iter::from_fn(move || {
+        let next = last.as_ref().map(|prev| enter(w, prev.token, &prev.normed));
+        own.extend(next.iter().map(|e| e.kv.clone()));
+        let context: Vec<&KvRow> = context.iter().copied().chain(&own).collect();
+        last = Some(leave(w, next.as_ref().unwrap_or(row), &context));
+        last.clone()
+    })
+}
+
+/// A step's drafting: the trunk rows, in order, join the context, and `k` drafts are made behind the last
+/// of them, the commit row ([`chain`]).
 pub fn draft(w: &DrafterWeights, kv: &mut DraftKv, rows: &[TrunkRow], k: usize) -> Vec<BlockOut> {
     let mut last = None;
     for r in rows {
-        last = Some(block(w, kv, r.token, &trunk_hidden(w, r)));
+        let row = enter(w, r.token, &trunk_hidden(w, r));
+        kv.rows.push(row.kv.clone());
+        last = Some(row);
     }
-    let Some(first) = last else { return Vec::new() };
-    let context = kv.len();
-    let mut out = vec![first];
-    while out.len() < k {
-        let prev = out.last().unwrap();
-        let next = block(w, kv, prev.token, &prev.normed.clone());
-        out.push(next);
-    }
-    kv.truncate(context);
-    out.truncate(k);
-    out
+    last.map_or_else(Vec::new, |row| chain(w, &row, &kv.rows.iter().collect::<Vec<_>>()).take(k).collect())
 }
 
 #[cfg(test)]

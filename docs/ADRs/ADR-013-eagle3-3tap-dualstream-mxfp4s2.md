@@ -18,6 +18,7 @@ onto an artifact (§2.6). Tags as in [SPEC.md](../SPEC.md), plus:
 | `[PUBLISHED: source]` | read from a public document or file, not checked on Spark A |
 | `[HF]` | read from the SafeTensors headers of `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap` at revision `5d434e03`, fetched with HTTP range requests |
 | `[FILE]` | read from the downloaded stock file at that revision, whose SHA-256 is the Hub's LFS id (§2.6), on the CPU |
+| `[MEASURED-CPU: test]` | the result of a CPU test, as in [ADR-009](ADR-009-tp2-connectx7-gpu-rdma.md): bits and counts, never times. With a date instead of a test: one run that no test repeats |
 | `[PTXAS]` | assembled by ptxas / nvcc 13.0.88 for `sm_121a` and read back with cuobjdump on the CPU: what the hardware is asked to do, not how fast it does it |
 
 **Decisions in one paragraph each.**
@@ -139,11 +140,25 @@ rates it would give 1 + 0.6439 + 0.3701 + 0.2008 = 2.215. Neither is 2.3272. Thi
 ### 2.3 The reference forward (`forward.rs`)
 
 The CPU forward reproduces the reference's rounding points and sparkplug's MTP block:
-`mtp_norm_concat` → `mtp_linear` → attention norms → DSA (dense MQA, 16 × 256 heads) → residual →
-`ffn_norm` / shortcut norm → K05 routing (σ + bias, renormalized × 3.16, ties to the lower expert) →
-latent down (FP16) → experts (`h = f16(clamped_relu2(W1 a, 16) · ¼)`, `y = W2 h · w · 4`) → latent
-norm and up → shared expert → `mtp_norm` → head. `draft(w, kv, rows, k)` appends the trunk rows, drafts
-from the commit row, chains K − 1 passes and truncates the chained KV rows afterwards.
+`mtp_norm_concat` → `mtp_linear` → attention norms → DSA (16 × 256 query heads over one K and one V
+head) → residual → `ffn_norm` / shortcut norm → K05 routing (σ + bias, renormalized × 3.16, ties to the
+lower expert) → latent down (FP16) → experts (`h = f16(clamped_relu2(W1 a, 16) · ¼)`, `y = W2 h · w · 4`)
+→ latent norm and up → shared expert → `mtp_norm` → head.
+
+What a row attends to is the engine's. K11 stores its K, its V and its indexer key in FP8, with a
+power-of-two scale for every 128 values. The attention reads all rows of a context of up to `dsa.topk`
+(2,048), and beyond that the 2,048 that the frozen indexer scores highest.
+
+`draft(w, kv, rows, k)` appends the trunk rows to the context and drafts from the last of them, the
+commit row. The K − 1 chained passes have KV rows of their own, which never enter the context.
+
+**The engine does the same to the bit** `[MEASURED-CPU: tests/engine.rs]`. The test runs grafted artifacts
+in the engine on the reference backend: the plain drafter and the 3-tap one with each fusion format, at
+K = 1, 3 and 7. It compares the token, the normalized output and the logits of every draft, also where the
+indexer has to choose, and with the 3-tap drafters what K11 stores of every row. So `forward.rs` is what a
+CUDA drafter has to match (G-TAP2). Until this test it kept K and V in BF16 and attended to every row: none
+of the 477 drafts that the test compares was then the engine's to the bit, and 11 had another token
+`[MEASURED-CPU: 2026-12-23]`.
 
 ### 2.4 The drafter in a `.splug` artifact (`splug.rs`)
 
@@ -276,13 +291,54 @@ writes the output once and re-reads it from disk to verify it, so it takes about
 size divided by the disk's bandwidth, plus about 3 s. It needs the output's size free on the output's
 file system, and it checks that before writing.
 
-**What the engine does with it today.** `HybridArch::from_store` binds the MTP block's tensors where
-the converter puts them, and it does not look for `MtpFc3Tap` / `MtpTaps`. A 3-tap artifact therefore
-drafts with the fine-tuned block fed `fin`, not `h_fused`. Speculation stays lossless: through
-`sparkplug run`, the K = 2 tokens of a grafted tiny artifact equal its K = 0 tokens (`tests/eagle3_graft.rs`
-in `sparkplug-cli`). But that acceptance is not this drafter's, because the block was trained with its
-fusion. G-TAP3 needs §8.4. The engine's own bound is no longer in the way of K = 3: `--mtp-k` goes up to 7.
-A request's `x_mtp_k` still stops at 2.
+**What the engine does with it.** `HybridArch::from_store` binds `MtpFc3Tap` and `MtpTaps` and refuses
+one without the other. A program that drafts captures the taps and feeds the block `h_fused` on every
+trunk row (6a232c7, §8.4). Speculation stays lossless: through `sparkplug run`, the K = 2 tokens of a
+grafted tiny artifact equal its K = 0 tokens (`tests/eagle3_graft.rs` in `sparkplug-cli`), and in
+`tests/engine.rs` the same holds up to K = 7. `--mtp-k` goes up to 7 as well. A request's `x_mtp_k` still
+stops at 2.
+
+### 2.7 Acceptance from an exported text (`replay.rs`)
+
+G-TAP3 asks how many tokens a step emits with one drafter and with another. That does not take a run of
+the engine for each. A drafter reads the text and the taps of §2.1, and its drafts change neither: the
+engine keeps a draft if it is the token that the trunk gives at its position. So one prefill of a text is
+enough. `export.rs` writes it down as an `SPK3TAPS` shard, here with raw taps, and that serves every drafter
+of the trunk. The plain MTP head reads the last tap alone.
+
+`replay` drafts behind every row of the text with the forward of §2.3, and `walk` takes the engine's steps
+through it with any K. **They are the engine's steps** `[MEASURED-CPU: tests/engine.rs]`: for the same four
+drafters at K = 2, 3 and 7, on greedy texts and on one drawn with a seed, a replay of the shard gives the
+engine's number of steps and its counts of drafts made and kept at every position, without a difference.
+A text that ends with a stop token has the same steps as well, but the engine does not see the end coming,
+and also counts the drafts beyond it. With the artifacts of §8.7:
+
+```
+cargo run --release -p sparkplug-eagle3 --example replay -- $A/nemochonk-nano.splug \
+  $A/nemochonk-nano-eagle3.splug $A/nemochonk-nano-eagle3-fcbf16.splug \
+  --shard shard_000000.spk3taps --k 3 --ranks ranks.jsonl
+```
+
+It prints the tokens per step at every K, and by how much they beat the first artifact's at the same K and
+at K = 2, each with a standard error. The errors come from the differences between blocks of 64 tokens of
+the same text. It also counts how often the second candidate of the draft head was right where the first
+was not. [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.8 waits for that number before trees are built, and
+`--ranks` writes the records that its census reads.
+
+**One prompt is too short for the 0.43% of G-TAP3** `[ESTIMATE]`. With the published acceptance a K = 2 step
+emits 2.055 ± 0.874 tokens. Between two unrelated runs, 0.43% is two standard errors after 161,000 tokens
+each, and 1,000 tokens leave ± 2.7%. On one text the error is smaller, by as much as the drafters fail at
+the same places. The replay measures how much that is, and its texts can be as long as it takes.
+
+**What it costs** `[ESTIMATE]`. A pass of the real block is 0.30 G multiply-adds, and a thread was seen to do
+2 G a second. A replay stops behind the first wrong draft, so a row takes about two passes at K = 3, and
+10,000 tokens take some three minutes on 20 idle cores. A decoded drafter takes 17 GB of memory.
+
+**What it does not say.** How long a step takes: that is for the device. What `--mtp-k` leaves to the
+engine: its default prices K step by step, and a walk has one K. What the Q2 screen of the draft head (L1)
+misses: the replay takes the exact argmax. And a shard has the taps of a prefill, which on a device may
+differ from a step's in the last bits. No shard of the real trunk exists yet either: `sparkplug export-taps`
+checks its input and then stops, because no capture hook is attached to it.
 
 ## 3. Dual-stream MoE ∥ mixer capture
 
@@ -503,8 +559,8 @@ Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D 
 |---|---|---|---|
 | G-TAP1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory; the stock file's payload: SHA-256, metadata, scales (§2.6) | **passed** |
 | G-TAP4 | CPU | the published file grafts (`convert --base … --eagle3 …`): `verify` passes, every other section keeps its digest, the loaded drafter is the HF values through the converter's quantizers bit for bit, and a plain graft is the conversion of the patched checkpoint | **passed** on a synthetic base with the real drafter interface; on `nemochonk-nano.splug`: the first step of §8.7 |
-| G-TAP2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open |
-| G-TAP3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open |
+| G-TAP2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open; the engine on the reference backend does (§2.3) |
+| G-TAP3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open; a replay of an export gives the `E[L]` part and its error (§2.7) |
 | G-MX1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
 | G-MX2 | CPU | packable fraction over the real 29 × 512 MXFP4 experts (`PackStats`) ≥ 99.9% | open (needs the checkpoint, read-only) |
 | G-MX3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open |
@@ -636,15 +692,16 @@ Then, on the device:
 1. Run `sparkplug bench $A/nemochonk-nano-eagle3.splug --suite exactness` to check speculative output.
 2. **G-TAP2** checks device parity. The CUDA-only test `device_graph_matches_the_ordered_reference`
    in `sparkplug-cuda/tests/eagle3.rs` isolates the captures and fusion for all three formats.
-   The full drafter also needs comparison with `forward::block` and `forward::draft` on synthetic
-   artifacts (§6).
-3. **G-TAP3:** `bench --suite decode` with `--mtp-k 2` and, once the engine allows it, K = 3, on
+   The full drafter also needs comparison with `forward::draft` on synthetic artifacts (§6), as
+   `tests/engine.rs` compares the reference backend's.
+3. **G-TAP3:** `bench --suite decode` with `--mtp-k 2` and `--mtp-k 3`, on
    `nemochonk-nano.splug` (the MTP head), `nemochonk-nano-eagle3.splug` and
-   `nemochonk-nano-eagle3-fcbf16.splug`.
+   `nemochonk-nano-eagle3-fcbf16.splug`. That times the steps. For the tokens per step, export texts with
+   `sparkplug export-taps --raw-taps` once it has its capture hook, and replay them (§2.7).
 
 The API under the command is `sparkplug_eagle3::graft(&GraftOptions)`, which returns a `GraftReport` with
 the plan, the per-tensor errors, the payload digest and the verification. `graft::dry_run` returns the
-plan alone. `splug::load(store, &arch)` returns the drafter weights the CPU forward runs.
+plan alone. `splug::load(store, &arch)` returns the drafter weights that the CPU forward and `replay` run.
 
 ## 9. Considered options
 
@@ -668,10 +725,10 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights the CPU forw
 ## 10. Consequences
 
 - Three CPU crates are the references a GPU kernel must reproduce. `sparkplug-eagle3`: architecture,
-  HF inventory, `.splug` mapping and loader, forward, budget and graft (30 tests, plus 4 ignored ones
-  that read the published file). `sparkplug-mxfp4s2`: packing,
-  record, budget (12). `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (13; two are gated
-  on `SPARKPLUG_CUDA_BIN`).
+  HF inventory, `.splug` mapping and loader, forward, budget, graft, tap export and replay (57 tests,
+  plus 4 ignored ones that read the published file). `sparkplug-mxfp4s2`: packing, record, budget (12).
+  `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (13; two are gated on
+  `SPARKPLUG_CUDA_BIN`).
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
   treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the
   S2 checks, and the drafter loader calls both.

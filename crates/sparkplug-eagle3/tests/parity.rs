@@ -7,7 +7,7 @@ use sparkplug_core::layouts::{int4_decode, mxfp4_expert_decode, mxfp8_decode, Ex
 use sparkplug_core::numerics::{f32_to_bf16_bytes, round_bf16};
 use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
-use sparkplug_eagle3::forward::{block, trunk_hidden, unit_rms_bf16, BlockWeights, Expert, Mat};
+use sparkplug_eagle3::forward::{block, trunk_hidden, unit_rms_bf16, BlockWeights, Expert, Indexer, Mat};
 use sparkplug_eagle3::inventory::{file_layout, hf_tensors, Dtype};
 use sparkplug_eagle3::splug::{convert, load, Converted, DrafterError};
 use sparkplug_eagle3::*;
@@ -58,9 +58,10 @@ fn hf(seed: u64, zero_fc: bool) -> HashMap<String, Vec<f32>> {
     m
 }
 
-/// What the overlay does not carry, as the checkpoint gives it: router biases, MXFP4 experts,
-/// the embedding, the draft head and its shortlist.
+/// What the overlay does not carry, as the checkpoint gives it: the indexer, router biases, MXFP4
+/// experts, the embedding, the draft head and its shortlist.
 struct Frozen {
+    indexer: Indexer,
     bias: Vec<f32>,
     experts: Vec<Vec<u8>>,
     embed: Vec<f32>,
@@ -89,7 +90,17 @@ fn frozen(seed: u64) -> Frozen {
     ids.truncate(a.shortlist);
     // A shortlist is strictly increasing (the artifact rule the loader checks).
     ids.sort_unstable();
+    let (ih, idim) = (a.idx_heads, a.idx_dim);
+    let mut near = |n: usize, mean: f32, s: f32| -> Vec<f32> { (0..n).map(|_| round_bf16(mean + s * rng.normal())).collect() };
+    let s = 1.0 / (d as f32).sqrt();
+    let indexer = Indexer {
+        wq: Mat::dense(ih * idim, d, near(ih * idim * d, 0.0, s)),
+        wk_wp: near((idim + ih) * d, 0.0, s),
+        q_norm: [near(d, 1.0, 0.1), near(d, 0.0, 0.1)],
+        k_norm: [near(idim, 1.0, 0.1), near(idim, 0.0, 0.1)],
+    };
     Frozen {
+        indexer,
         bias: (0..a.experts).map(|_| 0.05 * rng.normal()).collect(),
         experts,
         embed: (0..a.vocab * d).map(|_| round_bf16(rng.normal())).collect(),
@@ -106,6 +117,18 @@ fn artifact(conv: &[Converted], f: &Frozen, s2: bool) -> Vec<u8> {
     let mtp = b.section(SectionKind::Mtp, 0, SECTION_HOT).unwrap();
     for c in conv {
         b.tensor(mtp, c.desc.clone(), c.bytes.clone()).unwrap();
+    }
+    let (d, ih, idim, ix) = (a.d_model, a.idx_heads, a.idx_dim, &f.indexer);
+    let Mat::Dense { w: wq, .. } = &ix.wq else { unreachable!() };
+    let norms = [&ix.q_norm[0][..], &ix.k_norm[0], &ix.q_norm[1], &ix.k_norm[1]].concat();
+    for (name, role, shape, v) in [
+        ("mtp.dsa.indexer.wq_b", TensorRole::DsaIdxWq, [ih * idim, d], wq),
+        ("mtp.dsa.indexer.wk_wp", TensorRole::DsaIdxWkWp, [idim + ih, d], &ix.wk_wp),
+        ("mtp.dsa.indexer.norms", TensorRole::MtpIdxNorms, [2, d + idim], &norms),
+    ] {
+        let mut t = desc(name, role as u16, l, TensorFormat::RawBf16 as u16, &shape.map(|n| n as u32), 2 * v.len() as u64);
+        t.stride_bytes = 2 * shape[1] as u64;
+        b.tensor(mtp, t, f32_to_bf16_bytes(v)).unwrap();
     }
     let bias: Vec<u8> = f.bias.iter().flat_map(|v| v.to_le_bytes()).collect();
     b.tensor(
@@ -179,6 +202,7 @@ fn from_hf(m: &HashMap<String, Vec<f32>>, f: &Frozen, three_tap: bool) -> Drafte
             out_norm: m["mtp_norm.weight"].clone(),
             eagle: Mat::dense(d, 2 * d, m["mtp_linear.weight"].clone()),
             qkv: Mat::dense(q + 2 * hd, d, qkv),
+            indexer: f.indexer.clone(),
             o_proj: Mat::dense(d, q, b("attention.wo.weight")),
             gate: Mat::dense(a.experts, d, b("gate.weight")),
             router_bias: f.bias.clone(),

@@ -91,6 +91,7 @@ fn block_from_hf(m: &HashMap<String, Vec<f32>>, a: &Eagle3Arch, frozen: &BlockWe
             q + 2 * hd,
             d,
         ),
+        indexer: frozen.indexer.clone(),
         o_proj: mat_scaled(&b("attention.wo.weight"), &b("attention.wo.qscale_weight"), d, q),
         gate: Mat::dense(a.experts, d, b("gate.weight")),
         router_bias: frozen.router_bias.clone(),

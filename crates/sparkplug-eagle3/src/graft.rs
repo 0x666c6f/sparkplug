@@ -217,6 +217,7 @@ pub fn arch_of(art: &Artifact, params: &[u8]) -> Result<Eagle3Arch, GraftError> 
         head_dim: int("head_dim")?,
         idx_heads: int("dsa.n_heads")?,
         idx_dim: int("dsa.head_dim")?,
+        idx_topk: int("dsa.topk")?,
         experts,
         top_k: int("moe.num_experts_per_tok")?,
         routed_scale: float("moe.routed_scale", 1.0),
