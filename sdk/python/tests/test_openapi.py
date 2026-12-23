@@ -442,7 +442,7 @@ def turned(numbers: bytes, width: int) -> bytes:
 
 
 def damaged(artifact: Any) -> Any:
-    """A copy of an artifact with numbers in it that are none. The model loads, and its first answer fails."""
+    """A copy of an artifact with numbers in it that are none. The model loads, and every answer fails."""
     copy = new_directory() / "damaged.splug"
     data = bytearray(artifact.read_bytes())
     inspected = subprocess.run([built()["sparkplug"], "convert", "--inspect", str(artifact), "--json"], capture_output=True, check=True)
@@ -459,7 +459,7 @@ class Replies(unittest.TestCase):
 
     def test_replies(self):
         self.met: Set[str] = set()
-        scenarios = [self.answers, self.echoes, self.the_examples_of_the_file, self.tokens_and_models, self.refusals, self.the_key, self.half_a_request, self.a_full_queue_and_the_end, self.a_long_wait, self.a_fault, self.the_self_check]
+        scenarios = [self.answers, self.echoes, self.the_examples_of_the_file, self.tokens_and_models, self.refusals, self.the_key, self.half_a_request, self.a_full_queue_and_the_end, self.a_long_wait, self.no_numbers, self.the_self_check, self.a_wrong_answer]
         for scenario in scenarios:
             with self.subTest(scenario.__name__):
                 scenario()
@@ -642,23 +642,45 @@ class Replies(unittest.TestCase):
     def the_self_check(self) -> None:
         self.assertEqual(self.serve(tiny_fixture()).send("POST", "/selfcheck").status, 404)
         artifact = with_known_answers()
-        for change, code in ((turned, "self_check_failed"), (lambda norm, _: b"\xff" * len(norm), "device_fault")):
+        # An answer that ends because its logits are not numbers is as wrong as one with other tokens.
+        for change in (turned, lambda norm, _: b"\xff" * len(norm)):
             server = self.serve(artifact)
             self.assertEqual(server.send("POST", "/selfcheck").json["status"], "passed")
             with final_norm(artifact, change):
-                self.assertEqual(server.send("POST", "/selfcheck").json["error"]["code"], code)
+                self.assertEqual(server.send("POST", "/selfcheck").json["error"]["code"], "self_check_failed")
                 self.assertEqual(server.server.wait(), 9)
 
-    def a_fault(self) -> None:
+    def a_wrong_answer(self) -> None:
+        """It ends all that is open: the requests of every kind, and a self-check that waits for the one that finds it."""
+        artifact = with_known_answers()
+        endless = {path: {**body, **LONG, "max_output_tokens" if path == RESPONSES else "max_tokens": 4000} for path, body in REQUESTS.items() if path.startswith("/v1")}
+        ways = [(path, stream) for path in endless for stream in (False, True)]
+        full = self.serve(artifact, "--max-concurrency", str(len(ways) + 1), "--slots", str(len(ways) + 1))
+        one_more = http.client.HTTPConnection(urlsplit(full.server.url).netloc, timeout=60)
+        with ThreadPoolExecutor(len(ways) + 2) as pool, contextlib.closing(one_more):
+            one_more.request("POST", CHAT, json.dumps(endless[CHAT]), {"Content-Type": "application/json"})
+            running = [pool.submit(full.ask, path, {**endless[path], "stream": stream}, 200 if stream else 500) for path, stream in ways]
+            wait_until(lambda: full.send("GET", "/healthz").json["active"] == len(ways) + 1)
+            # One of the two waits for a slot, and the other for that one.
+            checks = [pool.submit(full.send, "POST", "/selfcheck") for _ in range(2)]
+            wait_until(lambda: full.send("GET", "/healthz").json["queue_depth"] == 1)
+            with final_norm(artifact, turned):
+                one_more.close()
+                self.assertEqual(sorted(check.result().json["error"]["code"] for check in checks), ["device_fault", "self_check_failed"])
+                for (path, stream), reply in zip(ways, running):
+                    self.assertEqual(self.code_of(path, stream, reply.result()), "server_error" if path == RESPONSES and stream else "device_fault")
+                self.assertEqual(full.server.wait(), 9)
+
+    def no_numbers(self) -> None:
+        """A request whose logits are not numbers ends alone. With the fourth in a row the server ends too."""
         artifact = damaged(tiny_fixture())
-        for path, body in REQUESTS.items():
-            if not path.startswith("/v1"):
-                continue
-            for stream in (False, True):
-                broken = self.serve(artifact)
-                reply = broken.ask(path, {**body, "stream": stream}, 200 if stream else 500)
-                self.assertEqual(self.code_of(path, stream, reply), "server_error" if path == RESPONSES and stream else "device_fault")
-                self.assertEqual(broken.server.wait(), 9)
+        for stream in (False, True):
+            broken = self.serve(artifact)
+            for path in (CHAT, COMPLETIONS, RESPONSES, CHAT):
+                self.assertEqual(broken.send("GET", "/healthz").status, 200)
+                reply = broken.ask(path, {**REQUESTS[path], "stream": stream}, 200 if stream else 500)
+                self.assertEqual(self.code_of(path, stream, reply), "server_error" if path == RESPONSES and stream else "numeric_fault")
+            self.assertEqual(broken.server.wait(), 9)
 
 
 if __name__ == "__main__":

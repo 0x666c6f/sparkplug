@@ -104,7 +104,8 @@ impl From<EngineError> for Fail {
     fn from(e: EngineError) -> Fail {
         let code = match &e {
             EngineError::Config(_) => USAGE,
-            EngineError::Device(_) => DEVICE_FAULT,
+            // A numeric fault ends its request and not the engine. But whoever hears of it here has asked for nothing else.
+            EngineError::Device(_) | EngineError::Numeric(_) => DEVICE_FAULT,
             EngineError::Arch(_) => INVALID_ARTIFACT,
             EngineError::Stopped => UNCLASSIFIED,
         };
