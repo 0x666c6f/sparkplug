@@ -149,6 +149,37 @@ def over(child):
         return True
 
 
+class Lines:
+    """The beginning of an answer as http.client reads it, line by line, and the last line that it got."""
+
+    def __init__(self, file):
+        self.file, self.last = file, b""
+
+    def readline(self, *limit):
+        self.last = self.file.readline(*limit)
+        return self.last
+
+    def close(self):
+        self.file.close()
+
+
+class Answer(http.client.HTTPResponse):
+    """An answer whose headers end with an empty line. For http.client they end with the connection as well: a server
+    that goes down in the middle of its answer has then said 200, and nothing else."""
+
+    def begin(self):
+        whole = self.fp
+        self.fp = lines = Lines(whole)
+        try:
+            super().begin()
+        finally:
+            # Unless http.client has closed it: with a first line that is no HTTP.
+            if self.fp is lines:
+                self.fp = whole
+        if lines.last not in (b"\r\n", b"\n"):
+            raise http.client.RemoteDisconnected("the headers of the answer end with the connection")
+
+
 class Api:
     """What the soak asks of a server at `address`, with its API key if it has one."""
 
@@ -184,6 +215,7 @@ class Api:
 
     def request(self, method, path, body, timeout):
         connection = http.client.HTTPConnection(*self.address, timeout=timeout)
+        connection.response_class = Answer
         try:
             data = None if body is None else json.dumps(body)
             connection.request(method, path, data, {**self.headers(), "Connection": "close"})

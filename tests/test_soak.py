@@ -101,6 +101,11 @@ class Requests(Case):
             with self.assertRaises(error) as caught:
                 api.call("GET", "/metrics")
             self.assertIsInstance(caught.exception, (OSError, http.client.HTTPException), "soak.py catches these two")
+        # Headers that stop where the connection ends: for http.client that is a whole answer, a 200 that says nothing.
+        for raw in (b"HTTP/1.1 200 OK", b"HTTP/1.1 200 OK\r\n", head[:-2], head[:-9], head[:-2].replace(b"9", b"0")):
+            _, api = self.server(lambda _: raw)
+            with self.assertRaisesRegex(http.client.RemoteDisconnected, "the headers of the answer end with the connection", msg=raw):
+                api.call("GET", "/healthz")
         # Nothing is an answer as well, if the server says so, and what is no UTF-8 can still be shown.
         for raw, said in ((head.replace(b"9", b"0"), ""), (head + b"\xff no text", "\ufffd no text")):
             _, api = self.server(lambda _: raw)
