@@ -399,6 +399,45 @@ fn a_damaged_message_changes_no_bit_of_the_generation() {
     }
 }
 
+/// Teacher forcing over two ranks says what one rank says. If one of them cannot go on, the other hears of
+/// it at once and does not wait until its patience ends; and then the leader can still generate alone.
+#[test]
+fn a_replay_that_ends_on_one_rank_ends_on_the_other() {
+    let runs = &golden().runs[5];
+    let truth = truth(runs);
+    let want = Decoder::one(fixture(), plan(), Sums::RankRoot).replay(&truth[..40], 5).unwrap();
+    let damage = |_: usize, message: &mut [f32]| message[0] = f32::from_bits(message[0].to_bits() ^ 1);
+    for (from, at) in [(0, usize::MAX), (0, 0), (1, 0), (0, 9), (1, 9)] {
+        let fabric = fabric(plan());
+        let ends = [0, 1].map(|rank| fabric.endpoint(rank));
+        let trips = [0, 1].map(|rank| Trip::new(&ends[rank], if rank == from { at } else { usize::MAX }, &damage));
+        let said = std::thread::scope(|scope| {
+            let ranks = [0, 1].map(|rank| {
+                let (trip, truth) = (&trips[rank], &truth);
+                scope.spawn(move || {
+                    let mut decoder = Decoder::rank(fixture(), plan(), trip, WAIT).unwrap().with_sums_alone(Sums::RankRoot);
+                    let said = decoder.replay(&truth[..40], 5);
+                    if rank == 0 && said.is_err() {
+                        let case = Case { run: &runs[0], truth, tokens: 8 };
+                        let alone = Unbroken::of(&case);
+                        assert_eq!(case.play(&mut decoder).unwrap(), alone.out, "the leader alone, after the replay");
+                        assert_eq!(decoder.fallback().unwrap().cause, TpError::Aborted);
+                    }
+                    said
+                })
+            });
+            ranks.map(|rank| rank.join().unwrap())
+        });
+        if at == usize::MAX {
+            assert_eq!(said, [Ok(want.clone()), Ok(want.clone())], "nothing is damaged");
+        } else {
+            let (saw, heard) = (&said[1 - from], &said[from]);
+            assert!(matches!(saw, Err(TpError::Damaged { src, .. }) if *src == from), "message {at} of rank {from}: {saw:?}");
+            assert_eq!(*heard, Err(TpError::Aborted), "message {at} of rank {from}");
+        }
+    }
+}
+
 /// The follower was given something else than the leader, in a way that no size of a message shows.
 #[test]
 fn a_follower_with_another_request_is_refused_before_its_first_value_is_used() {

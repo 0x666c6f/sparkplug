@@ -12,7 +12,7 @@
 //! The rail is a FIFO per direction, as one reliable queue pair is: a write posted while the
 //! previous one is still on the wire leaves when that one has left.
 use crate::projection::LinkModel;
-use crate::transport::Transport;
+use crate::transport::{a_message, Transport};
 use crate::TpError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -108,9 +108,10 @@ impl SimFabric {
         self.state().clock[rank]
     }
 
-    /// `rank` computes for `ps`.
+    /// `rank` computes for `ps`. A clock stops at the end of time, [`Ps::MAX`], and does not start again at 0.
     pub fn advance(&self, rank: usize, ps: Ps) {
-        self.state().clock[rank] += ps;
+        let clock = &mut self.state().clock[rank];
+        *clock = clock.saturating_add(ps);
     }
 
     /// Time `rank` has spent waiting for a flag.
@@ -121,6 +122,7 @@ impl SimFabric {
     /// The flag value of mailbox `channel` of rank `dst` as the sender left it, arrived or not.
     /// Only a simulator knows this; a rank sees [`Transport::peek`].
     pub fn posted(&self, dst: usize, channel: usize) -> u64 {
+        assert!(dst < 2 && channel < self.channels, "rank {dst} has no mailbox {channel}");
         self.state().boxes[dst * self.channels + channel].seq
     }
 
@@ -186,12 +188,12 @@ impl Transport for SimEndpoint {
             return Ok(());
         }
         let bytes = 4 * payload.len() as u64;
-        let leaves = s.clock[self.rank].max(s.rail_free[self.rank]) + f.wire.payload_ps(bytes);
+        let leaves = s.clock[self.rank].max(s.rail_free[self.rank]).saturating_add(f.wire.payload_ps(bytes));
         s.rail_free[self.rank] = leaves;
         let mailbox = &mut s.boxes[index];
         mailbox.values.clear();
         mailbox.values.extend_from_slice(payload);
-        mailbox.visible_at = leaves + f.wire.base_ps;
+        mailbox.visible_at = leaves.saturating_add(f.wire.base_ps);
         mailbox.seq = seq;
         s.puts += 1;
         s.bytes += bytes;
@@ -208,22 +210,24 @@ impl Transport for SimEndpoint {
             return Err(TpError::Aborted);
         }
         let index = self.mailbox(self.rank, src, channel)?;
+        a_message(src, channel, seq)?;
         let (seen, visible_at) = (s.boxes[index].seq, s.boxes[index].visible_at);
         if seen > seq {
             return Err(TpError::Protocol(format!("channel {channel} from rank {src} is at {seen}, past {seq}")));
         }
         let (now, budget) = (s.clock[self.rank], ps_of(timeout));
-        let arrives_in = if seen == seq { visible_at.saturating_sub(now) } else { Ps::MAX };
-        if arrives_in > budget {
+        // What is not posted, or takes until the end of time, arrives within no budget, not even an endless one.
+        let arrives_in = (seen == seq && visible_at < Ps::MAX).then(|| visible_at.saturating_sub(now));
+        let Some(arrives_in) = arrives_in.filter(|&ps| ps <= budget) else {
             s.clock[self.rank] = now.saturating_add(budget);
-            s.waited[self.rank] += budget;
+            s.waited[self.rank] = s.waited[self.rank].saturating_add(budget);
             return Err(TpError::Timeout { src, channel, seq, waited: timeout });
-        }
+        };
         if s.boxes[index].values.len() != out.len() {
             return Err(TpError::Protocol(format!("channel {channel} holds {} values, {} expected", s.boxes[index].values.len(), out.len())));
         }
         s.clock[self.rank] = now + arrives_in;
-        s.waited[self.rank] += arrives_in;
+        s.waited[self.rank] = s.waited[self.rank].saturating_add(arrives_in);
         out.copy_from_slice(&s.boxes[index].values);
         Ok(())
     }
@@ -231,7 +235,7 @@ impl Transport for SimEndpoint {
     fn peek(&self, src: usize, channel: usize, out: &mut Vec<f32>) -> Option<u64> {
         let s = self.fabric.state();
         let mailbox = &s.boxes[self.mailbox(self.rank, src, channel).ok()?];
-        if mailbox.seq == 0 || mailbox.visible_at > s.clock[self.rank] {
+        if mailbox.seq == 0 || mailbox.visible_at == Ps::MAX || mailbox.visible_at > s.clock[self.rank] {
             return None;
         }
         out.clear();
@@ -321,6 +325,8 @@ mod tests {
         // A wait for something that is never posted costs its whole budget.
         assert!(matches!(b.get(0, 0, 6, &mut out[..1], Duration::from_micros(2_000)), Err(TpError::Timeout { .. })));
         assert_eq!((fabric.now(1), fabric.waited(1)), (2_000_000_000, 2_000_000_000));
+        // Number 0 is the flag of a mailbox that was never filled: nothing to wait for, not an empty message.
+        assert!(matches!(a.get(1, 0, 0, &mut [], FOREVER), Err(TpError::Protocol(_))), "sequence 0");
         fabric.kill(0);
         assert_eq!(a.put(1, 0, 6, &[9.0]), Ok(()));
         assert_eq!((fabric.posted(1, 0), fabric.puts()), (5, 1), "a dead rank delivers nothing");
@@ -328,5 +334,98 @@ mod tests {
         assert!(a.is_aborted());
         assert_eq!(a.put(1, 0, 7, &[1.0]), Err(TpError::Aborted));
         assert_eq!(b.get(0, 0, 5, &mut out[..1], FOREVER), Err(TpError::Aborted));
+    }
+
+    /// An endless wait for a message that was never posted does not end with the one before it.
+    #[test]
+    fn a_wait_without_end_does_not_give_the_message_before() {
+        for (timeout, ends_at) in [(Duration::MAX, Ps::MAX), (Duration::from_nanos(u64::MAX), Ps::MAX), (Duration::from_nanos(7), 1_000 + 7_000)] {
+            let fabric = SimFabric::new(1, 2, Wire::INSTANT);
+            let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+            fabric.advance(1, 1_000);
+            a.put(1, 0, 1, &[1.0, 2.0]).unwrap();
+            let mut out = [0f32; 2];
+            b.get(0, 0, 1, &mut out, timeout).unwrap();
+            assert_eq!((out, fabric.now(1)), ([1.0, 2.0], 1_000), "one that is there costs nothing");
+            out = [-1.0; 2];
+            assert_eq!(b.get(0, 0, 2, &mut out, timeout), Err(TpError::Timeout { src: 0, channel: 0, seq: 2, waited: timeout }));
+            assert_eq!((out, fabric.now(1)), ([-1.0; 2], ends_at), "{timeout:?}");
+            // The clock of a rank that waited for ever stands still; nothing overflows behind it.
+            assert!(b.get(0, 0, 2, &mut out, timeout).is_err() && b.get(0, 0, 3, &mut out, Duration::MAX).is_err());
+            fabric.advance(1, 5);
+            assert_eq!((fabric.now(1), fabric.waited(1)), (Ps::MAX, Ps::MAX));
+            // It can still read what is there, and what it sends has left at the end of time.
+            b.get(0, 0, 1, &mut out, Duration::ZERO).unwrap();
+            b.put(0, 0, 1, &[3.0]).unwrap();
+            assert!(matches!(a.get(1, 0, 1, &mut out[..1], FOREVER), Err(TpError::Timeout { .. })));
+        }
+    }
+
+    /// A rail without a payload rate moves nothing but flags, and that is a loss, not an overflow.
+    #[test]
+    fn a_rail_that_carries_nothing_delivers_only_empty_messages() {
+        let fabric = SimFabric::new(2, 1, Wire { base_ps: 1_000, bits_per_s: 0.0 });
+        let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+        a.put(1, 0, 1, &[]).unwrap();
+        b.get(0, 0, 1, &mut [], FOREVER).unwrap();
+        assert_eq!(fabric.now(1), 1_000);
+        a.put(1, 1, 1, &[1.0]).unwrap();
+        a.put(1, 0, 2, &[]).unwrap();
+        for (channel, seq) in [(1, 1), (0, 2)] {
+            // The empty one waits behind the one that never leaves.
+            let mut out = vec![0f32; channel];
+            assert!(matches!(b.get(0, channel, seq, &mut out, Duration::MAX), Err(TpError::Timeout { .. })), "channel {channel}");
+            assert_eq!(b.peek(0, channel, &mut Vec::new()), None, "channel {channel}: behind the end of time");
+        }
+        assert_eq!(fabric.now(1), Ps::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "rank 0 has no mailbox 3")]
+    fn a_channel_that_does_not_exist_is_not_one_of_the_other_rank() {
+        SimFabric::new(3, 1, Wire::INSTANT).posted(0, 3);
+    }
+
+    /// Whatever the ranks compute and send, a clock never runs back, no message arrives before its bytes have
+    /// crossed, and a wait adds to the clock what it adds to the time waited.
+    #[test]
+    fn clocks_only_move_forward() {
+        use crate::rankops::Rng;
+        for seed in 0..50 {
+            let mut rng = Rng::new(0x51e0 + seed);
+            let wire = Wire { base_ps: rng.below(20_000), bits_per_s: [1e9, 98e9, f64::INFINITY][rng.below(3) as usize] };
+            let fabric = SimFabric::new(1, 64, wire);
+            let ends = [fabric.endpoint(0), fabric.endpoint(1)];
+            let mut sent: [Vec<(Ps, usize)>; 2] = Default::default();
+            for _ in 0..200 {
+                let rank = rng.below(2) as usize;
+                let (clock, waited) = (fabric.now(rank), fabric.waited(rank));
+                match rng.below(3) {
+                    0 => fabric.advance(rank, rng.below(100_000)),
+                    1 => {
+                        let n = rng.below(65) as usize;
+                        let seq = sent[rank].len() as u64 + 1;
+                        ends[rank].put(1 - rank, 0, seq, &vec![seq as f32; n]).unwrap();
+                        sent[rank].push((clock, n));
+                        assert_eq!(fabric.now(rank), clock, "a post costs the sender no time");
+                    }
+                    _ => {
+                        // The newest message of the peer, if there is one, or the one behind it.
+                        let there = sent[1 - rank].last().copied();
+                        let seq = sent[1 - rank].len() as u64;
+                        if let Some((posted, n)) = there {
+                            let mut out = vec![0f32; n];
+                            ends[rank].get(1 - rank, 0, seq, &mut out, FOREVER).unwrap();
+                            assert!(out.iter().all(|&v| v == seq as f32));
+                            assert!(fabric.now(rank) >= posted + wire.payload_ps(4 * n as u64) + wire.base_ps, "seed {seed}");
+                        }
+                        let (clock, budget) = (fabric.now(rank), rng.below(5_000));
+                        assert!(ends[rank].get(1 - rank, 0, seq + 1, &mut [], Duration::from_nanos(budget)).is_err());
+                        assert_eq!(fabric.now(rank), clock + 1_000 * budget, "seed {seed}: a wait in vain costs its budget");
+                    }
+                }
+                assert!(fabric.now(rank) >= clock && fabric.waited(rank) - waited <= fabric.now(rank) - clock, "seed {seed}");
+            }
+        }
     }
 }

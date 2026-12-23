@@ -47,9 +47,10 @@ impl Machine {
     /// launch. `[ROOFLINE]`
     pub const GB10: Machine = Machine { gb_per_s: PRACTICAL_GB_S, launch_ps: 2_500_000 };
 
-    /// Time of kernels that stream `bytes` in `launches` launches.
+    /// Time of kernels that stream `bytes` in `launches` launches. Like every time here it ends at
+    /// [`Ps::MAX`]: what takes for ever, as without bandwidth, must not come out short.
     pub fn work_ps(&self, bytes: f64, launches: u32) -> Ps {
-        (bytes * 1e3 / self.gb_per_s).round() as Ps + launches as Ps * self.launch_ps
+        ((bytes * 1e3 / self.gb_per_s).round() as Ps).saturating_add((launches as Ps).saturating_mul(self.launch_ps))
     }
 }
 
@@ -59,7 +60,7 @@ impl Machine {
 /// RETH of the first packet of a write is left out. `[ESTIMATE]`
 pub fn roce_v2_payload_share(mtu: u32, vlan: bool) -> f64 {
     let beside = 8 + 14 + if vlan { 4 } else { 0 } + 20 + 8 + 12 + 4 + 4 + 12;
-    mtu as f64 / (mtu + beside) as f64
+    mtu as f64 / (mtu as f64 + beside as f64)
 }
 
 /// How a rank orders its kernels around the exchanges.
@@ -286,8 +287,8 @@ impl Program {
         for act in &mut self.acts {
             let Act::Work(ps) = act else { continue };
             for p in ps.iter_mut() {
-                let delta = rng.below(2 * amplitude + 1) as i64 - amplitude as i64;
-                *p = (*p as i64 + delta).max(0) as Ps;
+                let drawn = rng.below(amplitude.saturating_mul(2).saturating_add(1));
+                *p = p.saturating_add(drawn).saturating_sub(amplitude);
             }
         }
     }
@@ -316,7 +317,7 @@ impl Program {
 
     /// Time rank `rank` computes in the step.
     pub fn work_ps(&self, rank: usize) -> Ps {
-        self.acts.iter().map(|act| if let Act::Work(ps) = act { ps[rank] } else { 0 }).sum()
+        self.acts.iter().map(|act| if let Act::Work(ps) = act { ps[rank] } else { 0 }).fold(0, Ps::saturating_add)
     }
 
     /// Exchanges whose wait does not directly follow their post: something runs in between.
@@ -356,7 +357,11 @@ impl Timing {
         self.step_ms() - self.work_ms()
     }
 
+    /// 0 before the first step.
     pub fn tokens_per_second(&self, shape: &StepShape) -> f64 {
+        if self.steps == 0 {
+            return 0.0;
+        }
         shape.tokens_per_step() * 1e3 / self.step_ms()
     }
 }
@@ -366,7 +371,8 @@ impl Timing {
 /// A rank's clock moves by its own work and, at a wait, up to the arrival of the peer's
 /// partial; an arrival is the peer's clock at its post, the time the rail needs for what is
 /// queued in front and for the payload, and the base time of the link. Nothing else couples
-/// the ranks, so one pass over the acts of a step is exact.
+/// the ranks, so one pass over the acts of a step is exact. The clocks stop at [`Ps::MAX`], as
+/// those of [`SimFabric`] do: over a link that carries nothing a step never ends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recurrence {
     wire: Wire,
@@ -387,16 +393,16 @@ impl Recurrence {
             match *act {
                 Act::Work(ps) => {
                     for (rank, ps) in ps.into_iter().enumerate() {
-                        self.clock[rank] += ps;
-                        self.timing.work_ps[rank] += ps;
+                        self.clock[rank] = self.clock[rank].saturating_add(ps);
+                        self.timing.work_ps[rank] = self.timing.work_ps[rank].saturating_add(ps);
                     }
                 }
                 Act::Post(point) => {
                     let payload = self.wire.payload_ps(program.points[point].bytes());
                     for rank in 0..RANKS {
-                        let leaves = self.clock[rank].max(self.rail_free[rank]) + payload;
+                        let leaves = self.clock[rank].max(self.rail_free[rank]).saturating_add(payload);
                         self.rail_free[rank] = leaves;
-                        let before = arrival[point][1 - rank].replace(leaves + self.wire.base_ps);
+                        let before = arrival[point][1 - rank].replace(leaves.saturating_add(self.wire.base_ps));
                         assert!(before.is_none(), "exchange point {point} is posted twice in one step");
                     }
                 }
@@ -404,7 +410,7 @@ impl Recurrence {
                     for rank in 0..RANKS {
                         let at = arrival[point][rank].take().unwrap_or_else(|| panic!("exchange point {point} is awaited before it is posted"));
                         if at > self.clock[rank] {
-                            self.timing.waited_ps[rank] += at - self.clock[rank];
+                            self.timing.waited_ps[rank] = self.timing.waited_ps[rank].saturating_add(at - self.clock[rank]);
                             self.timing.waits[rank] += 1;
                             self.clock[rank] = at;
                         }
@@ -419,7 +425,7 @@ impl Recurrence {
     /// `rank` puts `bytes` on the rail the exchanges use, beside them: a GDP mirror that does
     /// not go over the second rail.
     pub fn background_write(&mut self, rank: usize, bytes: u64) {
-        self.rail_free[rank] = self.clock[rank].max(self.rail_free[rank]) + self.wire.payload_ps(bytes);
+        self.rail_free[rank] = self.clock[rank].max(self.rail_free[rank]).saturating_add(self.wire.payload_ps(bytes));
     }
 
     pub fn timing(&self) -> Timing {
@@ -479,7 +485,7 @@ pub fn trace(programs: &[Program], wire: Wire) -> Result<Trace, TpError> {
                     match act {
                         Act::Work(ps) => {
                             fabric.advance(rank, ps[rank]);
-                            timing.work_ps[rank] += ps[rank];
+                            timing.work_ps[rank] = timing.work_ps[rank].saturating_add(ps[rank]);
                         }
                         Act::Post(point) => {
                             let p = &points[point];
@@ -634,7 +640,7 @@ pub fn sublayers(plan: &Plan, shape: &StepShape, accounting: Accounting, machine
     let ledger = plan.ledger(shape);
     let points = plan.exchange_points(shape);
     let us = |bytes: f64, launches: u32| machine.work_ps(bytes, launches) as f64 / 1e6;
-    let one_way = |p: &ExchangePoint| (wire.base_ps + wire.payload_ps(p.bytes())) as f64 / 1e6;
+    let one_way = |p: &ExchangePoint| wire.base_ps.saturating_add(wire.payload_ps(p.bytes())) as f64 / 1e6;
     let of = |stages: &[Stage]| stages.iter().map(|&s| stage_launches(s)).sum::<u32>();
     let row = |what: &'static str, stages: &[Stage], count: u32, launches: u32, sites: &[Site]| -> Sublayer {
         let n = count.max(1) as f64;
@@ -752,6 +758,8 @@ mod tests {
         close(roce_v2_payload_share(4_096, true), 4_096.0 / 4_182.0, 1e-12, "MTU 4096");
         close(200.0 * roce_v2_payload_share(4_096, true), 195.9, 0.05, "Gb/s of payload on 200 GbE");
         close(100.0 * roce_v2_payload_share(1_024, true), 92.3, 0.05, "Gb/s per rail at a 1,024-byte path MTU");
+        close(roce_v2_payload_share(u32::MAX, true), 1.0, 1e-7, "no packet is long enough to have less than its payload in it");
+        assert_eq!(roce_v2_payload_share(0, false), 0.0);
     }
 
     /// The schedule ADR-009 first had, with balanced ranks: every exchange is waited for in full,
@@ -858,6 +866,56 @@ mod tests {
         let (a, b) = (Program::chain(&[[1_000, 1_000]; 2], 4), Program::chain(&[[1_000, 1_000]; 3], 4));
         assert!(matches!(trace(&[a, b], link()), Err(TpError::Protocol(_))));
         assert_eq!(trace(&[], link()).unwrap().timing, Timing::default());
+    }
+
+    /// Added up around the end of a `u64`, the slowest link and the slowest machine would be the fastest.
+    #[test]
+    fn what_takes_for_ever_does_not_come_out_short() {
+        let works = [[4_000, 5_000], [6_000, 1_000]];
+        let program = Program::chain(&works, 768);
+        let dead = Wire { base_ps: 8_700_000, bits_per_s: 0.0 };
+        let timing = run(&program, dead, 3);
+        assert_eq!((timing.end_ps, timing.work_ps, timing.steps), ([Ps::MAX; 2], [30_000, 18_000], 3));
+        assert!(timing.step_ms() > run(&program, link(), 3).step_ms());
+        // The real exchanges do not get through it either.
+        assert!(matches!(trace(std::slice::from_ref(&program), dead), Err(TpError::Timeout { .. })));
+        // The mirror of a rank may be what blocks the rail.
+        let mut blocked = Recurrence::new(dead);
+        blocked.background_write(0, 1);
+        blocked.background_write(0, 1);
+        blocked.step(&program);
+        assert_eq!(blocked.timing().end_ps, [Ps::MAX; 2]);
+        // Work without end: in the program, in the recurrence and in the trace.
+        let endless = Program::chain(&[[Ps::MAX, 1], [2, 1]], 1);
+        assert_eq!((endless.work_ps(0), endless.work_ps(1)), (Ps::MAX, 2));
+        assert_eq!(run(&endless, Wire::INSTANT, 2).work_ps, [Ps::MAX, 4]);
+
+        let still = Machine { gb_per_s: 0.0, ..GB10 };
+        assert_eq!((still.work_ps(1.0, 7), still.work_ps(0.0, 7)), (Ps::MAX, 7 * GB10.launch_ps));
+        assert_eq!(Machine { launch_ps: Ps::MAX, ..GB10 }.work_ps(1e9, 2), Ps::MAX);
+        let table = sublayers(&Plan::nemochonk_nano(), &StepShape::C1_K2, Accounting::Exact, &GB10, dead);
+        assert!(table.iter().all(|row| row.blocking_us > 1e12 && row.speedup(Schedule::Blocking) < 1e-6), "{table:?}");
+        assert_eq!(Timing::default().tokens_per_second(&StepShape::C1_K2), 0.0, "no step, no token");
+    }
+
+    #[test]
+    fn jitter_is_the_draw_around_the_work_whatever_its_amplitude() {
+        // Within the range of an `i64` it is what the sum with a sign gives.
+        let (mut ours, mut theirs) = (Rng::new(5), Rng::new(5));
+        for amplitude in [0u64, 1, 999, 3_000_000, 1 << 40] {
+            let works: Vec<[Ps; RANKS]> = (0..40).map(|i| [i * 100_000, amplitude / 2 + i]).collect();
+            let mut program = Program::chain(&works, 1);
+            program.jitter(amplitude, &mut ours);
+            let got: Vec<Ps> = program.acts.iter().flat_map(|act| if let Act::Work(ps) = act { ps.to_vec() } else { vec![] }).collect();
+            let want = works.iter().flatten().map(|&ps| (ps as i64 + theirs.below(2 * amplitude + 1) as i64 - amplitude as i64).max(0) as Ps);
+            assert_eq!(got, want.collect::<Vec<_>>(), "amplitude {amplitude}");
+        }
+        // Outside of it there is still a time.
+        for amplitude in [1 << 63, Ps::MAX] {
+            let mut program = Program::chain(&[[Ps::MAX, 0]], 1);
+            program.jitter(amplitude, &mut ours);
+            assert!(matches!(program.acts[0], Act::Work([long, _]) if long >= Ps::MAX - amplitude), "{:?}", program.acts[0]);
+        }
     }
 
     /// Two ranks in lock-step move at the mean of their work plus the link time, until one is

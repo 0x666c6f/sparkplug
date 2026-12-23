@@ -119,6 +119,14 @@ struct Point {
     received: Vec<f32>,
 }
 
+/// Room for `values` values. A capacity that no memory holds is an error of the plan it comes from, and
+/// does not end the process as a plain allocation would.
+fn room(point: usize, values: usize) -> Result<Vec<f32>, TpError> {
+    let mut room = Vec::new();
+    room.try_reserve_exact(values).map_err(|e| TpError::Protocol(format!("exchange point {point} with room for {values} values: {e}")))?;
+    Ok(room)
+}
+
 /// One rank's end of every exchange point.
 pub struct Collectives<'t> {
     transport: &'t dyn Transport,
@@ -150,17 +158,13 @@ impl<'t> Collectives<'t> {
         if capacities.len() as u64 > SEQ_STRIDE {
             return Err(TpError::Protocol(format!("{} exchange points do not fit a sequence stride of {SEQ_STRIDE}", capacities.len())));
         }
-        let points = capacities
-            .iter()
-            .map(|&capacity| Point {
-                capacity,
-                round: 0,
-                pending: None,
-                send: (0..banks).map(|_| Vec::with_capacity(capacity)).collect(),
-                message: Vec::new(),
-                received: vec![0.0; capacity + seal::WORDS],
-            })
-            .collect();
+        let at = |(point, &capacity): (usize, &usize)| -> Result<Point, TpError> {
+            let mut received = room(point, capacity.saturating_add(seal::WORDS))?;
+            received.resize(capacity + seal::WORDS, 0.0);
+            let send = (0..banks).map(|_| room(point, capacity)).collect::<Result<_, _>>()?;
+            Ok(Point { capacity, round: 0, pending: None, send, message: Vec::new(), received })
+        };
+        let points = capacities.iter().enumerate().map(at).collect::<Result<_, _>>()?;
         Ok(Collectives { transport, banks, points, outstanding: 0, stats: Stats::default(), sealed: false, witness: Witness::default() })
     }
 
@@ -219,6 +223,10 @@ impl<'t> Collectives<'t> {
         let (transport, sealed, witness) = (self.transport, self.sealed, self.witness);
         let p = self.point(point)?;
         if p.pending.is_some() {
+            // An abort leaves points like this one behind. Then that is what went wrong, not the caller's order.
+            if transport.is_aborted() {
+                return Err(TpError::Aborted);
+            }
             return Err(TpError::Protocol(format!("exchange point {point} is posted twice: round {} is not complete", p.round - 1)));
         }
         if values.len() > p.capacity {
@@ -747,6 +755,20 @@ mod tests {
     }
 
     #[test]
+    fn a_capacity_that_no_memory_holds_is_refused() {
+        for capacity in [usize::MAX, usize::MAX - seal::WORDS, usize::MAX / 4, isize::MAX as usize / 4] {
+            for banks in 1..=BANKS {
+                let refused = Collectives::with_banks(&Loopback, &[4, capacity], banks).err();
+                assert!(matches!(&refused, Some(TpError::Protocol(why)) if why.contains("exchange point 1")), "{capacity}: {refused:?}");
+            }
+        }
+        // None at all is a capacity: what it carries is the flag.
+        let mut c = Collectives::sealed(&Loopback, &[0]).unwrap();
+        c.all_reduce(0, &[], &mut [], WAIT).unwrap();
+        assert!(matches!(c.all_reduce(0, &[1.0], &mut [0.0], WAIT), Err(TpError::Protocol(_))));
+    }
+
+    #[test]
     fn a_world_of_one_is_the_identity() {
         let mut c = Collectives::new(&Loopback, &[4]).unwrap();
         let mut out = [0f32; 3];
@@ -773,9 +795,11 @@ mod tests {
         // The live rank's write arrived: the dead rank's side completes.
         cb.wait(0, &mut out, WAIT).unwrap();
         assert_eq!(out, [4.0, 6.0]);
+        assert!(matches!(ca.post(0, Op::AllReduce, &[1.0, 2.0]), Err(TpError::Protocol(_))), "posted twice, while the link is up");
         a.abort();
         assert_eq!(ca.wait(0, &mut out, WAIT), Err(TpError::Aborted));
         assert_eq!(cb.post(1, Op::AllReduce, &[0.0, 0.0]), Err(TpError::Aborted));
+        assert_eq!(ca.post(0, Op::AllReduce, &[1.0, 2.0]), Err(TpError::Aborted), "the round that never ended is the abort's doing");
         assert!(ca.is_posted(0) && !cb.is_posted(1));
     }
 }

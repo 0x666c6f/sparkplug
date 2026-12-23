@@ -218,14 +218,16 @@ fn follower(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport, cut: &dyn Fn(u
     outputs
 }
 
-/// The newest mirror index every follower has delivered, with the followers' states at it.
-fn common_mirror(model: &ToyModel, t: &dyn Transport) -> (u64, Vec<Vec<f32>>) {
+/// The newest mirror index every follower has delivered, with the followers' states at it. The
+/// leader has its own state up to index `newest` alone: a follower that finished a step the leader
+/// did not may be one mirror ahead, and the one before that is still in its other mailbox.
+fn common_mirror(model: &ToyModel, t: &dyn Transport, newest: u64) -> (u64, Vec<Vec<f32>>) {
     let mut delivered: Vec<Vec<(u64, Vec<f32>)>> = Vec::new();
     for src in 1..model.world {
         let mut found = Vec::new();
         for region in 0..2 {
             let mut state = Vec::new();
-            if let Some(index) = t.peek(src, mirror_channel(model, region), &mut state) {
+            if let Some(index) = t.peek(src, mirror_channel(model, region), &mut state).filter(|&index| index <= newest) {
                 found.push((index, state));
             }
         }
@@ -275,7 +277,7 @@ fn leader(model: &ToyModel, cfg: &RunConfig, t: &dyn Transport) -> (Vec<Vec<f32>
             Err(cause) => {
                 // Every wait on every rank ends; the step in flight is discarded.
                 t.abort();
-                let (index, follower_states) = common_mirror(model, t);
+                let (index, follower_states) = common_mirror(model, t, own_mirrors.len() as u64 - 1);
                 let restored_step = index * cfg.mirror_every;
                 let mut states = vec![own_mirrors[index as usize].clone()];
                 states.extend(follower_states);
@@ -422,6 +424,76 @@ mod tests {
                 let fallback = report.fallback.unwrap();
                 assert_eq!((fallback.at_step, fallback.restored_step, fallback.replayed_steps, fallback.replay_mismatches), (13, 8, 5, 0));
             }
+        }
+    }
+
+    /// The leader's end of a link that loses one exchange for the leader alone. The follower has the
+    /// leader's part of it, finishes the step and mirrors its state before the leader gives up.
+    struct LostBehindTheMirror<'t> {
+        end: &'t (dyn Transport + Sync),
+        /// The exchange, by its sequence number; then the mailbox and the index of the mirror behind it.
+        exchange: u64,
+        mirror: (usize, u64),
+    }
+
+    impl Transport for LostBehindTheMirror<'_> {
+        fn rank(&self) -> usize {
+            self.end.rank()
+        }
+        fn world(&self) -> usize {
+            self.end.world()
+        }
+        fn put(&self, dst: usize, channel: usize, seq: u64, payload: &[f32]) -> Result<(), TpError> {
+            self.end.put(dst, channel, seq, payload)
+        }
+        fn get(&self, src: usize, channel: usize, seq: u64, out: &mut [f32], timeout: Duration) -> Result<(), TpError> {
+            if seq != self.exchange {
+                return self.end.get(src, channel, seq, out, timeout);
+            }
+            let (mailbox, index) = self.mirror;
+            let start = std::time::Instant::now();
+            while self.end.peek(src, mailbox, &mut Vec::new()) != Some(index) {
+                assert!(start.elapsed() < timeout, "the follower did not send mirror {index}");
+                std::thread::yield_now();
+            }
+            Err(TpError::Timeout { src, channel, seq, waited: timeout })
+        }
+        fn peek(&self, src: usize, channel: usize, out: &mut Vec<f32>) -> Option<u64> {
+            self.end.peek(src, channel, out)
+        }
+        fn abort(&self) {
+            self.end.abort()
+        }
+        fn is_aborted(&self) -> bool {
+            self.end.is_aborted()
+        }
+    }
+
+    /// The newest mirror of the follower is then one the leader has no state of its own for: the one
+    /// before it counts, which is still in the other mailbox.
+    #[test]
+    fn a_mirror_that_is_ahead_of_the_leader_is_not_restored() {
+        let model = ToyModel::new(21, 32, 4, 2);
+        let want = bits(&model.reference(20));
+        let (channels, capacity) = mailboxes(&model);
+        for (mirror_every, step) in [(8u64, 7u64), (8, 15), (3, 11), (1, 0), (1, 6)] {
+            let what = format!("a mirror every {mirror_every} steps, the last exchange of step {step} lost");
+            let index = (step + 1) / mirror_every;
+            let fabric = Fabric::new(2, channels, capacity, Link { latency: Duration::ZERO });
+            let (zero, one) = (fabric.endpoint(0), fabric.endpoint(1));
+            let leader =
+                LostBehindTheMirror { end: &zero, exchange: exchange_seq(&model, step, model.points - 1), mirror: (mirror_channel(&model, index), index) };
+            let cfg = RunConfig { mirror_every, ..config(20, Algorithm::OneShot, None) };
+            let done = run_over(&model, &cfg, &[&leader, &one], &|_| unreachable!("no fault is planned"));
+            assert_eq!(bits(&done.outputs), want, "{what}");
+            assert_eq!(done.follower_outputs[0].len() as u64, step + 1, "{what}: the follower finished the step");
+            let fallback = done.fallback.expect("the leader must have fallen back");
+            let restored = (index - 1) * mirror_every;
+            assert_eq!(
+                (fallback.at_step, fallback.restored_step, fallback.replayed_steps, fallback.replay_mismatches),
+                (step, restored, step - restored, 0),
+                "{what}"
+            );
         }
     }
 

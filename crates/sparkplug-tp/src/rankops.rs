@@ -165,10 +165,15 @@ pub fn abs_dot(w: &[f32], x: &[f32]) -> f64 {
 }
 
 /// `γ_n = n·u ÷ (1 − n·u)` with `u = 2⁻²⁴`, the unit roundoff of FP32 (Higham, *Accuracy and
-/// Stability of Numerical Algorithms*, 2nd ed., lemma 3.1).
+/// Stability of Numerical Algorithms*, 2nd ed., lemma 3.1). The lemma holds while `n·u < 1`; from
+/// there on nothing bounds the error, and `γ_n` is infinite.
 pub fn gamma(n: usize) -> f64 {
     let nu = n as f64 * 2f64.powi(-24);
-    nu / (1.0 - nu)
+    if nu < 1.0 {
+        nu / (1.0 - nu)
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// A bound on `|a − b|` for two FP32 sums of the same terms whose summation trees have
@@ -206,21 +211,27 @@ pub struct Drift {
 
 impl Drift {
     /// Compares `a` and `b` value by value; `bounds`, if given, holds a bound on each `|a − b|`.
+    ///
+    /// A NaN is no distance from the same NaN and an infinite one from anything else, so one that only
+    /// one of the two computations has is over every bound. So is a value whose bound is a NaN.
     pub fn of(a: &[f32], b: &[f32], bounds: Option<&[f64]>) -> Drift {
         assert_eq!(a.len(), b.len());
+        // `f64::max` would drop a NaN, and with it the worst value there is.
+        let far = |distance: f64| if distance.is_nan() { f64::INFINITY } else { distance };
         let mut drift = Drift { values: a.len(), ..Drift::default() };
         let (mut gap2, mut ref2) = (0f64, 0f64);
         for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
             drift.identical += (a.to_bits() == b.to_bits()) as usize;
             drift.max_ulps = drift.max_ulps.max(ulps(a, b));
-            let gap = (a as f64 - b as f64).abs();
+            // Two infinities of one sign are equal too, and their difference is a NaN.
+            let gap = if a == b || a.to_bits() == b.to_bits() { 0.0 } else { far((a as f64 - b as f64).abs()) };
             gap2 += gap * gap;
             ref2 += a as f64 * a as f64;
             if let Some(bounds) = bounds {
-                drift.max_of_bound = drift.max_of_bound.max(if gap == 0.0 { 0.0 } else { gap / bounds[i] });
+                drift.max_of_bound = drift.max_of_bound.max(if gap == 0.0 { 0.0 } else { far(gap / bounds[i]) });
             }
         }
-        drift.rel = if gap2 == 0.0 { 0.0 } else { (gap2 / ref2).sqrt() };
+        drift.rel = if gap2 == 0.0 { 0.0 } else { far((gap2 / ref2).sqrt()) };
         drift
     }
 
@@ -278,6 +289,7 @@ pub fn to_bf16(v: f32) -> f32 {
 
 /// RMSNorm with a weight: `x · rsqrt(mean(x²) + 1e-5) · weight`, one left-to-right sum.
 pub fn rms_norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
+    assert_eq!(x.len(), weight.len());
     let mean = x.iter().fold(0f32, |sum, &v| sum + v * v) / x.len() as f32;
     let scale = 1.0 / (mean + 1e-5).sqrt();
     x.iter().zip(weight).map(|(&v, &w)| v * scale * w).collect()
@@ -351,17 +363,16 @@ pub struct Route {
     pub weight: f32,
 }
 
-/// The router of K05 without pruning: `key = σ(gate·x) + bias`, the `top_k` largest keys (a
-/// tie goes to the lower expert id), weights `σ(gate·x)` normalised to 1 and scaled. Both
-/// ranks run it on the same bits and get the same routes.
+/// The router of K05 without pruning: `key = σ(gate·x) + bias`, the `top_k` largest keys in the
+/// order of [`ranks_before`] (a tie goes to the lower expert id, and a key that is a NaN comes
+/// last), weights `σ(gate·x)` normalised to 1 and scaled. Both ranks run it on the same bits and
+/// get the same routes.
 pub fn route(moe: &Moe, x_shortcut: &[f32]) -> Vec<Route> {
     let sigmoid: Vec<f32> = gemv(&moe.gate, x_shortcut, SumOrder::ONE_SUM).into_iter().map(|logit| 1.0 / (1.0 + (-logit).exp())).collect();
-    let mut order: Vec<u32> = (0..moe.shape.experts as u32).collect();
-    let key = |e: u32| sigmoid[e as usize] + moe.bias[e as usize];
-    order.sort_by(|&a, &b| key(b).partial_cmp(&key(a)).unwrap_or(Ordering::Equal).then(a.cmp(&b)));
-    order.truncate(moe.shape.top_k);
-    let mass = order.iter().fold(0f32, |sum, &e| sum + sigmoid[e as usize]);
-    order.into_iter().map(|expert| Route { expert, weight: sigmoid[expert as usize] / mass * moe.routed_scale }).collect()
+    let keys: Vec<f32> = (0..moe.shape.experts).map(|e| sigmoid[e] + moe.bias[e]).collect();
+    let best: Vec<u32> = top_candidates(&keys, 0, moe.shape.top_k).iter().map(|c| c.token).collect();
+    let mass = best.iter().fold(0f32, |sum, &e| sum + sigmoid[e as usize]);
+    best.into_iter().map(|expert| Route { expert, weight: sigmoid[expert as usize] / mass * moe.routed_scale }).collect()
 }
 
 /// Dispatch: the distinct experts of a window in ascending id order, each with the
@@ -876,6 +887,43 @@ mod tests {
     }
 
     #[test]
+    fn beyond_the_reach_of_the_lemma_nothing_bounds_a_sum() {
+        assert!(gamma((1 << 24) - 1) > 1.6e7 && gamma((1 << 24) - 1).is_finite());
+        for n in [1 << 24, (1 << 24) + 1, usize::MAX] {
+            assert_eq!(gamma(n), f64::INFINITY, "{n} additions");
+            assert_eq!(reorder_bound(n, 1, 1.0), f64::INFINITY);
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_number_is_over_every_bound() {
+        let nan = f32::NAN;
+        for (a, b) in [([1.0, nan], [1.0, 2.0]), ([1.0, 2.0], [1.0, nan]), ([1.0, f32::INFINITY], [1.0, f32::NEG_INFINITY]), ([1.0, nan], [1.0, -nan])] {
+            let drift = Drift::of(&a, &b, Some(&[0.1, 0.1]));
+            assert_eq!((drift.identical, drift.max_of_bound, drift.rel), (1, f64::INFINITY, f64::INFINITY), "{a:?} against {b:?}");
+            // It stays, whatever it is merged with and on whichever side.
+            let fine = Drift::of(&[1.0], &[1.0], Some(&[0.1]));
+            for merged in [drift.merge(fine), fine.merge(drift)] {
+                assert_eq!((merged.values, merged.identical, merged.max_of_bound, merged.rel), (3, 2, f64::INFINITY, f64::INFINITY));
+            }
+        }
+        // The same value on both sides is no distance, whatever it is.
+        let same = [nan, f32::INFINITY, f32::NEG_INFINITY, 0.0, 3.5];
+        let drift = Drift::of(&same, &same, Some(&[0.0; 5]));
+        assert!(drift.is_exact() && drift.max_of_bound == 0.0 && drift.rel == 0.0, "{drift:?}");
+        let zeros = Drift::of(&[0.0], &[-0.0], Some(&[0.0]));
+        assert_eq!((zeros.identical, zeros.max_of_bound, zeros.rel, zeros.max_ulps), (0, 0.0, 0.0, 0));
+        // A bound that is no number holds nothing.
+        assert_eq!(Drift::of(&[1.0], &[1.5], Some(&[f64::NAN])).max_of_bound, f64::INFINITY);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn a_norm_with_a_weight_of_another_length_is_refused() {
+        let _ = rms_norm(&[1.0, 2.0, 3.0], &[1.0, 1.0]);
+    }
+
+    #[test]
     fn bf16_rounds_to_nearest_even() {
         assert_eq!(to_bf16(1.0), 1.0);
         // 1 + 2⁻⁸ is half way between two BF16 values: to the even one, 1.
@@ -926,6 +974,71 @@ mod tests {
         let mass: f32 = routes.iter().map(|r| r.weight).sum();
         assert!((mass - 3.16).abs() < 1e-5, "{mass}");
         assert_eq!(routes, route(&moe, &x), "the same bits give the same routes");
+    }
+
+    /// Property: whatever the keys are, NaN included, the routes are the first of the one total order.
+    /// With a NaN equal to every number there is none, and a sort may panic or give any order.
+    #[test]
+    fn a_key_that_is_no_number_is_routed_to_last() {
+        let shape = MoeShape { d_model: 8, experts: 64, top_k: 6, latent: 4, hidden: 8 };
+        let mut rng = Rng::new(17);
+        for round in 0..200u64 {
+            let mut moe = Moe::random(shape, &mut rng);
+            // Up to 63 of the 64 keys are a NaN, and some of the others are the same.
+            moe.bias.iter_mut().for_each(|b| {
+                if rng.below(64) < round % 64 {
+                    *b = f32::NAN;
+                } else if rng.below(4) == 0 {
+                    *b = f32::NEG_INFINITY;
+                }
+            });
+            let x = rng.vector(shape.d_model, 1.0);
+            let sigmoid: Vec<f32> = gemv(&moe.gate, &x, SumOrder::ONE_SUM).into_iter().map(|logit| 1.0 / (1.0 + (-logit).exp())).collect();
+            let mut keys: Vec<(bool, f32, u32)> = (0..64u32).map(|e| (moe.bias[e as usize].is_nan(), sigmoid[e as usize] + moe.bias[e as usize], e)).collect();
+            keys.sort_by(|a, b| a.0.cmp(&b.0).then(if a.0 { Ordering::Equal } else { b.1.total_cmp(&a.1) }).then(a.2.cmp(&b.2)));
+            let routes = route(&moe, &x);
+            assert_eq!(routes.iter().map(|r| r.expert).collect::<Vec<_>>(), keys[..6].iter().map(|k| k.2).collect::<Vec<_>>(), "round {round}");
+            assert!(routes.iter().all(|r| r.weight.is_finite()), "round {round}: {routes:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn a_router_with_a_bias_too_few_is_refused() {
+        let mut rng = Rng::new(29);
+        let mut moe = Moe::random(MoeShape { d_model: 8, experts: 8, top_k: 2, latent: 4, hidden: 8 }, &mut rng);
+        moe.bias.pop();
+        let _ = route(&moe, &rng.vector(8, 1.0));
+    }
+
+    /// The halves of an odd vocabulary have different lengths, and either may have fewer tokens than
+    /// there are candidates to give.
+    #[test]
+    fn the_head_on_two_ranks_is_the_head_on_one_for_every_small_vocabulary() {
+        let mut rng = Rng::new(23);
+        for rows in 1..=9usize {
+            for k in [1usize, 2, 4, 5, 12] {
+                let mut head = Matrix::random(rows, 6, &mut rng, 1.0);
+                if rows > 3 {
+                    // Two tokens with one logit, in different halves.
+                    let first = head.row(0).to_vec();
+                    head.values[(rows - 1) * 6..].copy_from_slice(&first);
+                }
+                let x = rng.vector(6, 1.0);
+                let want = head_reference(&head, &x, k);
+                let fabric = Fabric::new(2, channels(1), 2 * k, Link { latency: Duration::ZERO });
+                let (zero, one) = std::thread::scope(|scope| {
+                    let on = |rank: usize| {
+                        let (end, head, x) = (fabric.endpoint(rank), &head, &x);
+                        scope.spawn(move || head_rank(head, x, k, &mut Collectives::new(&end, &[2 * k]).unwrap(), 0, WAIT).unwrap())
+                    };
+                    let (zero, one) = (on(0), on(1));
+                    (zero.join().unwrap(), one.join().unwrap())
+                });
+                assert_eq!(want.len(), k.min(rows));
+                assert_eq!((&zero, &one), (&want, &want), "{rows} tokens, {k} candidates");
+            }
+        }
     }
 
     /// A tiny model through real exchanges, two threads, every MoE split: both ranks emit the

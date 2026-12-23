@@ -63,7 +63,7 @@ pub struct Case {
 
 impl Case {
     pub const fn bytes(&self) -> usize {
-        4 * self.values
+        self.values.saturating_mul(4)
     }
 
     /// Mailboxes per direction the case needs: one for ping-pong, one double-buffered exchange
@@ -121,9 +121,10 @@ impl Summary {
         })
     }
 
-    /// Payload rate at the median sample, in Gb/s: `bytes` per `p50`, one direction.
+    /// Payload rate at the median sample, in Gb/s: `bytes` per `p50`, one direction. A median that the
+    /// clock cannot tell from 0 counts as the nanosecond it reads in, so the rate is always a number.
     pub fn gbit_s(&self, bytes: usize) -> f64 {
-        bytes as f64 * 8.0 / self.p50
+        bytes as f64 * 8.0 / self.p50.max(1.0)
     }
 }
 
@@ -146,14 +147,18 @@ fn nanos(d: Duration) -> u64 {
 
 /// Runs `case` on this rank of a world of two and returns its samples in nanoseconds: rank 0's
 /// one-way times for ping-pong (rank 1, which only echoes, returns none), each rank's own calls
-/// for the all-reduce. A failed check is a [`TpError::Protocol`] and ends the run.
+/// for the all-reduce. A failed check is a [`TpError::Protocol`] and ends the run, as are more
+/// iterations than can be counted.
 pub fn run(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
     if t.world() != 2 {
         return Err(TpError::Unavailable(format!("the benchmark needs two ranks, not {}", t.world())));
     }
+    let Some(iterations) = case.warmup.checked_add(case.iters) else {
+        return Err(TpError::Protocol(format!("{} warm-up and {} measured iterations are more than can be counted", case.warmup, case.iters)));
+    };
     match case.pattern {
-        Pattern::PingPong => ping_pong(t, case, timeout),
-        Pattern::AllReduce => all_reduce(t, case, timeout),
+        Pattern::PingPong => ping_pong(t, case, iterations as u64, timeout),
+        Pattern::AllReduce => all_reduce(t, case, iterations as u64, timeout),
     }
 }
 
@@ -174,10 +179,10 @@ fn wrong_echo(got: &[f32], i: u64) -> String {
     format!("the echo of iteration {i} differs from what was sent: {kind}, {right} of {} values are right and {old} are of the iteration before", got.len())
 }
 
-fn ping_pong(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
+fn ping_pong(t: &dyn Transport, case: &Case, iterations: u64, timeout: Duration) -> Result<Histogram, TpError> {
     let (mut sent, mut got) = (vec![0f32; case.values], vec![0f32; case.values]);
     let mut samples = Histogram::new();
-    for i in 0..(case.warmup + case.iters) as u64 {
+    for i in 0..iterations {
         let seq = i + 1;
         if t.rank() == 0 {
             fill(0, i, &mut sent);
@@ -199,12 +204,12 @@ fn ping_pong(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histog
     Ok(samples)
 }
 
-fn all_reduce(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
+fn all_reduce(t: &dyn Transport, case: &Case, iterations: u64, timeout: Duration) -> Result<Histogram, TpError> {
     let rank = t.rank();
     let mut c = Collectives::new(t, &[case.values])?;
     let (mut mine, mut theirs, mut out) = (vec![0f32; case.values], vec![0f32; case.values], vec![0f32; case.values]);
     let mut samples = Histogram::new();
-    for i in 0..(case.warmup + case.iters) as u64 {
+    for i in 0..iterations {
         fill(rank, i, &mut mine);
         let start = Instant::now();
         c.all_reduce(0, &mine, &mut out, timeout)?;
@@ -237,6 +242,29 @@ mod tests {
         // 36,864 bytes in 3,009.306 ns is the 98 Gb/s rail of ADR-009.
         let rail = Summary { p50: 3_009.306, ..s };
         assert!((rail.gbit_s(36_864) - 98.0).abs() < 1e-3);
+    }
+
+    /// What the binary prints as JSON, where no infinity has a place.
+    #[test]
+    fn a_median_of_0_ns_has_a_rate_that_is_a_number() {
+        let mut h = Histogram::new();
+        h.record(0);
+        let s = Summary::of(&h).unwrap();
+        assert_eq!((s.p50, s.gbit_s(36_864), s.gbit_s(0)), (0.0, 294_912.0, 0.0));
+    }
+
+    /// The sum of the two would start again at 0: a run without a sample, and without an error.
+    #[test]
+    fn more_iterations_than_can_be_counted_are_refused_on_either_rank() {
+        for pattern in Pattern::ALL {
+            let case = Case { pattern, values: 1, warmup: 100_000, iters: usize::MAX };
+            let fabric = Fabric::new(2, case.channels(), case.values, Link { latency: Duration::ZERO });
+            for rank in 0..2 {
+                assert!(matches!(run(&fabric.endpoint(rank), &case, Duration::ZERO), Err(TpError::Protocol(why)) if why.contains("than can be counted")));
+            }
+            assert_eq!(fabric.puts(), 0, "{pattern:?}: refused before the first message");
+        }
+        assert_eq!(Case { pattern: Pattern::PingPong, values: usize::MAX, warmup: 0, iters: 1 }.bytes(), usize::MAX);
     }
 
     #[test]

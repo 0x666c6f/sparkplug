@@ -16,8 +16,8 @@
 //!   so it also says that the adapter is done with the payload. A write that fails completes with
 //!   its status whether it asked or not, and everything after it is flushed.
 use super::ffi::{self, *};
-use super::window::{Layout, Window};
-use super::{port_state, Verbs};
+use super::window::{Layout, Window, LINE};
+use super::{check, port_state, Verbs};
 use std::ffi::{c_int, c_uint};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
@@ -65,7 +65,8 @@ impl fmt::Display for RailSpec {
 /// How hard an adapter tries before it gives a write up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Persistence {
-    /// It waits 4.096 µs · 2ⁿ for an acknowledgement, 0 to 31.
+    /// It waits 4.096 µs · 2ⁿ for an acknowledgement, 1 to 31. To an adapter 0 means a wait without
+    /// end, in which no write ever fails: a transport does not start with it.
     pub ack_timeout: u8,
     /// Then it sends again, this many times, 0 to 7.
     pub retries: u8,
@@ -100,6 +101,20 @@ impl RailEnd {
         }
         RailEnd { qp_num: w[0], psn: w[1], rkey: w[2], base: u64::from(w[3]) | u64::from(w[4]) << 32, mtu: w[5], gid }
     }
+
+    /// Refuses an end that no rank has, for a window of `bytes`: the numbers of the peer go into work
+    /// requests, and its base into the address of every write.
+    fn check(&self, bytes: usize) -> Result<(), String> {
+        let is_mtu = (IBV_MTU_256 as u32..=IBV_MTU_4096 as u32).contains(&self.mtu);
+        let is_window = self.base % LINE as u64 == 0 && self.base.checked_add(bytes as u64).is_some();
+        if self.qp_num >> 24 == 0 && self.psn >> 24 == 0 && is_mtu && is_window {
+            return Ok(());
+        }
+        Err(format!(
+            "the peer names an end that cannot be: queue pair {:#x}, packet number {:#x}, MTU code {}, a window at {:#x}",
+            self.qp_num, self.psn, self.mtu, self.base
+        ))
+    }
 }
 
 /// A verbs object and the function that releases it. The library stays loaded for the life of the
@@ -124,16 +139,6 @@ impl<T> Drop for Owned<T> {
         // SAFETY: `raw` came from the create call that `release` belongs to and is released once.
         // The owner drops its objects before the ones they were made from.
         unsafe { (self.release)(self.raw) };
-    }
-}
-
-/// An int-returning verb: 0, or an errno value.
-fn check(what: &str, status: c_int) -> Result<(), String> {
-    match status {
-        0 => Ok(()),
-        // Some providers return −1 and set `errno`.
-        s if s < 0 => Err(format!("{what}: {}", io::Error::last_os_error())),
-        s => Err(format!("{what}: {}", io::Error::from_raw_os_error(s))),
     }
 }
 
@@ -191,7 +196,7 @@ impl Rail {
             return Err(fail(format!("a message of {largest} B is larger than the port's {} B", port.attr.max_msg_sz)));
         }
 
-        let context = Owned::new("ibv_open_device", verbs.open(&spec.device)?, verbs.close_device).map_err(fail)?;
+        let context = Owned::new("ibv_open_device", verbs.open(&spec.device).map_err(fail)?, verbs.close_device).map_err(fail)?;
         // SAFETY: the context is open; the domain is released before it.
         let pd = Owned::new("ibv_alloc_pd", unsafe { (verbs.alloc_pd)(context.raw) }, verbs.dealloc_pd).map_err(fail)?;
         let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
@@ -258,9 +263,11 @@ impl Rail {
         modify(verbs, qp, &mut attr, mask, "to RTS")
     }
 
-    /// Connects to the peer's end. The peer may write from its own `connect` on, this end from now.
-    pub(crate) fn connect(&mut self, verbs: &Verbs, remote: &RailEnd, persistence: Persistence) -> Result<(), String> {
-        self.ready(verbs, self.qp.raw, self.end.psn, remote, persistence).map_err(|e| format!("{}: {e}", self.name))?;
+    /// Connects to the peer's end, whose window has the layout of `window`. The peer may write from its
+    /// own `connect` on, this end from now.
+    pub(crate) fn connect(&mut self, verbs: &Verbs, window: &Window, remote: &RailEnd, persistence: Persistence) -> Result<(), String> {
+        let ready = remote.check(window.layout().bytes()).and_then(|()| self.ready(verbs, self.qp.raw, self.end.psn, remote, persistence));
+        ready.map_err(|e| format!("{}: {e}", self.name))?;
         self.remote = Some(*remote);
         Ok(())
     }
@@ -433,5 +440,25 @@ mod tests {
         };
         assert_eq!(RailEnd::decode(&end.encode()), end);
         assert!(random_psn() <= 0xff_ffff);
+    }
+
+    #[test]
+    fn an_end_that_cannot_be_is_refused() {
+        let bytes = 1 << 20;
+        let end = RailEnd { qp_num: 0xff_ffff, psn: 0xff_ffff, rkey: u32::MAX, base: u64::MAX - bytes as u64 - 4095, mtu: 5, gid: [0xff; 16] };
+        assert_eq!(end.check(bytes), Ok(()), "every number at its limit");
+        for bad in [
+            RailEnd { qp_num: 1 << 24, ..end },
+            RailEnd { psn: 1 << 24, ..end },
+            RailEnd { mtu: 0, ..end },
+            RailEnd { mtu: 6, ..end },
+            RailEnd { mtu: u32::MAX, ..end },
+            // The last page: the window would end beyond the address space.
+            RailEnd { base: u64::MAX - 4095, ..end },
+            RailEnd { base: 0x7f00_0000_1008, ..end },
+        ] {
+            let why = bad.check(bytes).unwrap_err();
+            assert!(why.contains(&format!("a window at {:#x}", bad.base)), "{why}");
+        }
     }
 }
