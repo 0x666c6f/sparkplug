@@ -622,7 +622,7 @@ class Figures(unittest.TestCase):
 class Whole:
     """A soak of the stand-in, in a directory of its own, that runs while the test does something else."""
 
-    def __init__(self, faults="", *own, flags=(), variables=None, constants=None, before=None, through=()):
+    def __init__(self, faults="", *own, flags=(), variables=None, constants=None, first="", before=None, through=()):
         # If something goes wrong before there is a process, it is gone with this object.
         self.temporary = tempfile.TemporaryDirectory(prefix="sparkplug-soak-test-")
         self.directory = Path(self.temporary.name)
@@ -638,10 +638,10 @@ class Whole:
         program.write_text(f'#!/bin/sh\nexec {stand_in} "$@"\n', encoding="utf-8")
         program.chmod(0o755)
         script = [str(SCRIPT)]
-        if constants:
-            # The same script with less patience.
+        if constants or first:
+            # The same script with less patience, or with something that `first` does before it.
             code = f"import sys; sys.path.insert(0, {str(TESTS)!r}); import support; soak = support.load({str(SCRIPT)!r}, 'soak')"
-            script = ["-c", f"{code}; vars(soak).update({constants!r}); sys.exit(soak.main())"]
+            script = ["-c", f"{code}; vars(soak).update({constants or {}!r})\n{first}\nsys.exit(soak.main())"]
         command = [*through, sys.executable, "-B", *script, str(artifact), "--sparkplug", str(program), "--out", str(self.out)]
         env = {**os.environ, "FAKE": faults, "FAKE_CALLS": str(self.directory / "calls"), **(variables or {})}
         pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
@@ -702,6 +702,22 @@ class Whole:
                 os.kill(pid, signal.SIGKILL)
         until(lambda: not self.running(), what="the end of what a soak has left behind")
         self.temporary.cleanup()
+
+
+def taken_by_another_thread(go):
+    """Code for a script: once the file `go` is there, it gets a SIGTERM that wakes nobody. Python looks for a signal between
+    two of its steps, so one that comes in the moment before it goes to sleep is taken, and the sleep goes on. Nobody can aim
+    at that moment. Here another thread takes the signal, and for the one that waits it is the same: nothing interrupts it."""
+    return f"""
+import os, signal, threading, time
+
+def late():
+    while not os.path.exists({str(go)!r}):
+        time.sleep(0.02)
+    signal.raise_signal(signal.SIGTERM)
+
+threading.Thread(target=late, daemon=True).start()
+"""
 
 
 def left_by_another(whole):
@@ -850,6 +866,49 @@ class Interrupted(unittest.TestCase):
             self.assertEqual((check["check"], check["detail"]), ("the soak came to its end", f"{signal.Signals(signum).name} came first"))
             self.assertNotIn("Traceback", whole.said)
             self.assertEqual(list(whole.out.glob("prefixes-*")), [])
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_the_recorder(self):
+        # The recorder says nothing, and the soak would wait an hour for it.
+        go = own_directory(self) / "go"
+        whole = self.soak("record-hangs", constants={"READY": 3600}, first=taken_by_another_thread(go))
+        whole.deadline = time.monotonic() + PATIENCE
+        whole.started(1)
+        go.touch()
+        self.assertEqual(whole.end(), 128 + signal.SIGTERM, whole.said)
+        self.assertEqual(whole.running(), [])
+        (check,) = whole.result()["checks"]
+        self.assertEqual(check["detail"], "SIGTERM came first")
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_a_server(self):
+        # One that never listens and says nothing, of which the script knows as a soak does.
+        directory = own_directory(self)
+        go = directory / "go"
+        code = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(TESTS)!r})
+import support
+soak = support.load({str(SCRIPT)!r}, "soak")
+soak.READY = 3600
+soak.heed_signals()
+{taken_by_another_thread(go)}
+server = soak.Server(["sleep", "600"], Path({str(directory)!r}))
+print("it waits", flush=True)
+try:
+    server.wait_ready()
+    print("nobody comes here", flush=True)
+except soak.Signalled as e:
+    print(soak.end_children(), flush=True)
+    sys.exit(e.code)
+"""
+        waiting = program(self, [sys.executable, "-B", "-c", code])
+        self.assertEqual(waiting.stdout.readline(), "it waits\n")
+        go.touch()
+        try:
+            said = waiting.communicate(timeout=PATIENCE)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal was taken, and the wait for the server went on")
+        self.assertEqual((waiting.returncode, *said), (128 + signal.SIGTERM, "[]\n", ""))
 
     def test_the_result_is_written_when_nobody_reads_any_more(self):
         # `soak.py | tee log`: Ctrl-C ends the `tee` as well.
