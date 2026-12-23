@@ -279,6 +279,23 @@ fn what_cannot_matter_is_not_looked_at() {
     for schema in [r#"{"type": "null", "$defs": {"a": {"pattern": "x"}, "b": 3}}"#, r#"{"type": "null", "properties": {"a": {"pattern": "x"}}}"#] {
         assert!(takes(&Arc::new(compile(schema).unwrap()), b"null"));
     }
+    // Members of objects that there are none of, because all of them are of two branches, and those that an object
+    // which is a constant does not have. How a `oneOf` is told apart is no reason to look at them either.
+    for member in [r#"{"pattern": "x"}"#, r##"{"$ref": "#/definitions/loop"}"##, r##"{"anyOf": [{"$ref": "#/definitions/none"}]}"##, r#"{"format": "x"}"#] {
+        let empty = format!(r#"{{"type": "string"}}, {{"type": "object", "properties": {{"a": {member}}}}}, {{"type": "object"}}, {{"type": "object"}}"#);
+        let constant = format!(
+            r#"{{"enum": [{{"b": 1}}], "type": "object", "properties": {{"a": {member}}}}}, {{"type": "object", "properties": {{"a": {{"const": 2}}, "b": {{}}}}}}"#
+        );
+        for (branches, obstacle, right, wrong) in [(empty, None, r#""x""#, "{}"), (constant, Some(Reason::Undecided), r#"{"a": 2}"#, r#"{"b": 1}"#)] {
+            let schema = format!(r##"{{"definitions": {{"loop": {{"allOf": [{{"$ref": "#/definitions/loop"}}]}}}}, "oneOf": [{branches}]}}"##);
+            for options in [GrammarOptions::complete(), GrammarOptions::canonical()] {
+                let grammar = Grammar::json_schema(&schema, &options).unwrap_or_else(|e| panic!("{e}: {schema}"));
+                assert_eq!((grammar.obstacle().map(|e| &e.reason), grammar.ignored()), (obstacle.as_ref(), &[][..]), "{schema}");
+                let grammar = Arc::new(grammar);
+                assert!(takes(&grammar, right.as_bytes()) && !takes(&grammar, wrong.as_bytes()), "{schema}");
+            }
+        }
+    }
 }
 
 /// Compiles in a thread with less stack than those of a server have, and hands on what `f` makes
@@ -398,6 +415,16 @@ fn a_one_of_that_can_get_stuck_is_named_with_its_place() {
         r#"{"oneOf": [{"type": "string", "maxLength": 2}, {"type": "string", "minLength": 3}]}"#,
     ] {
         assert_eq!(compile(schema).unwrap().obstacle(), None, "{schema}");
+    }
+}
+
+#[test]
+fn what_conforms_to_two_equal_branches_is_not_begun() {
+    for (equal, other, begun) in [(r#"{"type": "string", "maxLength": 5}"#, r#""abcdefgh""#, r#""x"#), (r#"{"type": "integer", "maximum": 5}"#, "778", "1")] {
+        let schema = format!(r#"{{"oneOf": [{equal}, {equal}, {{"const": {other}}}]}}"#);
+        let grammar = Arc::new(compile(&schema).unwrap());
+        // It could only be refused at its end.
+        assert!(takes(&grammar, other.as_bytes()) && !GrammarState::new(&grammar).advance(begun.as_bytes()), "{schema}");
     }
 }
 

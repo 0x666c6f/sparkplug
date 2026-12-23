@@ -56,7 +56,8 @@ enum Source<'a> {
     Schema(&'a Value),
     /// The values equal to this one.
     Equal(&'a Value),
-    /// The objects without a member of this name.
+    /// The objects with a member of this name, and those without one.
+    With(&'a str),
     Without(&'a str),
     /// All objects.
     Objects,
@@ -156,7 +157,8 @@ pub(crate) struct Schemas<'a> {
     sources: Vec<(Source<'a>, String)>,
     rules: Vec<Option<Rc<Rule<'a>>>>,
     by_address: HashMap<(bool, *const Value), Place>,
-    without: HashMap<&'a str, Place>,
+    /// Of the objects with a member of a name, and of those without.
+    by_name: HashMap<(bool, &'a str), Place>,
     /// Bytes of pointers written.
     spelled: usize,
     /// Questions asked of [`Schemas::conforms`].
@@ -204,8 +206,8 @@ const UNSUPPORTED: [&str; 18] = [
 
 impl<'a> Schemas<'a> {
     pub fn new(root: &'a Value) -> Schemas<'a> {
-        let (by_address, without) = (HashMap::new(), HashMap::new());
-        let mut s = Schemas { root, sources: vec![], rules: vec![], by_address, without, spelled: 0, asked: 0, ignored: vec![] };
+        let (by_address, by_name) = (HashMap::new(), HashMap::new());
+        let mut s = Schemas { root, sources: vec![], rules: vec![], by_address, by_name, spelled: 0, asked: 0, ignored: vec![] };
         s.add(Source::Schema(&FALSE_SCHEMA), String::new());
         s
     }
@@ -272,13 +274,22 @@ impl<'a> Schemas<'a> {
         place
     }
 
+    /// The place of the objects that have a member `name`.
+    pub fn with(&mut self, name: &'a str) -> Place {
+        self.named((true, name), Source::With(name))
+    }
+
     /// The place of the objects that have no member `name`.
     pub fn without(&mut self, name: &'a str) -> Place {
-        if let Some(place) = self.without.get(name) {
+        self.named((false, name), Source::Without(name))
+    }
+
+    fn named(&mut self, name: (bool, &'a str), source: Source<'a>) -> Place {
+        if let Some(place) = self.by_name.get(&name) {
             return *place;
         }
-        let place = self.add(Source::Without(name), String::new());
-        self.without.insert(name, place);
+        let place = self.add(source, String::new());
+        self.by_name.insert(name, place);
         place
     }
 
@@ -335,6 +346,7 @@ impl<'a> Schemas<'a> {
         let (source, pointer) = self.sources[place as usize].clone();
         let rule = Rc::new(match source {
             Source::Equal(value) => Rule { kinds: kind(value), values: Some(vec![value]), ..Rule::free() },
+            Source::With(name) => Rule { kinds: OBJECT, required: vec![name], ..Rule::free() },
             Source::Without(name) => Rule { kinds: OBJECT, members: vec![(name, NEVER)], ..Rule::free() },
             Source::Objects => Rule { kinds: OBJECT, ..Rule::free() },
             Source::Schema(Value::Bool(any)) => Rule { kinds: if *any { EVERY } else { 0 }, ..Rule::free() },
