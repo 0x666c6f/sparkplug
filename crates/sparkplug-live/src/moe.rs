@@ -34,9 +34,11 @@ impl Counts {
         self.launches += up(before.launches, after.launches);
         self.rows += up(before.rows, after.rows);
         self.distinct += up(before.distinct, after.distinct);
-        self.routes.resize(after.routes.len(), 0);
-        for (i, sum) in self.routes.iter_mut().enumerate() {
-            *sum += up(before.routes.get(i).copied().unwrap_or(0), after.routes[i]);
+        if self.routes.len() < after.routes.len() {
+            self.routes.resize(after.routes.len(), 0);
+        }
+        for (i, (sum, &now)) in self.routes.iter_mut().zip(&after.routes).enumerate() {
+            *sum += up(before.routes.get(i).copied().unwrap_or(0), now);
         }
     }
 
@@ -148,6 +150,18 @@ mod tests {
         c.add(&Counters::default(), &at(5, [1, 0, u32::MAX - 4]));
         c.add(&at(5, [1, 0, u32::MAX - 4]), &at(7, [1, 2, 5]));
         assert_eq!(c, Counts { launches: 7, rows: 21, distinct: 14, routes: vec![1, 2, u32::MAX as u64 - 4 + 10] });
+    }
+
+    /// A reading that is cut short must not take away what the others have counted.
+    #[test]
+    fn a_reading_with_fewer_experts_forgets_none() {
+        let at = |routes: &[u32]| Counters { routes: routes.into(), ..Default::default() };
+        let mut c = Counts::default();
+        c.add(&Counters::default(), &at(&[5, 6, 7]));
+        c.add(&at(&[5, 6, 7]), &at(&[8]));
+        assert_eq!(c.routes, [8, 6, 7]);
+        c.add(&at(&[8]), &at(&[8, 1, 1, 1]));
+        assert_eq!(c.routes, [8, 7, 8, 1]);
     }
 
     #[test]
