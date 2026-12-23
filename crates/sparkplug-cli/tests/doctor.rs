@@ -5,7 +5,7 @@ mod common;
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use common::{bin, code, dense_fixture, fixture, full_disk, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact};
+use common::{bin, code, dense_fixture, fixture, full_disk, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
 use serde_json::Value;
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::telemetry::Telemetry;
@@ -94,9 +94,16 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     let (cut, index) = (write("cut.splug", &|b| b.truncate(b.len() / 2)), write("index.splug", &|b| b[5000] ^= 1));
     let (weights, unknown) = (write("weights.splug", &|b| b[payload + 100] ^= 1), write("unknown.splug", &arch(0x7777)));
     let (not_ours, own) = (dir.path().join("answers.json"), write("own.splug", &|_| {}));
+    let cache = dir.path().join("cache");
     let answers = r#"{"sparkplug_self_check": 1, "artifact_uuid": "00", "prompts": [{"name": "a", "text": "a", "prompt": [1], "tokens": [2]}]}"#;
     std::fs::write(&not_ours, answers).unwrap();
     let good = &f.artifact;
+    let (known, beyond) = (dir.path().join("known.json"), dir.path().join("beyond.json"));
+    let o = run(&["serve", s(good), "--checkpoint-budget", "1MiB", "--self-check-record", "--self-check", s(&known)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let mut edited: Value = serde_json::from_slice(&std::fs::read(&known).unwrap()).unwrap();
+    edited["prompts"][0]["tokens"][0] = 1_000_000.into();
+    std::fs::write(&beyond, edited.to_string()).unwrap();
     let mut cases = vec![
         (vec![s(&missing)], 6, "artifact"),
         (vec![s(dir.path())], 3, "artifact"),
@@ -117,6 +124,12 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(good), "--self-check", s(&not_ours), "--trace-out", s(&not_ours)], 2, "trace_out"),
         (vec![s(good), "--ssd-cache", s(dir.path())], 6, "ssd_cache"),
         (vec![s(good), "--ssd-cache", s(&junk)], 6, "ssd_cache"),
+        (vec![s(good), "--ssd-cache", s(&cache), "--ssd-cache-budget", "1KiB"], 2, "ssd_cache"),
+        // `serve` knows that before it looks at the directory.
+        (vec![s(good), "--ssd-cache", s(&junk), "--ssd-cache-budget", "1KiB"], 2, "ssd_cache"),
+        (vec![s(good), "--ram-tier", "1KiB"], 2, "memory"),
+        (vec![s(&dense_fixture().artifact), "--ram-tier", "1KiB"], 2, "memory"),
+        (vec![s(good), "--ram-tier", "1KiB", "--memory-reserve", "1000000GiB"], 5, "memory"),
         (vec![s(good), "--port", &port], 6, "port"),
         (vec![s(good), "--host", "203.0.113.7"], 6, "port"),
         (vec![s(good), "--memory-reserve", "1000000GiB"], 5, "memory"),
@@ -126,6 +139,14 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         // `serve` reads the known answers first.
         (vec![s(&junk), "--self-check", s(&missing)], 6, "self_check"),
         (vec![s(&junk), "--self-check", s(&junk)], 2, "self_check"),
+        (vec![s(good), "--self-check", s(&known), "--max-context", "64"], 2, "self_check"),
+        (vec![s(good), "--self-check", s(&beyond)], 2, "self_check"),
+        (vec![s(good), "--self-check-record", "--self-check", "off"], 2, "self_check"),
+        (vec![s(good), "--self-check-record", "--self-check", s(&junk)], 2, "self_check"),
+        (vec![s(&own), "--self-check-record", "--self-check", s(&own)], 2, "self_check"),
+        (vec![s(&junk), "--self-check-record", "--self-check", "/no/such/folder/answers.json"], 6, "self_check"),
+        // It verifies the weights unasked: the answers are worth no more than they are.
+        (vec![s(&weights), "--self-check-record"], 3, "artifact"),
     ];
     // Two faults in one: the footer no longer matches the header, and there is no GPU for it.
     let nano = write("nano.splug", &arch(ArchId::NEMOCHONK_NANO.0));
@@ -143,6 +164,7 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     assert_eq!(std::fs::read_to_string(&not_ours).unwrap(), answers);
     let ranges = [
         ["--max-concurrency", "17"],
+        ["--slots", "0"],
         ["--max-context", "10"],
         ["--max-prefill-rows", "0"],
         ["--max-prefill-rows", "8193"],
@@ -154,6 +176,28 @@ fn doctor_ends_with_the_exit_code_of_serve() {
             let o = run(&[&[command, s(good)], &flags[..]].concat());
             assert_eq!((code(&o), stderr(&o).contains(flags[0])), (2, true), "{command} {flags:?}: {}", stderr(&o));
         }
+    }
+}
+
+/// Who follows the advice gets on: it speaks of the flags that were given, and of a command that there is.
+#[test]
+fn the_advice_is_about_what_was_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let cut = dir.path().join("cut.splug");
+    let whole = std::fs::read(&fixture().artifact).unwrap();
+    std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+    let router = "leave --profile and the --router flags out: `serve` takes this artifact with their defaults";
+    let damaged = "the file is damaged, no artifact, or of another version: copy it again, or write it again with `sparkplug convert`";
+    let cases = [
+        (vec![s(&dense_fixture().artifact), "--router-min-k", "4"], 2, router),
+        (vec![s(&dense_fixture().artifact), "--no-router-pruning"], 2, router),
+        (vec![s(&qwen4_fixture().artifact), "--router-min-k", "4"], 4, router),
+        (vec![s(&cut)], 3, damaged),
+        (vec![s(&fixture().artifact), "--profile", "dense"], 2, router),
+    ];
+    for (args, want, advice) in cases {
+        let (exit, v) = doctor(&[&args[..], &["--port", "0"]].concat());
+        assert_eq!((exit, check(&v, "artifact")["advice"].as_str()), (want, Some(advice)), "{args:?}: {v}");
     }
 }
 
@@ -187,6 +231,49 @@ fn the_cache_directory_is_left_alone() {
         assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some(expected)), "{v}");
     }
     assert!(!dir.path().join("a").exists() && std::fs::read_dir(&empty).unwrap().next().is_none());
+}
+
+/// A model without GDP state has no use for the cache: `serve` starts, whatever the directory is, and leaves it alone.
+#[test]
+fn a_cache_that_the_model_does_not_use_stops_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a file");
+    std::fs::write(&file, "of somebody else").unwrap();
+    let dense = &dense_fixture().artifact;
+    for flags in [&["--ssd-cache", s(dir.path())][..], &["--ssd-cache", s(&file), "--ssd-cache-budget", "1KiB"]] {
+        let (exit, v) = doctor(&[&[s(dense), "--port", "0"], flags].concat());
+        assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some("warn")), "{v}");
+        Server::try_start_on(dense, flags).unwrap_or_else(|(code, says)| panic!("exit {code:?}: {says}"));
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing was made there");
+}
+
+/// `serve --self-check-record` does not listen, and its file need not be there yet. One that is may be from other flags.
+#[test]
+fn known_answers_can_be_recorded_beside_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("answers.json");
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let flags = [s(&fixture().artifact), "--port", &port, "--checkpoint-budget", "1MiB", "--self-check", s(&file), "--self-check-record"];
+    for more in [&[][..], &["--router-min-k", "2"]] {
+        let (flags, before) = ([&flags[..], more].concat(), std::fs::read(&file).ok());
+        let (exit, v) = doctor(&flags);
+        let status = |name| check(&v, name)["status"].as_str();
+        assert_eq!((exit, status("port"), status("self_check")), (0, Some("skipped"), Some("ok")), "{v}");
+        assert_eq!(std::fs::read(&file).ok(), before, "doctor only looks");
+        let o = run(&[&["serve"], &flags[..]].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+    // They need more room than a slot has: with `auto` the server starts, and does without.
+    let auto = dir.path().join("a.splug");
+    std::fs::copy(&fixture().artifact, &auto).unwrap();
+    std::fs::rename(&file, dir.path().join("a.selfcheck.json")).unwrap();
+    for (context, status, prompts) in [("4096", "ok", 6), ("256", "ok", 5), ("64", "warn", 6)] {
+        let (exit, v) = doctor(&[s(&auto), "--port", "0", "--router-min-k", "2", "--max-context", context]);
+        let c = check(&v, "self_check");
+        assert_eq!((exit, c["status"].as_str(), c["data"]["prompts"].as_u64()), (0, Some(status), Some(prompts)), "{context}: {v}");
+    }
 }
 
 /// More than any machine has: said, and not tried.

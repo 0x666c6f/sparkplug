@@ -50,7 +50,7 @@ pub struct ServeArgs {
     #[arg(long, env = "SPARKPLUG_MAX_CONCURRENCY", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=16))]
     pub max_concurrency: u32,
     /// State slots; default = --max-concurrency.
-    #[arg(long, env = "SPARKPLUG_SLOTS")]
+    #[arg(long, env = "SPARKPLUG_SLOTS", value_parser = clap::value_parser!(u32).range(1..))]
     pub slots: Option<u32>,
     #[arg(long, env = "SPARKPLUG_CHECKPOINT_BUDGET", default_value = "4GiB", value_parser = parse_size)]
     pub checkpoint_budget: u64,
@@ -76,7 +76,7 @@ pub struct ServeArgs {
     pub max_body_bytes: u64,
     /// Seconds a client may take nothing of what is there for it, or be out of reach, before its
     /// request is cancelled; 0 waits for ever.
-    #[arg(long, env = "SPARKPLUG_CLIENT_TIMEOUT", default_value_t = 30, value_name = "SECS")]
+    #[arg(long, env = "SPARKPLUG_CLIENT_TIMEOUT", default_value_t = 30, value_name = "SECS", value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]
     pub client_timeout: u64,
     /// Seconds the active requests get to finish after the first SIGINT or SIGTERM.
     #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30, value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]

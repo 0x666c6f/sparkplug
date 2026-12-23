@@ -16,10 +16,10 @@ use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::StateError;
 use sparkplug_core::state::{StatePool, TierMonitor};
 use sparkplug_core::telemetry::Telemetry;
-use sparkplug_core::HostStatePool;
+use sparkplug_core::{HostStatePool, StateGeometry};
 use sparkplug_format::reader::MmapStore;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
-use sparkplug_ssd_cache::{OpenReport, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
+use sparkplug_ssd_cache::{Kind, Layout, OpenReport, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
 
 use crate::cli::EngineArgs;
 use crate::fail::{Fail, Result, UNCLASSIFIED};
@@ -89,6 +89,30 @@ pub fn pool(slots: HostStatePool, e: &EngineArgs, ssd: Option<Opening>, backend:
     Ok((Box::new(pool), monitors))
 }
 
+/// The least that `--ram-tier` takes for slots of this `geometry`, 0 aside, by the rule of
+/// `HostStatePool::with_ram_tier`: one restore point.
+pub fn least_ram_tier(geometry: &StateGeometry) -> u64 {
+    const STRIP: u64 = 64;
+    match kv_bytes(geometry, STRIP) {
+        // Without KV rows there is no tier, whatever its budget.
+        0 => 0,
+        // GDP state lies in frames as well. Beside each frame are the token ids of a strip.
+        strip => (1 + geometry.recurrent_bytes.div_ceil(strip)) * (strip + 4 * STRIP),
+    }
+}
+
+/// The least that `--ssd-cache-budget` takes, by the rule of `SsdPrefixCache::open`: one restore point.
+pub fn least_ssd_budget(geometry: &StateGeometry) -> u64 {
+    let (stride, checkpoint_bytes) = (geometry.checkpoint_grid, geometry.recurrent_bytes);
+    let layout = Layout { stride, strip_bytes: kv_bytes(geometry, stride as u64), checkpoint_bytes };
+    layout.stored_bytes(Kind::Kv) + layout.stored_bytes(Kind::Checkpoint)
+}
+
+/// KV rows and indexer keys of `tokens` tokens in all layers.
+fn kv_bytes(geometry: &StateGeometry, tokens: u64) -> u64 {
+    geometry.kv_layers as u64 * tokens * (geometry.kv_row_bytes as u64 + geometry.index_key_bytes as u64)
+}
+
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
@@ -118,5 +142,41 @@ impl Monitors {
         if let Some(stats) = self.without {
             telemetry.add_source(Box::new(move |page| stats.render_prometheus(page)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkplug_core::ids::{ArchId, RecipeId};
+    use sparkplug_core::reference::ReferenceBackend;
+    use sparkplug_core::PoolConfig;
+
+    /// To the byte, against the pool and the store themselves: `doctor` says by these what `serve` refuses.
+    #[test]
+    fn the_least_budgets_are_those_that_are_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        for (kv_layers, recurrent_bytes) in [(1, 0), (1, 1), (3, 5000), (2, 1 << 20)] {
+            let geometry = StateGeometry { kv_layers, kv_row_bytes: 32, index_key_bytes: 8, recurrent_bytes, checkpoint_grid: 64, ring_entries: 4 };
+            let mut backend = ReferenceBackend::new();
+            let mut ram = |budget| {
+                let slots = PoolConfig { slots: 1, capacity_tokens: 64, checkpoint_budget: 0, turn_keep: 0 };
+                HostStatePool::new(geometry, slots, &mut backend).unwrap().with_ram_tier(budget, &mut backend).is_ok()
+            };
+            let least = least_ram_tier(&geometry);
+            assert_eq!((ram(least - 1), ram(least)), (false, true), "{least} bytes for {geometry:?}");
+
+            let ns = namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::INT4, &geometry, backend.caps(), "a build", &RouterConfig::default()).unwrap();
+            let ssd = |budget_bytes| {
+                let opened = SsdPrefixCache::open(dir.path(), &ns, SsdCacheConfig { budget_bytes, ..Default::default() });
+                !matches!(opened, Err(SsdCacheError::Config(_)))
+            };
+            let least = least_ssd_budget(&geometry);
+            assert_eq!((ssd(least - 1), ssd(least)), (false, true), "{least} bytes for {geometry:?}");
+        }
+        assert_eq!(
+            least_ram_tier(&StateGeometry { kv_layers: 0, kv_row_bytes: 32, index_key_bytes: 8, recurrent_bytes: 9, checkpoint_grid: 64, ring_entries: 4 }),
+            0
+        );
     }
 }

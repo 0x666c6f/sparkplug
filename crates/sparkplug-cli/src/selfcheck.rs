@@ -205,31 +205,43 @@ impl KnownAnswers {
         Ok(())
     }
 
-    /// The answers to ask `m` for: those that its slots have room for.
+    /// The prompts that a model with this vocabulary is asked: those that a slot of `max_context` tokens has room for.
+    /// Why it is asked none, if so.
+    pub fn that_fit(&self, vocab_size: u32, max_context: u32) -> std::result::Result<KnownAnswers, String> {
+        let mut answers = vec![];
+        for a in &self.answers {
+            let KnownAnswer { name, prompt, tokens } = &a.known;
+            if let Some(id) = prompt.iter().chain(tokens).find(|&&id| id >= vocab_size) {
+                return Err(format!("the prompt {name:?} has the token {id}, and the vocabulary ends at {vocab_size}"));
+            }
+            if has_room(max_context, prompt, tokens.len()) {
+                answers.push(a.clone());
+            } else {
+                tracing::warn!("self-check: the prompt {name:?} is left out, it does not fit into --max-context {max_context}");
+            }
+        }
+        if answers.is_empty() {
+            return Err(format!("no prompt fits into --max-context {max_context}"));
+        }
+        Ok(KnownAnswers { answers, ..self.clone() })
+    }
+
+    /// The answers to ask `m` for.
     fn for_engine(self, m: &Loaded) -> std::result::Result<Vec<KnownAnswer>, String> {
         let info = m.engine.info();
-        let mut fit = vec![];
-        for Answer { text, known } in self.answers {
-            let name = &known.name;
-            if let Some(id) = known.prompt.iter().chain(&known.tokens).find(|&&id| id >= info.vocab_size) {
-                return Err(format!("the prompt {name:?} has the token {id}, and the vocabulary ends at {}", info.vocab_size));
+        let KnownAnswers { answers, .. } = self.that_fit(info.vocab_size, info.max_context)?;
+        for Answer { text, known } in &answers {
+            if known.prompt != encode(m, text) {
+                tracing::warn!("self-check: this build splits the text of the prompt {:?} into other tokens than the one that recorded it", known.name);
             }
-            if !has_room(m, &known.prompt, known.tokens.len()) {
-                tracing::warn!("self-check: the prompt {name:?} is left out, it does not fit into --max-context {}", info.max_context);
-                continue;
-            }
-            if known.prompt != encode(m, &text) {
-                tracing::warn!("self-check: this build splits the text of the prompt {name:?} into other tokens than the one that recorded it");
-            }
-            fit.push(known);
         }
-        (!fit.is_empty()).then_some(fit).ok_or(format!("no prompt fits into --max-context {}", info.max_context))
+        Ok(answers.into_iter().map(|a| a.known).collect())
     }
 }
 
-/// Whether a slot of `m` holds `prompt` and an answer of `tokens` tokens.
-fn has_room(m: &Loaded, prompt: &[TokenId], tokens: usize) -> bool {
-    prompt.len() + tokens <= m.engine.info().max_context as usize
+/// Whether a slot of `max_context` tokens holds `prompt` and an answer of `tokens` tokens.
+fn has_room(max_context: u32, prompt: &[TokenId], tokens: usize) -> bool {
+    prompt.len() + tokens <= max_context as usize
 }
 
 /// The known answers that the server checks itself with; none without a file that is for this artifact and these
@@ -287,16 +299,26 @@ fn clear_answer(m: &Loaded, prompt: &[TokenId], margin: f32) -> Result<Vec<Token
     }
 }
 
+fn unwritten(path: &Path, e: std::io::Error) -> Fail {
+    Fail::new(IO, format!("--self-check-record {}: {e}", path.display()))
+}
+
+/// What `--self-check-record` knows before it opens the artifact: the file it is to write, and the prompts, each with
+/// its name.
+pub fn to_record(a: &ServeArgs, artifact: &Path) -> Result<(PathBuf, Vec<(String, String)>)> {
+    let path = file(&a.guard.self_check, artifact).ok_or_else(|| Fail::usage("--self-check-record: --self-check off names no file to write"))?;
+    files::spares(&path, [("the artifact", artifact)]).map_err(|f| f.of("--self-check-record"))?;
+    files::replaceable(&path).map_err(|e| unwritten(&path, e))?;
+    // A file that is there may have prompts of its own, and one that is something else is not to be lost.
+    let texts = if path.exists() { KnownAnswers::read(&path)?.answers.into_iter().map(|a| (a.known.name, a.text)).collect() } else { prompts() };
+    Ok((path, texts))
+}
+
 /// `--self-check-record`: opens the model as `serve` would, asks for the answers, and writes the file.
 pub fn record(a: &ServeArgs, pool: &PoolArgs, reserve: u64) -> Result<u8> {
     let artifact = a.artifact.as_deref().expect("clap requires it of serve");
-    let path = file(&a.guard.self_check, artifact).ok_or_else(|| Fail::usage("--self-check-record: --self-check off names no file to write"))?;
-    let unwritten = |e: std::io::Error| Fail::new(IO, format!("--self-check-record {}: {e}", path.display()));
     // Every checksum of the artifact and all of the answers come before the file. Whether it can be written is known now.
-    files::spares(&path, [("the artifact", artifact)]).map_err(|f| f.of("--self-check-record"))?;
-    files::replaceable(&path).map_err(unwritten)?;
-    // A file that is there may have prompts of its own, and one that is something else is not to be lost.
-    let texts = if path.exists() { KnownAnswers::read(&path)?.answers.into_iter().map(|a| (a.known.name, a.text)).collect() } else { prompts() };
+    let (path, texts) = to_record(a, artifact)?;
     // The answers are worth as much as the weights that gave them.
     let mut m = model::open(artifact, &a.engine, &PoolArgs { verify_payload: true, ..pool.clone() }, &mut |plan| memory::check(plan, reserve))?;
     m.ready(0.0);
@@ -306,7 +328,7 @@ pub fn record(a: &ServeArgs, pool: &PoolArgs, reserve: u64) -> Result<u8> {
     let mut answers = vec![];
     for (name, text) in texts {
         let prompt = encode(&m, &text);
-        if !has_room(&m, &prompt, WANTED as usize) {
+        if !has_room(m.engine.info().max_context, &prompt, WANTED as usize) {
             tracing::warn!("--self-check-record: the prompt {name:?} is left out, it does not fit into --max-context {}", m.engine.info().max_context);
             continue;
         }
@@ -325,7 +347,7 @@ pub fn record(a: &ServeArgs, pool: &PoolArgs, reserve: u64) -> Result<u8> {
     let info = m.engine.info();
     let recorded_with = json!({"version": env!("CARGO_PKG_VERSION"), "git_sha": env!("SPARKPLUG_GIT_SHA"), "backend": info.backend});
     let known = KnownAnswers { uuid: m.uuid_hex.clone(), settings: settings(&a.engine), recorded_with, answers };
-    known.write(&path, &m.tokenizer).map_err(unwritten)?;
+    known.write(&path, &m.tokenizer).map_err(|e| unwritten(&path, e))?;
     let tokens: usize = known.answers.iter().map(|a| a.known.tokens.len()).sum();
     print(format_args!("{}: {} prompts, {tokens} tokens\n", path.display(), known.prompts()))?;
     m.finish_trace()?;

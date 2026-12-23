@@ -82,6 +82,9 @@ fn main() -> ExitCode {
     // The file is in the flags now. The servers `bench` starts get theirs from its command line, and
     // must not read the file a second time for the rest.
     std::env::remove_var("SPARKPLUG_CONFIG");
+    if let Some(path) = &cli.config {
+        files::spare_config(path);
+    }
     let colour = colours(cli.color);
     init_logging(cli.log_level, cli.log_format, colour);
     if let (Some(path), Some(applied)) = (&cli.config, &file) {

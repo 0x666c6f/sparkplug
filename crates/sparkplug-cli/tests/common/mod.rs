@@ -6,7 +6,7 @@ pub mod stub;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -40,6 +40,38 @@ pub fn bin_under(first: &str) -> Command {
 
 pub fn run(args: &[&str]) -> Output {
     bin().args(args).output().unwrap()
+}
+
+/// Runs a conversion into `dir`, which is empty, and sends it `signal` while it writes its temporary file. That is a matter
+/// of milliseconds here: it is held at the first sight of the file, and one that was faster is started again.
+pub fn signalled_while_it_writes(c: &mut Command, dir: &Path, signal: i32) -> ExitStatus {
+    let writes = || std::fs::read_dir(dir).unwrap().any(|e| e.unwrap().file_name().to_str().unwrap().contains(".tmp."));
+    for _ in 0..100 {
+        let mut child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: the process is a child that is not waited for yet, so the number is still its own.
+        let send = |signal| assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        while !writes() && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        send(libc::SIGSTOP);
+        // SAFETY: as above, and `waitid` fills in the struct it is given. The child can be waited for once more after it.
+        let held = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut std::mem::zeroed(), libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT) };
+        assert_eq!(held, 0, "{}", std::io::Error::last_os_error());
+        let in_time = writes();
+        if in_time {
+            send(signal);
+        }
+        send(libc::SIGCONT);
+        let status = child.wait().unwrap();
+        if in_time {
+            return status;
+        }
+        for made in std::fs::read_dir(dir).unwrap() {
+            std::fs::remove_file(made.unwrap().path()).unwrap();
+        }
+    }
+    panic!("100 conversions were over before their temporary file was seen");
 }
 
 pub fn code(o: &Output) -> i32 {

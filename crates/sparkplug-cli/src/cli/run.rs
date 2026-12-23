@@ -21,7 +21,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub system: Option<String>,
     /// No chat template: the token a text of this model starts with, then the tokenised text.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["system", "reasoning_effort"])]
     pub raw: bool,
     /// The most tokens of an answer [default: 512, and what the context leaves with -i].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]

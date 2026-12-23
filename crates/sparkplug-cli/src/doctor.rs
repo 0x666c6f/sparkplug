@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
-use sparkplug_core::engine::resolve_runtime_profile;
+use sparkplug_core::engine::{resolve_runtime_profile, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::telemetry::MemInfo;
@@ -23,7 +23,6 @@ use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::tables::SECTION_HOT;
 use sparkplug_ssd_cache::os::OsVfs;
 use sparkplug_ssd_cache::vfs::Vfs;
-use sparkplug_ssd_cache::SsdCacheConfig;
 
 use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
@@ -32,6 +31,7 @@ use crate::files::access;
 use crate::memory::{self, size, step_size, Plan};
 use crate::model::{self, PoolArgs};
 use crate::selfcheck::{self, KnownAnswers};
+use crate::wire::cache::{least_ram_tier, least_ssd_budget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -125,7 +125,7 @@ struct Model {
 impl Model {
     fn open(path: &Path, a: &ServeArgs) -> Result<Model> {
         let id = model::declared_arch(path)?;
-        let opts = OpenOptions { verify_payload: a.verify_payload, ..OpenOptions::default() };
+        let opts = OpenOptions { verify_payload: verifies(a), ..OpenOptions::default() };
         let (store, _) = MmapStore::prepare(path, &opts)?;
         let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
         let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?;
@@ -161,6 +161,17 @@ impl Model {
     }
 }
 
+/// Whether `serve` reads every byte of the weights before it does anything with them.
+fn verifies(a: &ServeArgs) -> bool {
+    a.verify_payload || a.guard.self_check_record
+}
+
+/// Whether nothing is wrong with an artifact but the flags it was opened with.
+fn opens_by_default(path: &Path) -> bool {
+    let prepared = MmapStore::prepare(path, &OpenOptions::default());
+    prepared.is_ok_and(|(store, _)| sparkplug_models::model_from_store(&store, &RouterConfig::default()).is_ok())
+}
+
 fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let Some(path) = &a.artifact else {
         let none = Check::new("artifact", Status::Skipped, "none was named, so neither it nor the memory it needs is checked");
@@ -173,8 +184,8 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
             let detail = if f.message.contains(&*path.to_string_lossy()) { f.message } else { format!("{shown}: {}", f.message) };
             let advice = match f.code {
                 IO => "check the path, and that the user `serve` runs as may read the file",
-                USAGE => "leave --profile out: `auto` takes the one that the artifact was made for",
-                INVALID_ARTIFACT => "the file is damaged or not an artifact: write it again with `sparkplug convert … --verify`",
+                INVALID_ARTIFACT => "the file is damaged, no artifact, or of another version: copy it again, or write it again with `sparkplug convert`",
+                _ if opens_by_default(path) => "leave --profile and the --router flags out: `serve` takes this artifact with their defaults",
                 _ => "this build cannot run this artifact: build sparkplug from the sources that converted it, or convert it again",
             };
             return (Check::new("artifact", Status::Fail(f.code), detail).advise(advice).data(json!({"path": path})), None);
@@ -182,7 +193,7 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     };
     let art = m.store.artifact();
     let (arch, recipe, payload) = (art.arch().name(), art.recipe().name(), art.payload_span());
-    let checked = if a.verify_payload { ", every checksum right" } else { "" };
+    let checked = if verifies(a) { ", every checksum right" } else { "" };
     let detail = format!("{shown}: {arch}, {recipe}, {} of weights{checked}", size(payload));
     let three_tap = art.tensors.iter().any(|t| t.role() == Some(sparkplug_core::weights::TensorRole::MtpTaps));
     let detail = if three_tap { format!("{detail}, 3-tap EAGLE-3 drafter") } else { detail };
@@ -425,6 +436,13 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
         "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
     });
+    let fitted = plan.fits(info.total, available, reserve);
+    let least = least_ram_tier(&m.arch.state_geometry());
+    if fitted.is_ok() && (1..least).contains(&plan.ram_tier) {
+        return Check::new(NAME, Status::Fail(USAGE), format!("--ram-tier: {} bytes cannot hold one restore point", plan.ram_tier))
+            .advise(format!("--ram-tier must be at least {least} bytes, or 0 for none"))
+            .data(data);
+    }
     let spare = reserve.max(memory::spare(info.total));
     let fits = |slots: u32, context: u32| self::plan(m, a, slots, context).total().saturating_add(spare) <= available;
     if fits(slots, m.max_context) {
@@ -439,7 +457,7 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         "" => "stop what else uses the memory: another model server, for one (nvidia-smi lists it)".to_string(),
         flags => format!("{flags} would fit; or stop what else uses the memory (nvidia-smi lists other model servers)"),
     };
-    let (status, detail) = match plan.fits(info.total, available, reserve) {
+    let (status, detail) = match fitted {
         Err(f) => (Status::Fail(f.code), detail),
         Ok(()) if needed.saturating_add(reserve) > available => (Status::Warn, format!("{detail}: requests that find no memory for their state get 429")),
         Ok(()) => (Status::Warn, format!("{detail}: hardly anything is left")),
@@ -468,14 +486,27 @@ fn self_check(a: &ServeArgs, m: Option<&Model>, found: Result<Option<(PathBuf, K
             .advise("on a machine whose answers are right: sparkplug serve ARTIFACT.splug --self-check-record");
     };
     let uuid = sparkplug_format::checksum::hex(&m.store.artifact().header.uuid);
-    let check = match known.meant_for(&uuid, &a.engine) {
-        Ok(()) => Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", known.prompts(), path.display())),
-        Err(why) => {
-            let status = if a.guard.self_check == SelfCheckArg::Auto { Status::Warn } else { Status::Fail(USAGE) };
-            Check::new(NAME, status, format!("{}: {why}", path.display())).advise("record them again with the flags of `serve` and --self-check-record")
-        }
+    let not_done = |why: String| {
+        let status = if a.guard.self_check == SelfCheckArg::Auto { Status::Warn } else { Status::Fail(USAGE) };
+        Check::new(NAME, status, format!("{}: {why}", path.display()))
+    };
+    let (check, known) = match known.meant_for(&uuid, &a.engine).map(|()| known.that_fit(m.arch.spec().vocab_size, m.max_context)) {
+        Err(why) => (not_done(why).advise("record them again with the flags of `serve` and --self-check-record"), known),
+        Ok(Err(why)) => (not_done(why).advise("raise --max-context, or record answers to other prompts with --self-check-record"), known),
+        Ok(Ok(asked)) => (Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", asked.prompts(), path.display())), asked),
     };
     check.data(json!({"path": path, "prompts": known.prompts()}))
+}
+
+/// Whether `--self-check-record` could have its file.
+fn recording(a: &ServeArgs, artifact: &Path) -> Check {
+    const NAME: &str = "self_check";
+    match selfcheck::to_record(a, artifact) {
+        Ok((path, prompts)) => Check::new(NAME, Status::Ok, format!("the answers to {} prompts can be recorded in {}", prompts.len(), path.display()))
+            .data(json!({"path": path, "prompts": prompts.len()})),
+        Err(f) => Check::new(NAME, Status::Fail(f.code), f.message)
+            .advise("--self-check must name a file of known answers, or a new one that the user `serve` runs as can make"),
+    }
 }
 
 /// Whether the flight recorder could have its file: `serve` creates it, or empties the one that is there.
@@ -494,8 +525,22 @@ fn trace_out(a: &ServeArgs) -> Option<Check> {
 
 /// Whether `--ssd-cache` could use its directory: one with its marker, an empty one, or one that it can
 /// make, and with room on its drive. Doctor makes nothing and takes no lock, so it does not see that another
-/// server has the cache open.
-fn ssd_cache(dir: &Path) -> Check {
+/// server has the cache open. The model has a say before the directory is looked at, as it has in `serve`.
+fn ssd_cache(e: &EngineArgs, m: Option<&Model>) -> Option<Check> {
+    const NAME: &str = "ssd_cache";
+    let (dir, cfg) = e.ssd_cache.config()?;
+    let data = json!({"path": dir});
+    if let Some(geometry) = m.map(|m| m.arch.state_geometry()) {
+        let least = least_ssd_budget(&geometry);
+        if geometry.recurrent_bytes == 0 {
+            let check = Check::new(NAME, Status::Warn, "not used, this architecture has no GDP state");
+            return Some(check.advise("leave --ssd-cache out: with this artifact, only --ram-tier keeps what the slots lose").data(data));
+        }
+        if cfg.budget_bytes < least {
+            let check = Check::new(NAME, Status::Fail(USAGE), format!("--ssd-cache-budget: {} bytes cannot hold one restore point", cfg.budget_bytes));
+            return Some(check.advise(format!("--ssd-cache-budget must be at least {least} bytes")).data(data));
+        }
+    }
     let there = dir.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
     let stranger = || {
         if !there.is_dir() {
@@ -510,19 +555,19 @@ fn ssd_cache(dir: &Path) -> Check {
         Ok(names.into_iter().find(|n| !marked && n != "lost+found" && !n.as_bytes().starts_with(b"ns-")))
     };
     let shown = dir.display();
-    let (free, least) = (OsVfs.free_bytes(there).unwrap_or(u64::MAX), SsdCacheConfig::default().min_free_bytes);
-    match stranger() {
+    let (free, least) = (OsVfs.free_bytes(there).unwrap_or(u64::MAX), cfg.min_free_bytes);
+    let check = match stranger() {
         Ok(None) if free < least => {
-            Check::new("ssd_cache", Status::Warn, format!("{shown} can be used, but {} are free on its drive: nothing would be saved", size(free)))
+            Check::new(NAME, Status::Warn, format!("{shown} can be used, but {} are free on its drive: nothing would be saved", size(free)))
                 .advise(format!("make room: the SSD prefix cache leaves {} of the drive to others, and gives up what it has for that", size(least)))
         }
-        Ok(None) => Check::new("ssd_cache", Status::Ok, format!("{shown} can be used")),
-        Ok(Some(name)) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown} holds {name:?} and is not an SSD prefix cache"))
+        Ok(None) => Check::new(NAME, Status::Ok, format!("{shown} can be used")),
+        Ok(Some(name)) => Check::new(NAME, Status::Fail(IO), format!("{shown} holds {name:?} and is not an SSD prefix cache"))
             .advise("--ssd-cache must name an empty directory, one that it has used before, or a new one"),
-        Err(e) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown}: {e}"))
+        Err(e) => Check::new(NAME, Status::Fail(IO), format!("{shown}: {e}"))
             .advise("--ssd-cache must name a directory that the user `serve` runs as can make or write"),
-    }
-    .data(json!({"path": dir}))
+    };
+    Some(check.data(data))
 }
 
 /// Whether `serve` could listen: binds the address and lets it go.
@@ -548,15 +593,23 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let declared = a.artifact.as_deref().map(model::declared_arch);
     let (artifact, model) = artifact(a);
     let m = model.as_ref();
-    // `serve` reads the known answers before the artifact, and finds out whose they are when it has that.
-    let found = a.artifact.as_deref().map_or(Ok(None), |artifact| selfcheck::find(&a.guard.self_check, artifact));
-    let unread = found.is_err();
-    let (first, last) = match self_check(a, m, found) {
-        check if unread => (Some(check), None),
-        check => (None, Some(check)),
+    // `serve` reads the known answers before the artifact, and finds out whose they are when it has that. If it is to
+    // record them, their file is all that matters, and it listens nowhere.
+    let (first, last) = match a.artifact.as_deref() {
+        Some(path) if a.guard.self_check_record => (Some(recording(a, path)), None),
+        path => {
+            let found = path.map_or(Ok(None), |path| selfcheck::find(&a.guard.self_check, path));
+            match (found.is_err(), self_check(a, m, found)) {
+                (true, check) => (Some(check), None),
+                (false, check) => (None, Some(check)),
+            }
+        }
     };
     let mut checks = Vec::from_iter(trace_out(a));
-    checks.push(port(&a.host, a.port));
+    checks.push(match a.guard.self_check_record {
+        true => Check::new("port", Status::Skipped, "not needed: --self-check-record does not serve"),
+        false => port(&a.host, a.port),
+    });
     checks.extend(first);
     checks.extend([driver(machine, &a.engine, declared.as_ref()), artifact]);
     let seen = m.filter(|m| cache_is_visible(&m.path));
@@ -570,7 +623,7 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let on_device = m.is_none_or(|m| model::choose_backend(&a.engine, m.id) != BackendChoice::Reference);
     checks.push(memlock(machine, a.engine.mlock, on_device, m.map(|m| m.read_in_place(&a.engine))));
     checks.push(memory(machine, a, m));
-    checks.extend(a.engine.ssd_cache.dir.as_deref().map(ssd_cache));
+    checks.extend(ssd_cache(&a.engine, m));
     checks.extend(last);
     checks
 }

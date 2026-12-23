@@ -6,8 +6,17 @@ use std::io::{Error, ErrorKind, Result, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::fail::{self, Fail, IO};
+
+/// The file of `--config`. Whatever command runs has read it, and the next start needs it.
+static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+/// From now on [`spares`] refuses this file as well.
+pub fn spare_config(path: &Path) {
+    let _ = CONFIG.set(path.into());
+}
 
 /// Whether this process may open `path` for `mode` (`access(2)`).
 pub fn access(path: &Path, mode: libc::c_int) -> Result<()> {
@@ -56,9 +65,10 @@ fn identity(path: &Path) -> Option<(u64, u64, Option<&OsStr>)> {
 }
 
 /// Refuses `path` as the place of a result if it is one of the files that the command reads, `read`, each with what to
-/// call it.
+/// call it, or the file of `--config`.
 pub fn spares<'a>(path: &Path, read: impl IntoIterator<Item = (&'a str, &'a Path)>) -> fail::Result<()> {
-    match read.into_iter().find(|(_, file)| same_file(file, path)) {
+    let config = CONFIG.get().map(|file| ("--config", file.as_path()));
+    match read.into_iter().chain(config).find(|(_, file)| same_file(file, path)) {
         Some((name, _)) => Err(Fail::usage(format!("{}: this is also {name}, and would overwrite it", path.display()))),
         None => Ok(()),
     }
