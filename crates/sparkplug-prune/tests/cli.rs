@@ -201,6 +201,16 @@ fn damage_and_misuse_exit_non_zero() {
     }
     assert!(!dir.path().join("inf.spprmask").exists());
     let new = dir.path().join("new.spprmask");
+    for command in [
+        &["analyze", s(&ckpt)][..],
+        &["repack", s(&ckpt), "-o", s(&new)],
+        &["verify", s(&pack)],
+        &["verify", s(&pack), "--index-only", "--source", s(&ckpt)],
+        &["prove", s(&ckpt)],
+        &["selftest"],
+    ] {
+        fails(&[command, &["--threads", "0"]].concat(), "0 threads do no work");
+    }
     fails(&["repack", s(&ckpt), "-o", s(&new), "--layers", "0,99"], "no layer 99");
     fails(&["prove", s(&ckpt), "--layers", "0,99"], "no layer 99");
     fails(&["fixture", s(&dir.path().join("d")), "--dead", "10"], "a share");

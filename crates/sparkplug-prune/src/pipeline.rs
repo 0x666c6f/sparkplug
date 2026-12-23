@@ -207,7 +207,7 @@ pub fn repack_to<W: Sink + Send>(source: &dyn ExpertSource, masks: MaskSource, o
         PackOptions { criterion, epsilon, lossless: false, store_records: !opts.masks_only, source_id: source.source_id(), align_record: opts.align_record };
     let mut writer = PackWriter::new(out, &specs, pack_opts)?;
     let workers = pool(opts.threads)?;
-    let chunk = opts.threads.max(1) * 4;
+    let chunk = opts.threads * 4;
     let mut all_lossless = true;
     let mut layers = Vec::with_capacity(selected.len());
     for &(li, layer) in &selected {

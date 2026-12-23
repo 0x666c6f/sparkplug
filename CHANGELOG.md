@@ -429,6 +429,8 @@ All notable changes to this project are documented in this file. The format is b
 - An artifact is refused when it loads if its `params.json` has sizes that leave 32 bits for a part that the model does not
   have (`n_heads` 0 beside a `head_dim` of 2^32 − 1), or more experts or routes for a token than a pass can count. The
   first panicked in a build with overflow checks.
+- `sparkplug-prune` refuses `--threads 0` (exit status 1). It ran on one thread without a word, and 0 stands for all cores
+  in other tools.
 
 
 ## [0.1.0] - 2026-12-22
