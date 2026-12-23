@@ -33,16 +33,30 @@ impl Ring<'_> {
     }
 }
 
-impl Memory for Ring<'_> {
-    fn load(&mut self, at: Dev, out: &mut [u8]) -> Result<(), BackendError> {
-        let from = self.place(at, out.len())?;
-        self.m.load(from, out)?;
+impl Ring<'_> {
+    /// The slot's record as a launch in the ring reads it: one layer of KV rows, in the arena.
+    fn one_layer(&self, at: Dev, out: &mut [u8]) {
         if at == self.slot {
             let mut view = SpkSlotView::from_bytes(out);
             (view.kv_rows[0], view.kv_layers) = (ARENA, 1);
             out.copy_from_slice(&view.to_bytes());
         }
+    }
+}
+
+impl Memory for Ring<'_> {
+    fn load(&mut self, at: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+        let from = self.place(at, out.len())?;
+        self.m.load(from, out)?;
+        self.one_layer(at, out);
         Ok(())
+    }
+
+    fn fetch(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
+        let from = self.place(at, n)?;
+        let mut out = self.m.fetch(from, n)?;
+        self.one_layer(at, &mut out);
+        Ok(out)
     }
 
     fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError> {
