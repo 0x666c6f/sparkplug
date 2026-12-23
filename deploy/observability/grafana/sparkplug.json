@@ -61,7 +61,7 @@
       "id": 2,
       "type": "stat",
       "title": "State",
-      "description": "The engine's own state. A failed one answers every request with 503 until its process has ended, within 10 seconds.",
+      "description": "The engine's own state. A failed one refuses every request with 500, and /healthz answers 503, until its process has ended, within 10 seconds.",
       "gridPos": {"h": 4, "w": 3, "x": 0, "y": 1},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -526,7 +526,7 @@
       "id": 14,
       "type": "timeseries",
       "title": "Requests per minute, by how they ended",
-      "description": "Rejected: the queue was full or the engine was not accepting. Failed: the engine failed after admission.",
+      "description": "Rejected: the queue was full, the machine had no memory for another one, or the server was stopping or had failed. Cancelled: the client left, the server stopped first, or no slot was free within --queue-timeout. Failed: an error of the server after admission.",
       "gridPos": {"h": 8, "w": 8, "x": 0, "y": 14},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -878,7 +878,7 @@
       "id": 20,
       "type": "timeseries",
       "title": "Median step, by decoding slots",
-      "description": "The step of 1, 2, 4 and 8 slots that decoded together; the table has the other counts.",
+      "description": "The step of 1, 2, 4, 8 and 16 slots that decoded together; the table has the other counts.",
       "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -899,18 +899,22 @@
         "overrides": [
           {
             "matcher": {"id": "byName", "options": "1"},
-            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#0f4a96"}}]
           },
           {
             "matcher": {"id": "byName", "options": "2"},
-            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#257de0"}}]
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1b64be"}}]
           },
           {
             "matcher": {"id": "byName", "options": "4"},
-            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#519ced"}}]
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#257de0"}}]
           },
           {
             "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#519ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
             "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
           }
         ]
@@ -923,7 +927,7 @@
         {
           "refId": "A",
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "histogram_quantile(0.5, sum by (le, streams) (rate(sparkplug_decode_step_by_shape_seconds_bucket{instance=\"$instance\", streams=~\"1|2|4|8\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le, streams) (rate(sparkplug_decode_step_by_shape_seconds_bucket{instance=\"$instance\", streams=~\"1|2|4|8|16\"}[$__rate_interval])))",
           "legendFormat": "{{streams}}"
         }
       ]
@@ -932,7 +936,7 @@
       "id": 21,
       "type": "timeseries",
       "title": "Decoding slots per tick",
-      "description": "Mean over the engine's ticks. Up to --step-batch slots (8) run in one program; a tick of more runs several, one after the other.",
+      "description": "Mean over the engine's ticks. Up to --step-batch slots (16) share a program; a tick runs several, one after the other, if there are more slots or if that gets more done.",
       "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -1130,7 +1134,7 @@
       "id": 26,
       "type": "timeseries",
       "title": "MTP drafts accepted, by position",
-      "description": "One more draft per slot pays when it is accepted more often than its row costs: about 0.22 with 1 stream, 0.45 with 4 and 0.55 with 8 (README).",
+      "description": "A draft counts as accepted if it and all before it were right. The first one pays from 0.10 on with 1 stream, 0.30 with 4 and 0.39 with 8 (README); the engine makes fewer when they do not pay.",
       "gridPos": {"h": 8, "w": 8, "x": 16, "y": 42},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -1379,6 +1383,18 @@
           {
             "matcher": {"id": "byName", "options": "dirty"},
             "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "anonymous"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "committed"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "swap_used"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
           },
           {
             "matcher": {"id": "byName", "options": "total"},
