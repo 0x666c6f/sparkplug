@@ -226,7 +226,7 @@ impl Access {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rules {
     /// The most extra DRAM traffic a prefetch size may add over 32-byte sectors (a fraction). A negative number, or
-    /// none at all (NaN), allows no extra traffic.
+    /// none at all (NaN), allows no extra traffic. Less than 1e-12 of the bytes used counts as none: the ratios are that good.
     pub max_extra: f64,
     /// A read-once stream at least this large in a step is evict-first.
     pub evict_first_from: u64,
@@ -519,6 +519,13 @@ mod tests {
             assert_eq!(choose(&access(528, 528), &r).prefetch, Prefetch::None);
         }
         assert_eq!(choose(&access(1, 1), &Rules { max_extra: f64::INFINITY, ..Rules::default() }).prefetch, Prefetch::B256);
+        // A stream of a petabyte from any byte brings part of a block along at either end. That is traffic, and none to speak
+        // of: a limit of nothing lets through what is less than a millionth of a millionth.
+        let none = Rules { max_extra: 0.0, ..Rules::default() };
+        for (run, prefetch) in [(1 << 50, Prefetch::B256), (1 << 47, Prefetch::B128), (1 << 45, Prefetch::B64), (1 << 44, Prefetch::None)] {
+            assert!(extra(&access(run, 1), Prefetch::B64) > 0.0);
+            assert_eq!(choose(&access(run, 1), &none).prefetch, prefetch, "{run} bytes");
+        }
     }
 
     /// A 256-bit load at a multiple of 16 faults, and one that starts in the last bytes of a tensor reads what is behind it.
@@ -592,6 +599,18 @@ mod tests {
         assert_eq!(footprint(&Access { run: 0, ..words(1 << 20) }, Prefetch::B256), 0);
         assert_eq!([Prefetch::None, Prefetch::B256].map(|p| footprint(&words(u64::MAX), p)), [u64::MAX; 2]);
         assert_eq!(footprint(&blocks(u64::MAX), Prefetch::B256), u64::MAX);
+        // All of an address space in one run from any byte, and a step that reads as much: the product is more than twice as many
+        // bits hold. One that wraps would leave a few bytes of it, which L2 would then be asked to keep.
+        let everything = Access { reread: true, ..access(u64::MAX, 1) };
+        assert_eq!(Prefetch::ALL.map(|p| footprint(&everything, p)), [u64::MAX; 4]);
+        assert_eq!(choose(&everything, &r), Hint { prefetch: Prefetch::B256, evict: normal });
+        // What is kept counts at the block size that it is fetched in. Runs of 256 bytes from any sector take 480 in blocks of
+        // 256: two tensors of 2 MiB are 4 MiB by the sector, and 7.5 MiB as they are fetched.
+        let wide = Rules { max_extra: 1.0, ..r };
+        let runs = Access { run: 256, ..words(2 << 20) };
+        assert_eq!(choose(&runs, &wide), Hint { prefetch: Prefetch::B256, evict: last });
+        assert_eq!([Prefetch::None, Prefetch::B256].map(|p| footprint(&runs, p)), [2 << 20, 15 << 18]);
+        assert_eq!(plan(&[runs; 2], &wide), [Hint { prefetch: Prefetch::B256, evict: last }, Hint { prefetch: Prefetch::B256, evict: normal }]);
     }
 
     /// ADR-013 §8's blueprint, now a header of the kernels.

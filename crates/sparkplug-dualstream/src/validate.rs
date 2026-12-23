@@ -534,5 +534,10 @@ mod tests {
         let slowest = with(1e-320, 0.0, 0.0);
         assert!(matches!(try_estimate(&fork(), &slowest), Err(Rejected::Model(_))));
         assert!(matches!(crate::schedule(&fork(), &slowest), Err(Rejected::Model(_))));
+        // An edge that takes a time, and two of them that take none that is a number.
+        let longest = with(233.0, f64::MAX, 0.0);
+        assert_eq!(longest.check(), Ok(()));
+        assert!(matches!(try_estimate(&fork(), &longest), Err(Rejected::Model(_))));
+        assert!(matches!(crate::schedule(&fork(), &longest), Err(Rejected::Model(_))));
     }
 }

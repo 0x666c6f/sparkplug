@@ -828,6 +828,10 @@ mod tests {
         let adds = ("moe.shared.w2 + lat_up", "shared_h, lat_up", "upd");
         let reads = ("readout", "streams, upd", "streams, fin");
         assert_eq!(differs(&nano(1, 3), Split::EPILOGUE), [adds, reads].map(|(n, r, w)| (n.to_string(), r.to_string(), w.to_string())));
+        // Under L4 a fused launch reads what either of its two found there before it, once, and nothing that the first of them
+        // leaves the second.
+        let fused = [("router gate ‖ latent_down", "xb", "router_logits, lat_a"), ("experts reduce + latent_up", "moe_y", "moe_y, lat_out, lat_up")];
+        assert_eq!(differs(&nano(1, 3), Split { l4: true, ..Split::DUAL }), fused.map(|(n, r, w)| (n.to_string(), r.to_string(), w.to_string())));
         // From nine rows on the gate of K05 clears the counters that the selection adds to.
         assert_eq!(differs(&nano(1, 8), Split::DUAL), []);
         let gate = differs(&nano(9, 1), Split::DUAL).into_iter().find(|row| row.0 == "router gate");
@@ -1163,6 +1167,10 @@ mod tests {
             // The side waits for the K02 in front of the fork, and is never alone.
             assert!(near(dual.lanes[1].wait_us, LAUNCH_US + GB10.edge_us) && dual.lanes[1].alone_us == 0.0);
         }
+        // Eight entries of two rows: the experts of sixteen rows keep the side busy long after the mixer is done, and the origin
+        // waits for them at the join (the 294 µs of schedule.rs).
+        let batch = schedule(&blocks(&nano(8, 2), &[Mixer::Gdp], Some(Split::DUAL)).program, &GB10).unwrap();
+        assert!(near(batch.lanes[ORIGIN].wait_us, 294.103) && near(batch.us, 894.336), "{batch:?}");
         // The 28 blocks of a step.
         let mixers: Vec<Mixer> = (0..28).map(|i| if i % 7 < 5 { Mixer::Gdp } else { Mixer::Dsa }).collect();
         let us = [Split::EPILOGUE, Split::DUAL].map(|split| schedule(&blocks(&d, &mixers, Some(split)).program, &GB10).unwrap().us);
