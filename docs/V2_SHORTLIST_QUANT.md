@@ -10,8 +10,10 @@ hit rate below comes from synthetic data. The two designs meet in one place: the
 Tags as in [SPEC.md](SPEC.md), with one added for projections and two used in a narrower sense:
 
 - `[ROOFLINE]`: the step model of [SPEC.md](SPEC.md) §4.1 with no measured residual: streamed MB ÷
-  bandwidth + 2.5 µs per launch, on one Spark. A bound, not a forecast: M1 as built reaches 92 % of its
-  own, 60.9 of 66.1 tok/s at K = 0 ([M1_NOTES.md](M1_NOTES.md) §3).
+  bandwidth + 2.5 µs per launch, on one Spark ([GLOSSARY.md](GLOSSARY.md) has the tag without the launches).
+  A bound of the model, not of the machine, and no forecast: M1 as built reached 92 % of its own, 60.9 of
+  66.1 tok/s at K = 0 ([M1_NOTES.md](M1_NOTES.md) §3), and 6562d82 has made 72.4 since
+  ([M2_NOTES.md](M2_NOTES.md) §1).
 - `[ESTIMATE]` on a two-Spark figure: the TP = 2 model of
   [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md), a roofline per rank plus exchanges whose cost
   nobody has measured.
@@ -26,15 +28,15 @@ Three notes on names, because the task statement behind this work and the reposi
   rows** of 3,072 weights ([SPEC.md](SPEC.md) §3.2); 131,072 is its default context limit. Head figures are
   given for both: 262,144 rows is the model, 131,072 rows is the task statement.
 - [GLOSSARY.md](GLOSSARY.md) keeps *shortlist* for the fixed token list of the draft head and *draft* for
-  the MTP drafter, and has no "layer". So stage 1 is the **screen**, the rows of one step are the
-  **candidates**, stage 2 is the **rescore**, and rates go to **blocks**. Only the crate's name says
-  shortlist. §5 lists the entries this page would add to the glossary.
+  a token proposed for a future position, and has no "layer". So stage 1 is the **screen**, the rows of one
+  step are the **candidates**, stage 2 is the **rescore**, and rates go to **blocks**. Only the crate's name
+  says shortlist. §5 lists the entries this page would add to the glossary.
 
 ## 1. Summary
 
 | Built | Where | Checked by |
 |---|---|---|
-| A two-stage LM head with a certificate: screens with proven radii, exact rescore, proof of the argmax and of the sampled token, full-vocabulary fallback | `crates/sparkplug-shortlist` (new) | 48 unit tests, 3 integration tests, `benches/shortlist.rs` |
+| A two-stage LM head with a certificate: screens with proven radii, exact rescore, proof of the argmax and of the sampled token, full-vocabulary fallback | `crates/sparkplug-shortlist` (new) | 63 unit tests, 4 integration tests, `benches/shortlist.rs` |
 | A GB10 estimator for an LM head: FP16, INT8, INT4-g32, today's K13, two-stage | `sparkplug_shortlist::estimator` | tests against [SPEC.md](SPEC.md) §4.2 and §4.3 |
 | Hybrid recipes: a quarter-bit ladder from 1.5 bits up, a knapsack allocator with a bound, a step simulation for one and two Sparks | `sparkplug_exl3::recipe`, split records in `matrix.rs`, TP = 2 in `budget.rs` | 65 unit tests, 4 integration tests, `benches/recipes.rs` |
 
@@ -46,7 +48,7 @@ Three notes on names, because the task statement behind this work and the reposi
    [262,144, 3,072], 9,691 of them certified, **0 different from the reference sampler**
    `[MEASURED: synthetic]`. That run predates the integration with main, whose 5b86c77 changed what
    `top_p` is measured against (§2.5); it was not repeated. The certificate follows the new rule, and its
-   48 unit and 3 integration tests pass against today's sampler.
+   63 unit and 4 integration tests check it against today's sampler.
 2. **One number decides whether a screen certifies**: its relative row error `‖w − q‖ / ‖w‖` against the
    *tolerated error* of the step, `(top logit − best logit left out) / (‖w‖ · gauge)`. For rows of one
    norm that is a difference of two cosines. The rule predicts every cell of the hit-rate table (§2.8).
@@ -160,7 +162,9 @@ rescore, so "exact" means bit for bit. Products of two `f32` values are exact in
 less than `n · 2⁻⁵³` of `‖w‖·‖h‖`. Every bound adds a slack of `2⁻³⁰` of the norm products, which covers
 vectors up to 2²⁰ long with a margin of four. Norms are rounded up, stored radii are rounded up to the
 next `f32`, every comparison of the certificate is guarded by the same slack, and a bound cast to `f32`
-stays a bound because rounding to nearest is monotone.
+stays a bound because rounding to nearest is monotone. The squares of singles stay within the range of a
+double. Those of a basis or a matrix of doubles may not, and then norms and singular values are taken at
+another scale, a power of two, so that no digit changes.
 
 ### 2.4 Candidates and the argmax
 
@@ -209,11 +213,22 @@ Gaussian with standard deviation `σ` and the top logit is `t·σ` above their m
 | 95 % of `‖h‖²` where the rows read nothing, quantized screen | 0.0266 | 7 bits, not 6 |
 | the same with a basis that holds that 95 % | 0.1188 | 4-bit codes of the rest |
 
-**A kernel-shaped variant, not built.** K13 has no ladder; it has a floor of 16, a threshold and a cap.
-The same proof fits that shape: rescore the 16 rows with the highest upper bounds, take the best exact
-logit `z_b` among them, and make every row with `upper bound ≥ z_b` a candidate. Their count is `enough`
-(at most), the certificate holds whenever it is within the cap, and the screen kernel needs one more
-multiply-add per row and 4 bytes of radius per row (1.0 MB for 262,144 rows).
+**A probe in front of the ladder.** K13 has no ladder; it has a floor of 16, a threshold and a cap. The same
+proof fits that shape, and since 2d0ecb0 (2026-12-23) the crate has it: `TwoStageHead::with_probe(rows)`, with
+`TwoStageHead::PROBE` = 16 for the floor of K13, and no probe by default. The rows with the best scores are
+rescored first, and the best exact logit `z_b` among them is the threshold: every row with
+`upper bound ≥ z_b` is a candidate too. At temperature 0 these prove the argmax. If the top row is in the
+probe, they are the `enough` rows any proof needs and the rest of the probe. If it is not, `z_b` is lower and
+they are more, but prove as much. If they do not fit the last rung, no rung is tried and the full head runs.
+Above temperature 0 the ladder goes on from there, no further than the rows `min_p` and `top_k` can keep.
+
+On synthetic contexts at 2,048 rows, with rungs of 64 and 512, a step at temperature 0 rescores 3.5 times
+fewer rows behind a probe than by the ladder alone, and a sampler 2.1 times fewer, with as many full passes
+(2d0ecb0; two unit tests hold the first above 3 and the second above 2). The tables of §2.8 and §2.9 are of
+the ladder alone.
+
+A kernel of that shape is not built. The screen kernel needs one more multiply-add per row and 4 bytes of
+radius per row (1.0 MB for 262,144 rows).
 
 ### 2.5 Sampling
 
@@ -256,26 +271,38 @@ When no rung certifies, `sample_logits` runs on the exact logits of every row. S
 the token of the full head" has two legs: a proof (§2.4, §2.5) on certified steps, and identity on the
 others. The certificate only decides how many bytes a step costs.
 
+The proof is of the head the screen was built from, so the crate ties the two together. An `ExactHead` has a
+digest of its rows; a screen remembers that of the rows it was built from, and a screened step that of its
+head. `TwoStageHead::new` refuses a screen of other rows, tiers in another order included
+(`Screen::check_source`), `with_joint_radius` another head, and `decide` a step that was screened for another
+head. A step of another screen of the same head will do: a bound is a bound. A screen that does not remember
+its rows, the default of the trait, is taken at its word.
+
 What checks it:
 
-- **Unit tests** (48): the dot product and the rounding directions; every screen's bound on every row,
-  including a basis that is not orthonormal; the joint radius against the hidden vector that is worst for
-  all rows together, and the bound it gives of the rows left out against errors chosen to move their weight
-  as far as both radii allow; the Q2 code against the figures of its format; the
-  certificate against the reference sampler on small heads, with ties, a vocabulary smaller than a rung,
-  rows whose bound is not a number (candidates before any other) and a step screened for a shorter
-  ladder (refused).
+- **Unit tests** (63): the dot product and the rounding directions; norms, bases and singular values at every
+  scale a double has; every screen's bound on every row, including a basis that is not orthonormal; the joint
+  radius against the hidden vector that is worst for all rows together, and the bound it gives of the rows
+  left out against errors chosen to move their weight as far as both radii allow; the Q2 code against the
+  figures of its format; the certificate against the reference sampler on small heads, by the ladder alone and
+  behind a probe, with ties, a vocabulary smaller than a rung, rows whose bound is not a number (candidates
+  before any other) and a step screened for a shorter ladder (refused); screens, tiers and steps of other rows
+  (refused).
 - **A negative control** among them: a hidden vector built along the quantization error of one row, so
   that the row with the highest logit has one of the lowest scores. The certified head returns it. The
   margin rule on the same scores returns another token, and so does a certificate fed radii fifty times
   too small: the proof is exactly as good as the radii. A joint radius a hundred times too small proves
-  draws that are not the sampler's.
-- **`tests/lossless.rs`** (3): 14 screens × 6 regimes × 5 contexts × 8 requests on a head of [2,048, 512]:
-  every interval holds its logit, `enough ≤ needed`, the token and the bounds of log-probability and kept
-  count agree with the sampler (`sample_logits`, and `kept_candidates` with its cuts), an exact screen
-  certifies every step, a basis alone none. The first rung that holds `enough` candidates is the rung
-  that certifies, exactly. At the model's dimension (3,072) one radius decides: 4-bit codes certify every
-  peaked step at 256 candidates and 3-bit codes none.
+  draws that are not the sampler's, and a screen that does not tell that it is of another head proves wrong
+  tokens, on 30 of 60 steps (2d0ecb0).
+- **`tests/lossless.rs`** (4): 14 screens × 6 regimes × 5 contexts × 8 requests on a head of [2,048, 512], by
+  the ladder alone and behind a probe: every interval holds its logit, `enough ≤ needed`, the token and the
+  bounds of log-probability and kept count agree with the sampler (`sample_logits`, and `kept_candidates` with
+  its cuts), an exact screen certifies every step, a basis alone none. The first rung that holds `enough`
+  candidates is the rung that certifies, exactly. At the model's dimension (3,072) one radius decides: 4-bit
+  codes certify every peaked step at 256 candidates and 3-bit codes none. The fourth test draws 2,000 small
+  heads no model would have, each with a screen of any kind but the trellis and ten requests from the ends of
+  their ranges, by a ladder alone and behind a probe. `SHORTLIST_CASES` asks for more: 100,000 gave no wrong
+  token and no false bound (2d0ecb0).
 - **The benchmark** compares every decision with the reference sampler on the full exact logits and
   prints the count that differ: 0 of 34,560 at 131,072 rows (6,697 certified), 0 of 17,280 at 262,144
   rows (2,994 certified), measured before the `top_p` rule of §2.5 changed and not repeated since.
@@ -347,7 +374,9 @@ encoder at `L` = 12, 11 min 54 s on 20 cores. The run at 262,144 rows follows th
 | tiers B: rank 32 + rest of 6 bits (4,096 rows), 5 bits (28,672), 4 bits (98,304) | 4.518 | 227.4 | — | — |
 
 The trellis encoder took 72 to 106 s per screen on 20 cores at `L` = 12; every other screen under 1 s,
-the Q2 code 10 s.
+the Q2 code 10 s. (2026-12-23: that was the encoder before 9ee1d4c. The present one writes the same bit streams
+and is three to five times as fast at 14 and 16 state bits, [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md),
+"Encoding cost".)
 
 **Temperature 0.** Share of steps certified with 256 / by 1,024 / by 4,096 candidates, in percent. One
 number means all three.
@@ -406,7 +435,8 @@ certified) and how many times fewer that is than an FP16 pass over 131,072 rows 
 | uniform 8-bit | 405.0 (1.99×) | 405.0 (1.99×) | 405.0 (1.99×) | 405.0 (1.99×) |
 | Q2 g64 | 956.8 (0.84×) | 956.8 (0.84×) | 956.8 (0.84×) | 956.8 (0.84×) |
 
-- **A screen that fails is dearer than no screen**: it streams itself, the last rung and the full pass.
+- **A screen that fails is dearer than no screen**: it streams itself, the last rung and the full pass
+  (behind the probe of §2.4 it is 16 rows and not the last rung, where no rung can prove the argmax).
   A two-stage head needs a screen sized for the hard contexts of its traffic, or a cheap way to know in
   advance that a step is hard.
 - **The rescore is 1 % of the bytes if it reads rows, and not if it reads tiles.** 256 candidates are
@@ -599,12 +629,15 @@ How to read it:
   small against the radii above, but it has to be derived for the kernel as written.
 - **Frequency tiers need frequency order.** `TieredScreen` takes ranges of rows. A real vocabulary is not
   sorted by frequency, so tiers mean a row permutation in the artifact or a tier per tile.
-- **Built, and not in the tables above**: the joint radius (§2.2, §2.5), which came after the measurements.
-  A unit test holds it to its purpose on a head of [2,048, 512]: in peaked and typical contexts with the
+- **Built, and not in the tables above**: two things that came after the measurements. The probe (§2.4):
+  section 7 of the benchmark compares it with the ladder alone. And the joint radius (§2.2, §2.5). A unit
+  test holds it to its purpose on a head of [2,048, 512]: in peaked and typical contexts with the
   tail of 131,072 rows, fewer than two thirds as many steps need the full pass, and none needs it that did
-  not before.
-- **Not built, in the order they look worth building**: the threshold variant of §2.4; a trellis rest
-  beside a basis (4.3 bpw where the 5-bit rest needs 5.2 `[ESTIMATE]`).
+  not before. On the isotropic contexts and the requests of §2.8 at 131,072 rows and 6 bits, the peaked and
+  typical steps that need the full pass go from 17 and 42 % to none at `top_p` 0.9, and from 27 and 47 % to 3
+  and 5 % where nothing is cut. Flat contexts gain little: 84 and 88 % still need it. No token differed from
+  the reference sampler (9e005bc: synthetic, 64 contexts per regime, by a program outside the repository).
+- **Not built**: a trellis rest beside a basis (4.3 bpw where the 5-bit rest needs 5.2 `[ESTIMATE]`).
 
 ## 3. Hybrid recipes at 1.75 to 2.0 bits
 
@@ -664,7 +697,8 @@ a single routed expert (14,336, `Granularity::Expert`).
 steps along the lower convex hull of each unit's (cost, damage) choices are taken in the order of damage
 removed per byte, and a last pass moves single units to any better record that still fits. The damage of
 the fractional relaxation comes back with the result, and no assignment within the budget can beat it. In
-every row below the result equals that bound to three decimals; a test compares the allocator with
+every row below but one the result equals that bound to three decimals. The one is the first of §3.5, 10.313 dB
+against a bound of 10.357: whole blocks leave 2.6 MB of its budget unspent. A test compares the allocator with
 exhaustive enumeration on small instances.
 
 ### 3.3 Sensitivities, and what uneven rates can gain
@@ -801,7 +835,9 @@ SHORTLIST_VOCAB=262144 SHORTLIST_CONTEXTS=32 SHORTLIST_TRELLIS_L=12 \
 
 `SHORTLIST_VOCAB`, `SHORTLIST_DIM`, `SHORTLIST_CONTEXTS` and `SHORTLIST_TRELLIS_L` (0 leaves the trellis
 screens out) size the head benchmark; its defaults are 131,072 rows, 32 contexts and `L` = 10. Both
-benchmarks print markdown tables; the figures above are those tables, with seeds fixed in the code.
+benchmarks print markdown tables; the figures above are those tables, with seeds fixed in the code. Section 7
+of the head benchmark, the probe of §2.4, is newer than they are. `SHORTLIST_CASES` is the number of small
+heads the property test of §2.6 draws, 2,000 by default.
 
 | Check | Result on 2026-12-21 |
 |---|---|
@@ -810,6 +846,9 @@ benchmarks print markdown tables; the figures above are those tables, with seeds
 | `cargo fmt --all -- --check` | clean |
 | Decisions that differ from the reference sampler, 131,072 rows, 64 contexts per regime | 0 of 34,560 |
 | The same at 262,144 rows, 32 contexts per regime | 0 of 17,280 |
+
+**2026-12-23:** the first command now has 136 tests: 65 unit and 4 integration tests in `sparkplug-exl3`, 63 and
+4 in `sparkplug-shortlist`.
 
 ## 5. Proposed glossary entries
 
@@ -825,6 +864,7 @@ it would need:
 | **Certified step** | A step whose certificate held. Its opposite is a step decided by the full pass. |
 | **Hit rate** | The share of steps that are certified. |
 | **Tolerated error** | `(top logit − best logit left out) / (‖w‖ · gauge)`: the relative row error below which a screen certifies a step. |
+| **Probe** | The rows with the best screen scores, rescored before all others. The best exact logit among them is the threshold that makes other rows candidates. |
 | **Hybrid recipe** | A recipe that stores the routed experts of different MoE blocks, or different routed experts, at different trellis rates under one byte budget. |
 | **Split record** | A routed-expert record with `W1` and `W2` at two half-bit rates. |
-| `[ROOFLINE]` | A projection that is the step model of SPEC.md §4.1 and nothing else. |
+| `[ROOFLINE]` | A projection that is the step model of SPEC.md §4.1 and nothing else. The glossary has the tag, for streamed bytes ÷ bandwidth without the launches. |
