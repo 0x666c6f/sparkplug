@@ -16,11 +16,15 @@
 //!    `μ · (1 + n · (n + 1) · 2⁻⁵³)`, whatever `G` is.
 //! 3. A bisection looks for a small `μ`. It decides how tight the bound is, never whether it holds.
 //!
+//! All of this is relative, and holds as long as nothing under- or overflows. Where the squares of the
+//! values come near the ends of the range of a double, the matrix is taken at another scale: times a
+//! power of two, which changes no digit and is undone in the end ([`crate::fp`]).
+//!
 //! The cost is `rows · cols · min(rows, cols) / 2` multiply-adds and ten factorizations, once, when
 //! a screen is built.
 use rayon::prelude::*;
 
-use crate::fp::{dot, MAX_LEN, SLACK};
+use crate::fp::{dot, larger, unit_scale, unscale_up, MAX_LEN, SLACK};
 
 /// Rows of the matrix that are in memory at a time when the Gram matrix is that of the columns.
 const PANEL: usize = 512;
@@ -28,25 +32,48 @@ const PANEL: usize = 512;
 const TILE: usize = 48;
 /// The bisection ends when the bound is proven within this factor of one that could not be: 1 % of the singular value.
 const CLOSE: f64 = 1.02;
+/// The traces of a Gram matrix the bound is taken from as it is. Their products with each other are
+/// normal numbers, and what a product of values loses to underflow is nothing beside them. The errors of
+/// singles are far inside: between 10⁻⁹⁰ and 10⁹⁰.
+const TRACES: std::ops::RangeInclusive<f64> = 1e-150..=1e150;
 
 /// An upper bound of the largest singular value of the matrix `[rows, cols]` whose row `i` `fill`
-/// writes: `‖E x‖ ≤ bound · ‖x‖` for every `x`. The values are taken as exact.
+/// writes: `‖E x‖ ≤ bound · ‖x‖` for every `x`. The values are taken as exact, whatever their size.
 ///
-/// 0 for a matrix of zeros or without elements, [`f64::INFINITY`] for one with a value that is not
-/// finite (or whose square is not).
+/// 0 for a matrix of zeros or without elements, and for no other. [`f64::INFINITY`] for one with a value
+/// that is not finite, or whose bound is beyond a double.
 pub fn operator_norm_up(rows: usize, cols: usize, fill: impl Fn(usize, &mut [f64]) + Sync) -> f64 {
     assert!(rows <= MAX_LEN && cols <= MAX_LEN, "a matrix of [{rows}, {cols}]: both sides must be at most {MAX_LEN}");
-    let (order, gram) = gram(rows, cols, &fill);
-    let trace: f64 = (0..order).map(|j| gram[j * order + j]).sum();
-    if trace == 0.0 {
+    if let Some(bound) = bound_as_it_is(rows, cols, &fill) {
+        return bound;
+    }
+    let of_row = |row: &mut Vec<f64>, i: usize| {
+        fill(i, row);
+        row.iter().map(|v| v.abs()).fold(0.0, larger)
+    };
+    let most = (0..rows).into_par_iter().map_init(|| vec![0f64; cols], of_row).reduce(|| 0.0, larger);
+    if most == 0.0 {
         return 0.0;
     }
-    if !trace.is_finite() {
+    if !most.is_finite() {
         return f64::INFINITY;
     }
+    // With the largest value near 1 the trace is between 2⁻¹⁰⁴ and 2⁴⁴.
+    let scale = unit_scale(most);
+    let scaled = |i: usize, row: &mut [f64]| {
+        fill(i, row);
+        row.iter_mut().for_each(|v| *v *= scale);
+    };
+    bound_as_it_is(rows, cols, &scaled).map_or(f64::INFINITY, |bound| unscale_up(bound, scale))
+}
+
+/// The bound without another scale; `None` where the trace is not one of [`TRACES`].
+fn bound_as_it_is(rows: usize, cols: usize, fill: &(impl Fn(usize, &mut [f64]) + Sync)) -> Option<f64> {
+    let (order, gram) = gram(rows, cols, fill);
+    let trace: f64 = (0..order).map(|j| gram[j * order + j]).sum();
     // Every element of the Gram matrix is a sum of at most 2²⁰ products, off by less than 2⁻³³ of the norms
     // it is made of: less than that share of the trace in norm. The slack covers it with a margin of eight.
-    (largest_eigenvalue_up(&gram, order, trace) + SLACK * trace).sqrt() * (1.0 + SLACK)
+    TRACES.contains(&trace).then(|| (largest_eigenvalue_up(&gram, order, trace) + SLACK * trace).sqrt() * (1.0 + SLACK))
 }
 
 /// The Gram matrix of the columns, or of the rows if there are fewer: its order and its lower triangle.
@@ -88,9 +115,11 @@ fn add_products(gram: &mut [f64], n: usize, vectors: &[f64], len: usize) {
 }
 
 /// An upper bound of the largest eigenvalue of a symmetric matrix without negative ones, given by
-/// its lower triangle and its positive trace.
+/// its lower triangle and its trace, one of [`TRACES`].
 fn largest_eigenvalue_up(gram: &[f64], n: usize, trace: f64) -> f64 {
-    // The eigenvalues add up to the trace: the largest is at most that, and at least their mean.
+    // The eigenvalues add up to the trace: the largest is at most that, and at least their mean. Each step
+    // takes the root of what the two are apart by, from 2²⁰ at most: ten of them. (A product that was 0 would
+    // be a bound no step gets away from.)
     let (mut below, mut proven) = (trace / n as f64, trace);
     while proven > CLOSE * below {
         let bound = (below * proven).sqrt();
@@ -226,12 +255,68 @@ mod tests {
 
         assert_eq!(bound_of(&[0.0; 600], 30, 20), 0.0);
         assert_eq!((operator_norm_up(0, 5, |_, _| {}), operator_norm_up(5, 0, |_, _| {})), (0.0, 0.0));
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e200] {
-            for (rows, cols) in [(30, 20), (20, 30)] {
-                let mut broken = vec![0.5; 600];
-                broken[333] = bad;
-                assert_eq!(bound_of(&broken, rows, cols), f64::INFINITY, "a value of {bad} in [{rows}, {cols}]");
+        for (rows, cols) in [(30, 20), (20, 30)] {
+            let with = |value: f64, others: f64| {
+                let mut one = vec![others; 600];
+                one[333] = value;
+                bound_of(&one, rows, cols)
+            };
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!([0.0, 0.5, 1e-200, 1e200].iter().all(|&others| with(bad, others) == f64::INFINITY), "a value of {bad} in [{rows}, {cols}]");
             }
+            // A value whose square is beyond a double is a value like any other, and alone it is the norm.
+            for alone in [1e200, -1e160, f64::MAX / 2.0, -1e-200, 1e-320] {
+                let bound = with(alone, 0.0);
+                assert!(bound >= alone.abs() && bound <= 1.0101 * alone.abs() + f64::from_bits(1), "{alone:e} alone in [{rows}, {cols}]: {bound:e}");
+            }
+            assert!(with(1e200, 0.5) >= 1e200 && with(1e200, 0.5) <= 1.0101e200, "beside it the others are nothing");
+            assert_eq!(with(f64::MAX, f64::MAX), f64::INFINITY, "a norm beyond a double");
+        }
+    }
+
+    #[test]
+    fn the_bound_is_as_close_at_either_end_of_the_range_of_a_double() {
+        // A random matrix, one with equal singular values (the trace is n times the largest eigenvalue) and one of
+        // rank one (the trace is the largest), times every power of two their values allow. Below 2⁻¹⁰²² digits are
+        // lost, so the reference is taken from the values themselves, scaled back.
+        let (rows, cols) = (20, 12);
+        let random: Vec<f64> = gaussian(21, rows * cols).iter().map(|&v| v as f64).collect();
+        let equal: Vec<f64> = (0..rows * cols).map(|at| if at / cols == at % cols { 1.0 } else { 0.0 }).collect();
+        let flat = vec![1.0; rows * cols];
+        for (what, values) in [("random", random), ("equal", equal), ("rank one", flat)] {
+            for exponent in (-1060..=1015).step_by(25).chain([-538, -537, -512, -511, -250, -249, 249, 250, 511, 512]) {
+                let halves = [exponent / 2, exponent - exponent / 2].map(|e| 2f64.powi(e));
+                let there: Vec<f64> = values.iter().map(|v| v * halves[0] * halves[1]).collect();
+                let back: Vec<f64> = there.iter().map(|v| v / halves[0] / halves[1]).collect();
+                let bound = bound_of(&there, rows, cols) / halves[0] / halves[1];
+                let reached = reached(&back, cols);
+                assert!(bound >= reached * (1.0 - 1e-12), "{what} at 2^{exponent}: {bound} is below {reached}");
+                assert!(bound <= 1.0125 * reached, "{what} at 2^{exponent}: {bound} for {reached}");
+            }
+        }
+    }
+
+    #[test]
+    fn ill_conditioned_matrices_are_bounded_by_their_largest_singular_value() {
+        // U · diag(s) · Vᵀ with reflections for U and V, so the singular values are known: they fall by up to 300
+        // orders of magnitude, or all but one are nothing beside it, or two are the same.
+        let n = 60;
+        let reflection = |seed: u64| {
+            let v: Vec<f64> = gaussian(seed, n).iter().map(|&v| v as f64).collect();
+            let square = norm(&v).powi(2);
+            move |i: usize, k: usize| (i == k) as u32 as f64 - 2.0 * v[i] * v[k] / square
+        };
+        let (u, v) = (reflection(31), reflection(32));
+        let falling = |by: f64| -> Vec<f64> { (0..n).map(|j| 10f64.powf(-by * j as f64)).collect() };
+        let mut twice = falling(0.3);
+        twice[1] = 1.0;
+        for (what, singular) in [("slowly", falling(0.05)), ("fast", falling(0.5)), ("to nothing", falling(5.0)), ("after the second", twice)] {
+            let values: Vec<f64> = (0..n * n).map(|at| (0..n).map(|j| u(at / n, j) * singular[j] * v(at % n, j)).sum()).collect();
+            let bound = bound_of(&values, n, n);
+            assert!((1.0 - 1e-12..=1.0101).contains(&bound), "singular values that fall {what}: {bound} for 1");
+            // Without half of its columns the matrix has less norm, and no more rank.
+            let half: Vec<f64> = values.chunks_exact(n).flat_map(|row| &row[..n / 2]).copied().collect();
+            assert!(bound_of(&half, n, n / 2) >= reached(&half, n / 2) && bound_of(&half, n, n / 2) <= bound * 1.0101);
         }
     }
 
@@ -243,6 +328,10 @@ mod tests {
         assert!(!factorizes(&gram, 2, f64::NAN) && !factorizes(&gram, 2, f64::INFINITY));
         let bound = largest_eigenvalue_up(&gram, 2, 4.0);
         assert!((3.0..=3.0 * CLOSE).contains(&bound), "{bound}");
+        // A symmetric matrix that is not positive, eigenvalues 3 and −1: the difference from any bound above 3 is.
+        let indefinite = [1.0, 0.0, 2.0, 1.0];
+        assert!(factorizes(&indefinite, 2, 3.0 + 1e-12) && !factorizes(&indefinite, 2, 3.0 - 1e-12) && !factorizes(&indefinite, 2, 0.0));
+        assert!(!factorizes(&[f64::NAN, 0.0, 0.0, 1.0], 2, 9.0) && !factorizes(&[1.0, 0.0, f64::NAN, 1.0], 2, 9.0));
         // Across the tiles, against the exact spectrum: `D + c·1·1ᵀ` with `D = d·I` has d + c·n once and d else.
         let n = 3 * TILE + 5;
         let gram: Vec<f64> = (0..n * n).map(|at| if at / n == at % n { 1.5 } else { 0.5 }).collect();

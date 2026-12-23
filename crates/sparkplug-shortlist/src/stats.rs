@@ -9,14 +9,16 @@ use crate::verify::{Decision, Proof};
 pub struct Tally {
     ladder: Vec<usize>,
     pub steps: u64,
-    /// Steps certified with exactly `ladder[i]` candidates.
+    /// Steps certified with `ladder[i]` candidates, or with fewer that no rung before holds: those of a small
+    /// vocabulary, and those behind a probe.
     pub certified: Vec<u64>,
     /// Steps the full-vocabulary pass decided.
     pub fallbacks: u64,
     pub top1: u64,
     pub set: u64,
     pub draw: u64,
-    /// Rows and 16-row tiles rescored, summed over the steps; a step that falls back has rescored the last rung first.
+    /// Rows and 16-row tiles rescored, summed over the steps; a step that falls back has rescored the last rung
+    /// first, or a probe that told it not to.
     pub rows: u64,
     pub tiles: u64,
     /// Decisions whose token is not the reference token. Not zero means a bound is wrong.
@@ -118,9 +120,11 @@ impl Tally {
         match decision.proof {
             None => self.fallbacks += 1,
             Some(proof) => {
-                // A vocabulary smaller than a rung is rescored whole: it counts for the first rung that holds it.
-                let rung = self.ladder.iter().position(|&m| m >= decision.rescored).unwrap_or(self.ladder.len() - 1);
-                self.certified[rung] += 1;
+                // The first rung that holds the candidates. Without a ladder there is none to count for.
+                let rung = self.ladder.iter().position(|&m| m >= decision.rescored).unwrap_or(self.ladder.len().saturating_sub(1));
+                if let Some(steps) = self.certified.get_mut(rung) {
+                    *steps += 1;
+                }
                 match proof {
                     Proof::Top1 => self.top1 += 1,
                     Proof::Set => self.set += 1,
@@ -147,9 +151,9 @@ impl Tally {
         1.0 - self.fallback_rate()
     }
 
-    /// Share of steps certified with at most `ladder[rung]` candidates.
+    /// Share of steps certified with at most `ladder[rung]` candidates; past the last rung, of all that were.
     pub fn certified_by(&self, rung: usize) -> f64 {
-        self.share(self.certified[..=rung].iter().sum())
+        self.share(self.certified.iter().take(rung.saturating_add(1)).sum())
     }
 
     pub fn fallback_rate(&self) -> f64 {
@@ -240,5 +244,14 @@ mod tests {
         tally.record(&decision(Some(Proof::Top1), 40, 3, 1), 1, 1, 1);
         tally.record(&decision(Some(Proof::Top1), 5_000, 3, 1), 1, 1, 1);
         assert_eq!(tally.certified, [1, 1]);
+        // As do the candidates behind a probe, which are any number.
+        tally.record(&decision(Some(Proof::Top1), 257, 3, 1), 1, 1, 1);
+        assert_eq!(tally.certified, [1, 2]);
+        assert_eq!((tally.certified_by(1), tally.certified_by(2), tally.certified_by(usize::MAX)), (1.0, 1.0, 1.0));
+        // A tally without a ladder counts the steps and their proofs all the same.
+        let mut tally = Tally::new(&[]);
+        tally.record(&decision(Some(Proof::Set), 12, 3, 1), 1, 1, 1);
+        tally.record(&decision(None, 12, 3, 1), 1, 1, 1);
+        assert_eq!((tally.steps, tally.set, tally.fallback_rate(), tally.certified_by(0)), (2, 1, 0.5, 0.0));
     }
 }

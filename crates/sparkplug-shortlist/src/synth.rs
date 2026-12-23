@@ -188,7 +188,7 @@ impl SynthHead {
         if n == 0 || n > vocab || n > dim || spec.bulk_sigma.is_nan() || spec.bulk_sigma < 0.0 {
             return Err(ShortlistError::Shape(format!("{n} targets for a head of [{vocab}, {dim}]")));
         }
-        let seed = self.spec.seed ^ 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(index + 1);
+        let seed = self.spec.seed ^ 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(index.wrapping_add(1));
         // Targets: distinct tokens from the unigram law, by the inverse of its distribution function.
         let mut targets: Vec<u32> = Vec::with_capacity(n);
         let mut draws = 0u64;
@@ -329,6 +329,8 @@ mod tests {
         let hot = firsts.iter().filter(|&&t| t < 64).count();
         assert!((hot as f64 / 400.0 - 0.5).abs() < 0.08, "{hot} of 400 first targets are among the 64 most frequent tokens");
         assert!(firsts.iter().any(|&t| t > 2_000), "and the tail is reached");
+        // The stream has a context for every number there is.
+        assert!(synth.context(&ContextSpec::typical(), u64::MAX).is_ok());
     }
 
     #[test]

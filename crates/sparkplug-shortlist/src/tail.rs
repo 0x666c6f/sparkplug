@@ -58,8 +58,9 @@ struct Row {
 /// next to a best logit of `best`, if the errors of the scores have a Euclidean norm of at most
 /// `joint` together. Every step rounds to the safe side.
 ///
-/// `None` where the joint radius has nothing to say: when it is above 10¹⁰ or no number, and at
-/// temperatures beyond 10^±30.
+/// `None` where the joint radius has nothing to say: when it is above 10¹⁰ or no number, at temperatures
+/// beyond 10^±30, and beside a row that has no bound of its own, whose radius is infinite, negative or no
+/// number.
 pub fn joint_weight(rows: impl Iterator<Item = (f64, f64)>, joint: f64, best: f32, temperature: f32) -> Option<(f64, f64)> {
     if !((0.0..=1e10).contains(&joint) && best.is_finite() && TEMPERATURES.contains(&temperature)) {
         return None;
@@ -69,6 +70,7 @@ pub fn joint_weight(rows: impl Iterator<Item = (f64, f64)>, joint: f64, best: f3
     let (mut low, mut low_squares) = (0.0, 0.0);
     let rows: Vec<Row> = rows
         .map(|(score, radius)| {
+            let radius = if radius >= 0.0 { radius } else { f64::INFINITY };
             let (center, rounding) = ((score - best) / t, SINGLE * (score.abs() + radius + best.abs()) / t + TINY);
             let least = exp64(center - rounding);
             low += least;
@@ -252,6 +254,17 @@ mod tests {
         assert_eq!((bounds(1.0, f32::NAN, 1.0), bounds(1.0, f32::NEG_INFINITY, 1.0)), (None, None));
         // Weights beyond the range of a double: a row far above the best logit, at a low temperature.
         assert_eq!(bounds(1.0, -5.0, 1e-3), None);
+        // One row without a bound, among others that have one, leaves the sum without.
+        for joint in [0.0, 0.3, 2.0] {
+            for row in [(f64::NAN, 0.5), (3.0, f64::NAN), (3.0, f64::INFINITY), (3.0, -1.0), (3.0, -1e-9), (f64::INFINITY, 0.5), (f64::NEG_INFINITY, 0.5)] {
+                assert_eq!(joint_weight([rows[0], row, rows[1]].into_iter(), joint, 5.0, 1.0), None, "a row of {row:?}, a joint radius of {joint}");
+            }
+        }
+        // The smallest joint radii there are: no bound, or one that holds.
+        let sum = weighed(&rows, &[0.0, 0.0], 5.0, 1.0);
+        for joint in [0.0, f64::from_bits(1), f64::MIN_POSITIVE, 1e-200, 1e-160, 1e-30] {
+            assert!(bounds(joint, 5.0, 1.0).is_none_or(|(low, high)| low <= sum && sum <= high && high < sum * 1.001), "a joint radius of {joint}");
+        }
         // No rows, or rows that weigh nothing.
         assert_eq!(joint_weight(std::iter::empty(), 1.0, 5.0, 1.0), Some((0.0, UNDERFLOW)));
         assert_eq!(joint_weight([(-1e6, 0.5)].into_iter(), 1.0, 5.0, 1.0), Some((0.0, UNDERFLOW)));

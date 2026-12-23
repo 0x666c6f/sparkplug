@@ -2,6 +2,9 @@
 //! screen, the context and the sampling parameters, the two-stage head returns the token of
 //! `sparkplug_core::sampler::sample_logits` on the exact logits of the whole vocabulary, and what
 //! it reports about the step (the kept count, the log-probability, the proof) is true.
+use std::ops::Range;
+
+use rayon::prelude::*;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::sampler::{kept_candidates, sample_logits};
 use sparkplug_exl3::budget::PRACTICAL_GB_S;
@@ -10,7 +13,9 @@ use sparkplug_shortlist::estimator::{full_head, project, tolerated_relative_erro
 use sparkplug_shortlist::fp::widen;
 use sparkplug_shortlist::synth::{ContextSpec, HeadSpec, SynthHead};
 use sparkplug_shortlist::trellis::trellis_screen;
-use sparkplug_shortlist::{Basis, ByteModel, ExactRows, LowRankScreen, Proof, QuantizedScreen, Request, Screen, Tally, TieredScreen, TwoStageHead};
+use sparkplug_shortlist::{
+    Basis, ByteModel, Decision, ExactHead, ExactRows, LowRankScreen, Proof, QuantizedScreen, Request, Screen, Tally, TieredScreen, TwoStageHead,
+};
 
 /// The six regimes of the benchmark.
 fn regimes() -> Vec<ContextSpec> {
@@ -98,6 +103,29 @@ fn reference_kept(logits: &[f32], request: &Request) -> usize {
     keep
 }
 
+/// Checks a decision, and everything it says about its step, against the reference sampler on the
+/// exact logits of the whole vocabulary. Returns the token.
+fn check(decision: &Decision, full: &[f32], request: &Request, what: &str) -> TokenId {
+    let reference = sample_logits(full, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
+    assert_eq!(decision.token, reference.token, "{what}, {request:?}: {decision:?}");
+    let (low, high) = decision.logprob;
+    assert!(low <= reference.logprob && reference.logprob <= high && high <= 0.0, "{what}, {request:?}: {reference:?}, {decision:?}");
+    assert!(decision.tiles <= decision.rescored && decision.tiles * 16 >= decision.rescored, "{what}: {decision:?}");
+    let Some(proof) = decision.proof else {
+        assert_eq!(decision.kept, (1, full.len()));
+        return reference.token;
+    };
+    assert!(decision.margin() > 0.0, "{what}, {request:?}: a certificate has a safe candidate, {decision:?}");
+    let kept = reference_kept(full, request);
+    assert!(decision.kept.0 <= kept && kept <= decision.kept.1, "{what}, {request:?}: the sampler keeps {kept}, {decision:?}");
+    match proof {
+        Proof::Top1 => assert_eq!((request.temperature, decision.kept), (0.0, (1, 1))),
+        Proof::Set => assert!(request.temperature > 0.0 && decision.kept == (kept, kept), "{what}, {request:?}: {kept} kept, {decision:?}"),
+        Proof::Draw => assert!(request.temperature > 0.0),
+    }
+    reference.token
+}
+
 #[test]
 fn every_screen_gives_the_token_of_the_full_head() {
     let synth = SynthHead::generate(HeadSpec::new(2_048, 512)).unwrap();
@@ -106,7 +134,7 @@ fn every_screen_gives_the_token_of_the_full_head() {
     let ladder = [32usize, 128, 512];
     let mut tally = Tally::new(&ladder);
     let mut certified_by_screen = vec![0u32; screens.len()];
-    let mut decisions = 0u32;
+    let (mut decisions, mut rows_behind_a_probe) = (0u32, 0u64);
     for (r, spec) in regimes().iter().enumerate() {
         for index in 0..5u64 {
             let context = synth.context(spec, 10 * r as u64 + index).unwrap();
@@ -124,46 +152,24 @@ fn every_screen_gives_the_token_of_the_full_head() {
                     assert!(logit <= high as f32 && logit >= low as f32);
                 }
                 assert!(screened.enough(top) <= screened.needed(), "{}: one radius cannot ask for more than two", screen.name());
+                let probed = TwoStageHead::new(head, screen.as_ref()).unwrap().with_ladder(&ladder).unwrap().with_probe(TwoStageHead::PROBE);
                 for request in requests(100 * r as u64 + index) {
-                    let reference = sample_logits(&full, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
                     // Once with the full logits at hand and once without: the same decision.
                     let decision = two.decide_with(&screened, &request, Some(&full)).unwrap();
                     assert_eq!(decision, two.decide(&screened, &request).unwrap());
-                    let what = format!(
-                        "{}, {} {}, context {index}, {request:?}",
-                        screen.name(),
-                        spec.name,
-                        if spec.anisotropic { "anisotropic" } else { "isotropic" }
-                    );
-                    assert_eq!(decision.token, reference.token, "{what}: {decision:?}");
-                    assert!(
-                        decision.logprob.0 - 1e-5 <= reference.logprob && reference.logprob <= decision.logprob.1 + 1e-5,
-                        "{what}: logprob {} outside {:?}",
-                        reference.logprob,
-                        decision.logprob
-                    );
-                    assert!(decision.rescored <= 512 && decision.tiles <= decision.rescored && decision.tiles * 16 >= decision.rescored);
-                    let kept = reference_kept(&full, &request);
-                    match decision.proof {
-                        None => assert_eq!((decision.rescored, decision.kept), (512, (1, head.vocab())), "{what}: a fallback has tried every rung"),
-                        Some(proof) => {
-                            assert!(
-                                decision.kept.0 <= kept && kept <= decision.kept.1,
-                                "{what}: the sampler keeps {kept}, the decision says {:?}",
-                                decision.kept
-                            );
-                            assert!(decision.margin() > 0.0, "{what}: a certificate has a safe candidate");
-                            match proof {
-                                Proof::Top1 => assert_eq!((request.temperature, decision.kept), (0.0, (1, 1))),
-                                Proof::Set => {
-                                    assert!(request.temperature > 0.0 && decision.kept == (kept, kept), "{what}: {:?} for {kept} kept", decision.kept)
-                                }
-                                Proof::Draw => assert!(request.temperature > 0.0),
-                            }
-                            certified_by_screen[s] += 1;
-                        }
+                    let what = format!("{}, {} {}, context {index}", screen.name(), spec.name, if spec.anisotropic { "anisotropic" } else { "isotropic" });
+                    let token = check(&decision, &full, &request, &what);
+                    if decision.fallback() {
+                        assert_eq!(decision.rescored, 512, "{what}: a fallback has tried every rung");
+                    } else {
+                        certified_by_screen[s] += 1;
                     }
-                    tally.record(&decision, screened.needed(), screened.enough(top), reference.token);
+                    // Behind a probe the candidates are others, the token is not.
+                    let behind = probed.decide_with(&screened, &request, Some(&full)).unwrap();
+                    assert_eq!(check(&behind, &full, &request, &what), token);
+                    assert!((TwoStageHead::PROBE..=512).contains(&behind.rescored));
+                    rows_behind_a_probe += behind.rescored as u64;
+                    tally.record(&decision, screened.needed(), screened.enough(top), token);
                     decisions += 1;
                 }
             }
@@ -174,6 +180,7 @@ fn every_screen_gives_the_token_of_the_full_head() {
     // Every outcome occurs often enough for the equalities above to mean something.
     assert!(tally.top1 >= 100 && tally.set >= 200 && tally.draw >= 50 && tally.fallbacks >= 200, "{tally:?}");
     assert!(tally.certified.iter().all(|&n| n >= 20), "every rung certifies some steps: {:?}", tally.certified);
+    assert!(rows_behind_a_probe < tally.rows, "{rows_behind_a_probe} rows rescored behind a probe, {} by the ladder alone", tally.rows);
     // The exact screen certifies every step, the coarsest ones none, and a finer code never fewer than a coarser one.
     let per_screen = 6 * 5 * 8;
     assert_eq!(certified_by_screen[screens.len() - 1], per_screen);
@@ -181,6 +188,146 @@ fn every_screen_gives_the_token_of_the_full_head() {
     assert!(certified_by_screen[0] < per_screen / 4, "2 bits: {certified_by_screen:?}");
     assert!(certified_by_screen[..5].windows(2).all(|w| w[0] <= w[1]), "uniform codes by bits: {certified_by_screen:?}");
     assert!(certified_by_screen[6..9].windows(2).all(|w| w[0] <= w[1]), "codes beside a basis by bits: {certified_by_screen:?}");
+}
+
+/// Values drawn one after the other from one stream.
+struct Draws {
+    seed: u64,
+    drawn: u64,
+}
+
+impl Draws {
+    fn uniform(&mut self) -> f64 {
+        self.drawn += 1;
+        uniform_at(self.seed, 1, self.drawn) as f64
+    }
+
+    fn normal(&mut self) -> f64 {
+        self.drawn += 1;
+        normal_at(self.seed, 2, self.drawn) as f64
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.uniform() * n as f64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, options: &[T]) -> T {
+        options[self.below(options.len())]
+    }
+
+    /// `n` weights or hidden values: Gaussian; small integers, for ties; over nine orders of magnitude;
+    /// for the most part zeros, of either sign; from the ends of the range of a single.
+    fn values(&mut self, n: usize, scale: f64) -> Vec<f32> {
+        let kind = self.pick(&[0, 0, 0, 1, 2, 3, 4]);
+        let value = |draws: &mut Self| match kind {
+            0 => (draws.normal() * scale) as f32,
+            1 => draws.below(5) as f32 - 2.0,
+            2 => (draws.normal() * scale * 10f64.powi(draws.below(9) as i32 - 4)) as f32,
+            3 if draws.uniform() < 0.8 => draws.pick(&[0.0, -0.0]),
+            3 => (draws.normal() * scale) as f32,
+            _ => draws.pick(&[1e-45, -1e-45, 3e38, -3e38, 1.0, -1.0, 0.0, 1e-38, 1e20]),
+        };
+        (0..n).map(|_| value(self)).collect()
+    }
+
+    /// A screen of `head` of any kind, with a joint radius or without.
+    fn screen(&mut self, head: &ExactHead) -> Box<dyn Screen> {
+        let (vocab, dim, joint) = (head.vocab(), head.dim(), self.uniform() < 0.6);
+        let codes = |screen: QuantizedScreen| -> Box<dyn Screen> { Box::new(if joint { screen.with_joint_radius(head).unwrap() } else { screen }) };
+        let split = |draws: &mut Self, rows: Range<usize>| -> Box<dyn Screen> {
+            let (rank, scale) = (1 + draws.below(4), draws.pick(&[1.0, 1.0, 0.3, 1e-10, 1e10, 1e-90, 1e-200, 1e200]));
+            let vectors: Vec<f64> = (0..rank * dim).map(|_| draws.normal() * scale).collect();
+            let basis = if draws.uniform() < 0.5 { Basis::orthonormal(vectors, dim) } else { Basis::raw(vectors, dim) };
+            let screen = LowRankScreen::rows(head, rows, basis.unwrap(), draws.pick(&[None, Some(2), Some(5), Some(8)])).unwrap();
+            Box::new(if joint { screen.with_joint_radius(head).unwrap() } else { screen })
+        };
+        match self.below(6) {
+            0 | 1 => codes(QuantizedScreen::uniform(head, 1 + self.below(8) as u32).unwrap()),
+            2 => split(self, 0..vocab),
+            3 if dim % 64 == 0 => codes(QuantizedScreen::q2_g64(head).unwrap()),
+            4 if vocab >= 3 => {
+                let (hot, warm) = (vocab / 3, vocab / 3 * 2);
+                let exact = Box::new(ExactRows::new(head, 0..hot, 16.0).unwrap());
+                Box::new(TieredScreen::new(vec![exact, codes(QuantizedScreen::uniform_rows(head, hot..warm, 6).unwrap()), split(self, warm..vocab)]).unwrap())
+            }
+            _ => Box::new(ExactRows::new(head, 0..vocab, 16.0).unwrap()),
+        }
+    }
+}
+
+/// Decisions on one small head no model would have, with ten requests from the ends of their ranges:
+/// how many end in each proof and in the full pass.
+fn on_a_head_of_any_kind(case: u64) -> [u64; 4] {
+    let draws = &mut Draws { seed: 0x5EED_0000 + case, drawn: 0 };
+    let (vocab, dim) = (1 + draws.below(120), draws.pick(&[1, 2, 3, 8, 9, 16, 64]));
+    let scale = draws.pick(&[1.0, 1.0, 1.0, 0.1, 1e3, 1e-20, 1e15, 1e-38, 1e30]);
+    let mut rows = draws.values(vocab * dim, scale);
+    // Now and then a row twice, for a tie the ids have to break.
+    let (from, to) = (draws.below(vocab), draws.below(vocab));
+    if draws.uniform() < 0.3 {
+        rows.copy_within(from * dim..(from + 1) * dim, to * dim);
+    }
+    let head = ExactHead::new(vocab, dim, rows).unwrap();
+    let scale = draws.pick(&[1.0, 1.0, 3.0, 10.0, 0.01, 1e-20, 1e10, 1e-38, 1e30]);
+    let mut h = draws.values(dim, scale);
+    // Towards one row, for a clear winner.
+    let (row, length) = (draws.below(vocab), draws.pick(&[0.0, 1.0, 5.0, 20.0]));
+    let norm = head.row(row).iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
+    if length * norm > 0.0 {
+        h.iter_mut().zip(head.row(row)).for_each(|(h, &w)| *h = *h * 0.1 + (length / norm * w as f64) as f32);
+    }
+    let (full, wide, screen) = (head.logits(&h), widen(&h), draws.screen(&head));
+    let what = format!("case {case}, [{vocab}, {dim}], {}", screen.name());
+
+    let mut ladder = vec![1 + draws.below(30)];
+    for _ in 0..draws.below(3) {
+        ladder.push(ladder[ladder.len() - 1] + 1 + draws.below(30));
+    }
+    let two = TwoStageHead::new(&head, screen.as_ref()).unwrap().with_ladder(&ladder).unwrap();
+    let probed = TwoStageHead::new(&head, screen.as_ref()).unwrap().with_ladder(&ladder).unwrap().with_probe(1 + draws.below(8));
+    let step = two.screen(&h).unwrap();
+    let errors: Vec<f64> = (0..vocab)
+        .map(|row| {
+            let ((low, high), sum) = (step.interval(row), head.sum(row, &wide));
+            assert!(low <= sum && sum <= high, "{what}: row {row} has {sum:e} outside [{low:e}, {high:e}]");
+            sum - step.score(row)
+        })
+        .collect();
+    let together = errors.iter().map(|e| e * e).sum::<f64>().sqrt();
+    assert!(together <= step.joint_radius() * (1.0 + 1e-12) || step.joint_radius() == f64::INFINITY, "{what}: {together:e} beyond {:e}", step.joint_radius());
+
+    let mut seen = [0; 4];
+    for position in 0..10 {
+        let request = Request {
+            temperature: draws.pick(&[0.0, -0.0, 1e-45, 1e-38, 1e-30, 1e-5, 0.1, 0.5, 1.0, 1.0, 1.0, 3.0, 100.0, 1e30, 3e38]),
+            top_k: draws.pick(&[0, 0, 0, 1, 2, 5, 40, vocab as u32, u32::MAX]),
+            top_p: draws.pick(&[1.0, 1.0, 1.0, 0.999999, 0.95, 0.9, 0.5, 0.1, 1e-30, 1e-45]),
+            min_p: draws.pick(&[0.0, 0.0, 0.0, 1e-45, 1e-10, 0.005, 0.05, 0.5, 1.0]),
+            seed: case,
+            position,
+        };
+        for head in [&two, &probed] {
+            let decision = head.decide(&step, &request).unwrap();
+            check(&decision, &full, &request, &what);
+            seen[match decision.proof {
+                Some(Proof::Top1) => 0,
+                Some(Proof::Set) => 1,
+                Some(Proof::Draw) => 2,
+                None => 3,
+            }] += 1;
+        }
+    }
+    seen
+}
+
+/// `SHORTLIST_CASES` asks for more heads than a run of the tests has time for.
+#[test]
+fn small_heads_of_any_kind_give_the_token_of_the_full_head() {
+    let cases: u64 = std::env::var("SHORTLIST_CASES").map_or(2_000, |v| v.parse().expect("a number"));
+    let add = |a: [u64; 4], b: [u64; 4]| std::array::from_fn(|i| a[i] + b[i]);
+    let seen = (0..cases).into_par_iter().map(on_a_head_of_any_kind).reduce(|| [0; 4], add);
+    println!("{cases} heads: {seen:?} decisions by Top1, Set, Draw and the full head");
+    assert!(seen.iter().all(|&n| n >= cases / 4), "Top1, Set, Draw, full head: {seen:?}");
 }
 
 #[test]

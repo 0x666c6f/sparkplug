@@ -20,9 +20,20 @@
 //!   ([`Proof::Set`]); if only the drawn token is the same at both ends, that token is proven for
 //!   this seed and position ([`Proof::Draw`]).
 //!
-//! When no rung of the ladder certifies, the full-vocabulary pass decides. Every path returns the
-//! token of `sparkplug_core::sampler::sample_logits` on the exact logits: the certificate only
-//! decides how many bytes that costs.
+//! What `M` is does not matter to the proof, only to its price. There are two ways to choose it:
+//!
+//! - The **ladder**: fixed counts, one after the other until one certifies.
+//! - A **probe** in front of it ([`TwoStageHead::with_probe`]), the shape of K13 with a proof for its margin.
+//!   The rows with the best scores are rescored before all others, and the best exact logit among them
+//!   is a threshold: the rows whose upper bounds reach it are those the argmax needs. A sampler that needs
+//!   more goes on up the ladder, but not beyond the rows its own `min_p` and `top_k` can keep. If even the
+//!   rows for the argmax do not fit the last rung, the full pass runs at once.
+//!
+//! When nothing certifies, the full-vocabulary pass decides. Every path returns the token of
+//! `sparkplug_core::sampler::sample_logits` on the exact logits: the certificate only decides how
+//! many bytes that costs.
+use std::borrow::Cow;
+
 use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::numerics::uniform_at;
 use sparkplug_core::sampler::{self, sample_candidates, sample_logits};
@@ -96,7 +107,7 @@ pub struct Decision {
     pub rescored: usize,
     /// 16-row tiles of the exact head the rescored candidates lie in.
     pub tiles: usize,
-    /// Bound of every exact logit left out at the last rung; `−∞` when nothing was left out.
+    /// Bound of every exact logit that was not rescored; `−∞` when all were.
     pub theta: f32,
     /// The best exact logit among the candidates.
     pub best: f32,
@@ -117,6 +128,8 @@ impl Decision {
 /// The screen's view of one final hidden vector: an interval per vocabulary row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screened {
+    /// The digest of the exact head the step was screened for.
+    head: u64,
     h: Vec<f64>,
     score: Vec<f64>,
     radius: Vec<f64>,
@@ -141,7 +154,7 @@ impl Screened {
     /// Rows whose upper bound reaches `top`, the best exact logit of the vocabulary: with that
     /// many candidates the rescore proves the argmax, with fewer it cannot. Never more than
     /// [`Screened::needed`], because the best exact logit is at least the best lower bound; known
-    /// only once the top row has been rescored, which is what a ladder is for.
+    /// only once the top row has been rescored, which is what a ladder or a probe is for.
     pub fn enough(&self, top: f32) -> usize {
         self.upper.iter().filter(|&&u| u as f32 >= top).count()
     }
@@ -167,6 +180,18 @@ impl Screened {
         self.joint
     }
 
+    /// The `n` rows with the best scores, ties to the lower id, and the others. A score that is not a
+    /// number is worse than any.
+    fn split_by_score(&self, n: usize) -> (Vec<u32>, Vec<u32>) {
+        let score = |row: u32| Some(self.score[row as usize]).filter(|s| !s.is_nan()).unwrap_or(f64::NEG_INFINITY);
+        let mut best: Vec<u32> = (0..self.score.len() as u32).collect();
+        if n < best.len() {
+            best.select_nth_unstable_by(n, |&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+        }
+        let others = best.split_off(n.min(best.len()));
+        (best, others)
+    }
+
     /// Bounds of what `rows` weigh together beside a best logit of `best`: every one of them within
     /// its interval, and all of them within the joint radius.
     fn weight_of(&self, rows: &[u32], best: f32, temperature: f32) -> (f64, f64) {
@@ -181,8 +206,12 @@ impl Screened {
 /// A screen, the exact head behind it, and the candidate counts to try.
 pub struct TwoStageHead<'a> {
     exact: &'a ExactHead,
+    /// The digest of all of `exact`.
+    digest: u64,
     screen: &'a dyn Screen,
     ladder: Vec<usize>,
+    /// Rows rescored before the first rung, by score; 0 for none.
+    probe: usize,
 }
 
 /// The reference sampler's order: logit descending, ties by id ascending.
@@ -283,15 +312,100 @@ fn certify(sorted: &[(TokenId, f32)], safe: usize, theta: f32, screened: &Screen
         return None;
     }
     let proof = if keep_lo == keep_hi && keep_hi <= safe { Proof::Set } else { Proof::Draw };
-    let logprob = ((weights[first] / kept_hi).ln() as f32, (weights[first] / kept_lo).ln() as f32);
+    let logprob = ((weights[first] / kept_hi).ln() as f32, (weights[first] / kept_lo).ln().min(0.0) as f32);
     Some(Certified { index: first, proof, kept: (keep_lo, keep_hi), logprob })
+}
+
+/// Stage 2 of one step as far as it has come.
+struct Rescored<'s> {
+    screened: &'s Screened,
+    /// Every row: first the candidates, then the rows left out by decreasing upper bound, as far as `ranked`.
+    order: Cow<'s, [u32]>,
+    ranked: usize,
+    /// The candidates with their exact logits, in reference order.
+    candidates: Vec<(TokenId, f32)>,
+    /// Bound of every exact logit left out.
+    theta: f32,
+}
+
+impl<'s> Rescored<'s> {
+    /// Nothing is rescored yet. The `probe` rows with the best scores will be the first candidates, then
+    /// the others by their upper bounds.
+    fn new(screened: &'s Screened, probe: usize) -> Self {
+        let (mut order, mut ranked) = (Cow::Borrowed(&screened.order[..]), screened.ranked);
+        if probe > 0 {
+            let (mut first, _) = screened.split_by_score(probe);
+            let mut probed = vec![false; order.len()];
+            first.iter().for_each(|&row| probed[row as usize] = true);
+            let other = |row: &u32| !probed[*row as usize];
+            ranked = first.len() + screened.ranked().iter().copied().filter(other).count();
+            first.extend(screened.order.iter().copied().filter(other));
+            order = Cow::Owned(first);
+        }
+        Rescored { screened, order, ranked, candidates: Vec::new(), theta: f32::INFINITY }
+    }
+
+    /// Rescores the rows up to the `m`-th.
+    fn take(&mut self, m: usize, exact: &ExactHead) {
+        let rows = &self.order[self.candidates.len()..m];
+        self.candidates.extend(rows.iter().copied().zip(exact.rescore(rows, &self.screened.h)));
+        self.candidates.sort_unstable_by(reference_order);
+        // Monotone rounding keeps the bound: no exact f32 logit left out is above θ.
+        self.theta = self.order.get(m).map_or(f32::NEG_INFINITY, |&row| self.screened.upper[row as usize] as f32);
+    }
+
+    /// The best exact logit so far.
+    fn best(&self) -> f32 {
+        self.candidates[0].1
+    }
+
+    /// How many candidates there are with every row left out whose upper bound `counts`, which it does from
+    /// some logit on. Past the last rung it says no more than that.
+    fn with_all(&self, counts: impl Fn(f32) -> bool) -> usize {
+        let done = self.candidates.len();
+        done + self.order[done..self.ranked].partition_point(|&row| counts(self.screened.upper[row as usize] as f32))
+    }
+
+    /// How many candidates there are with every row that can be as good as the best so far: they prove the argmax.
+    fn least(&self) -> usize {
+        let best = self.best();
+        self.with_all(|upper| upper >= best)
+    }
+
+    /// How many candidates there are with every row the sampler can keep. The cut of `min_p` or of `top_k`
+    /// is then known, and with it all the sampler looks at: more candidates prove nothing more. Where
+    /// neither cuts, every row can be kept.
+    fn enough(&self, request: &Request) -> usize {
+        if request.temperature == 0.0 {
+            return self.least();
+        }
+        // The k-th best logit so far is no higher than that of the vocabulary.
+        let kth = request.top_k.checked_sub(1).and_then(|k| self.candidates.get(k as usize)).map_or(f32::NEG_INFINITY, |c| c.1);
+        let (top, floor) = (self.best() / request.temperature, request.min_p as f64 * (1.0 - SLACK));
+        self.with_all(|upper| upper >= kth && sampler::weight(upper, request.temperature, top) * (1.0 + SLACK) >= floor)
+    }
+
+    /// The decision the candidates prove, if they do.
+    fn certified(&self, request: &Request) -> Option<Decision> {
+        let safe = self.candidates.iter().take_while(|c| c.1 > self.theta).count();
+        let found = certify(&self.candidates, safe, self.theta, self.screened, &self.order[self.candidates.len()..], request)?;
+        Some(self.decision(self.candidates[found.index].0, found.logprob, Some(found.proof), found.kept))
+    }
+
+    fn decision(&self, token: TokenId, logprob: (f32, f32), proof: Option<Proof>, kept: (usize, usize)) -> Decision {
+        let rescored = self.candidates.len();
+        Decision { token, logprob, proof, kept, rescored, tiles: tiles(&self.order[..rescored]), theta: self.theta, best: self.best() }
+    }
 }
 
 impl<'a> TwoStageHead<'a> {
     /// The candidate counts of the mission: 256, then 1,024, then 4,096.
     pub const LADDER: [usize; 3] = [256, 1024, 4096];
+    /// A probe of 16 rows, as many as K13 takes whatever their scores.
+    pub const PROBE: usize = 16;
 
-    /// `screen` must have been built from `exact`: the certificate is only as true as its radii.
+    /// The certificate is only as true as the radii of the screen, and those are true of the rows it was
+    /// built from: a screen that says `exact` has others ([`Screen::check_source`]) is refused.
     pub fn new(exact: &'a ExactHead, screen: &'a dyn Screen) -> Result<Self, ShortlistError> {
         if screen.vocab() != exact.vocab() || screen.dim() != exact.dim() {
             return Err(ShortlistError::Shape(format!(
@@ -302,7 +416,8 @@ impl<'a> TwoStageHead<'a> {
                 exact.dim()
             )));
         }
-        Ok(TwoStageHead { exact, screen, ladder: Self::LADDER.to_vec() })
+        screen.check_source(exact, 0)?;
+        Ok(TwoStageHead { exact, digest: exact.digest(0..exact.vocab()), screen, ladder: Self::LADDER.to_vec(), probe: 0 })
     }
 
     /// Other candidate counts, strictly increasing.
@@ -316,6 +431,31 @@ impl<'a> TwoStageHead<'a> {
 
     pub fn ladder(&self) -> &[usize] {
         &self.ladder
+    }
+
+    /// Puts a probe of `rows` rows in front of the ladder, [`TwoStageHead::PROBE`] for that of K13 and 0 for
+    /// none; it never takes more than the last rung.
+    ///
+    /// The rows with the best scores are rescored first, then every row whose upper bound reaches the best
+    /// exact logit among them. At temperature 0 these prove the argmax. If the top row is in the probe, they
+    /// are the [`Screened::enough`] rows that any proof needs, and the rest of the probe. If it is not, the
+    /// threshold is lower and they are more than that, but prove as much. If they are more than the last
+    /// rung holds, no rung is tried: the full pass runs.
+    ///
+    /// Above temperature 0 the ladder goes on from there, up to the rows `min_p` and `top_k` can keep.
+    pub fn with_probe(mut self, rows: usize) -> Self {
+        self.probe = rows;
+        self
+    }
+
+    /// The most candidates a step takes.
+    fn last(&self) -> usize {
+        self.ladder[self.ladder.len() - 1].min(self.exact.vocab())
+    }
+
+    /// How many rows of a step are ranked: one more than the last rung, because its upper bound is that rung's θ.
+    fn ranked(&self) -> usize {
+        (self.last() + 1).min(self.exact.vocab())
     }
 
     /// Bytes the screen streams per step.
@@ -342,15 +482,24 @@ impl<'a> TwoStageHead<'a> {
         let joint = Some(self.screen.joint_radius(&h)).filter(|&j| j >= 0.0).unwrap_or(f64::INFINITY);
         let by_upper = |a: &u32, b: &u32| upper[*b as usize].total_cmp(&upper[*a as usize]).then(a.cmp(b));
         let mut order: Vec<u32> = (0..vocab as u32).collect();
-        // One row more than the last rung: its upper bound is that rung's θ.
-        let ranked = vocab.min(self.ladder[self.ladder.len() - 1] + 1);
+        let ranked = self.ranked();
         if ranked < vocab {
             order.select_nth_unstable_by(ranked - 1, by_upper);
         }
         order[..ranked].sort_unstable_by(by_upper);
         let floor = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let needed = upper.iter().filter(|&&u| u >= floor).count();
-        Ok(Screened { h, score, radius, upper, lower, joint, order, ranked, needed })
+        Ok(Screened { head: self.digest, h, score, radius, upper, lower, joint, order, ranked, needed })
+    }
+
+    /// Refuses a step that was screened for another head, whose rows its bounds say nothing about. Another
+    /// screen of the same head will do: a bound is a bound.
+    fn check_step(&self, screened: &Screened) -> Result<(), ShortlistError> {
+        if screened.head == self.digest && screened.order.len() == self.exact.vocab() && screened.h.len() == self.exact.dim() {
+            Ok(())
+        } else {
+            Err(ShortlistError::Shape("the screened step belongs to another head".into()))
+        }
     }
 
     /// Stage 2 for one request. The full-vocabulary pass, if it has to run, is computed here.
@@ -363,60 +512,46 @@ impl<'a> TwoStageHead<'a> {
     /// rung certifies.
     pub fn decide_with(&self, screened: &Screened, request: &Request, full: Option<&[f32]>) -> Result<Decision, ShortlistError> {
         request.check()?;
+        self.check_step(screened)?;
         let vocab = self.exact.vocab();
-        if screened.order.len() != vocab || screened.h.len() != self.exact.dim() || full.is_some_and(|f| f.len() != vocab) {
-            return Err(ShortlistError::Shape("the screened step or the full logits belong to another head".into()));
+        if let Some(full) = full.filter(|full| full.len() != vocab) {
+            return Err(ShortlistError::Shape(format!("{} full logits for a head of {vocab} rows", full.len())));
         }
-        // θ of a rung is read one row behind it: the step must have been ranked that far.
-        if screened.ranked < vocab.min(self.ladder[self.ladder.len() - 1] + 1) {
+        if screened.ranked < self.ranked() {
             return Err(ShortlistError::Shape(format!("the step was screened for a shorter ladder: {} rows ranked", screened.ranked)));
         }
-        let mut candidates: Vec<(TokenId, f32)> = Vec::new();
-        let (mut theta, mut best) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for &rung in &self.ladder {
-            let (done, m) = (candidates.len(), rung.min(vocab));
-            if m <= done {
-                continue;
+        let mut step = Rescored::new(screened, self.probe.min(self.last()));
+        if let Some(decision) = self.prove(&mut step, request) {
+            return Ok(decision);
+        }
+        // Nothing is proven: the full head decides.
+        let logits = full.map_or_else(|| Cow::Owned(self.exact.logits_wide(&screened.h)), Cow::Borrowed);
+        let sampled = sample_logits(&logits, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
+        Ok(step.decision(sampled.token, (sampled.logprob, sampled.logprob), None, (1, vocab)))
+    }
+
+    /// Rescores rows until they prove a decision, or until it takes the full head.
+    fn prove(&self, step: &mut Rescored<'_>, request: &Request) -> Option<Decision> {
+        let last = self.last();
+        if self.probe > 0 {
+            step.take(self.probe.min(last), self.exact);
+            let least = step.least();
+            if least > last {
+                return None;
             }
-            let rows = &screened.order[done..m];
-            candidates.extend(rows.iter().copied().zip(self.exact.rescore(rows, &screened.h)));
-            candidates.sort_unstable_by(reference_order);
-            // Monotone rounding keeps the bound: no exact f32 logit left out is above θ.
-            theta = if m < vocab { screened.upper[screened.order[m] as usize] as f32 } else { f32::NEG_INFINITY };
-            best = candidates[0].1;
-            let safe = candidates.iter().take_while(|c| c.1 > theta).count();
-            if let Some(found) = certify(&candidates, safe, theta, screened, &screened.order[m..], request) {
-                return Ok(Decision {
-                    token: candidates[found.index].0,
-                    logprob: found.logprob,
-                    proof: Some(found.proof),
-                    kept: found.kept,
-                    rescored: m,
-                    tiles: tiles(&screened.order[..m]),
-                    theta,
-                    best,
-                });
+            step.take(least, self.exact);
+            let decision = step.certified(request);
+            if decision.is_some() {
+                return decision;
             }
         }
-        // No rung certified: the full head decides.
-        let owned;
-        let logits = match full {
-            Some(logits) => logits,
-            None => {
-                owned = self.exact.logits_wide(&screened.h);
-                &owned
+        self.ladder.iter().find_map(|&rung| {
+            let m = rung.min(if self.probe > 0 { step.enough(request) } else { last }).min(last);
+            if m <= step.candidates.len() {
+                return None;
             }
-        };
-        let sampled = sample_logits(logits, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
-        Ok(Decision {
-            token: sampled.token,
-            logprob: (sampled.logprob, sampled.logprob),
-            proof: None,
-            kept: (1, vocab),
-            rescored: candidates.len(),
-            tiles: tiles(&screened.order[..candidates.len()]),
-            theta,
-            best,
+            step.take(m, self.exact);
+            step.certified(request)
         })
     }
 
@@ -440,17 +575,13 @@ impl<'a> TwoStageHead<'a> {
         request: &Request,
     ) -> Result<Option<(TokenId, usize)>, ShortlistError> {
         request.check()?;
-        let vocab = self.exact.vocab();
-        let best = screened.score.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let by_score = |a: &u32, b: &u32| screened.score[*b as usize].total_cmp(&screened.score[*a as usize]).then(a.cmp(b));
-        let mut rows: Vec<u32> = (0..vocab as u32).collect();
-        let floor = floor.clamp(1, vocab);
-        if floor < vocab {
-            rows.select_nth_unstable_by(floor - 1, by_score);
+        self.check_step(screened)?;
+        if margin.is_nan() || margin < 0.0 {
+            return Err(ShortlistError::Request(format!("a margin of {margin}")));
         }
-        let (kept, others) = rows.split_at(floor);
-        let mut chosen = kept.to_vec();
-        chosen.extend(others.iter().copied().filter(|&row| screened.score[row as usize] >= best - margin));
+        let best = screened.score.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (mut chosen, others) = screened.split_by_score(floor.max(1));
+        chosen.extend(others.into_iter().filter(|&row| screened.score[row as usize] >= best - margin));
         if chosen.len() > cap {
             return Ok(None);
         }
@@ -471,7 +602,7 @@ fn tiles(rows: &[u32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::{ExactRows, QuantizedScreen};
+    use crate::screen::{ExactRows, QuantizedScreen, TieredScreen};
     use crate::synth::{ContextSpec, HeadSpec, SynthHead};
     use sparkplug_exl3::synth::{gaussian, uniform_at as draw};
 
@@ -540,12 +671,8 @@ mod tests {
         let reference = sample_logits(full, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
         assert_eq!(decision.token, reference.token, "{request:?}: {decision:?}");
         assert_eq!(decision.token, request.reference(full));
-        assert!(
-            decision.logprob.0 <= reference.logprob + 1e-5 && reference.logprob <= decision.logprob.1 + 1e-5,
-            "{request:?}: log-probability {} outside {:?}",
-            reference.logprob,
-            decision.logprob
-        );
+        let (low, high) = decision.logprob;
+        assert!(low <= reference.logprob && reference.logprob <= high && high <= 0.0, "{request:?}: {reference:?}, {decision:?}");
         if request.temperature > 0.0 {
             let kept = reference_kept(full, request);
             assert!(decision.kept.0 <= kept && kept <= decision.kept.1, "{request:?}: the sampler keeps {kept}, the decision says {:?}", decision.kept);
@@ -580,7 +707,9 @@ mod tests {
             let bits = [2, 4, 6, 8][(seed as usize / 4) % 4];
             let screen = QuantizedScreen::uniform(&head, bits).unwrap();
             let two = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[16, 64, 256]).unwrap();
+            let probed = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[16, 64, 256]).unwrap().with_probe(6);
             for request in requests(seed) {
+                assert!(check(&probed, &head, &h, &request).rescored <= 256);
                 let decision = check(&two, &head, &h, &request);
                 match decision.proof {
                     Some(Proof::Top1) => seen[0] += 1,
@@ -623,6 +752,9 @@ mod tests {
             let decision = check(&whole, &head, &h, &request);
             let want = if request.temperature == 0.0 { Proof::Top1 } else { Proof::Set };
             assert_eq!(decision.proof, Some(want), "{request:?}: {decision:?}");
+            // A probe of one row is the top row, and the argmax needs no other.
+            let decision = check(&TwoStageHead::new(&head, &screen).unwrap().with_probe(1), &head, &h, &request);
+            assert!(!decision.fallback() && (request.temperature > 0.0 || decision.rescored == 1), "{request:?}: {decision:?}");
         }
         // The intervals are the logits.
         let best = full.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -639,6 +771,14 @@ mod tests {
         for request in requests(5) {
             let decision = check(&two, &head, &h, &request);
             assert_eq!((decision.fallback(), decision.rescored, decision.theta), (false, 40, f32::NEG_INFINITY), "{request:?}");
+        }
+        // Nor is there a rung or a probe too long for it.
+        for (ladder, probe) in [(vec![2, usize::MAX], 0), (vec![usize::MAX], usize::MAX), (vec![usize::MAX - 1, usize::MAX], 3)] {
+            let two = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&ladder).unwrap().with_probe(probe);
+            assert_eq!(two.screen(&h).unwrap().ranked().len(), 40);
+            for request in requests(5) {
+                assert!(!check(&two, &head, &h, &request).fallback(), "{ladder:?}, a probe of {probe}, {request:?}");
+            }
         }
     }
 
@@ -668,8 +808,20 @@ mod tests {
                 for request in requests(8) {
                     check(&two, &head, &h, &request);
                 }
+                // The upper bound of a twin reaches the logit a probe finds: it takes all three, or leaves the step to the full head.
+                let probed = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&ladder).unwrap().with_probe(1);
+                let decision = check(&probed, &head, &h, &Request::greedy());
+                assert!(decision.fallback() == (ladder.len() == 1) && (decision.fallback() || decision.rescored >= 3), "{decision:?}");
+                for request in requests(8) {
+                    check(&probed, &head, &h, &request);
+                }
             }
         }
+        // Without a radius the bound of a twin is the logit of the probe itself, and that is close enough to count.
+        let exact = ExactRows::new(&head, 0..vocab, 16.0).unwrap();
+        let probed = TwoStageHead::new(&head, &exact).unwrap().with_ladder(&[4, 32]).unwrap().with_probe(1);
+        let decision = check(&probed, &head, &h, &Request::greedy());
+        assert_eq!((decision.token, decision.proof, decision.rescored), (5, Some(Proof::Top1), 3));
     }
 
     /// A screen whose radii are too small by a factor: what a wrong bound does.
@@ -783,8 +935,12 @@ mod tests {
         assert!(lost.iter().all(|&row| screened.interval(row) == (f64::NEG_INFINITY, f64::INFINITY)));
         // They are rescored like any candidate, so the step is still certified, and still right.
         assert_eq!(check(&two, &head, &h, &Request::greedy()).proof, Some(Proof::Top1));
+        // A probe goes by the scores, of which one is not a number and another has no radius, and takes the three all the same.
+        let probed = TwoStageHead::new(&head, &unbounded).unwrap().with_ladder(&[8, 64]).unwrap().with_probe(2);
+        assert_eq!(check(&probed, &head, &h, &Request::greedy()).proof, Some(Proof::Top1));
         for request in requests(4) {
             check(&two, &head, &h, &request);
+            check(&probed, &head, &h, &request);
         }
         // More such rows than the last rung holds: θ is +∞, no candidate is safe, the full head decides.
         let many: Vec<usize> = (0..100).collect();
@@ -794,6 +950,9 @@ mod tests {
             let decision = check(&two, &head, &h, &request);
             assert!(decision.fallback() && decision.theta == f32::INFINITY, "{request:?}: {decision:?}");
         }
+        // The first rows a probe finds tell it as much, and it tries no rung.
+        let probed = TwoStageHead::new(&head, &unbounded).unwrap().with_ladder(&[8, 64]).unwrap().with_probe(2);
+        assert!(requests(4).iter().all(|request| check(&probed, &head, &h, request).rescored == 2));
     }
 
     #[test]
@@ -914,13 +1073,15 @@ mod tests {
         let (head, h) = context(95, 700, 32, 3, 40.0);
         let screen = QuantizedScreen::uniform(&head, 8).unwrap().with_joint_radius(&head).unwrap();
         let two = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[8, 64]).unwrap();
+        let probed = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[8, 64]).unwrap().with_probe(4);
         let zeros = vec![0.0; 32];
         for temperature in [f32::from_bits(1), 1e-38, 1e-30, 1e-6, 0.01, 100.0, 1e30, f32::MAX] {
             for (k, &(top_p, top_k, min_p)) in [(1.0, 0, 0.0), (0.9, 0, 0.0), (1.0, 3, 0.0), (1.0, 0, 0.5)].iter().enumerate() {
                 let request = Request { temperature, top_k, top_p, min_p, seed: 3, position: k as u64 };
                 check(&two, &head, &h, &request);
+                check(&probed, &head, &h, &request);
                 // Every logit is 0 and every radius too: no row is above the ones left out.
-                assert!(check(&two, &head, &zeros, &request).fallback(), "{request:?}");
+                assert!(check(&two, &head, &zeros, &request).fallback() && check(&probed, &head, &zeros, &request).fallback(), "{request:?}");
             }
         }
         // A temperature so low that the quotients overflow leaves no weight that is a number, and no proof.
@@ -942,9 +1103,129 @@ mod tests {
         // A margin that takes every row is the full head, as long as the cap allows it.
         assert_eq!(two.margin_rule(&screened, 1e9, 16, 900, &request).unwrap(), Some((request.reference(&full), 900)));
         assert_eq!(two.margin_rule(&screened, 1e9, 16, 512, &request).unwrap(), None, "more candidates than the cap");
+        assert_eq!(two.margin_rule(&screened, f64::INFINITY, 0, usize::MAX, &request).unwrap(), Some((request.reference(&full), 900)));
         // No margin: the floor alone.
         let (token, candidates) = two.margin_rule(&screened, 0.0, 16, 512, &request).unwrap().unwrap();
         assert_eq!((token, candidates), (request.reference(&full), 16));
+        for margin in [f64::NAN, -1.0, f64::NEG_INFINITY] {
+            assert!(matches!(two.margin_rule(&screened, margin, 16, 512, &request), Err(ShortlistError::Request(_))), "a margin of {margin}");
+        }
+    }
+
+    #[test]
+    fn a_probe_takes_the_rows_the_argmax_needs_and_few_others() {
+        let vocab = 2_048;
+        let synth = SynthHead::generate(HeadSpec::new(vocab, 512)).unwrap();
+        let head = &synth.head;
+        let codes = |rows: std::ops::Range<usize>, bits: u32| QuantizedScreen::uniform_rows(head, rows, bits).unwrap();
+        // In tiers the highest upper bounds are those of the coarsest codes, wherever the best rows are.
+        let tiers =
+            TieredScreen::new(vec![Box::new(ExactRows::new(head, 0..128, 16.0).unwrap()), Box::new(codes(128..512, 6)), Box::new(codes(512..vocab, 4))])
+                .unwrap();
+        let (four, five, six) = (codes(0..vocab, 4), codes(0..vocab, 5), codes(0..vocab, 6));
+        let (ladder, probe) = ([64, 512], TwoStageHead::PROBE);
+        let (mut rows, mut full_passes) = ([0, 0], [0, 0]);
+        for screen in [&four as &dyn Screen, &five, &six, &tiers] {
+            let alone = TwoStageHead::new(head, screen).unwrap().with_ladder(&ladder).unwrap();
+            let probed = TwoStageHead::new(head, screen).unwrap().with_ladder(&ladder).unwrap().with_probe(probe);
+            for (spec, index) in [ContextSpec::peaked(), ContextSpec::typical(), ContextSpec::flat()].iter().flat_map(|spec| (0..12u64).map(move |i| (spec, i)))
+            {
+                let h = synth.context(spec, index).unwrap().h;
+                let (full, step) = (head.logits(&h), probed.screen(&h).unwrap());
+                let top = full.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut first: Vec<usize> = (0..vocab).collect();
+                first.sort_by(|&a, &b| step.score(b).total_cmp(&step.score(a)));
+                first.truncate(probe);
+                let found = first.iter().map(|&row| full[row]).fold(f32::NEG_INFINITY, f32::max);
+                let least = (0..vocab).filter(|row| first.contains(row) || step.interval(*row).1 as f32 >= found).count();
+                let [decision, by_rungs] = [&probed, &alone].map(|two| two.decide_with(&step, &Request::greedy(), Some(&full)).unwrap());
+                agrees(&decision, &full, &Request::greedy());
+                if least <= ladder[1] {
+                    // As many as that, no rung more, and the probe apart no more than any proof needs.
+                    assert_eq!((decision.proof, decision.rescored), (Some(Proof::Top1), least), "{}", screen.name());
+                    assert!(found < top || least <= step.enough(top) + probe);
+                } else {
+                    assert_eq!((decision.proof, decision.rescored), (None, probe), "{}: the full head runs at once", screen.name());
+                }
+                rows = [rows[0] + decision.rescored, rows[1] + by_rungs.rescored];
+                full_passes = [full_passes[0] + decision.fallback() as u32, full_passes[1] + by_rungs.fallback() as u32];
+            }
+        }
+        // The rows of the argmax alone where the ladder takes the next rung, and 16 where it takes all of them for nothing.
+        assert!(rows[0] * 3 < rows[1], "{} rows behind a probe, {} by the ladder alone", rows[0], rows[1]);
+        assert!(full_passes[0] <= full_passes[1] && full_passes[0] > 5, "{full_passes:?} full passes");
+    }
+
+    #[test]
+    fn behind_a_probe_a_sampler_goes_no_further_than_the_rows_it_can_keep() {
+        let vocab = 2_048;
+        let synth = SynthHead::generate(HeadSpec::new(vocab, 512)).unwrap();
+        let head = &synth.head;
+        let (ladder, probe) = ([64, 512], TwoStageHead::PROBE);
+        let (mut rows, mut full_passes, mut within) = ([0, 0], [0, 0], 0);
+        for bits in [4, 6] {
+            let screen = QuantizedScreen::uniform(head, bits).unwrap().with_joint_radius(head).unwrap();
+            let alone = TwoStageHead::new(head, &screen).unwrap().with_ladder(&ladder).unwrap();
+            let probed = TwoStageHead::new(head, &screen).unwrap().with_ladder(&ladder).unwrap().with_probe(probe);
+            for seed in 0..36u64 {
+                let spec = [ContextSpec::peaked(), ContextSpec::typical(), ContextSpec::flat()][seed as usize % 3];
+                let h = synth.context(&spec, seed).unwrap().h;
+                let (full, step) = (head.logits(&h), probed.screen(&h).unwrap());
+                let mut sorted = full.clone();
+                sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+                for request in requests(seed).into_iter().filter(|r| r.temperature > 0.0) {
+                    let [decision, by_rungs] = [&probed, &alone].map(|two| two.decide_with(&step, &request, Some(&full)).unwrap());
+                    agrees(&decision, &full, &request);
+                    // The rows whose upper bounds reach the k-th best logit and, but for a hair, the floor of `min_p`.
+                    let least = request.top_k.checked_sub(1).map_or(f32::NEG_INFINITY, |k| sorted[k as usize]);
+                    let least = least.max(sorted[0] + request.temperature * request.min_p.ln() - 1e-4);
+                    let can = (0..vocab).filter(|&row| step.interval(row).1 as f32 >= least).count();
+                    if can + probe <= ladder[1] {
+                        assert!(!decision.fallback(), "{bits} bits, {request:?}: {can} rows can be kept, {decision:?}");
+                        // A k-th best logit is known from the first rung with k candidates on.
+                        let most = if request.top_k > 0 { (can + probe).max(ladder[0]) } else { can + probe };
+                        assert!(decision.rescored <= most, "{bits} bits, {request:?}: {can} rows can be kept, {decision:?}");
+                        within += 1;
+                    }
+                    rows = [rows[0] + decision.rescored, rows[1] + by_rungs.rescored];
+                    full_passes = [full_passes[0] + decision.fallback() as u32, full_passes[1] + by_rungs.fallback() as u32];
+                }
+            }
+        }
+        assert!(within > 200, "{within} requests that the last rung is enough for");
+        assert!(rows[0] * 2 < rows[1], "{} rows behind a probe, {} by the ladder alone", rows[0], rows[1]);
+        assert!(full_passes[0] <= full_passes[1] && full_passes[0] > 50, "{full_passes:?} full passes");
+    }
+
+    #[test]
+    fn bounds_of_other_rows_are_refused() {
+        // Two heads of one shape, each with a screen of its own.
+        let (vocab, dim) = (240, 16);
+        let [head, other] = [31, 33].map(|seed| ExactHead::new(vocab, dim, gaussian(seed, vocab * dim)).unwrap());
+        let [screen, others] = [&head, &other].map(|head| QuantizedScreen::uniform(head, 8).unwrap());
+        assert!(matches!(TwoStageHead::new(&other, &screen), Err(ShortlistError::Screen(_))));
+        let tier = |rows: std::ops::Range<usize>| -> Box<dyn Screen> { Box::new(QuantizedScreen::uniform_rows(&head, rows, 8).unwrap()) };
+        assert!(TwoStageHead::new(&head, &TieredScreen::new(vec![tier(0..120), tier(120..240)]).unwrap()).is_ok());
+        assert!(matches!(TwoStageHead::new(&head, &TieredScreen::new(vec![tier(120..240), tier(0..120)]).unwrap()), Err(ShortlistError::Screen(_))));
+        // What for: a screen that does not tell its rows is taken at its word, and proves wrong tokens.
+        let silent = Claims(&screen, |joint| joint);
+        let misled = TwoStageHead::new(&other, &silent).unwrap().with_ladder(&[120]).unwrap();
+        let steps: Vec<Vec<f32>> = (0..60).map(|seed| gaussian(500 + seed, dim)).collect();
+        let wrong = steps.iter().filter(|h| {
+            let decision = misled.step(h, &Request::greedy()).unwrap();
+            !decision.fallback() && decision.token != Request::greedy().reference(&other.logits(h))
+        });
+        let wrong = wrong.count();
+        assert!(wrong > 10, "{wrong} of 60 steps prove a wrong token");
+        // The step of another head is refused like its screen, though its shape fits.
+        let (two, theirs) = (TwoStageHead::new(&head, &screen).unwrap(), TwoStageHead::new(&other, &others).unwrap());
+        let step = theirs.screen(&steps[0]).unwrap();
+        assert!(matches!(two.decide(&step, &Request::greedy()), Err(ShortlistError::Shape(_))));
+        assert!(matches!(two.margin_rule(&step, 10.0, 16, 512, &Request::greedy()), Err(ShortlistError::Shape(_))));
+        // The step of another screen of the same head is not: its bounds are of the same logits.
+        let coarse = QuantizedScreen::uniform(&head, 5).unwrap();
+        let step = TwoStageHead::new(&head, &coarse).unwrap().screen(&steps[0]).unwrap();
+        agrees(&two.decide(&step, &Request::greedy()).unwrap(), &head.logits(&steps[0]), &Request::greedy());
     }
 
     #[test]

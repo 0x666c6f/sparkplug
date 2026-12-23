@@ -1,4 +1,6 @@
 //! The exact LM head: the matrix whose logits the two-stage head has to reproduce.
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use crate::fp::{dot, widen, MAX_LEN};
@@ -17,6 +19,15 @@ pub struct ExactHead {
     vocab: usize,
     dim: usize,
     rows: Vec<f32>,
+    /// The digest of every row.
+    digests: Vec<u64>,
+}
+
+/// One step of a digest. It is one-to-one in either argument, so two sequences that differ in a single
+/// place never have the same digest; others do about once in 2⁶⁴. It tells heads apart that were mixed
+/// up, not ones that were made to look alike.
+fn digest(so_far: u64, next: u64) -> u64 {
+    (so_far ^ next).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
 }
 
 impl ExactHead {
@@ -30,7 +41,9 @@ impl ExactHead {
         if rows.par_iter().any(|v| !v.is_finite()) {
             return Err(ShortlistError::NonFinite);
         }
-        Ok(ExactHead { vocab, dim, rows })
+        // Adding 0 makes one zero of the two, which weigh the same.
+        let digests = rows.par_chunks_exact(dim).map(|row| row.iter().fold(0, |so_far, &v| digest(so_far, (v + 0.0).to_bits() as u64))).collect();
+        Ok(ExactHead { vocab, dim, rows, digests })
     }
 
     pub fn vocab(&self) -> usize {
@@ -49,6 +62,12 @@ impl ExactHead {
     /// All rows, row-major.
     pub fn values(&self) -> &[f32] {
         &self.rows
+    }
+
+    /// A digest of the values of `rows`, in their order and wherever they stand in the head: what a screen
+    /// remembers of the rows it was built from ([`crate::screen::Screen::check_source`]).
+    pub fn digest(&self, rows: Range<usize>) -> u64 {
+        self.digests[rows].iter().fold(0, |so_far, &row| digest(so_far, row))
     }
 
     /// The `f64` sum a logit is the cast of; `h` is [`widen`] of the final hidden vector.
@@ -96,6 +115,34 @@ mod tests {
             assert_eq!(head.logit(id as usize, &wide).to_bits(), logit.to_bits());
         }
         assert_eq!((head.vocab(), head.dim(), head.row(3).len(), head.values().len()), (vocab, dim, dim, vocab * dim));
+    }
+
+    #[test]
+    fn a_digest_changes_with_every_value_and_with_the_order_of_the_rows() {
+        let (vocab, dim) = (12, 9);
+        let rows: Vec<f32> = (0..vocab * dim).map(|i| (i as f32 * 0.73).sin()).collect();
+        let head = ExactHead::new(vocab, dim, rows.clone()).unwrap();
+        let whole = head.digest(0..vocab);
+        for at in 0..vocab * dim {
+            // The smallest change there is, and a change of sign.
+            for changed in [f32::from_bits(rows[at].to_bits() ^ 1), -rows[at]].into_iter().filter(|&v| v != rows[at]) {
+                let mut other = rows.clone();
+                other[at] = changed;
+                let other = ExactHead::new(vocab, dim, other).unwrap();
+                assert_ne!(other.digest(0..vocab), whole, "value {at}");
+                let row = at / dim;
+                assert_ne!(other.digest(row..row + 1), head.digest(row..row + 1));
+                assert_eq!((other.digest(0..row), other.digest(row + 1..vocab)), (head.digest(0..row), head.digest(row + 1..vocab)));
+            }
+        }
+        // The same rows elsewhere have the same digest, in another order they do not.
+        let moved = ExactHead::new(4, dim, rows[3 * dim..7 * dim].to_vec()).unwrap();
+        assert_eq!(moved.digest(0..4), head.digest(3..7));
+        let swapped: Vec<f32> = [&rows[dim..2 * dim], &rows[..dim]].concat();
+        assert_ne!(ExactHead::new(2, dim, swapped).unwrap().digest(0..2), head.digest(0..2));
+        // Zeros of either sign give the same logits: they are one value here as they are to `==`.
+        let (plus, minus) = (ExactHead::new(1, 2, vec![0.0, 1.0]).unwrap(), ExactHead::new(1, 2, vec![-0.0, 1.0]).unwrap());
+        assert!(plus == minus && plus.digest(0..1) == minus.digest(0..1));
     }
 
     #[test]
