@@ -68,13 +68,15 @@ typedef struct SpkWeight {
   uint32_t tile_rows, reserved;
   uint64_t stride_bytes;
   uint64_t sub_offsets[4];
-  uint64_t aux;
+  uint64_t aux;                     /* by format. W25Q2: the WHT's sign mask. MXFP4_S2: byte of a record at
+                                     * which its S2 region begins (ADR-013 §4.2). MXFP4: 0, or the device
+                                     * address of the S2 planes of record 0 (sparkplug_s2.h) */
 } SpkWeight;
 
 /* SpkWeight.format: the TensorFormat values of WEIGHT_FORMAT.md §3.3 (M1). */
 enum { SPK_FMT_RAW_BF16 = 1, SPK_FMT_RAW_F32 = 2, SPK_FMT_RAW_U32 = 3, SPK_FMT_INT4G32_T16 = 16,
        SPK_FMT_MXFP8_T16 = 17, SPK_FMT_W25Q2 = 18, SPK_FMT_MXFP4 = 19, SPK_FMT_Q2G64_CODES = 20,
-       SPK_FMT_Q2G64_PARAMS = 21 };
+       SPK_FMT_Q2G64_PARAMS = 21, SPK_FMT_MXFP4_S2 = 22 };
 /* SpkStepCtl.flags_out bits (M1: named here so that kernels and the engine share them). */
 enum { SPK_CTL_SCREEN_OVERFLOW = 1u, SPK_CTL_STOP_HIT = 2u, SPK_CTL_NUMERIC_FAULT = 4u };
 
@@ -108,7 +110,11 @@ void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);
 const char* spk_rt_last_error(SpkRt* rt);
 /* Dual stream (ADR-013 §3): fork the side stream off the stream, pick the lane launches go to
- * (0 the stream, 1 the side), join the side back (which also returns to lane 0). */
+ * (0 the stream, 1 the side), join the side back (which also returns to lane 0). The side runs after
+ * what was launched before the fork, and what is launched after the join runs after the side; between
+ * the two nothing orders the lanes. SPK_E_INVALID: a fork or a graph launch inside a fork, the side lane
+ * or a join outside one. SPK_E_CAPTURE: a capture that begins or ends inside a fork, or that a fork or a
+ * join could not be recorded in. */
 SpkStatus   spk_rt_fork(SpkRt* rt);
 SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);
 SpkStatus   spk_rt_join(SpkRt* rt);

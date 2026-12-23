@@ -12,18 +12,20 @@
 //! lossless: every dropped unit has an exactly-zero `down_proj` column. Both are checked here for
 //! every payload kind, on single experts and on routed multi-expert layers, and so are the
 //! boundaries of the guarantee: lossy masks, non-finite inputs, non-finite weights.
+use std::collections::BTreeSet;
 use std::io::Cursor;
 
 use sparkplug_prune::bits::LiveMask;
 use sparkplug_prune::error::PruneError;
-use sparkplug_prune::eval::{DenseExpert, DenseLayer, FfnSpec, Parity, PrunedExpert, PrunedLayer};
+use sparkplug_prune::eval::{DenseExpert, DenseLayer, FfnSpec, Parity, PrunedExpert, PrunedLayer, Route};
 use sparkplug_prune::fixture::{input, routes, ExpertFixture, LayerFixture, Planted, Rng};
-use sparkplug_prune::mask::PackView;
+use sparkplug_prune::mask::{ait_stride, mask_stride, PackView};
 use sparkplug_prune::payload::{FfnGeom, PayloadKind, Plane, RecordLayout};
 use sparkplug_prune::pipeline::{prove_parity, repack_to, spec_for, verify_parity, MaskSource, ParityOptions, RepackOptions};
 use sparkplug_prune::plan::{epsilon_mask, PrunePlan};
 use sparkplug_prune::policy::{Granularity, Policy};
 use sparkplug_prune::repack::{check_droppable, check_lossless, compact, expand};
+use sparkplug_prune::routes::{kept_routes, Goal, Reads, Replay, RouteTrace, VisitBytes};
 use sparkplug_prune::source::FixtureSource;
 
 const W25: PayloadKind = PayloadKind::W25Q2;
@@ -495,6 +497,73 @@ fn what_a_pack_stores_evaluates_bit_exactly_against_its_source() {
         // The same proof without a pack.
         let proved = prove_parity(&source, &policy, &everything).unwrap();
         assert!(proved.holds() && proved.reference_vs_pruned.is_bit_exact() && proved.experts == 58, "{policy:?}");
+    }
+}
+
+#[test]
+fn fewer_routes_and_compact_experts_go_together() {
+    // Lever L6 decides which experts a row reads, and a pack how many bytes each of them is. The
+    // routes that calibrated thresholds keep sum up to the same bits over either form of the experts.
+    let source = model();
+    let census = RepackOptions { policy: Policy { census: true, ..Policy::default() }, ..RepackOptions::default() };
+    let packed = |masks_only| {
+        let opts = RepackOptions { masks_only, ..census.clone() };
+        repack_to(&source, MaskSource::Scan { epsilon: None }, Cursor::new(Vec::new()), &opts).unwrap().0.into_inner()
+    };
+    let (blob, masks) = (packed(false), packed(true));
+    let view = PackView::parse(&blob).unwrap();
+
+    // Three windows of three rows in every layer; layer 13 is one whose routes are not pruned.
+    let mut rng = Rng::new(0x16);
+    let mut trace = RouteTrace::default();
+    let mut windows: Vec<(usize, Vec<Vec<Route>>)> = Vec::new();
+    for i in (0..source.fixtures().len()).cycle().take(3 * source.fixtures().len()) {
+        let layer = &source.fixtures()[i];
+        let rows: Vec<Vec<Route>> = (0..3).map(|_| routes(&mut rng, layer.experts.len(), 4)).collect();
+        trace.push(layer.layer_id, &rows).unwrap();
+        windows.push((i, rows));
+    }
+    let replay = Replay::new(&trace, &[13]).unwrap();
+    let best = replay.calibrate(Goal { mean_active: Some(2.5), max_kl: None }).unwrap().best;
+    assert!(best.score.mean_active <= 2.5 && best.score.mean_active > 2.3, "{best:?}");
+
+    let (mut parity, mut kept_in_all, mut by_hand) = (Parity::default(), 0, Reads { bytes: Some((0, 0)), ..Reads::default() });
+    for (i, rows) in &windows {
+        let (fixture, layer) = (&source.fixtures()[*i], view.layer(*i).unwrap());
+        let spec = spec_for(fixture.kind, fixture.geom).unwrap();
+        let records: Vec<&[u8]> = fixture.experts.iter().map(|e| e.record.as_slice()).collect();
+        let dense = DenseLayer::new(spec, &records).unwrap();
+        let compact = |e: u32| {
+            let expert = layer.expert(e).unwrap();
+            PrunedExpert::new(spec, expert.record().unwrap(), &expert.mask_words(), &expert.ait()).unwrap()
+        };
+        let pruned = PrunedLayer { experts: (0..records.len() as u32).map(compact).collect() };
+        let mut read = BTreeSet::new();
+        for row in rows {
+            let kept = if fixture.layer_id == 13 { row.clone() } else { kept_routes(row, best.thresholds, 3.16) };
+            let x = input(&mut rng, fixture.geom.d_in);
+            parity.merge(&Parity::compare(&dense.forward(&x, &kept).unwrap(), &pruned.forward(&x, &kept).unwrap()));
+            kept_in_all += kept.len();
+            read.extend(kept.iter().map(|r| r.0));
+        }
+        // What the kernels would read of this window: every expert once, its stored record, and its
+        // mask and index rows if a scale group of it has lost units.
+        let (mut dense_bytes, mut pack_bytes) = by_hand.bytes.unwrap();
+        for &e in &read {
+            let entry = layer.expert(e as u32).unwrap().entry;
+            let index = if entry.is_aligned() { 0 } else { mask_stride(fixture.geom.hidden) + ait_stride(fixture.geom.hidden) };
+            dense_bytes += records[e].len() as u64;
+            pack_bytes += u64::from(entry.record_bytes) + index as u64;
+        }
+        by_hand = Reads { windows: by_hand.windows + 1, records: by_hand.records + read.len() as u64, bytes: Some((dense_bytes, pack_bytes)) };
+    }
+    assert!(parity.is_bit_exact(), "{parity}");
+    assert_eq!(kept_in_all as f64 / (3 * windows.len()) as f64, best.score.mean_active);
+    let (dense_bytes, pack_bytes) = by_hand.bytes.unwrap();
+    assert!(pack_bytes < dense_bytes);
+    for pack in [&view, &PackView::parse(&masks).unwrap()] {
+        let visits = VisitBytes::of_pack(pack).unwrap();
+        assert_eq!(replay.reads(best.thresholds, Some(&visits)).unwrap(), by_hand, "a pack of masks only is priced as the one with records");
     }
 }
 

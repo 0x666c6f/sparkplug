@@ -17,7 +17,8 @@
 
 namespace {
 
-enum { X_W25 = 0, X_MXFP4 = 1 };
+/* X_MXFP4_S2: records of format 22, an MXFP4 record each and behind it its scales once more, packed (ADR-013 §4.2). */
+enum { X_W25 = 0, X_MXFP4 = 1, X_MXFP4_S2 = 2 };
 
 constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
 
@@ -63,7 +64,8 @@ template <int FMT>
 SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, ExpP& p1, ExpP& p2) {
   const SpkWeight& w = a->experts;
   const uint32_t nm = w.n, kl = w.k;
-  SPK_REQUIRE(rt, w.format == (FMT == X_W25 ? (uint32_t)SPK_FMT_W25Q2 : (uint32_t)SPK_FMT_MXFP4), "%s: expert format %u", what, w.format);
+  constexpr uint32_t format = FMT == X_W25 ? (uint32_t)SPK_FMT_W25Q2 : FMT == X_MXFP4 ? (uint32_t)SPK_FMT_MXFP4 : (uint32_t)SPK_FMT_MXFP4_S2;
+  SPK_REQUIRE(rt, w.format == format, "%s: expert format %u", what, w.format);
   SPK_REQUIRE(rt, w.dev && a->a && a->groups && a->rows > 0 && a->top_k > 0 && a->top_k <= 32u, "%s: null experts, input or groups, or an empty window", what);
   const uint32_t grp = FMT == X_W25 ? 64u : 32u;
   SPK_REQUIRE(rt, nm > 0 && kl > 0 && nm % grp == 0 && kl % grp == 0, "%s: expert geometry [%u, %u] is not a multiple of %u", what, nm, kl, grp);
@@ -74,6 +76,10 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
   } else {
     const uint64_t w1 = (uint64_t)nm * kl / 2u, s1 = (uint64_t)nm * (kl / 32u), s2 = (uint64_t)kl * (nm / 32u);
     so[0] = 0, so[1] = w1, so[2] = w1 + s1, so[3] = w1 + s1 + w1, record = w1 + s1 + w1 + s2;
+  }
+  if (FMT == X_MXFP4_S2) { /* then a word a row of W1, a base and 32 bytes of deltas a row of W2, and zeros up to a page */
+    SPK_REQUIRE(rt, w.aux == record, "%s: the S2 region of a record is at %llu, not at %llu", what, (unsigned long long)w.aux, (unsigned long long)record);
+    record = (record + 8ull * nm + 33ull * kl + 4095u) / 4096u * 4096u;
   }
   SPK_REQUIRE(rt, w.stride_bytes == record && w.bytes % record == 0, "%s: expert record size does not match the geometry", what);
   if (((uintptr_t)w.dev | record | so[1] | so[2] | so[3]) & 3u) return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: expert records are not 4-byte aligned", what);

@@ -3,7 +3,8 @@
 //! diagonal as group sums), against the reference backend through the shadow backend. The tiny
 //! fixture cannot reach this path: its expert rows have fewer than eight scale groups. The same
 //! records placed off a line boundary take the general kernel and must agree as well. K08 (MXFP4,
-//! the drafter's experts at the same geometry) is held to the same checks.
+//! the drafter's experts at the same geometry) is held to the same checks, and so is K08 over records
+//! of format 22, whose scales are packed (`k08_s2.cu`; off a line boundary, the general kernel again).
 //! The rows of a step program take the line kernel up to four, the batch kernel (`k06_batch.cu`: one
 //! read of an expert for eight routes) from five on: bit for bit the same row either way.
 //! A window of many tokens (K07) takes the blocked GEMM (`k_expert_gemm`) and is held to the
@@ -18,6 +19,8 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes, f32_to_f16_
 use sparkplug_core::weights::TensorFormat;
 use sparkplug_cuda::shadow::ShadowBackend;
 use sparkplug_cuda::CudaBackend;
+use sparkplug_mxfp4s2::record::encode_record;
+use sparkplug_mxfp4s2::Layout;
 use std::time::Instant;
 
 const N_MID: usize = 4096;
@@ -38,32 +41,47 @@ fn hash(i: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// The expert format under test: K06's W25Q2 or K08's MXFP4.
+/// The expert format under test: K06's W25Q2 or K08's MXFP4 and MXFP4_S2.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fmt {
     W25,
     Fp4,
+    S2,
 }
 
 impl Fmt {
     fn call(self, a: &SpkExpertArgs) -> KernelCall<'_> {
         match self {
             Fmt::W25 => KernelCall::W25Decode(a),
-            Fmt::Fp4 => KernelCall::Mxfp4Moe(a),
+            Fmt::Fp4 | Fmt::S2 => KernelCall::Mxfp4Moe(a),
         }
     }
     fn family(self) -> &'static str {
         match self {
             Fmt::W25 => "K06",
-            Fmt::Fp4 => "K08",
+            Fmt::Fp4 | Fmt::S2 => "K08",
         }
     }
 }
 
 /// `EXPERTS` records: every code pattern; W25 FP16 scales spread over three binades and both
-/// signs, MXFP4 E8M0 scales over four binades.
+/// signs, MXFP4 E8M0 scales over four binades. MXFP4_S2 has MXFP4's, but for one scale in every
+/// seventh row, which is too far from the others to be packed.
 fn records(fmt: Fmt) -> (Vec<u8>, [u64; 4], u64) {
     let geom = ExpertGeom { n_mid: N_MID, k_lat: K_LAT };
+    if fmt == Fmt::S2 {
+        let (mut mxfp4, so, size) = records(Fmt::Fp4);
+        let lay = Layout::new(geom);
+        let mut r = vec![];
+        for rec in mxfp4.chunks_exact_mut(size as usize) {
+            for (at, rows, blocks) in [(so[1] as usize, N_MID, K_LAT / 32), (so[3] as usize, K_LAT, N_MID / 32)] {
+                (3..rows).step_by(7).for_each(|row| rec[at + row * blocks + row % blocks] = 127);
+            }
+            let far = encode_record(&lay, rec, &mut r).unwrap();
+            assert!(far.w1_fallback > 0 && far.w2_fallback > 0 && far.packed_fraction() > 0.8);
+        }
+        return (r, so, lay.record_bytes);
+    }
     let (so, rec) = if fmt == Fmt::W25 { geom.w25_sub_offsets() } else { geom.mxfp4_sub_offsets() };
     let mut r = vec![0u8; EXPERTS * rec as usize];
     for (i, chunk) in r.chunks_exact_mut(8).enumerate() {
@@ -130,12 +148,20 @@ fn setup_as<B: Backend>(fmt: Fmt, b: &mut B, offset: u64, copies: usize, salt: u
     let experts = SpkWeight {
         dev: base + offset,
         bytes: (bytes.len() * copies) as u64,
-        format: if fmt == Fmt::W25 { TensorFormat::W25Q2 } else { TensorFormat::Mxfp4 } as u32,
+        format: match fmt {
+            Fmt::W25 => TensorFormat::W25Q2,
+            Fmt::Fp4 => TensorFormat::Mxfp4,
+            Fmt::S2 => TensorFormat::Mxfp4S2,
+        } as u32,
         n: N_MID as u32,
         k: K_LAT as u32,
         stride_bytes: rec,
         sub_offsets: so,
-        aux: if fmt == Fmt::W25 { W25_SIGN_MASK } else { 0 },
+        aux: match fmt {
+            Fmt::W25 => W25_SIGN_MASK,
+            Fmt::Fp4 => 0,
+            Fmt::S2 => Layout::new(ExpertGeom { n_mid: N_MID, k_lat: K_LAT }).s1_words,
+        },
         ..Default::default()
     };
     let x: Vec<f32> = (0..K_LAT).map(|i| (hash(salt * 1_000_003 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
@@ -235,7 +261,7 @@ const ROUTES: [(u32, u32, f32); 7] = [(3, 0, 0.21), (0, 1, 0.17), (11, 2, 0.13),
 
 #[test]
 fn one_token_takes_the_line_kernel_and_meets_the_reference() {
-    for fmt in [Fmt::W25, Fmt::Fp4] {
+    for fmt in [Fmt::W25, Fmt::Fp4, Fmt::S2] {
         run_as(fmt, 0, &ROUTES, 1);
         // All ten slots routed, ten different experts.
         let full: Vec<(u32, u32, f32)> = (0..TOP_K).map(|s| ((s * 5 + 1) % EXPERTS as u32, s, 0.3 / (1 + s) as f32)).collect();
@@ -249,6 +275,7 @@ fn one_token_takes_the_line_kernel_and_meets_the_reference() {
 fn records_off_a_line_boundary_take_the_general_kernel_and_meet_the_reference() {
     run(64, &ROUTES, 1);
     run_as(Fmt::Fp4, 64, &ROUTES, 1);
+    run_as(Fmt::S2, 64, &ROUTES, 1);
 }
 
 /// Routes (token, expert, slot, weight) of a window whose rows share experts: expert 3 is every
@@ -280,6 +307,7 @@ fn shared_routes(rows: u32) -> Vec<(u32, u32, u32, f32)> {
 fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
     window_rows_have_their_bits_alone(Fmt::W25);
     window_rows_have_their_bits_alone(Fmt::Fp4);
+    window_rows_have_their_bits_alone(Fmt::S2);
 }
 
 /// Activations of like size (`wide` false), or of sizes 2^-14 … 2^3: there the order of a sum shows
@@ -347,7 +375,8 @@ fn window_rows_have_their_bits_alone(fmt: Fmt) {
 /// The same steps against the reference, through the shadow backend.
 #[test]
 fn a_window_whose_rows_share_experts_meets_the_reference() {
-    for (fmt, counts) in [(Fmt::W25, &[2u32, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32][..]), (Fmt::Fp4, &[2, 3, 4, 5, 6, 7, 8, 9, 16][..])] {
+    let k08 = &[2, 3, 4, 5, 6, 7, 8, 9, 16][..];
+    for (fmt, counts) in [(Fmt::W25, &[2u32, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32][..]), (Fmt::Fp4, k08), (Fmt::S2, k08)] {
         let (mut b, parity) = ShadowBackend::new().expect("backend");
         let (args, n) = setup_rows(fmt, &mut b, *counts.last().unwrap());
         for &rows in counts {

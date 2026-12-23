@@ -51,7 +51,7 @@ python3 -IB tools/kernel_lab/report.py --write    # record today's numbers as th
 ```
 
 It compiles every `crates/sparkplug-cuda/kernels/*.cu` with the flags of `build.rs`, to device code only. The
-budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 110 today: registers, stack, spill
+budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 129 today: registers, stack, spill
 stores, spill loads, static shared memory, and the most dynamic shared memory a launcher gives it (from
 `limits.py`). `--check` fails if a number grew, if a kernel is not in the budget, or if a kernel in the budget is
 gone. A number that shrank is reported and passes. Another nvcc than the budget's 13.0.88 is reported too.

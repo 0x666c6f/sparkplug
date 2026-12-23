@@ -1,9 +1,10 @@
 //! The `sparkplug-prune` binary, end to end: every subcommand on synthetic checkpoints, what it
-//! prints, and what it exits with (0 success, 1 an error, 2 a parity check that does not hold or
-//! a usage error).
+//! prints, and what it exits with (0 success, 1 an error, 2 a parity check that does not hold, a
+//! calibration target out of reach or a usage error).
 use std::path::Path;
 use std::process::Command;
 
+use sparkplug_core::engine::RouterConfig;
 use sparkplug_prune::fixture::LayerFixture;
 use sparkplug_prune::payload::{FfnGeom, PayloadKind};
 
@@ -199,6 +200,131 @@ fn projections_are_labelled_and_reproduce_the_step_model() {
     );
     let out = ok(&["project", "--saved-mb", "0"]);
     assert!(out.stdout.contains("+0.00%") || out.stdout.contains("0.00%"), "{}", out.stdout);
+}
+
+fn json_of(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_trace_is_calibrated_and_the_setting_scored_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (ckpt, trace, pack, json) = (at("ckpt"), at("routes.jsonl"), at("p.spprmask"), at("l6.json"));
+    // Block 27 is the last of the 28 layers, and the drafter's layer is not in the trace.
+    let shape = ["--layers", "28", "--experts", "24", "--hidden", "128", "--dead", "0.3", "--mtp"];
+    let out = ok(&[&["fixture", s(&ckpt), "--routes", s(&trace)], &shape[..]].concat());
+    assert!(out.stdout.contains("route trace: 1792 windows, 5376 rows of 10 routes, 28 blocks"), "{}", out.stdout);
+    ok(&["repack", s(&ckpt), "-o", s(&pack), "--census", "--masks-only"]);
+
+    // The target is L6's if none is given. The setting is what a run then needs, and it is lossy.
+    let args = ["calibrate", s(&trace), "--pack", s(&pack), "--json", s(&json)];
+    let out = ok(&args);
+    assert!(out.stderr.contains("route trace: 1792 windows"), "{}", out.stderr);
+    let doc = json_of(&json);
+    let (found, default, setting) = (&doc["calibration"], &doc["comparison"]["default"], &doc["comparison"]["setting"]);
+    let number = |v: &serde_json::Value| v.as_f64().unwrap_or_else(|| panic!("{v} is no number"));
+    assert_eq!((&found["goal"]["mean_active"], &found["goal"]["max_kl"]), (&7.0.into(), &serde_json::Value::Null));
+    assert!(number(&setting["mean_active"]) <= 7.0 && number(&setting["mean_active"]) > 6.9 && number(&default["mean_active"]) > 8.0, "{doc}");
+    assert_eq!((&setting["lossy"], &default["lossy"], &found["misses_target"]), (&true.into(), &false.into(), &false.into()));
+    for name in ["min_k", "cum_mass", "mean_active", "kl_nats"] {
+        assert_eq!(found["best"][name], setting[name]);
+    }
+    let (min_k, cum_mass) = (setting["min_k"].to_string(), setting["cum_mass"].to_string());
+    let flags = format!("--router-min-k {min_k} --router-cum-mass {cum_mass} --router-unpruned-blocks 27");
+    assert_eq!(doc["comparison"]["flags"], flags.as_str());
+    assert!(out.stdout.contains(&format!("flags: `{flags}` (`lossy`)")), "{}", out.stdout);
+    // It reads fewer records than the default, and the pack has fewer bytes of each.
+    for name in ["records_read", "dense_bytes_read", "pack_bytes_read"] {
+        assert!(number(&setting[name]) < number(&default[name]), "{name}: {doc}");
+    }
+    assert!(number(&setting["pack_bytes_read"]) < number(&setting["dense_bytes_read"]));
+    // 28 routers with ten routes are the reference model's: the step is projected, and labelled.
+    assert!(out.stdout.contains("[ESTIMATE]") && out.stdout.contains("tok/s before") && out.stdout.contains("passes no gate"), "{}", out.stdout);
+
+    // The same trace gives the same answer.
+    let first = std::fs::read(&json).unwrap();
+    let again = ok(&args);
+    assert!(again.stdout == out.stdout && std::fs::read(&json).unwrap() == first);
+
+    // The setting on its own, as one would score it on other texts: the same numbers.
+    let out = ok(&["calibrate", s(&trace), "--setting", &format!("{min_k}:{cum_mass}"), "--pack", s(&pack), "--json", s(&json)]);
+    let scored = json_of(&json);
+    assert!(scored["calibration"].is_null() && scored["comparison"] == doc["comparison"] && !out.stdout.contains("goal:"), "{scored}");
+    // The default setting is the engine's, blocks that are not pruned included.
+    let engine = RouterConfig::default();
+    ok(&["calibrate", s(&trace), "--setting", &format!("{}:{}", engine.min_k, engine.cum_mass), "--json", s(&json)]);
+    let scored = json_of(&json);
+    assert_eq!(scored["comparison"]["setting"], scored["comparison"]["default"]);
+    assert_eq!(scored["comparison"]["unpruned_blocks"], serde_json::json!(engine.unpruned_blocks));
+    assert!(scored["comparison"]["default"]["pack_bytes_read"].is_null());
+
+    // A cap that the target does not fit under holds, and the exit status says that it was missed.
+    let out = run(&["calibrate", s(&trace), "--target-k", "7", "--max-kl", "0.1", "--json", s(&json)]);
+    let doc = json_of(&json);
+    let best = &doc["calibration"]["best"];
+    assert_eq!((out.code, &doc["calibration"]["misses_target"]), (2, &true.into()), "{}", out.stderr);
+    assert!(out.stdout.contains("keeps the target out of reach"), "{}", out.stdout);
+    assert!(number(&best["kl_nats"]) <= 0.1 && number(&best["mean_active"]) > 7.0, "{best}");
+    // Without a target the same cap is a goal of its own, and met.
+    ok(&["calibrate", s(&trace), "--max-kl", "0.1", "--json", s(&json)]);
+    assert_eq!(json_of(&json)["calibration"]["best"]["mean_active"], best["mean_active"]);
+}
+
+#[test]
+fn what_cannot_be_calibrated_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (ckpt, small, trace, pack) = (at("ckpt"), at("small"), at("routes.jsonl"), at("small.spprmask"));
+    ok(&["fixture", s(&ckpt), "--layers", "2", "--experts", "16", "--hidden", "64", "--routes", s(&trace)]);
+    ok(&["fixture", s(&small), "--layers", "2", "--experts", "11", "--hidden", "64"]);
+    ok(&["repack", s(&small), "-o", s(&pack), "--masks-only"]);
+    let fails = |args: &[&str], code: i32, why: &str| {
+        let out = run(&[&["calibrate"], args].concat());
+        assert!(out.code == code && out.stderr.contains(why) && out.stdout.is_empty(), "{args:?}: {} {}{}", out.code, out.stdout, out.stderr);
+    };
+    fails(&[s(&trace), "--pack", s(&pack)], 1, "which the pack does not have");
+    fails(&[s(&trace), "--pack", s(&trace)], 1, "bad magic");
+    fails(&[s(&trace), "--target-k", "0.5"], 1, "no thresholds keep 0.5 routes a row or fewer: this trace has 1.000");
+    fails(&[s(&trace), "--max-kl", "-1"], 2, "unexpected argument");
+    fails(&[s(&trace), "--max-kl=-1"], 1, "0 nats or more");
+    fails(&[s(&at("missing.jsonl"))], 1, "missing.jsonl");
+    for (setting, why) in [("6", "MIN_K:CUM_MASS"), ("0:0.9", "1 route or more"), ("6:1.5", "1 route or more")] {
+        fails(&[s(&trace), "--setting", setting], 2, why);
+    }
+    fails(&[s(&trace), "--setting", "6:0.9", "--target-k", "7"], 2, "cannot be used with");
+    // A log of what was left after pruning has rows of any length, or −1 for what is gone.
+    let good = r#"{"block": 3, "experts": [[4, 9, 1]], "weights": [[0.9, 0.5, 0.2]]}"#;
+    for (bad, why) in [
+        (r#"{"block": 3, "experts": [[4, 9]], "weights": [[0.9, 0.5]]}"#, "line 2: a row of 2 routes among rows of 3"),
+        (r#"{"block": 3, "experts": [[4, 9, -1]], "weights": [[0.9, 0.5, 0.0]]}"#, "line 2: an expert is a number from 0"),
+        ("not JSON", "line 2: "),
+    ] {
+        std::fs::write(at("bad.jsonl"), format!("{good}\n{bad}\n")).unwrap();
+        fails(&[s(&at("bad.jsonl"))], 1, why);
+    }
+    std::fs::write(at("bad.jsonl"), "\n").unwrap();
+    fails(&[s(&at("bad.jsonl"))], 1, "without a window");
+    // A trace of other routers than the model's is scored, but no throughput is made up for it.
+    let out = ok(&["calibrate", s(&trace)]);
+    assert!(out.stdout.contains("no throughput is projected") && !out.stdout.contains("tok/s"), "{}", out.stdout);
+    let out = ok(&["fixture", s(&at("few")), "--experts", "8", "--routes", s(&at("few.jsonl"))]);
+    assert!(out.stdout.contains("rows of 8 routes"), "a router chooses no more than all experts: {}", out.stdout);
+}
+
+#[test]
+fn fewer_routes_are_projected_with_the_documents_numbers() {
+    // V2_IDEAS.md §3.2 of L6, and what it is worth at 225 GB/s (SPEC.md §4.5: −0.75 ms).
+    let out = ok(&["project", "--mean-active", "7"]);
+    assert!(out.stdout.contains("mean active k 8.46 → 7: 621.0 → 525.7 routed-expert records a step"), "{}", out.stdout);
+    assert!(out.stdout.contains("a step of 4049.7 MB that stops streaming 168.67 MB"), "{}", out.stdout);
+    assert!(out.stdout.contains("110.95") && out.stdout.contains("115.43") && out.stdout.contains("[ESTIMATE]"), "{}", out.stdout);
+    assert!(ok(&["project", "--mean-active", "8.46"]).stdout.contains("stops streaming 0.00 MB"));
+    for k in ["0", "0.99", "9", "nan"] {
+        let out = run(&["project", "--mean-active", k]);
+        assert!(out.code == 1 && out.stderr.contains("it is 8.46 today") && out.stdout.is_empty(), "{k}: {}{}", out.stdout, out.stderr);
+    }
+    assert_eq!(run(&["project", "--mean-active", "7", "--saved-mb", "1"]).code, 2);
 }
 
 #[test]

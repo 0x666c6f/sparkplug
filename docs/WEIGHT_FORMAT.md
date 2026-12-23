@@ -182,7 +182,7 @@ sections and roles it does not know.
 | 52 | 4 | u32 | `tile_rows` | 16 for tiled formats, 1 for a table of `PACKED_INT4G256` (§6.10), 0 otherwise |
 | 56 | 8 | u64 | `stride_bytes` | bytes per tile (tiled formats), per expert (expert formats) or per row (raw formats) |
 | 64 | 32 | u64[4] | `sub_offsets` | plane offsets inside one tile or one expert record |
-| 96 | 8 | u64 | `aux` | format-specific: the WHT64 sign mask for `W25Q2`; the FP32 bits of the tensor's one scale for `RAW_E4M3`; 0 otherwise |
+| 96 | 8 | u64 | `aux` | format-specific: the WHT64 sign mask for `W25Q2`; the FP32 bits of the tensor's one scale for `RAW_E4M3`; for `MXFP4_S2` the byte of a record at which the packed scales begin; 0 otherwise |
 | 104 | 4 | u32 | `crc32c` | CRC32C of the tensor's `bytes` |
 | 108 | 4 | u32 | `flags` | bit 0 `LOSSLESS_FROM_SOURCE` (stored values round-trip the checkpoint exactly) |
 | 112 | 16 | bytes | `reserved` | zero |

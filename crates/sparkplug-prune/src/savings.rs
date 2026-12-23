@@ -78,6 +78,19 @@ impl StepModel {
         self.pool * (1.0 - (-self.mean_active * self.rows() / self.pool).exp())
     }
 
+    /// Routed-expert records a step reads, over all routed layers.
+    pub fn routed_records(&self) -> f64 {
+        self.distinct_per_layer() * self.routed_layers as f64
+    }
+
+    /// The same step with a router that keeps `mean_active` routes a row on average (lever L6):
+    /// its rows read fewer distinct experts by the occupancy model, and nothing else changes.
+    pub fn with_mean_active(&self, mean_active: f64) -> StepModel {
+        let step = StepModel { mean_active, ..*self };
+        let routed_bytes = self.routed_bytes * (step.distinct_per_layer() / self.distinct_per_layer());
+        StepModel { step_bytes: self.step_bytes - self.routed_bytes + routed_bytes, routed_bytes, ..step }
+    }
+
     pub fn tokens_per_step(&self) -> f64 {
         1.0 + self.draft_tokens * self.acceptance
     }
@@ -360,6 +373,27 @@ mod tests {
         assert!(close(saved / 1e6, 21.4, 0.1), "{}", saved / 1e6);
         let r = &bandwidth_rows(&m, m.step_bytes, m.step_bytes - saved)[2];
         assert!(close(100.0 * (r.tok_s.1 / r.tok_s.0 - 1.0), 0.5, 0.05));
+    }
+
+    #[test]
+    fn fewer_routes_save_what_the_documents_say_of_l6() {
+        // V2_IDEAS.md §3.2: mean active k 8.46 → 7.0 is 621.0 → 525.7 records, −168.7 MB. At 225 GB/s
+        // that is SPEC.md §4.5's −0.75 ms, and 115.4 tok/s (115.5 with the study's rounder 170 MB).
+        let m = StepModel::C1_K2;
+        let l6 = m.with_mean_active(7.0);
+        assert!(close(m.routed_records(), 621.0, 0.05) && close(l6.routed_records(), 525.7, 0.05), "{} → {}", m.routed_records(), l6.routed_records());
+        assert!(close((m.step_bytes - l6.step_bytes) / 1e6, 168.7, 0.05));
+        assert!(close(m.step_bytes - l6.step_bytes, m.routed_bytes - l6.routed_bytes, 1e-3), "only the routed experts change");
+        let r = &bandwidth_rows(&m, m.step_bytes, l6.step_bytes)[2];
+        assert!(close(r.step_ms.1 - r.step_ms.0, -0.75, 0.005) && close(r.tok_s.1, 115.43, 0.01), "{r:?}");
+        // ADR-012 table 6, on top of L1–L4 (3,903.6 MB): −168.7 MB and +4.2% at K = 2, −281.3 MB at K = 6.
+        let on_top = StepModel { step_bytes: 3_903.6e6, ..m };
+        let r = &bandwidth_rows(&on_top, on_top.step_bytes, on_top.with_mean_active(7.0).step_bytes)[2];
+        assert!(close(100.0 * (r.tok_s.1 / r.tok_s.0 - 1.0), 4.2, 0.05));
+        let k6 = StepModel { draft_tokens: 6.0, ..m };
+        let k6 = StepModel { routed_bytes: k6.routed_records() * 1_769_472.0, ..k6 };
+        assert!(close((k6.routed_bytes - k6.with_mean_active(7.0).routed_bytes) / 1e6, 281.3, 0.1));
+        assert_eq!(m.with_mean_active(m.mean_active), m, "today's mean active k is today's step");
     }
 
     fn layer(name: &str, id: u32, kind: PayloadKind, saved_per_expert: u64) -> LayerReport {

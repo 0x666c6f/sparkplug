@@ -22,7 +22,13 @@
  *
  * The first 58,112 bytes are the table of ADR-013 and of spark.cu v7 (`pack_mxfp4_s2_w1_kernel`,
  * `pack_mxfp4_s2_w2_kernel`; MIT, © 2026 André Ginja) but for the low half of a far word, which is zero
- * there. The functions are plain C++ too: tools/p4_p5_proto/tests/s2_exhaustive.cpp runs them on the CPU. */
+ * there.
+ *
+ * A record of format 22 (SPK_FMT_MXFP4_S2; ADR-013 §4.2) has that table behind a whole MXFP4 record, at byte
+ * 3,342,336, and no `over`: W1's scale plane is still there, so a far row of W1 is read from it, like one of W2.
+ *
+ * The functions are plain C++ too: tests/mxfp4_s2.rs and tools/p4_p5_proto/tests/s2_exhaustive.cpp run them on
+ * the CPU. */
 #ifndef SPARKPLUG_K08_S2_CUH
 #define SPARKPLUG_K08_S2_CUH
 #include <stdint.h>
@@ -39,10 +45,14 @@ constexpr uint32_t kG1 = kLat / 32u, kG2 = kMid / 32u; /* scale groups of a row 
 constexpr uint32_t kPlane = kMid * kG1;                /* bytes of either scale plane, and of the S2 plane */
 constexpr uint32_t kBases = 8u * kMid, kDeltas = kBases + kLat, kOver = kDeltas + 32u * kLat;
 constexpr uint32_t kOverRows = (kPlane - kOver) / kG1; /* far rows of W1 a record has room for */
+constexpr uint32_t kCodes = kMid * kLat / 2u;          /* bytes of the codes of W1, of W2 */
+constexpr uint32_t kRecord = 2u * (kCodes + kPlane);   /* an MXFP4 record: W1's codes and scales, W2's codes and scales */
+constexpr uint32_t kBack = kRecord - kCodes;           /* format 22: from a record's S2 region back to W1's scales */
 constexpr uint32_t kSpan = 3u;
 constexpr uint32_t kFar = 1u << 24;                    /* the high half of a far row's word */
 constexpr uint32_t kFarBase = 255u;
 static_assert(kPlane == kLat * kG2 && kOver == 58112u && kOverRows == 1674u, "the S2 plane takes the place of a scale plane");
+static_assert(kRecord == 3342336u && kBack == 1769472u, "the record of ADR-013 §4.2");
 
 /* Four values below 4, a byte each, as one byte. */
 __host__ __device__ inline uint32_t squeeze(uint32_t x) { return (x | x >> 6 | x >> 12 | x >> 18) & 255u; }
@@ -77,6 +87,9 @@ __host__ __device__ inline bool pack_w2(uint32_t& base, uint32_t d[8], const uin
   return true;
 }
 
+/* The bits of the FP32 number that an exponent stands for: 2^(e - 127), and a NaN for 255 (E8M0). */
+__host__ __device__ inline uint32_t scale_bits(uint32_t e) { return e == 255u ? 0x7FC00000u : e ? e << 23 : 0x00400000u; }
+
 /* The deltas of a W1 row, group g in bits 2g, 2g + 1. */
 __host__ __device__ inline uint64_t w1_deltas(uint32_t lo, uint32_t hi) { return ((uint64_t)hi << 32 | lo) >> 8; }
 
@@ -85,6 +98,13 @@ __host__ __device__ inline uint64_t w1_deltas(uint32_t lo, uint32_t hi) { return
 __host__ __device__ inline uint32_t w1_three(uint32_t lo, uint32_t hi, uint32_t q) {
   const uint64_t d = w1_deltas(lo, hi) >> (2u * q);
   return (lo & 255u) * 0x010101u + (((uint32_t)d & 3u) | ((uint32_t)(d >> 16) & 3u) << 8 | ((uint32_t)(d >> 32) & 3u) << 16);
+}
+
+/* The 24 exponents of W1's far row `r`, whose word has the low half `lo`: in the row's place in the W1 scale
+ * plane where the record has KEPT that one (format 22), or else in `over`. */
+template <bool KEPT>
+__host__ __device__ inline const uint8_t* w1_far(const uint8_t* plane, uint32_t r, uint32_t lo) {
+  return KEPT ? plane - kBack + r * kG1 : plane + kOver + lo * kG1;
 }
 
 /* Quad q of the line kernel wants groups 8l + q of a W2 row, l = 0 … 15. Their deltas are in the bytes

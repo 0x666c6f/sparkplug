@@ -23,8 +23,15 @@
 //! A rank computes with [`Fixture::rank_view`], where the other rank's weights are NaN, and leaves
 //! NaN in every value it does not compute. A value that should have been exchanged and was not,
 //! or a weight outside the view, therefore ends in a wrong token and not in a small difference.
+//!
+//! **A request outlives the follower** (ADR-009 "Fallback to TP = 1"). A pass changes the request at its
+//! very end, so one that fails has given nothing out. The leader then takes the newest state of
+//! [`crate::mirror`], replays the tokens since with all weights, runs the pass that failed again and
+//! goes on as one rank. `tests/fixture_fallback.rs` cuts the link in front of every message of a
+//! generation.
 use crate::collective::{channel, channels, Collectives, Op, BANKS};
 use crate::fixture::{size::*, Drafter, Dsa, Expert, Fixture, Gdp, Grouped, Moe};
+use crate::mirror::{self, Checkpoint, Mirror, GRID};
 use crate::rankops::{half, merge_candidates, pack_candidates, rms_norm, top_candidates, unpack_candidates, Matrix};
 use crate::rankview::{Exchanges, Head, Plan, Site, StepShape, CANDIDATES};
 use crate::scalar::{bf16, fp16, fp8_row, relu2_bf16, relu2_f32, sigmoid, silu, softplus, wht64};
@@ -70,7 +77,17 @@ pub enum Schedule {
 /// Where the parts of a cut sum come from.
 enum Mode<'t> {
     One(Sums),
-    Rank { rank: usize, exchange: Collectives<'t>, timeout: Duration },
+    Rank(Box<Paired<'t>>),
+}
+
+/// What a rank of two has of the other.
+struct Paired<'t> {
+    rank: usize,
+    transport: &'t dyn Transport,
+    exchange: Collectives<'t>,
+    mirror: Mirror<'t>,
+    /// The longest wait for the peer.
+    timeout: Duration,
 }
 
 /// The columns a partial sum runs over.
@@ -146,12 +163,15 @@ fn capacities(plan: &Plan) -> Vec<usize> {
 }
 
 /// The mailboxes a transport needs for [`Decoder::rank`], per direction: the most values each carries.
+/// The last [`mirror::REGIONS`] are those of the mirror. On a link of two rails they belong on the
+/// one that does not carry the exchanges.
 pub fn mailboxes(plan: &Plan) -> Vec<usize> {
     let capacities = capacities(plan);
     let mut mailboxes = vec![0; channels(capacities.len())];
     for (point, &capacity) in capacities.iter().enumerate() {
         (0..BANKS).for_each(|bank| mailboxes[channel(point, bank)] = capacity);
     }
+    mailboxes.extend([mirror::WORDS; mirror::REGIONS]);
     mailboxes
 }
 
@@ -166,7 +186,7 @@ pub struct GdpState {
 
 impl GdpState {
     /// In front of the first token, for the rank that computes `heads`.
-    fn new(heads: &Range<usize>) -> GdpState {
+    pub(crate) fn new(heads: &Range<usize>) -> GdpState {
         let zero = |head: usize| if heads.contains(&head) { 0.0 } else { f32::NAN };
         GdpState {
             s: (0..GDP_HEADS * DV * DK).map(|i| zero(i / (DV * DK))).collect(),
@@ -214,6 +234,41 @@ pub struct Generated {
     pub accepted: usize,
 }
 
+/// How the leader left TP = 2 in the middle of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fallback {
+    pub cause: TpError,
+    /// Tokens the state covered in front of the pass that failed.
+    pub position: usize,
+    /// Tokens of the state it was rebuilt from: a multiple of [`GRID`]. Those between the two were replayed.
+    pub restored: usize,
+    /// KV rows of the trunk that the replay wrote otherwise than two ranks had. None if the leader goes
+    /// on in their order; as built, a sum may round to another BF16 value.
+    pub changed: usize,
+}
+
+/// A request between two passes. No fault takes anything of it.
+struct Request {
+    /// The prompt and the tokens given out behind it.
+    text: Vec<u32>,
+    /// Tokens of the prompt.
+    prompt: usize,
+    max_new: usize,
+    /// The most drafts per step.
+    k: usize,
+    /// Those of the next step.
+    drafts: Vec<u32>,
+    /// The counts so far; the tokens go in at the end.
+    out: Generated,
+}
+
+impl Request {
+    /// Tokens still to give.
+    fn left(&self) -> usize {
+        self.prompt + self.max_new - self.text.len()
+    }
+}
+
 /// What attention needs of rows whose KV rows are in place.
 struct Queries {
     /// Queries of the heads this rank computes.
@@ -227,8 +282,14 @@ type Rewrite<'t> = Box<dyn FnMut(usize, u32) -> u32 + Send + 't>;
 
 /// The model with the state of one request, on one rank or as one of two.
 pub struct Decoder<'t> {
+    /// What this rank reads of the weights.
     weights: Arc<Fixture>,
+    /// All of them. Both ranks hold the whole artifact, so the leader can go on alone.
+    whole: Arc<Fixture>,
     mode: Mode<'t>,
+    /// How the leader adds once it is alone.
+    alone: Sums,
+    fallback: Option<Fallback>,
     schedule: Schedule,
     exchanges: Exchanges,
     points: Points,
@@ -249,18 +310,29 @@ impl<'t> Decoder<'t> {
 
     /// Rank `transport.rank()` of two, with its view of `weights` alone. `transport` has the
     /// [`mailboxes`] of `plan`; a wait for the peer ends after `timeout`.
-    pub fn rank(weights: &Fixture, plan: &Plan, transport: &'t dyn Transport, timeout: Duration) -> Result<Decoder<'t>, TpError> {
+    ///
+    /// If the peer is lost, rank 0 finishes the request alone, with all of `weights`, and stays at
+    /// TP = 1: [`Decoder::fallback`] says so. TP = 2 comes back between two requests, with a new
+    /// transport and a new decoder on both ranks.
+    pub fn rank(weights: &Arc<Fixture>, plan: &Plan, transport: &'t dyn Transport, timeout: Duration) -> Result<Decoder<'t>, TpError> {
         let exchange = Collectives::new(transport, &capacities(plan))?;
+        let mirror = Mirror::new(transport, mailboxes(plan).len() - mirror::REGIONS);
         let rank = exchange.rank();
-        Ok(Decoder::new(Arc::new(weights.rank_view(plan, rank)), plan, Mode::Rank { rank, exchange, timeout }))
+        let paired = Paired { rank, transport, exchange, mirror, timeout };
+        let mut decoder = Decoder::new(weights.clone(), plan, Mode::Rank(Box::new(paired)));
+        decoder.weights = Arc::new(weights.rank_view(plan, rank));
+        Ok(decoder)
     }
 
     fn new(weights: Arc<Fixture>, plan: &Plan, mode: Mode<'t>) -> Decoder<'t> {
         let state = State { position: 0, gdp: GdpState { s: Vec::new(), conv: Vec::new() }, kv: [Vec::new(), Vec::new()] };
         let held = vec![None; plan.exchange_points(&FULL_GRAPH).len()];
         Decoder {
+            whole: weights.clone(),
             weights,
             mode,
+            alone: Sums::AsBuilt,
+            fallback: None,
             schedule: Schedule::Blocking,
             exchanges: plan.exchanges,
             points: Points::of(plan),
@@ -274,6 +346,13 @@ impl<'t> Decoder<'t> {
 
     pub fn with_schedule(mut self, schedule: Schedule) -> Self {
         self.schedule = schedule;
+        self
+    }
+
+    /// How the leader adds after a fallback: as built, unless this says otherwise. In rank-root order
+    /// it goes on with the very bits of two ranks.
+    pub fn with_sums_alone(mut self, sums: Sums) -> Self {
+        self.alone = sums;
         self
     }
 
@@ -294,56 +373,101 @@ impl<'t> Decoder<'t> {
         &self.state
     }
 
+    /// How this rank left TP = 2, if it has.
+    pub fn fallback(&self) -> Option<&Fallback> {
+        self.fallback.as_ref()
+    }
+
     /// Runs `prompt` and `max_new` tokens after it at temperature 0, with up to `k` drafts per step
     /// (0: no drafter). It never stops early: the end-of-sequence token is one like the others.
+    ///
+    /// On rank 0 the loss of the peer is no error: see [`Decoder::rank`].
     pub fn generate(&mut self, prompt: &[u32], max_new: usize, k: usize) -> Result<Generated, TpError> {
         assert!(!prompt.is_empty() && max_new > 0 && k <= MAX_DRAFTS);
         self.reset();
-        // Drafts worth making when `left` tokens are due before the pass: the pass gives at least one,
-        // and the next window's last row is never a draft that could still count.
-        let worth = |left: usize| left.saturating_sub(2).min(k);
-        let mut out = Generated::default();
-        let mut drafts = Vec::new();
-        for window in prompt.chunks(MAX_ROWS) {
+        let mut request = Request { text: prompt.to_vec(), prompt: prompt.len(), max_new, k, drafts: Vec::new(), out: Generated::default() };
+        while request.left() > 0 {
             let at = self.state.position;
-            let hidden = self.trunk(window)?;
-            let rows = window.len();
-            let last = at + rows == prompt.len();
-            // The token after each row. Behind the prompt it is the first one sampled.
-            let mut next = prompt[at + 1..prompt.len().min(at + rows + 1)].to_vec();
-            if last {
-                out.tokens = self.sample(&hidden[(rows - 1) * D..])?;
-                next.push(out.tokens[0]);
-            }
-            self.commit(rows - 1);
-            if k > 0 {
-                let (fused, queries) = self.feed_drafter(0, &next, &hidden, at)?;
-                if last && worth(max_new) > 0 {
-                    drafts = self.drafts(worth(max_new), &fused, &queries, rows - 1..rows, at, rows - 1)?;
-                }
+            if let Err(cause) = self.pass(&mut request) {
+                self.fall_back(&request, at, cause)?;
             }
         }
-        while out.tokens.len() < max_new {
-            let left = max_new - out.tokens.len();
-            let at = self.state.position;
-            let mut window = vec![*out.tokens.last().expect("the first token is there")];
-            window.extend(drafts.iter().take(left - 1));
-            let hidden = self.trunk(&window)?;
-            let sampled = self.sample(&hidden)?;
-            // A draft stands if every one before it does and the trunk samples it.
-            let accepted = window[1..].iter().zip(&sampled).take_while(|(draft, token)| draft == token).count();
-            let fed = if k > 0 { Some(self.feed_drafter(0, &sampled, &hidden, at)?) } else { None };
-            self.commit(accepted);
-            drafts = match fed {
-                Some((fused, queries)) if worth(left) > 0 => self.drafts(worth(left), &fused, &queries, 0..window.len(), at, accepted)?,
-                _ => Vec::new(),
-            };
-            out.steps += 1;
-            out.drafted += window.len() - 1;
-            out.accepted += accepted;
-            out.tokens.extend(&sampled[..=accepted]);
+        request.out.tokens = request.text.split_off(request.prompt);
+        Ok(request.out)
+    }
+
+    /// The next pass of `request`: a window of its prompt, or its last token with the drafts behind it.
+    /// It changes the request at its very end or not at all, so a pass that failed can be run again.
+    fn pass(&mut self, request: &mut Request) -> Result<(), TpError> {
+        let at = self.state.position;
+        let known = request.text.len() - at;
+        if known > MAX_ROWS {
+            return self.absorb(&request.text, at + MAX_ROWS, request.k);
         }
-        Ok(out)
+        let left = request.left();
+        let mut window = request.text[at..].to_vec();
+        window.extend(request.drafts.iter().take(left - 1));
+        let hidden = self.trunk(&window)?;
+        // Rows in front of the last known token have their next one in the text.
+        let first = known - 1;
+        let sampled = self.sample(&hidden[first * D..])?;
+        // A draft stands if every one before it does and the trunk samples it.
+        let accepted = window[known..].iter().zip(&sampled).take_while(|(draft, token)| draft == token).count();
+        let next = [&request.text[at + 1..], &sampled].concat();
+        let fed = if request.k > 0 { Some(self.feed_drafter(0, &next, &hidden, at)?) } else { None };
+        self.commit(first + accepted)?;
+        // Drafts worth making: this pass gives at least one of the tokens that are left, and the next
+        // window's last row is never a draft that could still count.
+        let worth = left.saturating_sub(2).min(request.k);
+        let drafts = match fed {
+            Some((fused, queries)) if worth > 0 => self.drafts(worth, &fused, &queries, first..window.len(), at, first + accepted)?,
+            _ => Vec::new(),
+        };
+        request.out.steps += (at >= request.prompt) as usize;
+        request.out.drafted += window.len() - known;
+        request.out.accepted += accepted;
+        request.text.extend(&sampled[..=accepted]);
+        request.drafts = drafts;
+        Ok(())
+    }
+
+    /// A pass over the tokens of `text` from the state's position to `end`, in front of others: each has
+    /// its next one there, and nothing is sampled.
+    fn absorb(&mut self, text: &[u32], end: usize, k: usize) -> Result<(), TpError> {
+        let at = self.state.position;
+        let hidden = self.trunk(&text[at..end])?;
+        self.commit(end - at - 1)?;
+        if k > 0 {
+            self.feed_drafter(0, &text[at + 1..=end], &hidden, at)?;
+        }
+        Ok(())
+    }
+
+    /// The pass from position `at` on failed with `cause`. The leader brings the state back to `at` and is
+    /// one rank from here on; the follower, which has half a state, ends.
+    fn fall_back(&mut self, request: &Request, at: usize, cause: TpError) -> Result<(), TpError> {
+        let Mode::Rank(paired) = &self.mode else { return Err(cause) };
+        // Sticky, on both ranks: whoever still waits stops, and nothing is sent any more.
+        paired.transport.abort();
+        if paired.rank != 0 {
+            return Err(cause);
+        }
+        let Checkpoint { tokens: restored, gdp } = paired.mirror.newest(at);
+        self.mode = Mode::One(self.alone);
+        self.weights = self.whole.clone();
+        // Sums whose other half never came.
+        self.held.fill(None);
+        self.state.gdp = gdp;
+        self.state.position = restored;
+        // Only the recurrent state has to be made again. The KV rows are all here, since both ranks compute
+        // them: the trunk writes its own once more, and the drafter, which has nothing else, sits this out.
+        let before = self.state.kv[0][restored..at].to_vec();
+        while self.state.position < at {
+            self.absorb(&request.text, at.min(self.state.position + MAX_ROWS), 0)?;
+        }
+        let changed = self.state.kv[0][restored..at].iter().zip(&before).filter(|(row, before)| row != before).count();
+        self.fallback = Some(Fallback { cause, position: at, restored, changed });
+        Ok(())
     }
 
     /// Teacher forcing: runs the given `tokens` whatever the head says, and returns what it says behind
@@ -358,19 +482,29 @@ impl<'t> Decoder<'t> {
             if first < window.len() {
                 said.extend(self.sample(&hidden[first * D..])?);
             }
-            self.commit(window.len() - 1);
+            self.commit(window.len() - 1)?;
         }
         Ok(said)
     }
 
     fn reset(&mut self) {
         self.state = State { position: 0, gdp: GdpState::new(&self.mine(GDP_HEADS)), kv: [Vec::new(), Vec::new()] };
+        if let Mode::Rank(paired) = &mut self.mode {
+            paired.mirror.begin();
+        }
     }
 
-    /// Keeps the rows of the last pass up to `row`: moves on to the state behind it.
-    fn commit(&mut self, row: usize) {
+    /// Keeps the rows of the last pass up to `row`: moves on to the state behind it. If they reach a grid
+    /// point, the state there goes to the mirror, ahead of the drafts.
+    fn commit(&mut self, row: usize) -> Result<(), TpError> {
+        let at = self.state.position;
         self.state.gdp = self.ring[row].clone();
         self.state.position += row + 1;
+        let point = self.state.position / GRID * GRID;
+        match &mut self.mode {
+            Mode::Rank(paired) if point > at => paired.mirror.record(point, &self.ring[point - at - 1]),
+            _ => Ok(()),
+        }
     }
 
     /// The token after each row of `hidden`: the highest logit of the full head (K13, K14).
@@ -385,6 +519,9 @@ impl<'t> Decoder<'t> {
     fn trunk(&mut self, ids: &[u32]) -> Result<Vec<f32>, TpError> {
         let w = self.weights.clone();
         let at = self.state.position;
+        if let Mode::Rank(paired) = &mut self.mode {
+            paired.mirror.collect(at + ids.len(), paired.timeout)?;
+        }
         let [first, second] = &w.residual;
         let mut wide = Wide::new(&w.embed, ids);
         // Block 0: the GDP mixer and a dense MLP.
@@ -527,26 +664,26 @@ impl<'t> Decoder<'t> {
 
     /// The units of a row split that this rank computes: heads, hidden units, tokens.
     fn mine(&self, n: usize) -> Range<usize> {
-        match self.mode {
+        match &self.mode {
             Mode::One(_) => 0..n,
-            Mode::Rank { rank, .. } => half(rank, n),
+            Mode::Rank(paired) => half(paired.rank, n),
         }
     }
 
     /// What this rank gives to a sum that the plan cuts: `part` over its share of the columns. A
     /// single rank gives the whole sum, in its order.
     fn cut(&self, part: impl Fn(Share) -> Vec<f32>) -> Vec<f32> {
-        match self.mode {
+        match &self.mode {
             Mode::One(Sums::AsBuilt) => part(Share::All),
             Mode::One(Sums::RankRoot) => add(&part(Share::Half(0)), &part(Share::Half(1))),
-            Mode::Rank { rank, .. } => part(Share::Half(rank)),
+            Mode::Rank(paired) => part(Share::Half(paired.rank)),
         }
     }
 
     /// Sends this rank's part of the sum of `point` on its way.
     fn post(&mut self, point: usize, part: Vec<f32>) -> Result<(), TpError> {
-        if let Mode::Rank { exchange, .. } = &mut self.mode {
-            exchange.post(point, Op::AllReduce, &part)?;
+        if let Mode::Rank(paired) = &mut self.mode {
+            paired.exchange.post(point, Op::AllReduce, &part)?;
         }
         assert!(self.held[point].replace(part).is_none(), "point {point} is posted twice");
         Ok(())
@@ -555,8 +692,8 @@ impl<'t> Decoder<'t> {
     /// The sum of a posted point.
     fn wait(&mut self, point: usize) -> Result<Vec<f32>, TpError> {
         let mut sum = self.held[point].take().expect("a sum is waited for before it is posted");
-        if let Mode::Rank { exchange, timeout, .. } = &mut self.mode {
-            exchange.wait(point, &mut sum, *timeout)?;
+        if let Mode::Rank(paired) = &mut self.mode {
+            paired.exchange.wait(point, &mut sum, paired.timeout)?;
         }
         self.show(Shown::Point(point), &mut sum);
         Ok(sum)
@@ -576,9 +713,9 @@ impl<'t> Decoder<'t> {
         let row = 2 * BEST;
         let mut merged = match &mut self.mode {
             Mode::One(_) => own,
-            Mode::Rank { exchange, timeout, .. } => {
+            Mode::Rank(paired) => {
                 let mut both = vec![0.0; 2 * own.len()];
-                exchange.all_gather(point, &own, &mut both, *timeout)?;
+                paired.exchange.all_gather(point, &own, &mut both, paired.timeout)?;
                 let (first, second) = both.split_at(own.len());
                 let merge = |(a, b)| pack_candidates(&merge_candidates(&unpack_candidates(a), &unpack_candidates(b), BEST));
                 first.chunks(row).zip(second.chunks(row)).flat_map(merge).collect()

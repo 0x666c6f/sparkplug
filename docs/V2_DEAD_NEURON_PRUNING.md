@@ -11,6 +11,9 @@ version 2 direction ([V2_IDEAS.md](V2_IDEAS.md)): no version 1 interface changes
 reads a prune pack yet, and no kernel exists for compact records. The crate depends on no other
 sparkplug crate; its tests hold it against `sparkplug-format` and `sparkplug-core` (§9).
 
+§11 is about the lever beside this one, L6: a row that reads fewer experts, instead of smaller ones. It
+is not lossless, and the crate finds the setting that loses least.
+
 Tags as in [SPEC.md](SPEC.md) §0, plus `[ROOFLINE]` and `[ESTIMATE]` for projections, defined in §6.1.
 Byte counts without a tag are exact arithmetic on the layouts of §3 and §5, pinned by tests.
 
@@ -60,7 +63,8 @@ experts anyway, not a lever of its own (§10).
 | Evaluator | `eval.rs`, `numerics.rs` | the CPU reference of an expert and of a routed layer in three forms (reference, masked, pruned) and their bit-level comparison |
 | Pipeline | `pipeline.rs`, `policy.rs`, `source.rs`, `safetensors.rs`, `splug.rs` | SafeTensors checkpoints and `.splug` artifacts as sources; which experts are worth pruning; repack, verify, prove |
 | Projections | `savings.rs` | the step model of [SPEC.md](SPEC.md) §4.1 applied to the bytes removed |
-| CLI | `main.rs` | `analyze`, `repack`, `verify`, `prove`, `inspect`, `project`, `fixture`, `selftest` (§8) |
+| Route calibration | `routes.rs` | lever L6: the router's pruning replayed on recorded routes, and the thresholds that keep fewer of them at the least divergence (§11) |
+| CLI | `main.rs` | `analyze`, `repack`, `verify`, `prove`, `inspect`, `project`, `calibrate`, `fixture`, `selftest` (§8) |
 
 ## 2. Dead units
 
@@ -799,7 +803,8 @@ sampled experts with dead units are pruned: the other 124 hold one dead unit eac
 ## 8. The tool
 
 `cargo run --release -p sparkplug-prune -- <command>`. CPU only; sources are opened read-only. Exit
-status 0 on success, 1 on an error, 2 on a parity failure or a usage error.
+status 0 on success, 1 on an error, 2 on a parity failure, a calibration target out of reach or a usage
+error.
 
 ### 8.1 Commands
 
@@ -810,8 +815,9 @@ status 0 on success, 1 on an error, 2 on a parity failure or a usage error.
 | `verify <pack> [--source PATH] [--per-layer N] [--inputs N] [--routes N] [--index-only]` | §5.8, and with a source the parity check of §4.6 |
 | `prove <source> [--per-layer N] [--granularity …] [--min-gain B]` | prunes sampled experts in memory and checks parity; writes nothing |
 | `inspect <pack> [--expert LAYER:EXPERT]` | header, layers, and one expert's entry, mask words and index table |
-| `project (--saved-mb MB \| --routed-share PERCENT) [--step-mb MB]` | the tables of §6.4 for a number of bytes |
-| `fixture <dir> [--kind K] [--layers N] [--experts N] [--hidden N] [--gated] [--mtp] [--dead SHARE]` | a synthetic SafeTensors checkpoint with planted dead units |
+| `project (--saved-mb MB \| --routed-share PERCENT \| --mean-active K) [--step-mb MB]` | the tables of §6.4 for a number of bytes, or for fewer routes a row |
+| `calibrate <trace> [--target-k K] [--max-kl NATS] [--setting MIN_K:CUM_MASS] [--unpruned-blocks ID,…] [--pack PACK] [--json FILE]` | the router thresholds of §11 for a trace of routes, beside the engine's default |
+| `fixture <dir> [--kind K] [--layers N] [--experts N] [--hidden N] [--gated] [--mtp] [--dead SHARE] [--routes FILE]` | a synthetic SafeTensors checkpoint with planted dead units, and a synthetic trace of routes |
 | `selftest [--reference-shape]` | 40 synthetic cases: every payload kind, gated and not, both granularities, with and without records, through analyze, repack and verify |
 
 Every command takes `--help`; the options that only size a run (`--threads`, `--seed`, `--layers`) are
@@ -852,14 +858,14 @@ on the machine, as ADR-012 asks of its E-M1.
 
 ## 9. Evidence
 
-`cargo test -p sparkplug-prune`: 91 unit tests and four integration suites, 127 tests in all.
+`cargo test -p sparkplug-prune`: 103 unit tests and four integration suites, 145 tests in all.
 
 | Suite | Tests | What it pins |
 |---|---:|---|
-| `tests/conformance.rs` | 10 | The crate against the engine and the format crate, which it uses only here. Numerics bit for bit over all 65,536 FP16 and BF16 patterns; the header and footer field offsets against `sparkplug_format`; W25 and MXFP4 records against `sparkplug_core`'s decoders; INT4 tiles against the format crate's quantizer; the reference evaluator against a transcription of K06; both readers against artifacts and checkpoints the format crate writes; an artifact with planted dead units repacked and proved end to end. |
-| `tests/parity.rs` | 12 | §4 as tests: every kind, shape, granularity and policy; every mask against the masked reference; the W25 whole-block rule; epsilon masks; every class of input bit pattern through the clamped activation; the SwiGLU overflow case; non-finite weights; routed slot sums; the two records of §3.3 at the reference shape; the byte counts of §3.3 and §7, as layouts and as policy decisions; packs of an 8-layer model of every kind. |
+| `tests/conformance.rs` | 12 | The crate against the engine and the format crate, which it uses only here. Numerics bit for bit over all 65,536 FP16 and BF16 patterns; the header and footer field offsets against `sparkplug_format`; W25 and MXFP4 records against `sparkplug_core`'s decoders; INT4 tiles against the format crate's quantizer; the reference evaluator against a transcription of K06; both readers against artifacts and checkpoints the format crate writes; an artifact with planted dead units repacked and proved end to end. The routes that stay (§11.1) against the K05 reference, bit for bit, also at thresholds that are the share before a route to the last bit; the default thresholds, and which are `lossy`, against the engine's. |
+| `tests/parity.rs` | 13 | §4 as tests: every kind, shape, granularity and policy; every mask against the masked reference; the W25 whole-block rule; epsilon masks; every class of input bit pattern through the clamped activation; the SwiGLU overflow case; non-finite weights; routed slot sums; the two records of §3.3 at the reference shape; the byte counts of §3.3 and §7, as layouts and as policy decisions; packs of an 8-layer model of every kind; the routes of calibrated thresholds over its compact records, with the bytes that they read counted by hand. |
 | `tests/mask_codec.rs` | 9 | §5 as bytes: a second reader written from this document reads every live row and stored column of a pack; alignment under a mapping; determinism and relocation; damage, crafted fields and random resealed damage (below); a description that trusts no flag; the 17,592,320 B of §5.1. |
-| `tests/cli.rs` | 5 | The binary: a checkpoint through every command, masks travelling between packs, exit codes, and the labelled projections of §6 reproducing 110.95 and 132.69 tok/s. |
+| `tests/cli.rs` | 8 | The binary: a checkpoint through every command, masks travelling between packs, exit codes, and the labelled projections of §6 reproducing 110.95 and 132.69 tok/s; a trace calibrated and its setting scored again, traces that are refused, and the figures of §11.3. |
 
 - **Damage.** Every one of the 262,144 single-bit flips of an 8-page masks-only pack is rejected, as are
   random flips and truncations of packs with records, and 21 packs tampered with and resealed with all
@@ -873,7 +879,10 @@ on the machine, as ADR-012 asks of its E-M1.
 - **Mutation checks.** Three deliberate bugs were planted and removed: an accumulator starting at `−0.0`,
   a pruned evaluator scattering to the wrong column, and a nibble-parity error in the MXFP4 column move.
   Each failed the suite. The third escaped one end-to-end test whose planted sets had an even number of
-  units; that test now plants odd-sized sets.
+  units; that test now plants odd-sized sets. Of 29 bugs planted in §11, from the order of an FP32 sum to
+  a wrong exit status, one got past the tests at first: a median for the 99th percentile. The replay is
+  now held to that definition too. The unit tests also compare the search with all 60,000 pairs of
+  thresholds on each of 12 traces.
 - **Defects found on the way.** Four by reading the readers as an adversary would: a rounding of
   `records_end` that wrapped, a layer entry with more live units than units, an expert count times a
   record stride that wrapped, a sublayer number that wrapped a layer id. One by the random damage:
@@ -898,10 +907,95 @@ Not covered: no GPU kernel reads a compact record, so nothing here is a measured
   record, per-group column counts from the mask. Its tolerance against the dense kernel is that of its
   reduction order (§4.5).
 - **Uniform routing** is assumed inside a layer (§6.1). A route census (ADR-012 E-M3) replaces the
-  assumption with traffic weights.
+  assumption with traffic weights. `calibrate --pack` counts by the routes of a trace already (§11.2).
 - **Sampled.** The census reads 64 of 512 experts per layer; the companion-row statement rests on 4 per
   layer.
 - **Shared experts and dense MLPs** are FFNs too, stored as `INT4G32_T16`. The INT4 codec, evaluator and
   pack are complete and tested on fixtures, but neither source reader assembles those tensors into
   expert records, and their dead units have not been counted.
 - **Epsilon pruning** is implemented and labelled lossy. No quality figure exists for any ε.
+
+## 11. Fewer routes: lever L6
+
+A record without its dead units is smaller, and the output is the same. With L6
+([V2_IDEAS.md](V2_IDEAS.md) §3.2) a row reads fewer records, and the output changes: the row goes without
+the experts it weighs least. The engine can do that today. Two thresholds of its router decide how many
+routes stay. Many pairs of the two keep 7.0 on average, and they do not all lose the same. `calibrate`
+finds the pair that loses least, by replaying the pruning on routes that were recorded.
+
+### 11.1 The rule and the trace
+
+K05 ([CUDA_KERNELS.md](CUDA_KERNELS.md)) chooses ten experts for a row. By falling weight, and of equal
+weights the lower expert first, number `i` (from 0) of them stays if
+
+```
+i < min_k   or   weight of those before it ÷ weight of all ten < cum_mass
+```
+
+The weights that stay are rescaled to the old sum. The defaults are `--router-min-k 6` and
+`--router-cum-mass 0.90`, and less of either is `lossy`. Block 27 is not pruned, and neither is the
+drafter. `routes.rs` computes this in FP32 and in K05's order; a test holds it against the engine's CPU
+reference bit for bit.
+
+A trace has a line of JSON for every window and block, with a list for each row of the window:
+
+```
+{"block": 3, "experts": [[17, 3, …], …], "weights": [[0.93, 0.41, …], …]}
+```
+
+- **All routes that the router chose, before it pruned any.** The weights are σ of its logits. Only their
+  ratios count, so the weights that K05 hands on where it does not prune are as good.
+- **Block 27 belongs in it, the drafter's block does not**: so do `router_routes_total` and
+  `router_rows_total` of `/metrics` count, whose ratio is the mean active k.
+- Other members are skipped. [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.8 reads the experts that are left
+  after pruning, as `chain`; one log can have both.
+
+**sparkplug writes no such log yet.** The routes are on the device, and E-M3 of
+[ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) needs a log of them too. Until there is one,
+there are only synthetic traces (`fixture --routes`). They resemble no model, so this document
+recommends no setting.
+
+### 11.2 The search
+
+What a row loses is the divergence of its route weights after pruning from those before, in nats:
+`KL(kept ‖ all) = −ln(share of the weight that stays)`. A setting has the mean over all rows.
+
+- `--target-k K` asks for the thresholds that come down to a mean active k of `K` with the least KL. It is
+  7 if no goal is given. `--max-kl NATS` caps the KL. Alone, it asks for the fewest routes within the cap.
+  With both, the cap holds, and exit status 2 says that it kept the target out of reach.
+- Every pair is considered: `min_k` from 1 to all routes, `cum_mass` with four decimals. A higher
+  `cum_mass` keeps no fewer routes and diverges no more, so a bisection finds the best for each `min_k`.
+  The output lists them.
+- The setting is shown beside the default on the same trace: mean active k, KL and its 99th percentile,
+  the weight dropped, and the distinct experts that a window reads. With `--pack` also their bytes, dense
+  and as the pack stores them: those of the experts that the rows asked for, where §6.3 has to assume
+  uniform routing.
+
+### 11.3 What it is worth
+
+`[ESTIMATE]`, c1, K = 2, by the occupancy model of §6.3 (`project --mean-active 7`): 621.0 → 525.7
+routed-expert records, −168.7 MB per step, 4.2% of it.
+
+| Bandwidth | Step | tok/s |
+|---|---|---|
+| 273 GB/s (peak) | 16.149 → 15.531 ms | 132.69 → 137.97 (+3.98%) |
+| 233 GB/s (measured) | 18.696 → 17.972 ms | 114.61 → 119.23 (+4.03%) |
+| 225 GB/s (planning) | 19.314 → 18.564 ms | 110.95 → 115.43 (+4.04%) |
+
+For a trace of 28 blocks with ten routes a row, `calibrate` prints these tables for the mean active k that
+the default and the setting have on it.
+
+### 11.4 How far it goes
+
+- **The KL is that of route weights, not of tokens.** It says which setting to try first. Whether that one
+  may be used is for ADR-012's gates on class L, the levers that change tokens: G-Q4, G-Q5, G-A2 and G-Q2.
+- **The routes are the recorded ones.** An engine that prunes more computes other activations, and its
+  later routers see those. What a setting really keeps, `/metrics` says.
+- **A setting fits its trace.** Calibrate on some texts and score on others with `--setting`.
+- **Look at the default first.** On a trace of the reference model it has to keep about 8.46 routes
+  `[STUDY §3.6]`. If it does not, the trace is not what the engine prunes.
+
+```
+sparkplug-prune calibrate routes.jsonl --pack model.sppr --json l6.json
+sparkplug-prune calibrate others.jsonl --setting 4:0.8123
+```
