@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
-from support import PATIENCE, SYSTEMD, Mock, own_directory, program, read, serve_flags, until
+from support import PATIENCE, SYSTEMD, Mock, own_directory, program, read, rust, serve_flags, until
 
 SCRIPT = str(SYSTEMD / "sparkplug-wait-ready")
 # As crates/sparkplug-server answers /healthz.
@@ -136,6 +136,13 @@ class WaitReady(unittest.TestCase):
             "a body that looks like the status": (503, "ready\n200"),
             "a word about an earlier failure": (503, {"status": "starting", "note": "the last start failed"}),
             "a redirection, which is not followed": b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n",
+            # curl 8.5 takes each of these three for an answer with the status 200 that is complete.
+            "headers that stop where the connection ends": well,
+            "a status line and no more": b"HTTP/1.1 200 OK\r\n",
+            "a header that stops in its name": well + b"Content-Le",
+            "a 200 that says nothing": (200, ""),
+            "a 200 of another server": (200, "OK"),
+            "a 200 that says something else": (200, {"status": "starting", "note": "ready"}),
             "a body that ends too early": well + b'Content-Length: 500\r\n\r\n{"status": "ready"',
             "a stream that breaks off": lambda: (200, breaks_off()),
             "a body that goes on for ever": lambda: (200, goes_on()),
@@ -157,6 +164,24 @@ class WaitReady(unittest.TestCase):
                 self.assertRegex(said, r"^ready after [1-9]\d* s \(")
                 self.assertGreater(len(server.seen), 1)
                 self.assertEqual(set(server.paths()), {"/healthz"})
+
+    def test_it_is_ready_as_the_server_says_it(self):
+        # However the words are set: the server writes them without a blank, and this test's with one.
+        for said in ('{"status":"ready"}', '{"active": 0, "status" :\n"ready"}', b'HTTP/1.0 200 OK\r\n\r\n{"status":"ready"}'):
+            with Mock(in_turn(said if isinstance(said, bytes) else (200, said))) as server:
+                code, text = self.probe(LONG, port=server.port)
+            self.assertEqual(code, 0, text)
+            self.assertEqual(len(server.seen), 1, said)
+        # What the script looks for is what the source has, with the status that goes with each.
+        source = rust()["crates/sparkplug-server/src/lib.rs"]
+        self.assertRegex(source, r'StatusCode::OK,\s*json!\(\{"status": "ready"')
+        self.assertRegex(source, r'StatusCode::SERVICE_UNAVAILABLE, json!\(\{"status": "failed"')
+
+    def test_a_200_that_never_says_ready_is_named_when_the_time_is_up(self):
+        with Mock(in_turn((200, "OK"))) as server:
+            code, said = self.probe("0", port=server.port)
+        self.assertEqual(code, 1)
+        self.assertRegex(said, r"^not ready after 0 s \(last status: 200 without the word of a server that is ready, http://")
 
     def test_an_answer_that_is_slow_is_one(self):
         def slowly():
@@ -276,7 +301,7 @@ class WaitReady(unittest.TestCase):
 
     def test_what_it_asks_without_any_variables(self):
         # There may be a server on this machine, and it is no part of this: curl is another one here.
-        path, calls = self.curl('printf "%s\\n" "$@" > "$CALLS"', "printf '{}\\n200'")
+        path, calls = self.curl('printf "%s\\n" "$@" > "$CALLS"', "printf '{\"status\":\"ready\"}\\n200'")
         code, said = self.probe(PATH=path)
         self.assertEqual(code, 0, said)
         url = "http://{}:{}/healthz".format(*(serve_flags()[f"SPARKPLUG_{name}"].default for name in ("HOST", "PORT")))

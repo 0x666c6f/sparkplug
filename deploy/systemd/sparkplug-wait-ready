@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ExecStartPost of sparkplug.service: waits until `sparkplug serve` answers 200 on /healthz, so that the
-# unit turns active only when the server is ready (serve has no sd_notify).
+# ExecStartPost of sparkplug.service: waits until `sparkplug serve` answers 200 on /healthz and says that
+# it is ready, so that the unit turns active only when the server is (serve has no sd_notify).
 #
 # Usage: sparkplug-wait-ready [SECONDS]   (default 290; the unit's TimeoutStartSec bounds it as well)
 # Reads SPARKPLUG_HOST and SPARKPLUG_PORT from the unit's environment, and the server's process id from
@@ -44,6 +44,10 @@ url="http://$host:$port/healthz"
 
 command -v curl >/dev/null || fail 1 "curl is not installed"
 
+# What the server says with its 200. The status alone is not enough: for curl 8.5 headers that stop where the
+# connection ends are a whole answer with that status, and whoever else listens on the port may have a 200 as well.
+ready='"status"[[:space:]]*:[[:space:]]*"ready"'
+
 # A server that is gone will not get ready, and systemd restarts it only once this script ends.
 still_there() {
     [[ -z $pid ]] || kill -0 "$pid" 2>/dev/null || fail 1 "the server (pid $pid) exited before it was ready"
@@ -59,11 +63,14 @@ while :; do
     code=${reply##*$'\n'}
     waited=$(($(now) - start))
     if [[ $code == 200 ]]; then
-        # At the first look that may be another server, whose port this one has not found taken yet: it ends then.
-        [[ -z $pid ]] || ((waited > 0)) || sleep 1
-        still_there
-        echo "sparkplug-wait-ready: ready after $waited s ($url)"
-        exit 0
+        if [[ ${reply%$'\n'*} =~ $ready ]]; then
+            # At the first look that may be another server, whose port this one has not found taken yet: it ends then.
+            [[ -z $pid ]] || ((waited > 0)) || sleep 1
+            still_there
+            echo "sparkplug-wait-ready: ready after $waited s ($url)"
+            exit 0
+        fi
+        code='200 without the word of a server that is ready'
     fi
     if [[ $reply == *'"failed"'* ]]; then
         fail 1 "the server failed to start: ${reply%%$'\n'*}"
