@@ -65,6 +65,8 @@ pub struct RigOptions {
     pub recipe: RecipeId,
     /// The tiny dense artifact of this variant instead of the hybrid fixture of `recipe`.
     pub dense: Option<Variant>,
+    /// These bytes instead of either.
+    pub artifact: Option<Vec<u8>>,
     /// Not-a-number in the artifact's final norm: no pass computes a finite logit.
     pub nan_norm: bool,
     /// Not-a-number in the embedding of this token: no text goes on behind it, and no other text is touched. Unlike a
@@ -136,6 +138,7 @@ impl Default for RigOptions {
         RigOptions {
             recipe: RecipeId::W25_INT4_MXFP8,
             dense: None,
+            artifact: None,
             nan_norm: false,
             nan_token: None,
             runtime_profile: RuntimeProfile::Auto,
@@ -192,9 +195,10 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_with(o: RigOptions) -> Rig {
-    let mut bytes = match o.dense {
-        Some(v) => dense_artifact(v),
-        None => artifact(o.recipe).to_vec(),
+    let mut bytes = match (o.artifact, o.dense) {
+        (Some(bytes), _) => bytes,
+        (None, Some(v)) => dense_artifact(v),
+        (None, None) => artifact(o.recipe).to_vec(),
     };
     if o.nan_norm {
         let at = MemStore::from_bytes(&bytes).unwrap().tensor(TensorRole::FinalNorm, None).unwrap().desc.offset as usize;

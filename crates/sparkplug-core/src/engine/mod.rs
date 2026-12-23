@@ -37,6 +37,7 @@ pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
+pub use step::control_bytes;
 
 use crate::arch::ModelArch;
 use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
@@ -146,7 +147,7 @@ pub struct EngineConfig {
     /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
     /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
-    /// `max_prefill_rows`: one pass, or a few short prompts that take no longer.
+    /// `max_prefill_rows`, shared by all segments of the pass.
     pub interleaved_prefill_rows: u32,
     /// K07 through a ring (`--expert-ring`; off): a prefill pass keeps the hidden activations of a few
     /// chunks of routes instead of those of every route, in 19 MB of scratch that stay in the device's

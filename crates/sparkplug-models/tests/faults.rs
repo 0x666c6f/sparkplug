@@ -529,6 +529,7 @@ fn a_text_that_gives_no_numbers_ends_its_request_alone() {
             let (r, hold) = held(o(Some(bad)));
             let ev = hold.together(&r, asked);
             let said = assert_one_ends_alone(&what, &r, &ev, &whole, 1);
+            assert_eq!(r.engine.stats().prefill_passes, 1, "{what}: the four prompts are read in one pass");
             match least {
                 None => assert_eq!(said, 0, "{what}"),
                 Some(least) => assert!((least..=j + 1).contains(&said), "{what}: {said} tokens, and it is token {j}"),
