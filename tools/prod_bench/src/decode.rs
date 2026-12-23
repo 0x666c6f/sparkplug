@@ -286,6 +286,13 @@ impl Stream {
         self.tokens() > 1 && self.chunks.len() < 2
     }
 
+    /// What is wrong with an answer whose `usage` counts tokens of which no text came: nothing says that they were made, or
+    /// when. Taken as it is, its tokens are in a pass's tok/s incl. TTFT, and the stream is missing from the TTFT of the pass,
+    /// having none.
+    fn counted_without_text(&self) -> Option<String> {
+        (self.chunks.is_empty() && self.tokens() > 0).then(|| format!("the server counted {} tokens and sent no text", self.tokens()))
+    }
+
     /// Writes the request on an open connection and reads every event of the answer.
     pub(crate) fn ask(&mut self, conn: Result<Connection, HttpError>, body: &str, epoch: Instant) {
         let since = |at: Instant| at.saturating_duration_since(epoch).as_secs_f64();
@@ -552,6 +559,7 @@ fn run_stream(t: &Target, index: usize, prompt: &Prompt, body: &str, epoch: Inst
     // Every stream reaches the barrier, connected or not, so that none waits forever.
     barrier.wait();
     s.ask(conn, body, epoch);
+    s.error = s.error.take().or_else(|| s.counted_without_text());
     s
 }
 
@@ -881,6 +889,40 @@ mod tests {
         // An error that ends like an answer: what came before it is not all there was to be.
         let bare = json!({"object": "error", "message": "out of memory", "code": 500});
         assert!(ask(&[&text, &bare], DONE).error.is_some_and(|why| why.contains("out of memory")));
+    }
+
+    #[test]
+    fn tokens_that_are_counted_and_never_sent_fail_the_stream() {
+        let ask = |events: Vec<Value>| {
+            let wire: String = events.iter().map(|e| format!("data: {e}\n\n")).chain(["data: [DONE]\n\n".to_string()]).collect();
+            let url = serve(move |_, mut s| {
+                let _ = s.write_all(chunked("text/event-stream", &[&wire]).as_bytes());
+            });
+            let t = Target {
+                ep: Endpoint::parse(&url, None).unwrap(),
+                model: "m".into(),
+                kind: ServerKind::Vllm,
+                entry: Value::Null,
+                timeout: Duration::from_secs(5),
+            };
+            run_stream(&t, 0, &DecodeConfig::protocol().prompt(0), "{}", Instant::now(), &Barrier::new(1))
+        };
+        let event = |delta: Value, reason: Value| json!({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]});
+        let usage = |n: u64| json!({"choices": [], "usage": {"completion_tokens": n}});
+        let empty = ask(vec![event(json!({"role": "assistant"}), Value::Null), event(json!({}), json!("length")), usage(256)]);
+        assert_eq!(empty.error.as_deref(), Some("the server counted 256 tokens and sent no text"));
+        let told = ask(vec![event(json!({"content": "four"}), Value::Null), event(json!({}), json!("length")), usage(256)]);
+        assert_eq!((told.error, told.chunks.len()), (None, 1));
+        // An answer of no tokens claims nothing: it is a stream that stopped early, which the protocol check names.
+        assert_eq!(ask(vec![event(json!({}), json!("stop")), usage(0)]).error, None);
+
+        // What such a stream did to a pass when it was taken as an answer: one stream decodes 256 tokens in 2.8 s, the
+        // other is answered after 10 ms with a count and no text.
+        let steady = stream(0.0, (0..256).map(|i| 0.25 + 0.01 * f64::from(i)).collect(), 256, 2.81);
+        let s = pass_stats(&[steady.clone(), stream(0.0, vec![], 256, 0.01)]);
+        let alone = pass_stats(&[steady]);
+        assert!((s.tok_s_incl_ttft.unwrap() - 512.0 / 2.81).abs() < 1e-9 && (alone.tok_s_incl_ttft.unwrap() - 256.0 / 2.81).abs() < 1e-9);
+        assert_eq!((s.ttft_ms.len(), s.decode_tok_s), (1, None), "one TTFT for two streams");
     }
 
     #[test]
