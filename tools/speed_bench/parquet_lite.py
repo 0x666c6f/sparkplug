@@ -212,7 +212,8 @@ def _hybrid(buf, pos, end, width, count):
             if not b & 0x80:
                 break
             shift += 7
-        if head >> 1 > count + 8 and head & 1 == 0 or (head >> 1) * width > end - pos + 8 and head & 1:
+        # Bytes of a packed run, or values of one value repeated: neither may be more than there can be.
+        if (head >> 1) * width > end - pos + 8 if head & 1 else head >> 1 > count + 8:
             raise ParquetError("a run of levels or dictionary indices is longer than its page")
         if head & 1:
             groups = head >> 1
