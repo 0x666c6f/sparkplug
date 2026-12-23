@@ -113,6 +113,9 @@ are read, and these are "not judged", with the reason:
 | `constraint` | the server refuses `response_format`, or takes it and does not hold the reply to it. Two requests find that out first: "Say hello" with a schema that wants a number, and a call for blue where only red and green are allowed |
 | any | too few questions, or fewer right answers to begin with than the loss that would show |
 
+A gate that has nothing to look at is not judged either: `same-text@…` if no question was answered both ways,
+`conforms@constraint` if no held reply came whole, and `requests` if nothing was asked.
+
 With `--gate` one of these gives exit code 4.
 
 A loss is a loss, even on an axis where the arms were not clean. It is reported as one.
@@ -128,7 +131,14 @@ A loss is a loss, even on an axis where the arms were not clean. It is reported 
 - **A failed request** fails `requests`, and the exit code is 8. The answer counts as wrong in the way that is tried;
   in the other one it says nothing, and the question is left out. A 429 is no failure: it is waited out as long as
   `Retry-After` says.
-- **A server that dies** ends the run after 16 failures in a row. What was compared by then is still reported.
+- **A reply that is no chat completion**, such as one without a message, is a failed request although its status is 200.
+  It costs its own question. The report counts such replies by themselves.
+- **A server that dies** ends the run after 16 failures in a row; replies that are no chat completion do not count
+  towards them. What was compared by then is still reported.
+- **`--resume` goes on with a run that was cut off**, in the same `--out-dir`. It asks what has no answer there, and
+  sends again what had failed. If the server (its build too), the questions, the sampling or the comparisons are not the
+  same, it says what differs and touches no file (exit code 2). The address, `--must-see`, `--gate` and `--label` may be
+  others. A second run is kept out of a directory that one is writing to.
 - **`--before` refuses a run that was not like this one:** other questions, sampling, effort, budgets or number of
   streams. A longer run will do, since a shorter one asks its first questions. If both reports name the same build,
   the report says so.
@@ -188,9 +198,10 @@ The sources of each figure are in the files. An answer that has one of the model
 
 ### 4.1 Which recipes are judged
 
-Those in the table's row "Stock recipe": the project's own for NemoChonk, the released forms of the others. Any other
-is refused: exit code 2, before the first question. `--reference-only` runs it all the same. Then the report has every
-figure and **every criterion is "not judged"**.
+Those in the table's row "Stock recipe": the project's own for NemoChonk, the released forms of the others. The row has
+the name of its key in the files, `recipes.stock`. The name says what is judged, not that the weights are the original
+ones: every recipe in the row is a quantized one. Any other is refused: exit code 2, before the first question.
+`--reference-only` runs it all the same. Then the report has every figure and **every criterion is "not judged"**.
 
 - **Qwen4 `int4-fp8`** is sparkplug's own re-quantization, so it is not judged. It is there for gate G-QW4 and for
   nothing else.
@@ -248,7 +259,8 @@ prod-bench gsm8k  --url $U --dataset test.jsonl --gsm8k-baseline $B/gsm.jsonl --
 prod-bench needle --url $U --gate
 ```
 
-Nothing overwrites an earlier run unless told to (`--overwrite`). What each takes, for NemoChonk-Nano:
+Nothing overwrites an earlier run unless told to (`--overwrite`), and `paired_eval.py --resume` goes on with one that
+was cut off. What each takes, for NemoChonk-Nano:
 
 | Command | Requests | Prompt tokens to compute | Answer tokens, expected | at most | Time |
 |---|---:|---:|---:|---:|---|
@@ -299,19 +311,23 @@ python3 $E/paired_eval.py --plan --items 480 --compare k --profile nemochonk-nan
 | `--request-timeout S` | how long a request may stay silent; default 900 s. A keep-alive comment does not end a silence, an event does |
 
 **Files.** `<kind>.json` and `<kind>.md`, where the kind is `paired`, `parity`, `needle` or `probe`. `paired.jsonl` has
-every reply, one a line, written as it comes in. The JSON has the server's own description, its build, the
-configuration, every single result, the criteria with their verdicts, the harness's commit and the host's load
-before and after. Stdout is the Markdown report alone; progress goes to stderr.
+every reply, one a line, written as it comes in. `paired.run.json` says how the questions were asked and what the server
+counted. `--resume` needs it: a directory that has answers and not this file cannot be gone on with, but still serves
+for `--before`. With `--gsm8k` there is `gsm8k-<arm>.jsonl`, the rows of prod-bench, for each arm that asks it. The
+JSON has the server's own description, its build, the configuration, every single result, the criteria with their
+verdicts, the harness's commit and the host's load before and after. Stdout is the Markdown report alone; progress goes
+to stderr.
 
 **Exit codes** are prod-bench's, except that a failed criterion gives 8 without `--gate` too:
 
 | Code | Meaning |
 |---:|---|
 | 0 | nothing failed |
-| 1 | the run failed: no server, or one that does not answer as an API does |
+| 1 | the run failed or stopped on the way: no server, one that does not answer as an API does or that died, a report that cannot be written |
 | 2 | the command line or a file is wrong |
 | 4 | with `--gate`: a criterion could not be judged |
 | 8 | a criterion failed |
+| 130 | interrupted with Ctrl-C |
 
 ## 7. The API: `openai_parity.py`
 

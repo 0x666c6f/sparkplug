@@ -10,11 +10,14 @@ it, and benchmarking it against the vLLM baseline with
 > - systemd 255 has run the unit's rules for starting, restarting and stopping, on a DGX Spark, as units of a user
 >   and with a tiny model on the reference backend:
 >   [`deploy/systemd/try-as-user-unit`](../deploy/systemd/try-as-user-unit) does it again, without root and
->   without installing anything. §6 has what it found. What only the system's manager does is untried: `User=`,
->   the sandbox, the directories. The unit file itself passes `systemd-analyze verify`.
+>   without installing anything. §6 has what it found. What only the system's manager does is untried: `User=`, what
+>   the sandbox does to files, processes and capabilities, the directories. The unit file itself passes
+>   `systemd-analyze verify`.
 > - `cargo test -p sparkplug-cli --test deploy` reads the unit and the environment example as systemd
 >   does and runs the real binary with them: the server starts, `sparkplug-wait-ready` sees it, SIGTERM drains it,
 >   the restart rules match the exit codes, and every series that the dashboard and the alerts read is there.
+> - `python3 -B -m unittest discover -s tests` holds the unit, the example, the scripts beside them, the alerts, the
+>   dashboard and the soak (§11) to the source. It needs Python 3.9 and no build. `tools/ci/ci.sh` does not run it.
 > - `sparkplug serve` has run on the GPU by hand ([M2_NOTES.md](M2_NOTES.md) §10), never as this service.
 > - The first deployment on a Spark is therefore also the first test of this document.
 > - Every number below is tagged with its source. This document makes no performance claim of its
@@ -128,7 +131,8 @@ documents every entry. In short:
   prefix cache on the SSD as well ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)). It takes up to
   `SPARKPLUG_SSD_CACHE_BUDGET` there and writes nothing while less than 16 GiB are free. While the server runs it saves
   no more than `SPARKPLUG_SSD_CACHE_WRITE_RATE` in a second, and only when the engine is idle.
-- **Other flags.** Anything else goes in `SPARKPLUG_EXTRA_ARGS`, which is split on white space.
+- **Other flags.** Anything else goes in `SPARKPLUG_EXTRA_ARGS`, which is split on white space. Not `--host` and
+  `--port`: the readiness probe asks at the address in the variables, and the start would fail.
 - **A file of flags.** `SPARKPLUG_CONFIG=/etc/sparkplug/sparkplug.toml` adds a TOML file, which can
   hold lists and comments, and which `sparkplug run` and `bench` can share (`--config`). The
   [example](../deploy/systemd/sparkplug.toml.example) shows the syntax. A variable wins over the
@@ -140,6 +144,11 @@ documents every entry. In short:
 
 Changes to the unit go in a drop-in (`systemctl edit sparkplug`), so that a reinstall of the unit
 file keeps them.
+
+**What the sandbox closes.** The server sees no home directory, and it writes to `/var/lib/sparkplug`,
+`/var/cache/sparkplug`, `/var/log/sparkplug` and a `/tmp` of its own, and nowhere else. An artifact in a home directory
+needs `ProtectHome=read-only` in a drop-in. An SSD prefix cache or a trace file elsewhere needs `ReadWritePaths=DIR`,
+and the directory has to belong to the user `sparkplug`. Without that the start ends with exit code 6 (§6).
 
 ### Which CPUs it runs on
 
@@ -207,7 +216,8 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 
 Every finding comes with one line of advice. The exit code is the one `serve` would end with (§6), or 0
 if it would start. `--json` prints the same for a program. While the service runs, the doctor finds
-its port taken and its memory in use.
+its port taken and its memory in use. Run like this it is outside the unit's sandbox, so it does not notice a path that
+only the sandbox closes (§4).
 
 `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle instead, on any machine: the
 state of the server it is from, what was wrong with it, and how long its last steps took. The exit
@@ -239,8 +249,8 @@ target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32
 ```
 
 **After the first installation**, before anybody depends on the service, try what it does when something goes wrong.
-A user's manager has done all of this (§6). The system's has not, and only that one knows `User=`, the sandbox and the
-directories. As root, with the known answers of §3 in place:
+A user's manager has done all of this (§6). The system's has not, and only that one knows `User=`, the directories and
+what the sandbox does to files, processes and capabilities. As root, with the known answers of §3 in place:
 
 ```sh
 systemd-analyze verify /etc/systemd/system/sparkplug.service          # says nothing about this unit
@@ -280,11 +290,11 @@ collector.
 
 | event | what happens |
 |---|---|
-| start | The server checks itself (below) before it listens. The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
+| start | The server checks itself (below) before it listens. The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if the probe has waited 290 s; `TimeoutStartSec` (300 s) stands behind that. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
 | stop | `systemctl stop` sends SIGTERM and the server drains. New requests and those in the queue get 503 `shutting_down`, `/healthz` says `draining`, and the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30); what is not done by then ends with the same error. After that the SSD prefix cache saves what is in the slots. It has 20 s for that, because a drive that others keep busy can need them ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md) has the figures); the log says if it was not enough. Then the self-check looks at the engine once more (5 s at most), connections get 2 s to close, and serve exits 0. An engine that hangs is given up some 10 s after the grace, or, if it begins to hang while it saves, when those 25 s are over; the process then ends with 9 within 10 s more. `TimeoutStopSec=75` leaves room for all of that before systemd's SIGKILL. Raise it with the grace: the grace and 40 s at least. |
 | restart, config change | `systemctl restart sparkplug` drains, then starts. With `SPARKPLUG_SSD_CACHE` the conversations that were in the slots go on from the SSD, also those whose answer was cut off. There is no reload. |
 | device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
-| a request without numbers | Its logits were infinite or not a number. It ends with 500 `numeric_fault`, the others go on, and the log has an `ERROR` that says so. The self-check (below) then looks at the engine at once, and if an answer is wrong the server ends as above. It also ends if this happens to a fourth request within 5 minutes. `sparkplug_numeric_faults_total` counts them. If the server still gives the right answers, look for what these requests have in common. |
+| a request without numbers | Its logits were infinite or not a number. It ends with 500 `numeric_fault`, the others go on, and the log has an `ERROR` that says so. The self-check (below) then looks at the engine at once, and if an answer is wrong the server ends as above. It also ends if this happens to a fourth request within 5 minutes; requests that ran at the same time count as one. `sparkplug_numeric_faults_total` counts them. If the server still gives the right answers, look for what these requests have in common. |
 | an engine that hangs | It has requests and gets nowhere for `SPARKPLUG_STALL_TIMEOUT` seconds (120 on a GPU): the same as a device fault. |
 | a wrong answer | The self-check fails: the same again. The last line of the log names the prompt and the token. What the SSD prefix cache has saved since the last check that passed is deleted first. |
 | crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. What was not on the SSD yet is computed again (below). |
@@ -346,7 +356,7 @@ From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
 | 3 | invalid artifact: magic, version, checksum, truncation, architecture or recipe | `SPARKPLUG_MODEL`; reconvert with `--verify` |
 | 4 | device unsupported or CUDA initialisation failed | `nvidia-smi`, `ls -l /dev/nvidia*`, `sparkplug --version` says `cuda=on`; see §10 for the sandbox |
 | 5 | not enough memory for the configuration and what has to stay free (§7) | another process on the unified memory, e.g. a vLLM still running (§8); `sparkplug doctor` (§5) names smaller values that fit |
-| 6 | I/O: the port is taken, or the artifact or the file in `SPARKPLUG_CONFIG` is unreadable | `ss -ltnp 'sport = :8000'`; `sparkplug` may read both files |
+| 6 | I/O: the port is taken; the artifact, the known answers or the file in `SPARKPLUG_CONFIG` is unreadable; or the directory of `SPARKPLUG_SSD_CACHE` or the file of `SPARKPLUG_TRACE_OUT` cannot be written | `ss -ltnp 'sport = :8000'`; `sparkplug` may read the files and write to the directory, and the sandbox leaves them open (§4) |
 | 7 | conversion source mismatch | (convert only) |
 | 9 | device fault while serving, an engine that hangs, or a wrong answer in the self-check | the last line of the journal, `dmesg` (Xid errors); the unit restarts |
 | 130 / 143 | a second SIGINT / SIGTERM during a drain | |
@@ -418,7 +428,8 @@ prod-bench suite --url http://127.0.0.1:<baseline-port> --model spark --label vl
   --temperatures 0,0.6 --gsm8k-dataset "$DS" --out-dir "$R/vllm"
 #    … stop the baseline; nvidia-smi lists no compute app …
 
-# 2. The candidate: sparkplug, alone on the GPU.
+# 2. The candidate: sparkplug, alone on the GPU, with SPARKPLUG_MAX_CONCURRENCY=16 in sparkplug.env. With fewer slots
+#    G-B16 and G-I1 cannot be judged, and --gate ends with 4.
 systemctl start sparkplug
 prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
   --temperatures 0,0.6 --gsm8k-dataset "$DS" --gsm8k-baseline "$R/vllm/gsm8k.jsonl" \
@@ -508,7 +519,8 @@ deploy/soak/soak.py /var/lib/sparkplug/nemochonk-nano.splug --sparkplug /opt/spa
 ```
 
 It needs Python 3.9 and nothing else, starts servers of its own on a free port, and takes 30 minutes and about two for
-what comes after. What stands behind `--` goes to `serve`; give it the flags of the service. `--minutes 5` with a tiny
+what comes after. What stands behind `--` goes to `serve`; give it the flags of the service. Its servers do not get the
+`SPARKPLUG_*` variables of your shell, and a key goes there too: `-- --api-key KEY`. `--minutes 5` with a tiny
 model is the version for a machine without a GPU; `tools/ci/ci.sh soak` runs it.
 
 - **The clients** are those of `sparkplug bench --suite soak`: conversations of every shape whose answers are
@@ -530,8 +542,11 @@ model is the version for a machine without a GPU; `tools/ci/ci.sh soak` runs it.
   self-checks, the traces that arrive in the end, exit codes, and panics in the logs.
 
 Each line of the output is one check with its figures. The exit code is 0 if all held, 1 if one did not, and 2 if there
-was no soak because the server did not start. `--out` has `soak.json` with the verdicts, `samples.jsonl` with the
-memory and cache series over time, `bench.json` with the clients' report, and each server's log.
+was no soak: a wrong argument, known answers that could not be recorded, or a server that did not start. Ctrl-C and
+SIGTERM end it with 128 and the number of the signal; its servers are gone then. `--out` has `soak.json` with the
+verdicts (after a signal, those until then), `samples.jsonl` with the memory and cache series over time, `bench.json`
+with the clients' report, and each server's log. After a failed soak its SSD prefix cache stays, and the last line says
+where.
 
 **What five minutes on the CPU gave** `[MEASURED-CPU: --minutes 5, a tiny model, a debug build, on a DGX Spark that was
 busy with other work]`: no error in 31,776 requests with 485,557 tokens, beside 560 clients that left or stopped reading,

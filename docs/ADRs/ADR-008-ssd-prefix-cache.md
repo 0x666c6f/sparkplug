@@ -116,7 +116,8 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
   on purpose: a kernel fix changes state bytes, and nobody remembers to bump a number (Q1).
 - The build is the BLAKE3 of the running executable (`pool::this_build`), not `version+git sha` as first
   decided: `SPARKPLUG_GIT_SHA` is the last commit's also for a tree with changes on top of it, and Cargo
-  does not refresh it when a commit is added to the checked-out branch.
+  does not refresh it when a commit is added to the checked-out branch. (2026-12-23: it does since 690c7d6,
+  whose build script watches the branch too. The first reason holds as before.)
 - Every link hashes a fixed-length input, so a collision between two different (namespace, prefix) pairs
   is a SHA-256 collision at some link. The chain costs one link — five compression calls — per 64 tokens
   and a child's key follows from its parent's.
@@ -131,7 +132,7 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
 
 ```
 DIR/
-  SPARKPLUG-SSD-PREFIX-CACHE     marker; a non-empty DIR without it is refused, never adopted
+  SPARKPLUG-SSD-PREFIX-CACHE     marker; a DIR without it that has more than ns-* and lost+found is refused, never adopted
   ns-<32 hex>/                   one namespace (the first 16 bytes of its digest)
     LOCK                         flock(LOCK_EX | LOCK_NB): one process per namespace
     MANIFEST-<generation>        snapshot + appended transactions; the only source of truth
@@ -147,7 +148,7 @@ little-endian:
 | 8 | 4 | `version` | 2 (1 had no prompt ends) |
 | 12 | 4 | `header_bytes` | 256 |
 | 16 | 4 | `kind` | 1 = KV strip, 2 = GDP checkpoint |
-| 20 | 4 | `segment_id` | the log segment this record was written to |
+| 20 | 4 | `segment` | the log segment this record was written to |
 | 24 | 8 | `offset` | its own offset in that segment (a record read from the wrong place fails here) |
 | 32 | 8 | `stored_bytes` | header + payload + zero padding |
 | 40 | 8 | `payload_bytes` | |
@@ -299,9 +300,9 @@ What the damage left is used (amendment of 2026-12-23, Q13):
   restore point.
 - **No write amplification.** Records are immutable and block-aligned; space returns by hole punching
   and by unlinking empty log segments. Nothing is ever rewritten.
-- **Stale namespaces first.** Other `ns-*` directories of `DIR` count against the budget and are deleted
+- **Stale namespaces first.** Other `ns-*` directories of `DIR` count against the budget and are emptied
   oldest first, whole, when the active namespace needs their room — never while another process holds
-  their lock, and only files of this format are removed.
+  their lock, and only files of this format are removed. The directory and its `LOCK` stay.
 - **A free-space reserve** (default 16 GiB): no chunk is written that would leave the filesystem with
   less, and restore points are given up for it as for the budget, also by an open. `DIR` shares the root
   filesystem on Spark A, and when others fill that, the SSD prefix cache makes way.
@@ -402,7 +403,8 @@ prompt would resume from what the pool has besides its slots.
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
   ([Measured](#measured-on-spark-a)).
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
-  passes through until an adapter needs it.
+  passes through until an adapter needs it. (2026-12-23: the dense models have none. With them `--ssd-cache` is
+  not used, and the log says so.)
 - **The very end of the prompt is worth a restore however little it gains.** A prefill pass costs the same
   whatever its length: 73 ms of TTFT for 33 rows, against 17 ms for a request that starts with its first
   decode step `[MEASURED: ADR-006, amendment]`. So a prompt that was here before resumes at its last token and
