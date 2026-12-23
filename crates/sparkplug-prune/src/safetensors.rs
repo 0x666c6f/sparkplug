@@ -49,6 +49,8 @@ pub struct Checkpoint {
     shards: Vec<(PathBuf, File)>,
     tensors: BTreeMap<String, TensorInfo>,
     id: [u8; 16],
+    /// `params.json`, when the checkpoint is a directory that has one.
+    params: Option<PathBuf>,
     pattern: Option<String>,
 }
 
@@ -127,17 +129,15 @@ impl Checkpoint {
             }
             shards.push((p, f));
         }
-        let pattern = if is_dir {
-            std::fs::read(path.join("params.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| v.get("hybrid_layer_pattern").and_then(|p| p.as_str()).map(str::to_string))
-        } else {
-            None
-        };
+        let params = is_dir.then(|| path.join("params.json")).filter(|p| p.is_file());
+        let pattern = params
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("hybrid_layer_pattern").and_then(|p| p.as_str()).map(str::to_string));
         let mut id = [0u8; 16];
         id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        Ok(Checkpoint { root: path.to_path_buf(), shards, tensors, id, pattern })
+        Ok(Checkpoint { root: path.to_path_buf(), shards, tensors, id, params, pattern })
     }
 
     pub fn root(&self) -> &Path {
@@ -146,6 +146,11 @@ impl Checkpoint {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// The files it was opened from: the shards, and `params.json` of a directory that has one.
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.shards.iter().map(|(path, _)| path.clone()).chain(self.params.clone()).collect()
     }
 
     pub fn tensors(&self) -> &BTreeMap<String, TensorInfo> {
@@ -406,6 +411,10 @@ impl ExpertSource for SafetensorsSource {
     fn source_id(&self) -> [u8; 16] {
         self.ckpt.id()
     }
+
+    fn files(&self) -> Vec<PathBuf> {
+        self.ckpt.files()
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +482,28 @@ mod tests {
         let src = SafetensorsSource::open(&dir).unwrap();
         assert_eq!(src.layers().iter().map(|l| l.layer_id).collect::<Vec<_>>(), vec![3, 40]);
         assert_eq!(src.source_id(), Checkpoint::open(&dir).unwrap().id());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_files_of_a_checkpoint_are_those_it_was_opened_from() {
+        let dir = tmp("files");
+        let geom = FfnGeom::new(64, 32, 32);
+        let layers = [("layers.0".to_string(), LayerFixture::generate(0, PayloadKind::Mxfp4, geom, 2, 1, 0.2))];
+        let shard = write_checkpoint(&dir, &layers).unwrap();
+        // A second shard, first in the order of the names, and a file that no reader looks at.
+        let first = dir.join("a.safetensors");
+        std::fs::write(&first, encode_safetensors(&[("norm.weight".to_string(), "F32", vec![4], vec![0u8; 16])])).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+        let files = |path: &Path| SafetensorsSource::open(path).unwrap().files();
+        assert_eq!(files(&dir), [first.clone(), shard.clone()]);
+        // `params.json` is one of them, with a pattern or without.
+        let params = dir.join("params.json");
+        for text in [r#"{"hybrid_layer_pattern": "M"}"#, r#"{"dim": 32}"#] {
+            std::fs::write(&params, text).unwrap();
+            assert_eq!(files(&dir), [first.clone(), shard.clone(), params.clone()], "{text}");
+        }
+        assert_eq!(files(&shard), [shard], "a shard on its own is opened without its directory");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

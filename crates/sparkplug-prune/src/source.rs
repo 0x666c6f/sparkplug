@@ -1,7 +1,7 @@
 //! Where dense expert records come from: a SafeTensors checkpoint, the expert tensors of a
 //! `.splug` artifact, or synthetic fixtures. Every source hands out records in the dense layout
 //! of [`RecordLayout::dense`], so the analyzer and the repacker never see a container format.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{PruneError, Result};
 use crate::fixture::LayerFixture;
@@ -60,6 +60,12 @@ pub trait ExpertSource: Sync {
 
     /// Sixteen bytes identifying the source; all zero when it has no stable identity.
     fn source_id(&self) -> [u8; 16];
+
+    /// The files that are read for it, none for a source in memory: what is made from the source must
+    /// not be written over one of them.
+    fn files(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// `m` of `n` expert ids, evenly spaced and centred: `⌊(i + ½)·n / m⌋`. For 64 of 512 these are
@@ -197,6 +203,7 @@ mod tests {
         assert_eq!(scan_record_rows(&rec, &layout).unwrap()[0].zero.count_ones(), 256, "the up_proj planes of a down-only read are zero");
         assert!(src.read(0, 4, Parts::All, &mut rec).is_err() && src.read(1, 0, Parts::All, &mut rec).is_err());
         assert_ne!(src.source_id(), [0; 16]);
+        assert!(src.files().is_empty(), "a source in memory is read from no file");
         assert_eq!(src.source_id(), FixtureSource::new(vec![("x".into(), fx)]).source_id(), "the identity is the content");
     }
 }

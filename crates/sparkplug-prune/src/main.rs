@@ -1,6 +1,7 @@
 //! `sparkplug-prune`: analyse, repack and verify dead hidden units of MoE experts, and calibrate how
 //! many of them a router reads. CPU only; the sources are opened read-only.
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -93,7 +94,7 @@ struct AnalyzeArgs {
 struct RepackArgs {
     /// A SafeTensors checkpoint (directory or shard) or a .splug artifact; opened read-only
     source: PathBuf,
-    /// The prune pack to write
+    /// The prune pack to write; it takes the place of an earlier pack, and of no other file
     #[arg(short, long, value_name = "FILE")]
     output: PathBuf,
     /// Write masks and index tables only, no compacted records
@@ -275,13 +276,30 @@ struct SelftestArgs {
     threads: usize,
 }
 
-fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes).map_err(|e| PruneError::io(path.display(), e))
+}
+
+/// Refuses an output that is one of the files this command reads. They are compared as files, not as
+/// names: a detour, a symlink and a hard link lead to the same one. To be called before the work, at
+/// the end of which that file would be gone.
+fn keep_inputs(output: &Path, inputs: &[PathBuf]) -> Result<()> {
+    let file = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let Some(there) = file(output) else { return Ok(()) };
+    match inputs.iter().find(|p| file(p) == Some(there)) {
+        Some(input) => {
+            Err(PruneError::invalid(format!("{} is an input of this command ({}): give the output another name", output.display(), input.display())))
+        }
+        None => Ok(()),
+    }
 }
 
 fn cmd_analyze(a: AnalyzeArgs) -> Result<ExitCode> {
     let src = source::open(&a.source)?;
     eprintln!("{}", src.describe());
+    if let Some(json) = &a.json {
+        keep_inputs(json, &src.files())?;
+    }
     let opts = AnalyzeOptions {
         epsilon: a.epsilon,
         companions: a.companions,
@@ -319,6 +337,8 @@ fn cmd_analyze(a: AnalyzeArgs) -> Result<ExitCode> {
 fn cmd_repack(a: RepackArgs) -> Result<ExitCode> {
     let src = source::open(&a.source)?;
     eprintln!("{}", src.describe());
+    let inputs: Vec<PathBuf> = src.files().into_iter().chain(a.masks_from.clone()).collect();
+    keep_inputs(&a.output, &inputs)?;
     let opts = RepackOptions {
         policy: Policy { granularity: a.granularity, min_gain_bytes: a.min_gain, census: a.census },
         masks_only: a.masks_only,
@@ -471,6 +491,10 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
 }
 
 fn cmd_calibrate(a: CalibrateArgs) -> Result<ExitCode> {
+    if let Some(json) = &a.json {
+        let inputs: Vec<PathBuf> = a.pack.iter().chain([&a.trace]).cloned().collect();
+        keep_inputs(json, &inputs)?;
+    }
     let trace = RouteTrace::open(&a.trace)?;
     eprintln!("{}", trace.describe());
     let replay = Replay::new(&trace, &a.unpruned_blocks)?;
