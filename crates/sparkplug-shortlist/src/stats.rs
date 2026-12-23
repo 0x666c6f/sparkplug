@@ -70,7 +70,8 @@ impl StepBytes {
 impl ByteModel {
     /// Bytes of the full-vocabulary pass.
     pub fn full(&self) -> f64 {
-        (self.vocab * self.dim) as f64 * self.exact_bits / 8.0
+        // The product of the sides as doubles: the same bits as that of the counts wherever that is a count.
+        self.vocab as f64 * self.dim as f64 * self.exact_bits / 8.0
     }
 
     /// Bytes of rescoring `rows` candidates that lie in `tiles` tiles.
@@ -236,6 +237,18 @@ mod tests {
         assert_eq!(tally.bytes(&by_tile).rescore, tally.mean_tiles() * 16.0 * 6_144.0);
         // INT4-g32 as the exact head: a tile is the 28,416 bytes of WEIGHT_FORMAT.md.
         assert_eq!(ByteModel { exact_bits: 4.625, ..by_tile }.rescore(1.0, 1.0), 28_416.0);
+    }
+
+    #[test]
+    fn a_head_of_any_size_has_its_bytes() {
+        // The sides are any numbers a caller writes: their product is taken where it cannot leave the range.
+        let model = |vocab: usize, dim: usize| ByteModel { vocab, dim, screen_bytes: 0, exact_bits: 16.0, tile_reads: false };
+        assert_eq!(model(usize::MAX, 2).full(), usize::MAX as f64 * 4.0);
+        assert_eq!(model(1 << 40, 1 << 40).full(), 2f64.powi(81));
+        // As long as the product is a count, it is the product of the counts, bit for bit.
+        for (vocab, dim) in [(262_144, 3_072), (131_072, 3_072), (94_906_267, 94_906_265), (1, 1), (0, 7)] {
+            assert_eq!(model(vocab, dim).full().to_bits(), ((vocab * dim) as f64 * 16.0 / 8.0).to_bits(), "[{vocab}, {dim}]");
+        }
     }
 
     #[test]
