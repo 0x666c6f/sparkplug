@@ -23,11 +23,20 @@ impl Matrix {
     pub fn load(m: &Mem, w: &SpkWeight) -> Result<Matrix, BackendError> {
         let (n, k) = (w.n as usize, w.k as usize);
         let bytes = m.read(w.dev, w.bytes as usize)?;
+        // The shape and the size are a descriptor's: the tiles of the shape have to be there. A tile has fewer than
+        // 2^39 bytes and a tensor fewer than 2^28 tiles, so the product is one of 64 bits.
+        let tiles = |stride: u64, what: &str| {
+            if (bytes.len() as u64) < (n / 16) as u64 * stride {
+                invalid(format!("{what} weight shorter than its shape"))
+            } else {
+                Ok(())
+            }
+        };
         match TensorFormat::from_u16(w.format as u16) {
-            Some(TensorFormat::Int4G32T16) => Ok(Matrix::Group(layouts::int4_decode(&bytes, n, k))),
-            Some(TensorFormat::Mxfp8T16) => Ok(Matrix::Group(layouts::mxfp8_decode(&bytes, n, k))),
+            Some(TensorFormat::Int4G32T16) => tiles(layouts::int4_stride(k as u64), "INT4").map(|()| Matrix::Group(layouts::int4_decode(&bytes, n, k))),
+            Some(TensorFormat::Mxfp8T16) => tiles(layouts::mxfp8_stride(k as u64), "MXFP8").map(|()| Matrix::Group(layouts::mxfp8_decode(&bytes, n, k))),
             Some(TensorFormat::RawBf16) => {
-                if bytes.len() < n * k * 2 {
+                if (bytes.len() as u128) < n as u128 * k as u128 * 2 {
                     return invalid("BF16 weight shorter than its shape");
                 }
                 Ok(Matrix::Dense { n, k, w: layouts::bf16_decode(&bytes[..n * k * 2]) })

@@ -52,7 +52,8 @@ class TheGuide(unittest.TestCase):
                 self.assertIn(f"`{verb.upper()} {path}`", GUIDE)
         table = {name for line in re.findall(r"^\| (.*?) \| `(?:GET|POST) ", GUIDE, re.MULTILINE) for name in re.findall(r"`(\w+)`", line)}
         for kind in (sparkplug_client.Client, sparkplug_client.AsyncClient):
-            self.assertEqual({name for name in dir(kind) if not name.startswith("_")}, table)
+            self.assertEqual({name for name in dir(kind) if not name.startswith("_")}, table | {"close"})
+        self.assertIn("`close()`", GUIDE)  # the one method that asks the server nothing
 
     def test_it_has_every_chat_format(self):
         formats = {name: value for name, value in vars(sparkplug_client).items() if isinstance(value, sparkplug_client.ChatFormat)}

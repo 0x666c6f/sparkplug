@@ -289,8 +289,9 @@ impl TensorDesc {
     pub fn layer(&self) -> Option<BlockIdx> {
         (self.layer != LAYER_GLOBAL).then_some(self.layer)
     }
+    /// The dimensions that the descriptor has: `rank` of them, and of a damaged one no more than there are places.
     pub fn dims(&self) -> &[u32] {
-        &self.shape[..self.rank as usize]
+        &self.shape[..(self.rank as usize).min(self.shape.len())]
     }
 }
 
@@ -364,6 +365,31 @@ pub trait WeightStore: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `rank` is a field of a file: one that says more than the four places there are has those four, and no panic.
+    #[test]
+    fn a_rank_beyond_the_shape_has_the_dimensions_there_are() {
+        let d = |rank| TensorDesc {
+            name: String::new(),
+            role: 0,
+            layer: LAYER_GLOBAL,
+            format: 0,
+            section_index: 0,
+            rank,
+            offset: 0,
+            bytes: 0,
+            shape: [2, 3, 5, 7],
+            group: 0,
+            tile_rows: 0,
+            stride_bytes: 0,
+            sub_offsets: [0; 4],
+            aux: 0,
+            crc32c: 0,
+            flags: 0,
+        };
+        assert_eq!((d(0).dims(), d(2).dims(), d(4).dims()), (&[][..], &[2, 3][..], &[2, 3, 5, 7][..]));
+        assert_eq!((d(5).dims(), d(u16::MAX).dims()), (&[2, 3, 5, 7][..], &[2, 3, 5, 7][..]));
+    }
 
     #[test]
     fn role_and_format_codes_round_trip() {

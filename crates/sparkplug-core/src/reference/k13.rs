@@ -44,6 +44,9 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
         }
         // The screen's weights are a table of the artifact: decoded once while it is read-only.
         let (codes, params) = (a.q2_codes, a.q2_params);
+        if codes.bytes < v as u64 * d as u64 / 4 || params.bytes < v as u64 * d as u64 / 16 {
+            return invalid("Q2 screen: the tensors are shorter than the head's shape");
+        }
         let approx_w = m.memo(&[(codes.dev, codes.bytes), (params.dev, params.bytes)], ((v as u64) << 32) | d as u64, |m| {
             Ok(q2_decode(&m.read(codes.dev, codes.bytes as usize)?, &m.read(params.dev, params.bytes as usize)?, v, d))
         })?;

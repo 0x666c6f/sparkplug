@@ -67,6 +67,8 @@ WAIVED = {
     # `#[ignore]`: one reads a shard of each quantized release of Qwen4, one writes a table of up to 20 GB.
     "the_released_codes",
     "time_the_pages_of_the_table",
+    # `#[ignore]`: it asserts nothing, and its times mean something in a release build only.
+    "layouts::mxfp4_s2::tests::cpu_time_of_the_exponents_of_a_record",
     # Ignored in the test profile, where they take minutes: 150 tokens of Qwen4 at the released widths.
     "speculation_changes_no_token_at_the_released_widths",
     "speculation_changes_no_token_of_an_nvfp4_release_at_its_widths",

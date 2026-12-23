@@ -79,6 +79,17 @@ mod tests {
     const EXPERTS: usize = 3;
     const FORMATS: [u16; 3] = [TensorFormat::Fp8B128 as u16, TensorFormat::Nvfp4 as u16, TensorFormat::RawBf16 as u16];
 
+    /// A shape whose record has more bytes than 64 bits count has no record: the sizes were products that overflowed.
+    #[test]
+    fn a_shape_too_large_to_count_has_no_record() {
+        for (n_mid, k_lat) in [(0xC000_0000, 0xC000_0000), (0xD000_0000, 0xD000_0000), (0x8000_0000, 0x8000_0000), (0xFFFF_FFF0, 0xFFFF_FFF0)] {
+            for format in FORMATS {
+                assert!(nvfp4::record(format as u32, ExpertGeom { n_mid, k_lat }).is_none(), "{format} of [{n_mid}, {k_lat}]");
+            }
+        }
+        assert!(FORMATS.iter().all(|&format| nvfp4::record(format as u32, G).is_some()));
+    }
+
     fn put(m: &mut Mem, bytes: &[u8]) -> Dev {
         let at = m.alloc(bytes.len() as u64);
         m.write(at, bytes).unwrap();

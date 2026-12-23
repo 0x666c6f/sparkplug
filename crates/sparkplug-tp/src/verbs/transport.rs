@@ -296,6 +296,10 @@ impl Shared {
         let (start, mut spins) = (Instant::now(), 0);
         while self.outgoing[m].done.load(Ordering::Acquire) < seq {
             self.reap_all();
+            // What was taken from the adapter just now counts, whatever the clock says: a wait without time is a poll.
+            if self.outgoing[m].done.load(Ordering::Acquire) >= seq {
+                break;
+            }
             if self.aborted() {
                 return Err(TpError::Aborted);
             }

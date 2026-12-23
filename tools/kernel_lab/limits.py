@@ -799,7 +799,7 @@ def k14(g, rows, logits=False):
     return out
 
 
-W2_ROUND, W2_TILE, W2_MAX_ROWS, W2_MOST_ROUTES = 32, 256, 16, 64  # l2_sparse_w2.cu kRound, kTile, kMaxRows, kMaxTopK
+W2_ROUND, W2_TILE, W2_MAX_ROWS, W2_MOST_ROUTES = 32, 256, 16, 32  # l2_sparse_w2.cu kRound, kTile, kMaxRows, kMaxTopK
 W2_MOST_HIDDEN = 4096  # SPK_M2_W2_MAX_MID
 
 

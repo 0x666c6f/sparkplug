@@ -5,14 +5,15 @@ import json
 import logging
 import random
 import ssl
+import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Type, TypeVar, Union
 from urllib.parse import quote, urlsplit
 
 from ._answers import Tokens
-from ._errors import BadRequestError, NotFoundError, SparkplugError, TransportError, error_of_reply
+from ._errors import BadRequestError, DeadlineExceeded, NotFoundError, SparkplugError, TimedOut, TransportError, error_of_reply
 from ._formats import Control, Prompt
 from ._http import Reply, request_bytes, seconds_of
-from ._net import Address, AsyncConnection, BlockingConnection
+from ._net import Address, AsyncConnection, BlockingConnection, Pool
 
 VERSION = "0.1.0"
 
@@ -22,6 +23,9 @@ T = TypeVar("T")
 
 #: The server has no room for a request now, or is starting or shutting down.
 TRY_AGAIN = (429, 503)
+#: What does the same when the server gets it twice, besides every GET. A request that generates does not: the
+#: server may be at work on it, and a second one would take a second place there and cost as much again.
+SAME_TWICE = ("/tokenize", "/detokenize")
 #: Seconds. A server that wants more patience than this gets its error through to the caller.
 LONGEST_PAUSE = 60.0
 
@@ -43,6 +47,13 @@ def limit(name: str, seconds: Optional[float]) -> Optional[float]:
     return None if seconds is None or seconds >= 2**31 / 1000 else seconds
 
 
+def kept(keep_alive: int) -> int:
+    """How many connections a client keeps."""
+    if isinstance(keep_alive, bool) or not isinstance(keep_alive, int) or keep_alive < 0:
+        raise ValueError(f"keep_alive is a number of connections, 0 or more, not {keep_alive!r}")
+    return keep_alive
+
+
 class Core:
     def __init__(
         self,
@@ -54,6 +65,8 @@ class Core:
         connect_timeout: Optional[float],
         retries: int,
         tls: Optional[ssl.SSLContext],
+        keep_alive: int = 0,
+        deadline: Optional[float] = None,
     ) -> None:
         url = urlsplit(base_url)
         if "@" in url.netloc:
@@ -70,12 +83,14 @@ class Core:
             tls = ssl.create_default_context()
         port = url.port if url.port is not None else 443 if tls else 80
         self._connection = connection
-        self._address = Address(host, port, tls, limit("connect_timeout", connect_timeout), limit("timeout", timeout))
+        self._address = Address(host, port, tls, limit("connect_timeout", connect_timeout), limit("timeout", timeout), limit("deadline", deadline))
+        # None: every request has a connection of its own, and the server closes it after the answer.
+        self._pool = Pool(kept(keep_alive)) if kept(keep_alive) else None
         # OpenAI's clients want the address with `/v1`; here the paths have it.
         self._path = quote(url.path.rstrip("/").removesuffix("/v1").rstrip("/"), safe="/%:@!$&'()*+,;=")
         self.base_url = f"{url.scheme}://{url.netloc}{self._path}"
         netloc = url.netloc if url.netloc.isascii() else f"{host}:{port}"
-        self._headers = {"Host": netloc, "User-Agent": f"sparkplug-client/{VERSION}", "Connection": "close"}
+        self._headers = {"Host": netloc, "User-Agent": f"sparkplug-client/{VERSION}", "Connection": "keep-alive" if self._pool is not None else "close"}
         if api_key is not None:
             if not api_key.isascii() or not api_key.isprintable():
                 raise ValueError("api_key has characters that no HTTP header can have")
@@ -86,28 +101,63 @@ class Core:
 
     # -- Requests -------------------------------------------------------------------------------------
 
-    async def _attempt(self, request: bytes) -> Reply:
-        """Sends a request and reads the head of the reply."""
-        connection = await self._connection.open(self._address)
-        reply = Reply(connection)
-        try:
-            unsent = None
-            try:
-                await connection.send(request)
-            except TransportError as e:
-                # A server that will not have the request may answer before it has read all of it.
-                unsent = e
-            try:
-                await reply.head()
-            except TransportError as e:
-                raise unsent or e
-            return reply
-        except BaseException:
-            reply.close()
-            raise
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.close()
 
-    async def open(self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,)) -> Reply:
-        """The reply to a request, of which only the head is read yet. The caller closes it."""
+    def begin(self) -> Optional[float]:
+        """When a request that begins now is to be over, on the monotonic clock. None: whenever."""
+        return None if self._address.deadline is None else time.monotonic() + self._address.deadline
+
+    async def _connect(self, until: Optional[float]) -> "tuple[Any, bool]":
+        """A connection for the next request, and whether it is one that was kept."""
+        while self._pool is not None and (connection := self._pool.take()):
+            # The server may have closed it meanwhile. Then it has seen nothing of this request, which goes over a new one.
+            if await connection.alive():
+                connection.until = until
+                return connection, True
+            connection.close()
+        return await self._connection.open(self._address, until), False
+
+    async def _attempt(self, request: bytes, same_twice: bool, until: Optional[float]) -> Reply:
+        """Sends a request and reads the head of the reply.
+
+        Over a connection that was kept, the request can meet a server that has just closed it. It is sent again over
+        a new one, once and without a word, if nothing of an answer has come and the server cannot have begun with it:
+        not all of it was written, or it is one that does the same twice (`same_twice`). A request that generates is
+        neither once it is written: the server may have it, and then the error goes to the caller."""
+        while True:
+            connection, reused = await self._connect(until)
+            reply = Reply(connection)
+            try:
+                unsent = None
+                try:
+                    await connection.send(request)
+                except TransportError as e:
+                    # A server that will not have the request may answer before it has read all of it.
+                    unsent = e
+                try:
+                    await reply.head()
+                except TransportError as e:
+                    error = unsent or e
+                    if reused and not reply.begun and not isinstance(error, TimedOut) and (same_twice or connection.unsent):
+                        log.debug("%s: the connection was closed meanwhile, trying a new one", error)
+                        reply.close()
+                        continue
+                    raise error
+                if unsent is None:
+                    reply.pool = self._pool
+                return reply
+            except BaseException:
+                reply.close()
+                raise
+
+    async def open(
+        self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,), until: Optional[float] = None
+    ) -> Reply:
+        """The reply to a request, of which only the head is read yet. The caller closes it. `until`: the deadline of
+        the call this is a part of, if it is not the first part."""
+        until = until or self.begin()
         headers, content = dict(self._headers), b""
         if body is not None:
             content = _utf8(json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
@@ -117,7 +167,7 @@ class Core:
         request = request_bytes(method, self._path + path, headers, content)
         attempt = 0
         while True:
-            reply = await self._attempt(request)
+            reply = await self._attempt(request, method == "GET" or path in SAME_TWICE, until)
             if reply.status in expected:
                 return reply
             try:
@@ -129,64 +179,78 @@ class Core:
             if error.status not in TRY_AGAIN or attempt >= self._retries or seconds is None:
                 raise error
             attempt += 1
+            if until is not None and time.monotonic() + seconds >= until:
+                # The next try would begin after the end. Nobody waits for that.
+                message = f"the request cannot be sent again within its deadline of {self._address.deadline:g} s: {error}"
+                raise DeadlineExceeded(message) from error
             log.info("%s: trying again in %.1f s (%d of %d)", error, seconds, attempt, self._retries)
             await self._connection.sleep(seconds)
 
-    async def fetch(self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,)) -> bytes:
-        reply = await self.open(method, path, body, expected)
+    async def fetch(
+        self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,), until: Optional[float] = None
+    ) -> bytes:
+        reply = await self.open(method, path, body, expected, until)
         try:
             return await reply.body()
         finally:
             reply.close()
 
     async def ask(
-        self, method: str, path: str, read: "Callable[[Any], T]", body: Optional[Mapping[str, Any]] = None, expected: "tuple[int, ...]" = (200,)
+        self,
+        method: str,
+        path: str,
+        read: "Callable[[Any], T]",
+        body: Optional[Mapping[str, Any]] = None,
+        expected: "tuple[int, ...]" = (200,),
+        until: Optional[float] = None,
     ) -> T:
         """What `read` makes of the JSON that a request is answered with."""
-        return understood(await self.fetch(method, path, body, expected), lambda reply: read(json.loads(reply)))
+        return understood(await self.fetch(method, path, body, expected, until), lambda reply: read(json.loads(reply)))
 
     async def generate(self, path: str, read: "Callable[[Any], T]", body: Dict[str, Any]) -> T:
         """Asks for an answer in one piece."""
+        until = self.begin()
         try:
-            return await self.ask("POST", path, read, await self._ready(body))
+            return await self.ask("POST", path, read, await self._ready(body, until), until=until)
         except NotFoundError:
             self._found_model = None  # The server may have been started again with another one.
             raise
 
-    async def _ready(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    async def _ready(self, body: Dict[str, Any], until: Optional[float] = None) -> Dict[str, Any]:
         """Names the model of a request that names none: the client's, else the one the server has. A prompt
         that is laid out goes there as tokens: a text could not say which of its words are control tokens."""
         if isinstance(body.get("prompt"), Prompt):
-            body = {**body, "prompt": (await self.tokenize({"prompt": body["prompt"]})).tokens}
+            body = {**body, "prompt": (await self.tokenize({"prompt": body["prompt"]}, until)).tokens}
         if "model" in body:
             return body
         model = self._model or self._found_model
         if model is None:
             # `_found_model` may be gone again before the next line: another thread has just been told that there is no such model.
-            model = self._found_model = await self.ask("GET", "/v1/models", lambda raw: raw["data"][0]["id"])
+            model = self._found_model = await self.ask("GET", "/v1/models", lambda raw: raw["data"][0]["id"], until=until)
         return {"model": model, **body}
 
     # -- Tokens ---------------------------------------------------------------------------------------
 
-    async def tokenize(self, body: Dict[str, Any]) -> Tokens:
+    async def tokenize(self, body: Dict[str, Any], until: Optional[float] = None) -> Tokens:
         """What `/tokenize` says of a text or a conversation. Of a prompt that is laid out it is asked for
         each text, since no token goes across the ends of one. The control tokens have to be where the
         format says: else the server has another model, and would read something else in the prompt."""
         prompt = body.get("prompt")
+        until = until or self.begin()
         if not isinstance(prompt, Prompt):
-            return await self.ask("POST", "/tokenize", Tokens.of, body)
+            return await self.ask("POST", "/tokenize", Tokens.of, body, until=until)
         ids = prompt.format.control_tokens
         parts = [part for piece in prompt.pieces for part in ([piece] if isinstance(piece, Control) else prompt.format.apart(piece))]
         controls = list(dict.fromkeys(part for part in parts if isinstance(part, Control)))
         try:
-            names = await self.ask("POST", "/detokenize", lambda raw: raw["prompt"], {"tokens": [ids[name] for name in controls]})
+            names = await self.ask("POST", "/detokenize", lambda raw: raw["prompt"], {"tokens": [ids[name] for name in controls]}, until=until)
         except BadRequestError:
             names = None  # It has fewer tokens than that.
         if names != "".join(controls):
             raise ValueError(f"this is a prompt for {prompt.format.name}, and the server has a model with other control tokens")
         # A prompt without any text is asked for as well: the reply says how long one can be.
         texts = list(dict.fromkeys(part for part in parts if not isinstance(part, Control))) or [""]
-        replies = {text: await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}) for text in texts}
+        replies = {text: await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}, until=until) for text in texts}
         tokens: List[int] = []
         strings: List[str] = []
         for part in parts:
@@ -198,9 +262,10 @@ class Core:
     # -- Streams --------------------------------------------------------------------------------------
 
     async def stream(self, path: str, body: Dict[str, Any], options: Mapping[str, Any]) -> Reply:
-        """Asks for an answer as it is written."""
+        """Asks for an answer as it is written. The deadline of the request is that of the stream, to its last piece."""
+        until = self.begin()
         try:
-            return await self.open("POST", path, {**await self._ready(body), "stream": True, **options})
+            return await self.open("POST", path, {**await self._ready(body, until), "stream": True, **options}, until=until)
         except NotFoundError:
             self._found_model = None
             raise
@@ -214,6 +279,8 @@ async def next_item(reply: Reply, reader: Any) -> Any:
             raise TransportError("the server closed the connection in the middle of its answer")
         if data is None or data == "[DONE]":
             reader.over = True
+            # After the last event the body ends, and a connection is kept only when that is read too.
+            await reply.end()
             return None
         return understood(data, lambda event: reader.take(json.loads(event)))
     except SparkplugError as e:

@@ -26,8 +26,7 @@ use crate::collective::{channels, Collectives, Op, Stats};
 use crate::projection::PRACTICAL_GB_S;
 use crate::rankops::Rng;
 use crate::rankview::{
-    stage_launches, stage_launches_head, Accounting, Collective, ExchangePoint, Ffn, Head, Mixer, Plan, Read, Site, Split, Stage, StepShape, Tensor,
-    DRAFT_EXPERTS, RANKS,
+    stage_launches, stage_launches_head, Accounting, Collective, ExchangePoint, Ffn, Head, Mixer, Plan, Read, Site, Split, Stage, StepShape, Tensor, RANKS,
 };
 use crate::simlink::{ms_from_ps, Ps, SimFabric, Wire};
 use crate::TpError;
@@ -192,8 +191,7 @@ impl Program {
             let instances = plan.stage_instances(at, shape) as f64;
             let mean: [f64; RANKS] =
                 std::array::from_fn(|rank| ledger.entries.iter().filter(|e| e.name == role).map(|e| e.rank(rank, accounting)).sum::<f64>() / instances);
-            let distinct =
-                if t.read == Read::Experts { plan.distinct_experts(shape.rows()) } else { ((DRAFT_EXPERTS * shape.slots) as f64).min(t.rows as f64) };
+            let distinct = if t.read == Read::Experts { plan.distinct_experts(shape.rows()) } else { plan.draft_experts(shape.slots) };
             let drawn = expert_bytes(plan, t, draw_count(distinct, rng), accounting, rng);
             std::array::from_fn(|rank| (all[rank] - mean[rank]).max(0.0) + drawn[rank])
         };
@@ -569,13 +567,20 @@ pub fn base_us_at(plan: &Plan, shape: &StepShape, schedule: Schedule, accounting
     greatest_base_us(target_ms, |base_ps| run(&program, Wire { base_ps, bits_per_s }, 4).step_ms())
 }
 
-/// The base time, in µs, up to which `step_ms` of it is less than `target_ms`. Found by bisection,
+/// The base time, in µs, up to which `step_ms` of it is less than `target_ms`: 0 if it is not even without
+/// a base time, and infinite if it is with every base time that the clocks can count. Found by bisection,
 /// because an exchange stops hiding once the link takes longer than the work in front of it.
 pub(crate) fn greatest_base_us(target_ms: f64, step_ms: impl Fn(Ps) -> f64) -> f64 {
     // The step grows with the base time: bisect between no link time and 10 ms.
     let (mut low, mut high) = (0u64, 10_000_000_000u64);
     if step_ms(low) >= target_ms {
         return 0.0;
+    }
+    // Or between 10 ms and 20, and so on: a target that the step has not reached at the upper end is not
+    // reached there, and the end is no answer.
+    while step_ms(high) < target_ms {
+        let Some(twice) = high.checked_mul(2) else { return f64::INFINITY };
+        (low, high) = (high, twice);
     }
     while high - low > 1_000 {
         let middle = low + (high - low) / 2;
@@ -1082,6 +1087,30 @@ mod tests {
                 close(2.143e3 / ms, want, 0.06, "a long context");
             }
         }
+    }
+
+    /// The search ended where it began, at 10 ms, and gave those out: as the margin of a rate that leaves 19 ms
+    /// to an exchange, and of one that any link meets.
+    #[test]
+    fn a_margin_of_more_than_ten_milliseconds_is_found_and_one_without_end_is_infinite() {
+        // A step of 1 ms of work and 100 exchanges that it waits for.
+        let step_ms = |base_ps: Ps| 1.0 + 100.0 * ms_from_ps(base_ps);
+        for (target_ms, base_us) in [(0.5, 0.0), (1.0, 0.0), (3.0, 20.0), (1_000.0, 9_990.0), (1_001.0, 10_000.0), (1_002.0, 10_010.0), (2e9, 2e10 - 10.0)] {
+            let found = greatest_base_us(target_ms, step_ms);
+            assert!((found - base_us).abs() <= 2e-3, "a step of {target_ms} ms: {found} µs, not {base_us}");
+        }
+        assert_eq!(greatest_base_us(f64::INFINITY, step_ms), f64::INFINITY);
+        assert_eq!(greatest_base_us(1e30, step_ms), f64::INFINITY, "more than the clocks count");
+        // One token a second: 2,143 ms for a step of 12 ms with 111 exchanges.
+        let (plan, k2) = (Plan::nemochonk_nano(), StepShape::C1_K2);
+        let found = base_us_for_rate(&plan, &k2, Schedule::Blocking, Accounting::Lines, &GB10, 98e9, 1.0);
+        let step = |base_us: f64| {
+            run(&Program::new(&plan, &k2, Schedule::Blocking, Accounting::Lines, &GB10), Wire { base_ps: (base_us * 1e6) as Ps, bits_per_s: 98e9 }, 4).step_ms()
+        };
+        let target_ms = k2.tokens_per_step() * 1e3;
+        assert!(found > 19_000.0 && found < 19_500.0, "{found} µs");
+        assert!(step(found) < target_ms && step(found + 0.01) >= target_ms, "{} ms and {} ms around {target_ms} ms", step(found), step(found + 0.01));
+        assert_eq!(base_us_for_rate(&plan, &k2, Schedule::Overlapped, Accounting::Lines, &GB10, 98e9, 0.0), f64::INFINITY, "no rate at all is asked for");
     }
 
     /// Gate G-T3 of ADR-009 (c1: `speculative` ≥ 165 tok/s, `lossless_k0` ≥ 90 tok/s) in terms
