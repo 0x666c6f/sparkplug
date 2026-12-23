@@ -360,7 +360,8 @@ pub(crate) struct Shared {
     pub state: Mutex<State>,
     pub counters: Counters,
     pub free_chunks: Mutex<Vec<ChunkBuf>>,
-    pub read_buf: Mutex<AlignedBuf>,
+    /// Two: a restore verifies the records in one while the drive fills the other.
+    pub read_bufs: Mutex<[AlignedBuf; 2]>,
     pub hash_pool: rayon::ThreadPool,
     /// A write or flush failed.
     pub writes_disabled: AtomicBool,
@@ -683,28 +684,27 @@ impl Restore {
         Ok(self.position())
     }
 
-    /// Reads, verifies and delivers the plan in order, up to the first record that cannot be used.
+    /// Reads, verifies and delivers the plan in order, up to the first record that cannot be used. The
+    /// drive reads the run after the one that is being verified meanwhile: the thread of the request
+    /// waits for the drive and for the hashes at once, not for one and then the other.
     fn deliver(&mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<Option<Lost>, RestoreError> {
         let sh = self.sh.clone();
         let token_bytes = sh.layout.token_bytes() as usize;
-        let mut buf = sh.read_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bufs = sh.read_bufs.lock().unwrap_or_else(|e| e.into_inner());
+        let [buf, spare] = &mut *bufs;
+        let (mut buf, mut spare) = (buf, spare);
         let mut i = 0;
         // The records before this one are read one at a time.
         let mut singly = 0;
+        // The run at `i` was read ahead, into `buf`: where it ends, and what the drive said.
+        let mut ahead: Option<(usize, std::io::Result<()>)> = None;
         while i < self.plan.len() {
-            // A run: neighbours in one log segment, as much as the read buffer holds.
             let first = &self.plan[i];
-            let mut run = first.rec.loc.stored_bytes as usize;
-            let mut j = i + 1;
-            while i >= singly && j < self.plan.len() {
-                let (prev, next) = (&self.plan[j - 1].rec.loc, &self.plan[j].rec.loc);
-                if next.segment != prev.segment || next.offset != prev.end() || run + next.stored_bytes as usize > buf.len() {
-                    break;
-                }
-                run += next.stored_bytes as usize;
-                j += 1;
-            }
-            if let Err(error) = first.file.read_at(first.rec.loc.offset, &mut buf[..run]) {
+            let (j, read) = ahead.take().unwrap_or_else(|| {
+                let j = run_end(&self.plan, i, singly, buf.len());
+                (j, read_run(&self.plan[i..j], buf))
+            });
+            if let Err(error) = read {
                 add(&sh.counters.read_errors, 1);
                 if i >= singly {
                     // Which of the records the drive could not return it does not say, and the first of
@@ -722,11 +722,8 @@ impl Restore {
                 let error = RestoreError::Io(format!("{} at position {}: {error}", first.kind.name(), first.position));
                 return Ok(Some(Lost { position: first.position, error }));
             }
-            if !first.file.is_direct() {
-                first.file.drop_cache(first.rec.loc.offset, run as u64);
-            }
             let base = first.rec.loc.offset;
-            let data: &[u8] = &buf[..run];
+            let data: &[u8] = &buf[..(self.plan[j - 1].rec.loc.end() - base) as usize];
             let check = |p: &Planned| {
                 let at = (p.rec.loc.offset - base) as usize;
                 let bytes = &data[at..at + p.rec.loc.stored_bytes as usize];
@@ -734,8 +731,11 @@ impl Restore {
                 verify(&sh, p, bytes, strip)
             };
             let records = &self.plan[i..j];
-            let verdicts: Vec<Result<(), RecordError>> =
-                if records.len() > 1 { sh.hash_pool.install(|| records.par_iter().map(check).collect()) } else { vec![sh.hash_pool.install(|| check(first))] };
+            let next = (j < self.plan.len()).then(|| run_end(&self.plan, j, singly, spare.len()));
+            let read_next = || next.map(|end| read_run(&self.plan[j..end], spare));
+            let (verdicts, read): (Vec<Result<(), RecordError>>, _) = sh
+                .hash_pool
+                .install(|| rayon::join(|| if records.len() > 1 { records.par_iter().map(check).collect() } else { vec![check(first)] }, read_next));
             for (p, verdict) in records.iter().zip(verdicts) {
                 if let Err(error) = verdict {
                     self.quarantine(p);
@@ -754,6 +754,8 @@ impl Restore {
                 }
                 add(&sh.counters.restored_bytes, p.rec.loc.stored_bytes);
             }
+            ahead = next.zip(read);
+            std::mem::swap(&mut buf, &mut spare);
             i = j;
         }
         Ok(None)
@@ -803,6 +805,33 @@ impl Drop for Restore {
         let pin = self.pin.take();
         self.let_go(self.sh.lock(), pin);
     }
+}
+
+/// Where the run that begins with record `i` ends: neighbours in one log segment, as much as a read
+/// buffer of `room` bytes holds. The records before `singly` are read one at a time.
+fn run_end(plan: &[Planned], i: usize, singly: usize, room: usize) -> usize {
+    let mut run = plan[i].rec.loc.stored_bytes as usize;
+    let mut j = i + 1;
+    while i >= singly && j < plan.len() {
+        let (prev, next) = (&plan[j - 1].rec.loc, &plan[j].rec.loc);
+        if next.segment != prev.segment || next.offset != prev.end() || run + next.stored_bytes as usize > room {
+            break;
+        }
+        run += next.stored_bytes as usize;
+        j += 1;
+    }
+    j
+}
+
+/// One read of a run of neighbours, into the start of `buf`.
+fn read_run(run: &[Planned], buf: &mut [u8]) -> std::io::Result<()> {
+    let (first, last) = (&run[0], &run[run.len() - 1]);
+    let bytes = last.rec.loc.end() - first.rec.loc.offset;
+    first.file.read_at(first.rec.loc.offset, &mut buf[..bytes as usize])?;
+    if !first.file.is_direct() {
+        first.file.drop_cache(first.rec.loc.offset, bytes);
+    }
+    Ok(())
 }
 
 /// Every check a record passes before one of its bytes is used (ADR-008, "Reading"). `tokens` are
@@ -1083,7 +1112,7 @@ impl SsdPrefixCache {
             state: Mutex::new(state),
             counters: Counters::default(),
             free_chunks: Mutex::new(free_chunks),
-            read_buf: Mutex::new(AlignedBuf::new(sizes.read_buffer as usize)),
+            read_bufs: Mutex::new([AlignedBuf::new(sizes.read_buffer as usize), AlignedBuf::new(sizes.read_buffer as usize)]),
             hash_pool,
             writes_disabled: AtomicBool::new(false),
             distrusted: AtomicBool::new(false),
