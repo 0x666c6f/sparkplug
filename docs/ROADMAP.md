@@ -427,4 +427,7 @@ them changes a version 1 interface. All five have one, and each track says what 
    Three things are in the engine and have not run on a GPU: lookup drafts beside those of the MTP block
    (`--drafter hybrid`), and from [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) a drafter with three taps
    and packed scales for the MXFP4 experts (`--packed-scales`). `tools/eagle3_hass_train` trains such a drafter, and
-   `sparkplug export-taps` records the trunk for it. Nothing turns its shards into the trainer's own files yet.
+   `sparkplug export-taps` records the trunk for it. Since #119 the trainer's tools write trajectories as the input of
+   `export-taps`, turn its shards into the trainer's own files, and load the trunk from a `.splug` artifact. All of
+   that has been tested on tiny synthetic models only: no artifact of a real model has been read by the loader, and no
+   step of full size has run.

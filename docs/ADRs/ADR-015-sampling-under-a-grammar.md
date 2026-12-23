@@ -106,7 +106,7 @@ constraint is the same at every K and beside any neighbour.
   refused. What it keeps instead is what the model would have said.
 - A model that keeps writing what the grammar refuses, say line breaks where the grammar wants a space,
   makes every such step expensive. The count of refused tokens (`EngineStats::redrawn`) belongs into
-  `/metrics`, because it shows this. (2026-12-23: it is not there yet.)
+  `/metrics`, because it shows this. (2026-12-23: it is there since #112, as `sparkplug_constraint_redrawn_total`.)
 - **On the device it stays like this.** The specification for K13 and K14 (V2_GRAMMAR_CONSTRAINED.md §8) makes the
   same two draws there: masking first would cost every constrained step about as much as a refusal does, and give
   other tokens for the same seed, except in the three cases above.

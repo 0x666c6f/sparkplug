@@ -16,7 +16,8 @@ the argument:
 §4, [ADR-009](ADR-009-tp2-connectx7-gpu-rdma.md), [ADR-010](ADR-010-exl3-trellis-quantization.md) and
 [V2_IDEAS.md](../V2_IDEAS.md) §3.6 and §5.3, and refuses to print if one of them moves. "Table n" below
 is that tool's table n; its table 21 lists the figures quoted in prose. The only measurements it holds
-are M1's, quoted from [M1_NOTES.md](../M1_NOTES.md).
+are M1's, quoted from [M1_NOTES.md](../M1_NOTES.md). (2026-12-23: of ADR-009 the tool reproduces the figures as first
+written, and says so. It holds the 12.31 ms and 174.1 tok/s of the revised ADR-009 too, and makes no table from them.)
 
 **200 tok/s at c1 is adopted as the research target of version 2** (gate G-200), for the model the
 brief calls "Mistral 5 Nano 95B-A7B" — NemoChonk-Nano — and for dense models. The roofline says three

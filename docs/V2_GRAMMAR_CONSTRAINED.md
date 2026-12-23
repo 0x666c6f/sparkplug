@@ -689,8 +689,9 @@ What a step does with it:
 - **`ignore_eos` and a constraint** exclude each other, since a constrained text ends with a stop token.
 - **`EngineStats`** counts the tokens drawn again (`redrawn`) and the drafts of certain text by themselves
   (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
-  drafters achieve. `/metrics` does not show `redrawn` yet. It has the drafts of a window that ends with certain text
-  under `source="forced"` (`draft_tokens_total`, `draft_tokens_accepted_total`), those before that text included.
+  drafters achieve. `/metrics` has `redrawn` as `constraint_redrawn_total` since #112. It has the drafts of a window
+  that ends with certain text under `source="forced"` (`draft_tokens_total`, `draft_tokens_accepted_total`), those
+  before that text included.
 
 The engine lane tests its hook with constraints made for the tests (C-1 to C-7, ISO-7 to ISO-9 and ISO-11). Six more
 tests were written here before that hook was seen, for a trait of the same shape, and pass on it (CO-1 to CO-6 in
@@ -746,8 +747,6 @@ The decisions that a client meets are in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md
   a refusal. Whether that pays depends on how often there is one.
 - **An error of its own for a dead end.** The engine says it with `EngineError::Config`, which the server knows by
   its text.
-- **`/metrics`** should show `redrawn`. A model that keeps writing what the grammar
-  refuses is slow, and this is where one would see it.
 
 A constrained answer can still be cut: by `max_tokens` (`finish_reason: "length"`), by a `stop` string of the
 client, or by a cancellation. Only a text that ended by itself is certain to be complete.

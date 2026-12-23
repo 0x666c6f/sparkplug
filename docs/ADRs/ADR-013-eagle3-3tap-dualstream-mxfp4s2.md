@@ -409,7 +409,8 @@ The validator works over ops in issue order, the way stream capture builds the g
 **2026-12-23:** the validator takes the form of a program for granted. A node that is launched twice, or a range
 with its ends the wrong way round, can hide a race from it. `check` in `sparkplug-dualstream` looks at the form
 first (`well_formed`). `sources` names the launch that wrote each byte that another one reads: that finds launches
-that are ordered the wrong way round, which is no race.
+that are ordered the wrong way round, which is no race. Of a program that fails, `check` puts no more findings into
+words than a program may have ops (`MOST`), and says how many more there are.
 
 G-DS1 (passed, CPU) covers it. `Split::DUAL` validates over GDP and DSA blocks, with and without L4, and
 one stream needs no edges. Each wrong variant is caught where it should be:
@@ -517,7 +518,7 @@ the offsets, `aux` and the group, so it could pack what was in the place of the 
 right. `validate_desc` also refuses sizes that do not fit 64 bits (701475a), a fourth dimension and a tile size
 (c19e9a1). An error names the field, or the expert and the row (`tests/malformed.rs`).
 
-G-MX1 (passed, CPU, 23 tests; 2026-12-23: 40) covers it. Decoded exponents are bit-identical to the original bytes for
+G-MX1 (passed, CPU, 23 tests; 2026-12-23: 41) covers it. Decoded exponents are bit-identical to the original bytes for
 the real geometry and two small ones, including NaN exponents (255) and forced fallbacks. A real-geometry
 expert forward into a 64-way softmax gives a **KL of exactly 0.0**. A format-22 image passes the reader's
 checks and its expert rule, and `to_mxfp4` gives back the original bytes.
@@ -564,6 +565,9 @@ A load of 128 bits or fewer therefore needs a policy register for evict-first.
 `crates/sparkplug-cuda/kernels/spk_l2hint.cuh` holds the two policy makers and the loads, named by the
 bytes a thread gets: `spk_ld_stream4` to `spk_ld_stream32` (256 B, evict-first), `spk_ld_block4` to
 `spk_ld_block16` (256 B), `spk_ld_gather16` (sectors, evict-first) and the experimental `spk_ld_keep16`.
+(2026-12-23: and `spk_ld_keep16_ordered`, the same hint for what a kernel of the step wrote: it calls
+`spk_ld_stream16_early` with the evict-last policy, and so stays on its side of the wait. No kernel uses either of
+the two, and the helper table of `sparkplug-dualstream` knows both.)
 Its strings are the generator's (a test fails if they drift). With `SPARKPLUG_CUDA_BIN` set, nvcc
 compiles the header for `sm_121a` and the SASS keeps every hint (G-L1, passed).
 
@@ -836,8 +840,8 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights that the CPU
   HF inventory, `.splug` mapping and loader, forward, budget, graft, tap export and replay (58 tests,
   plus 4 ignored ones that read the published file). `sparkplug-mxfp4s2`: packing, record, a checked reader
   (`S2Tensor`), budget (23). `sparkplug-dualstream`: MoE programs and their time model, L2 hints (11; two are gated on
-  `SPARKPLUG_CUDA_BIN`). Its IR and validator are in `sparkplug_core::backend::lanes` (§3.2). (2026-12-23: 99, 40 and
-  44 tests. `sparkplug-dualstream` has the schedule of §3.3 too.)
+  `SPARKPLUG_CUDA_BIN`). Its IR and validator are in `sparkplug_core::backend::lanes` (§3.2). (2026-12-23: 129 and
+  4 ignored ones, 41, and 56 tests. `sparkplug-dualstream` has the schedule of §3.3 too.)
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
   treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the
   S2 checks, and the drafter loader calls both.

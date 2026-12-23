@@ -40,7 +40,7 @@ packages:
 | sparkplug-format | 72 |
 | sparkplug-cuda (host side) | 71 |
 | prod-bench | 46 |
-| sparkplug-exl3 | 45 |
+| sparkplug-exl3 | 45 (2026-12-23: 127) |
 | sparkplug-shortlist | 36 |
 | sparkplug-eagle3 | 19 |
 | sparkplug-dualstream | 13 |

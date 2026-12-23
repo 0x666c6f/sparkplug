@@ -76,7 +76,8 @@ transport seam and its verifier are `crates/sparkplug-tp`.
 - The last row is why it waited for G-D1, passed since: a second machine divides only the time a step spends streaming
   at the bound. Its TP = 1 column is measured ([M1_NOTES.md](M1_NOTES.md) §3: 16.4 ms, 12.7 ms of it at
   the bound); TP = 2 is ADR-009's first formula on that step `[ESTIMATE]`.
-- **Revised 2026-12-22.** This table and every "under TP = 2" on this page use ADR-009 as first written. It now
+- **Revised 2026-12-22.** This table, the 175.9 tok/s of §2, the TP = 2 column of §3.6 and every "under TP = 2" on
+  this page use ADR-009 as first written, as `tools/roofline_200tps.py` says of its own figures. ADR-009 now
   counts whole lines, what a rank waits for, and two sums behind every latent MoE: c1 `speculative` makes
   174.1 tok/s with the launch order of TP = 1 and 183.5 reordered, c1 `lossless_k0` 103.5 and 109.4, c8 491.5 and
   515.8 `[ESTIMATE]`. On the measured kernel times of today's engine c1 `speculative` goes from 111–117 to
@@ -331,8 +332,12 @@ MLPs of 14,336 and 28,672; vocabulary 128,256; 8.03 B and 70.55 B parameters.
   minor version); an encoder program whose projections and MLPs are K04 and whose attention is dense and
   bidirectional — the kernel family of §5.2 without the causal mask; image decoding and resizing on the
   host; a TTFT that grows by the encoder pass and by the image's positions.
-- **Unknown** `[UNVERIFIED]`: the encoder's structure — blocks, width, patch size, positions per image.
-  `tools/ckpt_inventory.py` can answer it from the SafeTensors headers; nobody has asked it to.
+- **The encoder's structure** was unknown when this was written. Since #123
+  [P6_PIXTRAL_VISION_SPEC.md](P6_PIXTRAL_VISION_SPEC.md) has it, read from the checkpoint: the blocks, the widths,
+  the patch size, the tensors and the preprocessing. A reference of the encoder and of the preprocessing runs on the
+  CPU (`sparkplug_core::reference::vision`, `vision_preprocess`), as the oracle a device encoder would be tested
+  against, and its tests run on synthetic weights. Nothing in the engine calls it, and the engine does not read
+  images yet: there is no converter change, no server change and no device code.
 - It ranks after the adapters because it shares their one missing kernel family and adds no tok/s.
 
 ### 5.5 Pre-emption, priorities, more than 16 requests (rank 10)

@@ -880,7 +880,7 @@ profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 |---|---:|---|
 | `Starting` | 503 | `{"status":"starting"}` |
 | `Ready`, `Busy` | 200 | `{"status":"ready","state":"Ready","queue_depth":0,"active":0,"max_concurrency":8,"uptime_s":12.3}` |
-| `Draining` | 503 | `{"status":"draining"}` |
+| `Draining`, `Stopped` | 503 | `{"status":"draining"}` |
 | `Failed` | 503 | `{"status":"failed","error":"…"}`, for the moment until the server exits with code 9. An engine that hangs or gives wrong answers counts as one that has failed |
 
 `active` and `queue_depth` are read at one moment: together they are at most min(`--max-concurrency`,
@@ -950,6 +950,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `head_audits_total` | counter | | screened steps checked against the full head (`--head-audit`) |
 | `head_audit_disagreements_total` | counter | | audited steps whose tokens the full head does not sample |
 | `sampler_steps_total` | counter | `site` (`graph`, `host`) | |
+| `constraint_redrawn_total` | counter | | tokens drawn again because a constraint did not allow the first one ([ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md)) |
 | `prefix_cache_lookups_total` | counter | `result` (`miss`, `repeat`, `continuation`) | |
 | `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |
 | `prefix_cache_restored_tokens_total` | counter | | |

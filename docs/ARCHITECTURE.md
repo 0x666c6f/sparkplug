@@ -950,6 +950,9 @@ Rules:
    does not fit the configured context is rejected before it is queued.
 2. **Arenas are position-indexed and contiguous.** Position `p` of KV layer `l` is at
    `kv_rows[l] + 528·p`; there is no block table, no paging, no indirection. Rollback is a length.
+   [ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md) proposes one pool of pages that all slots share, and would
+   supersede this rule. It is proposed, and nothing of it runs in the engine: what exists since #122 is its allocator
+   and K11 and K12 for the CPU that read through a page table, with their tests, beside the path described here.
 3. **State is device memory in every tier.** Whatever the residency of the weights, state, scratch and control
    are `cudaMalloc` memory (§5.2). `Backend::alloc` hides it: on the reference backend they are heap memory.
 4. **Unused weights can be reclaimed by the kernel.** Under tier A′, and under tier A where registration
