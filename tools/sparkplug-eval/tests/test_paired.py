@@ -304,7 +304,7 @@ class RefusedTest(PairedTest):
             ({}, ("--effort", "medium"), "--effort medium: NemoChonk-Nano knows low, high and max"),
             ({}, ("--profile", own), "the suite quote does not apply to NemoChonk-Nano"),
             ({"arch": "tiny_fixture"}, (), "no settings are known for tiny_fixture: name some with --profile"),
-            ({"recipe": "w4-custom"}, (), "`w4-custom` is not a stock recipe of NemoChonk-Nano"),
+            ({"recipe": "w4-custom"}, (), "`w4-custom` is not a judged recipe of NemoChonk-Nano"),
             ({"arch": "qwen4_moe", "recipe": "int4-fp8"}, (), "out of the stock-only scope. --reference-only runs it"),
             ({}, ("--extra-body", '{"x_mtp_k": 1}'), "x_mtp_k is set by the runs themselves"),
             ({}, ("--extra-body", '{"model": "other"}'), "model is set by the runs themselves"),
@@ -332,13 +332,13 @@ class RefusedTest(PairedTest):
             with self.assertRaisesRegex(kit.UsageError, "http:// only") if refused else contextlib.nullcontext():
                 self.assertIsNone(paired.check_server(target, args, settings))
 
-    def test_what_is_not_stock_runs_for_reference_and_is_not_judged(self):
+    def test_a_recipe_for_reference_only_runs_and_is_not_judged(self):
         with nemo(arch="qwen4_moe", recipe="int4-fp8", mtp_k=0, faults=["cache_hurts"]) as server:
             args = ("--reference-only", "--compare", "cache", "--suites", "json")
             self.assertEqual(self.run_paired(server, *args), kit.OK, self.err)
             self.assertEqual(self.run_paired(server, *args, "--gate"), kit.NOT_JUDGED)
         self.assertEqual(set(self.verdicts.values()), {kit.UNJUDGED})
-        self.assertIn("for reference only: `int4-fp8` is not a stock recipe", self.reasons["answers@cache"])
+        self.assertIn("for reference only: `int4-fp8` is not a judged recipe", self.reasons["answers@cache"])
         self.assertIn("**Answers are lost** with the prefix cache.", self.out, "it is said all the same")
 
 
