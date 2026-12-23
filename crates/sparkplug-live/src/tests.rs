@@ -5,6 +5,7 @@ use std::sync::{OnceLock, Weak};
 use std::time::Instant;
 
 use serde_json::Value;
+use sparkplug_core::telemetry::{Mode, SpanKind, StepShapeWord};
 
 use super::*;
 use crate::schema::{Frame, Phase, Snapshot};
@@ -309,6 +310,103 @@ fn the_thread_ends_when_it_holds_the_last_live_itself() {
     over.recv_timeout(patience).expect("it goes on after the drop");
     until("the end of the thread", || (Arc::strong_count(&engine) == 1).then_some(()));
     drop(viewer);
+}
+
+fn shared(engine: &Arc<Engine>) -> Shared {
+    let Sources { facts, weights, plan, .. } = sources(engine);
+    Shared::new(engine.clone(), facts, weights, plan)
+}
+
+/// As a panic does it, without the message.
+fn panics() {
+    std::panic::resume_unwind(Box::new("a tick"));
+}
+
+/// Whatever is wrong with one tick, the next one may be fine. In between there are no series: what stands still would say that all is
+/// well.
+#[test]
+fn a_tick_that_panics_is_not_the_last_one() {
+    let shared = shared(&Arc::new(engine()));
+    let text = || lock(&shared.series.text).clone();
+    lock(&shared.series.text).push_str("before 1\n");
+    let mut seen = vec![];
+    shared.ticks(&quick(), None, |_| {
+        seen.push(text());
+        let _numbers = shared.sampler(); // nobody else could lock them now
+        match seen.len() {
+            1 => panics(),
+            2 => lock(&shared.series.text).push_str("after 1\n"),
+            _ => shared.wake(|a| a.stop = true),
+        }
+    });
+    assert_eq!((seen, text()), (vec!["before 1\n".to_string(), String::new(), "after 1\n".to_string()], String::new()));
+    assert_eq!(shared.sampler().frame().seq, 0, "whoever asks for the numbers gets those there are");
+}
+
+/// A server that stops waits for its viewers, and they for the goodbye. It comes though not one tick goes well.
+#[test]
+fn the_goodbye_comes_without_the_numbers() {
+    let engine = Arc::new(engine());
+    let (shared, mut ticks) = (shared(&engine), 0);
+    let mut events = shared.events.subscribe();
+    let mut some = |watched: usize| {
+        shared.viewers.store(watched, SeqCst);
+        ticks = 0;
+        lock(&shared.alarm).stop = false;
+        shared.ticks(&quick(), None, |_| {
+            ticks += 1;
+            if ticks == 3 {
+                shared.wake(|a| a.stop = true);
+            }
+            panics();
+        });
+        std::iter::from_fn(|| events.try_recv().ok()).map(|e| (e.name, e.data.to_string())).collect::<Vec<_>>()
+    };
+    assert_eq!(some(1), [], "it goes on");
+    engine.drain(Duration::from_secs(5)).unwrap();
+    assert_eq!(some(1), vec![("bye", "{\"reason\":\"stopped\"}".to_string()); 3]);
+    assert_eq!(some(0), [], "nobody is there to hear it");
+}
+
+#[test]
+fn a_tick_comes_with_every_multiple_of_its_time() {
+    let ms = Duration::from_millis;
+    assert_eq!([0, 1, 249, 250, 1_797_926_400_100].map(|now| until_next(ms(250), now)), [250, 249, 1, 250, 150].map(ms));
+    assert_eq!([Duration::ZERO, Duration::from_micros(999)].map(|every| until_next(every, 77)), [ms(1); 2]);
+    // The longest time there is, one that is a multiple of 2^64 ms, and a clock that says anything.
+    for every in [Duration::MAX, Duration::from_secs(1 << 61), Duration::from_secs(1 << 40)] {
+        assert!([0, 1_797_926_400_000].iter().all(|now| until_next(every, *now) > Duration::from_secs(1 << 39)), "{every:?}");
+        assert!(until_next(every, u64::MAX) > Duration::ZERO);
+    }
+}
+
+/// Nobody has to look at an engine that nobody watches: a time between two ticks may be as long as a time can be.
+#[test]
+fn a_time_beyond_all_measure_is_a_long_one() {
+    // 2^64 thousandths of a second, 125 times.
+    let forever = Duration::from_secs(1 << 61);
+    let engine = Arc::new(engine());
+    let live = Live::with(LiveConfig { idle_every: forever, ..quick() }, sources(&engine), None, None).unwrap();
+    until("the first tick", || (serde_json::from_str::<Snapshot>(&live.snapshot()).unwrap().frame.seq > 0).then_some(()));
+    // Whoever comes wakes the thread all the same.
+    let mut viewer = live.subscribe();
+    next_frame(&mut viewer);
+    next_frame(&mut viewer);
+}
+
+/// What is on record has been. A record that ends in the year 584,942 is wrong, and neither the frames nor the rates wait for it.
+#[test]
+fn a_record_of_an_impossible_time_holds_up_nothing() {
+    let engine = Arc::new(engine());
+    let live = Live::with(quick(), sources(&engine), None, None).unwrap();
+    let mut viewer = live.subscribe();
+    next_frame(&mut viewer);
+    let shape = StepShapeWord { batch: 1, graph_batch: 1, k: 0, rows: 1, n_emit: 1, n_acc: 0 }.pack();
+    engine.telemetry().span(SpanKind::DecodeStep, Mode::default(), 1_000_000, 0, Instant::now(), Duration::from_micros(u64::MAX), [5, shape, 0, 0]);
+    engine.submit(request(1, 40, 8)).unwrap().collect_blocking();
+    until("the tokens of both", || Some(next_frame(&mut viewer)).filter(|f| f.decode.tokens_total == 9));
+    assert!(live.request(1_000_000).is_some());
+    drop(live);
 }
 
 #[test]
