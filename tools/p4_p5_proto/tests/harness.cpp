@@ -1,5 +1,7 @@
 #include "harness.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -27,7 +29,44 @@ void ok(const char* fmt, ...) {
   fflush(stdout);
 }
 
+std::vector<bool> options(int argc, char** argv, const std::vector<const char*>& known) {
+  std::vector<bool> has(known.size());
+  for (int i = 1; i < argc; i++) {
+    const auto at = std::find_if(known.begin(), known.end(), [&](const char* k) { return strcmp(k, argv[i]) == 0; });
+    CHECK(at != known.end(), "what is `%s`?", argv[i]);
+    has[(size_t)(at - known.begin())] = true;
+  }
+  return has;
+}
+
+/* With SIGCHLD ignored, which a process inherits, wait() knows of no child and of no failure. */
+static void hear_of_children() { CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR, "signal: %s", strerror(errno)); }
+
+End end_of(const std::function<void()>& body) {
+  int out[2];
+  hear_of_children();
+  CHECK(pipe(out) == 0, "pipe: %s", strerror(errno));
+  fflush(stdout);
+  const pid_t child = fork();
+  CHECK(child >= 0, "fork: %s", strerror(errno));
+  if (child == 0) {
+    if (dup2(out[1], 1) < 0 || dup2(out[1], 2) < 0) _exit(126);
+    close(out[0]), close(out[1]);
+    body();
+    fflush(stdout);
+    _exit(0);
+  }
+  close(out[1]);
+  End end = {0, ""};
+  char part[512];
+  for (ssize_t n; (n = read(out[0], part, sizeof part)) > 0;) end.said.append(part, (size_t)n);
+  close(out[0]);
+  CHECK(waitpid(child, &end.status, 0) == child, "waitpid: %s", strerror(errno));
+  return end;
+}
+
 void parallel(const std::vector<std::function<void()>>& parts) {
+  hear_of_children();
   const char* const jobs = getenv("P4P5_JOBS");
   size_t room = jobs ? (size_t)max(atoi(jobs), 1) : 4, next = 0, running = 0;
   bool failed = false;
@@ -35,9 +74,9 @@ void parallel(const std::vector<std::function<void()>>& parts) {
   while (next < parts.size() || running) {
     if (next < parts.size() && running < room) {
       const pid_t child = fork();
-      CHECK(child >= 0, "fork");
+      CHECK(child >= 0, "fork: %s", strerror(errno));
       if (child == 0) {
-        const rlimit cpu = {600, 600};
+        const rlimit cpu = {600, 610}; /* SIGXCPU, which says what it is, and SIGKILL behind it */
         setrlimit(RLIMIT_CPU, &cpu);
         parts[next]();
         fflush(stdout);
@@ -46,7 +85,7 @@ void parallel(const std::vector<std::function<void()>>& parts) {
       next++, running++;
     } else {
       int status = 0;
-      wait(&status);
+      CHECK(wait(&status) > 0, "wait: %s", strerror(errno));
       if (WIFSIGNALED(status)) printf("FAILED: a part ended with signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
       failed = failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
       running--;
@@ -61,6 +100,13 @@ void run(Runtime& rt, Launcher launch, Call& c, const char* what) {
   /* W2 sets W1's queue back; its own is left to the next call's W1. The other lane's two are not touched. The
    * ring's state is zero between calls. */
   for (size_t i = 0; i < rt.next.bytes(); i++) CHECK(i / SPK_EXPERT_NEXT_BYTES == 1 || rt.next.as()[i] == 0, "%s left byte %zu of the queues at another value than zero", what, i);
+  /* Two calls that write nothing would agree. The garbage of `scribble` is -6,304 as BF16; a normed row has nothing near
+   * it. Smaller experts have shorter rows, and the buffer has room behind them. */
+  const uint16_t* const out = c.out.as<uint16_t>();
+  const size_t n = (size_t)c.rows * c.args.experts.k, room = c.out.bytes() / 2;
+  CHECK(n <= room, "%s: %u rows of %u numbers, and out has %zu", what, c.rows, c.args.experts.k, room);
+  const size_t left = (size_t)std::count(out, out + n, 0xC5C5), behind = room - n - (size_t)std::count(out + n, out + room, 0xC5C5);
+  CHECK(left == 0 && behind == 0, "%s left %zu of its %zu numbers of out as they were, and wrote %zu behind them", what, left, n, behind);
 }
 
 void refused(Runtime& rt, Launcher launch, Call& c, const char* what, const char* why) {
@@ -100,6 +146,7 @@ Groups::Groups(std::vector<Route> r, uint32_t n_exp, uint32_t rows_, uint32_t k)
 }
 
 std::vector<Route> random_routes(Rng& rng, uint32_t rows, uint32_t top_k, uint32_t pool, uint32_t least, uint32_t most, bool scattered) {
+  CHECK(least <= most && min(most, pool) <= top_k, "%u to %u of %u experts for %u slots", least, most, pool, top_k);
   std::vector<Route> r;
   for (uint32_t t = 0; t < rows; t++) {
     const uint32_t n = min(least + rng.below(most - least + 1), pool);

@@ -4,6 +4,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
+
+#include <map>
 #if !defined(__aarch64__)
 #include <ucontext.h>
 #endif
@@ -16,14 +19,23 @@ Config cfg;
 std::vector<Launch> launches;
 std::vector<Watch> watches;
 
+/* The block and the thread that run, or are looked at; none between launches. */
+struct Block;
+struct Thread;
+static Block* block;
+static Thread* self;
+
 void fail(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
-  fprintf(stderr, "emulator: block %u, thread %u: ", blockIdx.x, threadIdx.x);
+  fprintf(stderr, "emulator: ");
+  if (block) fprintf(stderr, "block %u: ", blockIdx.x);
+  if (self) fprintf(stderr, "thread %u: ", threadIdx.x);
   vfprintf(stderr, fmt, ap);
   fprintf(stderr, "\n");
   va_end(ap);
-  exit(70);
+  fflush(stdout);
+  _exit(70); /* exit() would free the stacks, and one of them may be the one this runs on */
 }
 
 /* ---- fibers ----------------------------------------------------------------------------------- */
@@ -87,8 +99,10 @@ static void start_at(Context& c, char* stack, size_t bytes, void (*entry)()) {
 
 /* ---- state -------------------------------------------------------------------------------------- */
 
-constexpr size_t kStack = 48 * 1024, kGuard = 4096;
-constexpr uint32_t kStackMark = 0x57ACED01u, kGuardWord = 0x7FA5C3E1u; /* the latter: NaNs as FP32 and as two FP16, a wild index */
+constexpr size_t kGuard = 4096;
+constexpr uint32_t kGuardWord = 0x7FA5C3E1u; /* NaNs as FP32 and as two FP16, a wild index */
+constexpr size_t kStackMarks = 256;          /* bytes at the far end of a stack that no thread may reach */
+constexpr uint8_t kStackMark = 0xA9;
 
 enum State : uint8_t { RUNS, MEETS, AT_BARRIER, DONE };
 struct Copy { uint32_t offset, bytes, from_src; const void* src; int group; };
@@ -106,6 +120,7 @@ struct Meeting {
 };
 struct Block {
   dim3 idx;
+  size_t smem_bytes;
   std::vector<char> stacks, shared;
   std::vector<Thread> threads;
   std::vector<Meeting> warps;
@@ -116,8 +131,6 @@ struct Block {
 };
 
 static Context scheduler;
-static Block* block;
-static Thread* self;
 static const std::function<void()>* body;
 static uint64_t rng_state = 1;
 
@@ -219,8 +232,9 @@ void mma(float* c[4], const uint32_t a[4], const uint32_t b[2], const float in[4
 /* ---- cp.async --------------------------------------------------------------------------------------- */
 
 void cp_async(uint32_t shared_offset, const void* src, uint32_t bytes, uint32_t from_src) {
-  if (shared_offset + (size_t)bytes > block->shared.size() - 2 * kGuard || shared_offset % bytes) fail("cp.async to shared byte %u", shared_offset);
-  if (from_src > bytes || (from_src && (uintptr_t)src % bytes)) fail("cp.async of %u bytes from a misaligned address", bytes);
+  if (shared_offset + (size_t)bytes > block->smem_bytes || shared_offset % bytes) fail("cp.async of %u bytes to shared byte %u of %zu", bytes, shared_offset, block->smem_bytes);
+  if (from_src > bytes) fail("cp.async of %u bytes that takes %u from its source", bytes, from_src);
+  if (from_src && (uintptr_t)src % bytes) fail("cp.async of %u bytes from %p", bytes, src);
   self->copies.push_back({shared_offset, bytes, from_src, src, self->groups});
 }
 void cp_commit() { self->groups++; }
@@ -264,6 +278,7 @@ static void shuffle_order(std::vector<uint32_t>& v) {
 
 static void put_on_device(Block& b, uint32_t index, uint32_t n_threads, size_t smem_bytes) {
   b.idx = dim3(index % gridDim.x, index / gridDim.x % gridDim.y, index / gridDim.x / gridDim.y);
+  b.smem_bytes = smem_bytes;
   b.stacks.resize(n_threads * kStack);
   b.shared.resize(2 * kGuard + (smem_bytes + 3) / 4 * 4);
   for (size_t i = 0; i + 4 <= b.shared.size(); i += 4) memcpy(&b.shared[i], &kGuardWord, 4);
@@ -271,7 +286,7 @@ static void put_on_device(Block& b, uint32_t index, uint32_t n_threads, size_t s
   b.warps.assign((n_threads + 31) / 32, Meeting{});
   for (uint32_t t = 0; t < n_threads; t++) {
     char* stack = &b.stacks[t * kStack];
-    memcpy(stack, &kStackMark, 4);
+    memset(stack, kStackMark, kStackMarks);
     b.threads[t].state = RUNS;
     b.threads[t].groups = 0;
     start_at(b.threads[t].ctx, stack, kStack, thread_main);
@@ -284,16 +299,21 @@ static void put_on_device(Block& b, uint32_t index, uint32_t n_threads, size_t s
   b.wakes = 0;
 }
 
-static void take_off(Block& b, size_t smem_bytes) {
+static void take_off(Block& b) {
   block = &b;
   blockIdx = b.idx;
-  const size_t n = b.shared.size();
-  for (size_t i = 0; i < n; i += 4)
-    if ((i < kGuard || i >= n - kGuard) && memcmp(&b.shared[i], &kGuardWord, 4)) fail("wrote shared byte %ld of %zu", (long)i - (long)kGuard, smem_bytes);
-  for (size_t t = 0; t < b.threads.size(); t++) {
-    if (memcmp(&b.stacks[t * kStack], &kStackMark, 4)) fail("a fiber's stack is too small");
-    if (!b.threads[t].copies.empty()) fail("a cp.async nobody waited for");
+  for (size_t i = 0; i < b.shared.size(); i++) {
+    if (i == kGuard) i += b.smem_bytes;
+    if (b.shared[i] != ((const char*)&kGuardWord)[i % 4]) fail("wrote shared byte %td of %zu", (ptrdiff_t)i - (ptrdiff_t)kGuard, b.smem_bytes);
   }
+  for (uint32_t t = 0; t < b.threads.size(); t++) {
+    self = &b.threads[t];
+    threadIdx.x = t;
+    for (size_t i = 0; i < kStackMarks; i++)
+      if ((uint8_t)b.stacks[t * kStack + i] != kStackMark) fail("a fiber's stack is too small");
+    if (!self->copies.empty()) fail("a cp.async nobody waited for");
+  }
+  self = nullptr;
 }
 
 /* Runs a block's warps to its next barrier, or to their end. One turn in four stops before the last of them,
@@ -318,7 +338,8 @@ static void turn(Block& b, std::vector<uint32_t>& lanes) {
         go(scheduler, self->ctx);
       }
     }
-    if (b.warps[w].came) fail("a warp diverged: %d of 32 lanes met", b.warps[w].came);
+    self = nullptr;
+    if (b.warps[w].came) fail("a warp diverged: %d of 32 lanes of warp %u met", b.warps[w].came, w);
   }
   if (b.ran < n) return;
   b.ran = 0;
@@ -328,9 +349,20 @@ static void turn(Block& b, std::vector<uint32_t>& lanes) {
     if (t.state == AT_BARRIER) t.state = RUNS;
 }
 
+size_t& shared_limit(const void* kernel) {
+  static std::map<const void*, size_t> limits;
+  return limits.try_emplace(kernel, kSmem).first->second;
+}
+
 void launch(dim3 grid, dim3 blk, size_t smem_bytes, const std::function<void()>& f) {
-  const uint32_t n = grid.x * grid.y * grid.z, n_threads = blk.x * blk.y * blk.z;
-  if (n == 0 || n_threads == 0 || blk.y != 1 || blk.z != 1) fail("a launch of %u blocks of %u threads", n, n_threads);
+  if (cfg.resident < 1 || cfg.rounding < 0 || cfg.rounding > 2 || cfg.pauses < 0 || cfg.pauses > 1000)
+    fail("a configuration of %d resident blocks, rounding %d, %d pauses in 1,000 turns", cfg.resident, cfg.rounding, cfg.pauses);
+  /* The device has these limits too, but for the grid's 2^32 and a block's one dimension. */
+  const uint64_t blocks = grid.y < 65536 && grid.z < 65536 ? (uint64_t)grid.x * (grid.y * grid.z) : 0;
+  if (blocks == 0 || blocks > UINT32_MAX || blk.x == 0 || blk.x > kMaxThreads || blk.y != 1 || blk.z != 1)
+    fail("a launch of %u × %u × %u blocks of %u × %u × %u threads", grid.x, grid.y, grid.z, blk.x, blk.y, blk.z);
+  if (smem_bytes > kMaxSmem) fail("a launch with %zu bytes of shared memory a block: the device has %zu", smem_bytes, kMaxSmem);
+  const uint32_t n = (uint32_t)blocks, n_threads = blk.x;
   launches.push_back({n, n_threads, smem_bytes});
   gridDim = grid;
   blockDim = blk;
@@ -358,13 +390,14 @@ void launch(dim3 grid, dim3 blk, size_t smem_bytes, const std::function<void()>&
     turn(b, lanes);
     if (cfg.pauses && random_below(1000) < (uint32_t)cfg.pauses) b.wakes = now + 1 + random_below(1u << random_below(14));
     if (b.left) continue;
-    take_off(b, smem_bytes);
+    take_off(b);
     if (next < n) {
       put_on_device(b, next++, n_threads, smem_bytes);
     } else {
       on.erase(on.begin() + i);
     }
   }
+  block = nullptr;
 }
 
 }  // namespace emu

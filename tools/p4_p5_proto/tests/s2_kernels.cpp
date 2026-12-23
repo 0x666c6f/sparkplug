@@ -1,7 +1,10 @@
 /* s2_kernels.cpp — K08 with packed scales (k08_s2.cu) against main's K08 (k06_experts.cu), both run by the
  * emulator over the same experts, routes and activations: h, y and out must be the same bits, and the
  * KL divergence between the next-token distributions they lead to exactly 0. The scales are packed when the
- * model is loaded (spk_rt_s2_pack), or were when the artifact was written (format 22). */
+ * model is loaded (spk_rt_s2_pack), or were when the artifact was written (format 22).
+ *
+ *     s2_kernels [--quick] [--prefill-grid]    the latter: k08_s2.cu has patches/s2-prefill-grid.patch. Only the calls
+ *                                              whose grid it changes, those of more rows than a step has */
 #include "harness.h"
 
 #include "../kernels/k08_s2.cuh"
@@ -125,6 +128,8 @@ struct Pair {
   }
 };
 
+static bool prefill_grid = false; /* the option */
+
 /* One call by main, by planes made at load, and by format 22. */
 static void compare(Runtime& rt, const Pair& p, const Groups& g, Rng& rng, Home at_load, const char* what) {
   Call a(p.plain, g, rng, true);
@@ -133,7 +138,13 @@ static void compare(Runtime& rt, const Pair& p, const Groups& g, Rng& rng, Home 
     const char* const name = home == STORED ? "format 22" : "packed at load";
     Call b(a);
     b.args.experts = p.weight(home);
+    const size_t before = emu::launches.size();
     run(rt, s2_k_mxfp4_moe, b, name);
+    if (prefill_grid) { /* W1, W2 and the reduction, whose grid has a block a row */
+      const uint32_t room = (uint32_t)(rt.rt.sm_count * emu::cfg.per_sm);
+      CHECK(emu::launches.size() == before + 3, "%s, %s: %zu launches", what, name, emu::launches.size() - before);
+      for (size_t w = 0; w < 2; w++) CHECK(emu::launches[before + w].blocks <= room, "%s, %s: W%zu has %u blocks, and the SMs hold %u at once", what, name, w + 1, emu::launches[before + w].blocks, room);
+    }
     bool ok = true;
     for (size_t i = 0; i < g.routes.size(); i++) /* a slot without a route has garbage in h */
       ok = ok && memcmp(a.h.as() + g.slot_of(i) * kMid * 2ull, b.h.as() + g.slot_of(i) * kMid * 2ull, kMid * 2) == 0;
@@ -349,9 +360,16 @@ static void too_little_room() {
 }
 
 int main(int argc, char** argv) {
-  const bool quick = argc > 1 && !strcmp(argv[1], "--quick");
-  std::vector<std::function<void()>> parts = {too_little_room, not_format_22, [] { by_original_scales(kMid, kLat, 64, 3); }};
-  if (quick) {
+  const std::vector<bool> has = options(argc, argv, {"--quick", "--prefill-grid"});
+  const bool quick = has[0];
+  prefill_grid = has[1];
+  std::vector<std::function<void()>> parts = {too_little_room, not_format_22, [] { by_original_scales(kMid, kLat, 64, 3); }, [] { by_original_scales(2048, 256, 0, 3); }};
+  if (prefill_grid) {
+    parts = {[] { windows(0, kWide, 6); }};
+    if (!quick)
+      for (uint32_t kind = 1; kind < 3; kind++) parts.push_back([=] { windows(kind, 24, 6); });
+    if (!quick) parts.push_back([] { routes_outside(70); });
+  } else if (quick) {
     for (uint32_t rows : {1u, 3u, kWide}) parts.push_back([=] { windows(0, rows, 6); });
   } else {
     for (uint32_t kind = 0; kind < 3; kind++)
@@ -362,7 +380,7 @@ int main(int argc, char** argv) {
       for (uint32_t rows : {3u, kWide}) parts.push_back([=] { bytes_read(far, rows); });
     parts.push_back(too_many_far);
     parts.push_back([] { by_original_scales(kMid, kLat, 4, kWide); });
-    for (uint32_t rows : {3u, kWide}) parts.push_back([=] { by_original_scales(2048, 256, 0, rows); });
+    parts.push_back([] { by_original_scales(2048, 256, 0, kWide); });
   }
   parallel(parts);
   return 0;

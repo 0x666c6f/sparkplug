@@ -12,7 +12,7 @@ static size_t high_water(const Memory& m) {
 }
 
 int main(int argc, char** argv) {
-  const bool quick = argc > 1 && !strcmp(argv[1], "--quick");
+  const bool quick = options(argc, argv, {"--quick"})[0];
   Runtime rt;
   uint32_t calls = 0;
   uint64_t routes = 0, slots = 0;
