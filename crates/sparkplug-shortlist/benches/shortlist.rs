@@ -1,6 +1,6 @@
 //! The measurements of docs/V2_SHORTLIST_QUANT.md §2: hit rates and bytes of the certified
 //! two-stage head on synthetic Zipfian contexts, and the GB10 estimate built on them. CPU only.
-//! `cargo bench -p sparkplug-shortlist`.
+//! `cargo bench -p sparkplug-shortlist`. The probe of section 7 is newer than the tables of the document.
 //!
 //! Environment: `SHORTLIST_VOCAB` (rows of the head, default 131072), `SHORTLIST_DIM` (default
 //! 3072), `SHORTLIST_CONTEXTS` (contexts per regime, default 32), `SHORTLIST_TRELLIS_L` (state
@@ -123,16 +123,23 @@ struct Run {
     sampled: Vec<Vec<Vec<Tally>>>,
     /// `[screen][regime]`: overflows, wrong tokens, candidates of the margin rule.
     margin: Vec<Vec<(u64, u64, u64)>>,
+    /// `[screen][regime]` behind a probe: temperature 0, then the requests of [`SAMPLING`] together.
+    probed: Vec<Vec<[Tally; 2]>>,
     shapes: Vec<Shape>,
 }
 
 fn run(synth: &SynthHead, screens: &[Entry], basis: Option<&Basis>, regimes: &[(String, ContextSpec)], contexts: usize) -> Run {
-    let heads: Vec<TwoStageHead<'_>> = screens.iter().map(|e| TwoStageHead::new(&synth.head, e.screen.as_ref()).expect("a screen of this head")).collect();
+    // Every screen twice: with the ladder alone, and with a probe in front of it.
+    let heads: Vec<[TwoStageHead<'_>; 2]> = screens
+        .iter()
+        .map(|e| [0, TwoStageHead::PROBE].map(|rows| TwoStageHead::new(&synth.head, e.screen.as_ref()).expect("a screen of this head").with_probe(rows)))
+        .collect();
     let ladder = TwoStageHead::LADDER;
     let mut out = Run {
         greedy: vec![vec![Tally::new(&ladder); regimes.len()]; screens.len()],
         sampled: vec![vec![vec![Tally::new(&ladder); SAMPLING.len()]; regimes.len()]; screens.len()],
         margin: vec![vec![(0, 0, 0); regimes.len()]; screens.len()],
+        probed: vec![vec![[Tally::new(&ladder), Tally::new(&ladder)]; regimes.len()]; screens.len()],
         shapes: vec![Shape::default(); regimes.len()],
     };
     let norm = row_norm(&synth.head);
@@ -146,13 +153,15 @@ fn run(synth: &SynthHead, screens: &[Entry], basis: Option<&Basis>, regimes: &[(
             out.shapes[r].add(&shape(&full, &context.targets, &context.h, context.cos_top, context.blind_share, basis_share, norm), 1.0 / contexts as f64);
             let requests = requests(index);
             let references: Vec<TokenId> = requests.iter().map(|request| request.reference(&full)).collect();
-            for (i, head) in heads.iter().enumerate() {
+            for (i, [head, behind_a_probe]) in heads.iter().enumerate() {
                 let screened = head.screen(&context.h).expect("a finite hidden vector");
                 let (needed, enough) = (screened.needed(), screened.enough(top));
                 for (q, (request, &reference)) in requests.iter().zip(&references).enumerate() {
                     let decision = head.decide_with(&screened, request, Some(&full)).expect("a valid request");
                     let tally = if q == 0 { &mut out.greedy[i][r] } else { &mut out.sampled[i][r][q - 1] };
                     tally.record(&decision, needed, enough, reference);
+                    let decision = behind_a_probe.decide_with(&screened, request, Some(&full)).expect("a valid request");
+                    out.probed[i][r][(q > 0) as usize].record(&decision, needed, enough, reference);
                 }
                 match head.margin_rule(&screened, 10.0, 16, 512, &requests[0]).expect("a valid request") {
                     None => out.margin[i][r].0 += 1,
@@ -231,7 +240,7 @@ fn main() {
     }));
     screens.push(entry(|| tiers(vec![with_basis(0..hot, 6), with_basis(hot..warm, 5), with_basis(warm..vocab, 4)])));
 
-    let Run { greedy, sampled, margin, shapes } = run(&synth, &screens, Some(&basis), &regimes, contexts);
+    let Run { greedy, sampled, margin, probed, shapes } = run(&synth, &screens, Some(&basis), &regimes, contexts);
     let all = || greedy.iter().flatten().chain(sampled.iter().flatten().flatten());
     let (decisions, mismatches): (u64, u64) = (all().map(|t| t.steps).sum(), all().map(|t| t.mismatches).sum());
 
@@ -369,6 +378,29 @@ fn main() {
                 row(&two_stage(target, &head), label, "FP16, proven", &full_passes);
                 row(&two_stage(target, &TwoStage { exact: HeadFormat::Int4G32, ..head }), label, "INT4-g32, proven", &full_passes);
             }
+        }
+        println!();
+    }
+
+    println!("## 7. A probe of {} rows in front of the ladder [MEASURED: synthetic, CPU]\n", TwoStageHead::PROBE);
+    let behind = || probed.iter().flatten().flatten();
+    println!(
+        "Per cell: rows rescored per step by the ladder alone / behind the probe; steps decided by the full pass, in percent, the same way. {} decisions behind the probe, {} differ from the reference sampler.\n",
+        behind().map(|t| t.steps).sum::<u64>(),
+        behind().map(|t| t.mismatches).sum::<u64>()
+    );
+    for (k, what) in ["Temperature 0", "The four requests of section 4 together"].iter().enumerate() {
+        println!("### {what}\n");
+        header("screen", &regimes);
+        for (i, e) in screens.iter().enumerate() {
+            let cell = |r: usize| {
+                let alone = if k == 0 { std::slice::from_ref(&greedy[i][r]) } else { &sampled[i][r] };
+                let mean = |f: fn(&Tally) -> f64| alone.iter().map(f).sum::<f64>() / alone.len() as f64;
+                let with = &probed[i][r][k];
+                let (rows, full) = ([mean(Tally::mean_rows), with.mean_rows()], [mean(Tally::fallback_rate), with.fallback_rate()]);
+                format!("{:.0} / {:.0}; {:.0} / {:.0}", rows[0], rows[1], 100.0 * full[0], 100.0 * full[1])
+            };
+            println!("| {} | {} |", e.screen.name(), (0..regimes.len()).map(cell).collect::<Vec<_>>().join(" | "));
         }
         println!();
     }

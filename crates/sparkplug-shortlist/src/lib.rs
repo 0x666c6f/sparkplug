@@ -13,7 +13,8 @@
 //!    candidates, `M` from a ladder of 256, 1,024 and 4,096. Their logits are computed exactly.
 //!    If the best of them is above every upper bound left out, the argmax is proven; with a
 //!    bound of the normalizer ([`tail`]), so is the token a sampler draws. Otherwise the next
-//!    rung, and after the last one the exact pass over the whole vocabulary.
+//!    rung, and after the last one the exact pass over the whole vocabulary. A probe of the 16 best
+//!    scores in front of the ladder ([`TwoStageHead::with_probe`]) finds the `M` the argmax needs.
 //!
 //! Every path returns the token of `sparkplug_core::sampler` on the exact logits; the certificate
 //! only decides how many bytes that takes. [`synth`] makes heavy-tailed contexts to measure it on,

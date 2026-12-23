@@ -175,7 +175,8 @@ pub fn project(head: &HeadCost, gb_per_s: f64) -> StepProjection {
 /// The rescore knows the top logit exactly, and the upper bound of a row left out is its logit
 /// plus one radius (the error a screen really makes is about a `√dim`-th of its radius), so the
 /// top logit has to clear the level `b` by one radius. Being sure of it before the rescore, from
-/// the screen alone, takes two ([`crate::verify::Screened::needed`]).
+/// the screen alone, takes two ([`crate::verify::Screened::needed`]). With every row a candidate no
+/// error is too large.
 ///
 /// `gauge` is the gauge of the screen over `σ·√dim / ‖w‖`, the norm of a hidden vector with no
 /// preferred direction that spreads the logits by `σ`. A quantized screen has the gauge `‖h‖`:
@@ -184,8 +185,18 @@ pub fn project(head: &HeadCost, gb_per_s: f64) -> StepProjection {
 /// holds that share is back at 1. If the rows do read the directions of the basis, so that the
 /// share `a` of the spread itself comes from them, the screen with the basis has `√(1 − a)`.
 pub fn largest_relative_error(top_sigmas: f64, geometry: Geometry, candidates: f64, gauge: f64) -> f64 {
-    // The level a share `candidates / vocab` of standard Gaussians exceeds, by bisection.
-    let share = (candidates / geometry.vocab as f64).clamp(1e-300, 0.5);
+    let share = candidates / geometry.vocab as f64;
+    if share >= 1.0 {
+        return f64::INFINITY;
+    }
+    // More than half of them exceed a level below the mean, as far from it as the one the others exceed.
+    let level = if share > 0.5 { -level_exceeded_by(1.0 - share) } else { level_exceeded_by(share) };
+    ((top_sigmas - level) / ((geometry.dim as f64).sqrt() * gauge)).max(0.0)
+}
+
+/// The level a `share` of standard Gaussians exceeds, at most half of them, by bisection.
+fn level_exceeded_by(share: f64) -> f64 {
+    let share = share.max(1e-300);
     let (mut low, mut high) = (0.0, 40.0);
     for _ in 0..80 {
         let mid = (low + high) / 2.0;
@@ -195,7 +206,7 @@ pub fn largest_relative_error(top_sigmas: f64, geometry: Geometry, candidates: f
             high = mid;
         }
     }
-    ((top_sigmas - low) / ((geometry.dim as f64).sqrt() * gauge)).max(0.0)
+    low
 }
 
 /// The same from a measured step: `gap` is the top logit minus the best logit left out, `row_norm`
@@ -323,6 +334,14 @@ mod tests {
         close(largest_relative_error(9.0, HALF_VOCAB, 4_096.0, 1.0), 0.1288, 0.0005, "four times the candidates");
         close(largest_relative_error(9.0, NEMOCHONK, 1_024.0, 1.0), 0.1144, 0.0005, "twice the rows");
         close(largest_relative_error(2.0, HALF_VOCAB, 256.0, 1.0), 0.0, 0.0, "a top logit among the others proves nothing");
+        // Candidates for a good part of the vocabulary: the level goes on falling past the mean of the others, and with
+        // none of them left out there is nothing to clear.
+        let of_all = |share: f64| largest_relative_error(9.0, HALF_VOCAB, share * 131_072.0, 1.0) * 3_072f64.sqrt();
+        close(of_all(0.5), 9.0, 1e-5, "half of the rows: their mean");
+        close(of_all(0.841_344_7), 10.0, 1e-5, "five in six: a sigma below it");
+        close(of_all(0.158_655_3), 8.0, 1e-5, "one in six: a sigma above it");
+        assert_eq!((of_all(1.0), of_all(3.0)), (f64::INFINITY, f64::INFINITY));
+        assert_eq!(largest_relative_error(9.0, HALF_VOCAB, 0.0, 1.0), 0.0, "no candidates");
         // Measured: a gap of 13.2 logits, rows of norm 1, a hidden vector of norm 110.9.
         close(tolerated_relative_error(13.2, 1.0, 110.9), 0.1190, 0.0005, "from a gap");
         assert_eq!((tolerated_relative_error(-1.0, 1.0, 110.9), tolerated_relative_error(1.0, 1.0, 0.0)), (0.0, f64::INFINITY));
