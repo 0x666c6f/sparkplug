@@ -3,7 +3,8 @@
 Status of the CPU side of TP = 2 ([ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md), [ROADMAP.md](ROADMAP.md)
 §11 track 1) as implemented in `crates/sparkplug-tp`, 2026-12-21. Updated on 2026-12-22 (branch
 `feat/w6-tp2-dataplane`) with the whole step of the tiny fixture on two ranks (§4.5), the step on measured
-kernel times (§5.8) and two more corrections (§6); ADR-009 itself has all of them now.
+kernel times (§5.8) and two more corrections (§6), and on 2026-12-23 with the loss of the link in the middle
+of a generation (§4.6) and a correction that came of it; ADR-009 itself has all of them now.
 Everything below was computed or tested on the CPU of Spark A. **This work ran no kernel on a GPU, used no
 link and measured nothing on two Sparks**: the ConnectX-7 is still not enumerated on Spark A (ADR-009,
 "Context"). §5.8 starts from kernel times that the GPU lane measured. The crate still depends on `libc`
@@ -61,7 +62,10 @@ repository's ([GLOSSARY.md](GLOSSARY.md)):
 8. **On the measured kernel times of today's engine** a second Spark would take c1 at K = 2 from 111–117 to
    185–191 tok/s `[ESTIMATE]`. G-T3 then holds, but only on the engine's two lanes. For eight streams two
    Sparks as one engine would make about 6% more than two engines, and G-T4 asks for 15% (§5.8).
-9. Fourteen points at which ADR-009 had to change or say more are listed in §6.
+9. **A generation outlives the link.** Rank 0 finishes it with the engine's tokens, wherever the link is cut:
+   in front of every message of two generations of the fixture, and once in each of the 80. ADR-009's bound
+   of 127 replayed tokens needs a rule that it did not have: a mirror that is late is a fault (§4.6).
+10. Fifteen points at which ADR-009 had to change or say more are listed in §6.
 
 ## 1. What exists
 
@@ -73,17 +77,19 @@ repository's ([GLOSSARY.md](GLOSSARY.md)):
 | `src/rankops.rs` | the CPU reference of what a rank view cuts, on one rank and as one rank of two: row and column splits of a projection, the two-matrix feed-forward network, the latent MoE (router, dispatch, three expert splits, combine), a recurrent-state mixer cut by head, the head with its candidate merge, a chained tiny model with a greedy sampler | 8 |
 | `src/overlap.rs` | the timing simulator: a step as a program of work, posts and waits; a max-plus recurrence and a trace through the real `Collectives`; two schedules; jitter, a slower rank, drawn expert counts, link sensitivity, break-even, gate margins; the tables of ADR-009 | 14 |
 | `src/measured.rs` | the same step on measured kernel times: the launches of a K = 2 and a K = 0 step on a GB10, one lane or the engine's two, one Spark or two (§5.8) | 13 |
-| `src/step.rs`, `src/fixture.rs`, `src/scalar.rs` | the whole decode step of the engine's tiny fixture on one rank or on one of two: prefill, window, verification, rollback, drafter, with the engine's weights, number formats and roundings (§4.5) | 8 |
+| `src/step.rs`, `src/fixture.rs`, `src/scalar.rs` | the whole decode step of the engine's tiny fixture on one rank or on one of two: prefill, window, verification, rollback, drafter, with the engine's weights, number formats and roundings (§4.5); rank 0 goes on alone if rank 1 is lost (§4.6) | 8 |
+| `src/mirror.rs` | rank 1's half of the recurrent state on rank 0, every 64 tokens: what a request needs to outlive rank 1 (§4.6) | 5 |
 | `tests/parity.rs` | two ranks on two threads over the in-process `Fabric` against the single-rank reference, operation by operation | 13 |
 | `tests/fixture_step.rs` | the step of the fixture: one rank against values recorded from the engine, two ranks against one | 8 |
-| `examples/tp2_report.rs` | prints the tables of this document and of ADR-009, but for those of §4.5 and the kernel rates of §5.8, which are test results | — |
+| `tests/fixture_fallback.rs` | the link is lost in the middle of a generation of the fixture: rank 0 against one rank that never had a peer, and against the engine's tokens (§4.6) | 8 |
+| `examples/tp2_report.rs` | prints the tables of this document and of ADR-009, but for those of §4.5 and §4.6 and the kernel rates of §5.8, which are test results | — |
 
 The other modules — `dl`, `provider`, `transport`, `allreduce`, `session`, `projection`, and what belongs
 to the transports and their benchmark — are described in ADR-009 and in V2_RDMA_TRANSPORT.md.
 
 ```
-cargo test -p sparkplug-tp --locked                         # 186 tests
-cargo test -p sparkplug-tp --features rdma --locked         # 227: also the RDMA data plane, on mock adapters
+cargo test -p sparkplug-tp --locked                         # 200 tests
+cargo test -p sparkplug-tp --features rdma --locked         # 241: also the RDMA data plane, on mock adapters
 cargo clippy -p sparkplug-tp --all-targets --locked -- -D warnings
 cargo run --release -p sparkplug-tp --example tp2_report    # a few seconds; the numbers below
 ```
@@ -164,7 +170,8 @@ A rank that holds the state of its heads can continue them alone, and the leader
 from a mirror: with a recurrent mixer cut by head, the two halves are the single-rank state bit for bit,
 and after losing the follower at token 21 the leader restores both halves at the grid point of token 16,
 replays, and continues with the same bits `[MEASURED: parity test
-"recurrent_state_is_cut_by_head_and_a_mirror_resumes_it_bit_for_bit", 3 shapes × 4 seeds]`.
+"recurrent_state_is_cut_by_head_and_a_mirror_resumes_it_bit_for_bit", 3 shapes × 4 seeds]`. §4.6 does this
+with the whole step.
 
 ### 2.4 The head
 
@@ -517,6 +524,55 @@ positions are therefore a result, not a matter of course, and G-T2 on the model 
 **Not covered:** the Q2 screen (the fixture runs the full head), an end-of-sequence token, a real adapter,
 and any kernel of the GPU.
 
+### 4.6 The link is lost in the middle of a generation
+
+If an exchange fails, rank 1 ends and rank 0 finishes the request alone. This is ADR-009's fallback in the
+decoder of §4.5: gate G-T5 on a CPU, but for the time it takes.
+
+- **A pass changes the request at its very end.** The tokens, the counts and the next drafts are written
+  after its last exchange. A pass that fails has given nothing out, and can be run again with the same drafts.
+- **The mirror** (`src/mirror.rs`). When a pass has taken the request across a multiple of 64 tokens, rank 1
+  sends its half of the recurrent state there, as soon as the verification says which rows count and ahead of
+  the drafts. Rank 0 keeps its own half of the same moment.
+- **After a fault** rank 0 raises the abort flag, takes the newest state of which it has both halves, replays
+  the tokens since with all weights, runs the failed pass again and goes on as one rank. The replay needs
+  the trunk alone: the KV rows are on both ranks, and the drafter has no other state.
+- **TP = 2 comes back between two requests**, with a new link and new decoders.
+
+`[MEASURED-CPU: tests/fixture_fallback.rs]`. *Every bit* is the tokens, the counts, all logits since rank 0
+is alone, and the state at the end, against one rank that adds in rank-root order and never had a peer:
+
+| What is lost | Generations | What rank 0 gives |
+|---|---:|---|
+| the link, in front of **every message** of rank 1 in two generations (133 messages in 23 passes at K = 0, 227 in 19 at K = 2), under both schedules | 720 | every bit; at most 64 tokens replayed |
+| the link, at one random message in each of the 80 generations of 256 tokens | 80 | every bit |
+| the same, and rank 0 goes on adding as the engine does today | 80 | **the engine's tokens in all 80**: 11,965 of 20,480 given alone, and none of 2,593 replayed KV rows changes |
+| the link, but nobody says so and a wait runs out; or rank 1 gives up | 20 | every bit |
+| the mirror alone, from the first, the second or the third on | 6 | every bit; TP = 2 ends in front of the next grid point, with at most 127 tokens replayed |
+| the TCP connection, closed at either end | 12 | every bit |
+| the process of rank 1, killed in the second of four requests, over TCP | 12 | the engine's tokens: the second request is finished alone, the third given alone, the fourth given on two ranks with a new process |
+| one rail of two, that of the exchanges or that of the mirror (RDMA data plane on mock adapters) | 10 | every bit |
+
+**What ADR-009 did not say.**
+
+1. *A mirror that is late has to be a fault.* The mirror has a rail of its own. If that one delivers nothing,
+   the exchanges can go on over the other for as long as they like, and the state to go back to only gets
+   older. So in front of a pass that may reach the next grid point rank 0 has to have the mirror of the last
+   one, and waits for it as for an exchange. On a link that works this costs nothing while tokens are given,
+   since a mirror takes 1.16 ms and has about 30 steps, and at most 1.16 ms per window of a long prefill
+   `[ESTIMATE]`.
+2. *Behind a prefill window of more than 64 rows the 127 tokens are not the bound.* The mirror can only follow
+   the window, so the window, rounded up to the grid, takes the place of the 64 `[MEASURED-CPU: mirror test
+   "the_leader_always_has_a_state_to_go_back_to"]`. For 8,192 rows at the rate of G-P1 that is a replay of
+   2.4 s `[ESTIMATE]`, where G-T5 allows 0.5 s. If rank 0 holds the first token until the mirror of the prompt
+   is there, 1.16 ms, this cannot happen to an answer that has begun. That is for the engine to do: the
+   fixture's windows have 16 rows, and nothing here tests it.
+3. *The flag of a mirror needs the number of the request.* The grid points are the same in every request, and
+   the last mirror of one may arrive in the next.
+
+**Not covered:** how long a fallback takes, several streams in one step, a prefill split by position, a slot
+restored from the prefix cache, the budget of a wait inside a CUDA graph, a real adapter.
+
 ## 5. The step on one time axis
 
 ### 5.1 The model
@@ -851,7 +907,7 @@ gain is the part that the rows share. Today a second Spark is worth its link for
 ## 6. What ADR-009 had to change
 
 Nothing here contradicts the decision. These are corrections and additions; the text of ADR-009 has all of
-them since 2026-12-22.
+them, the last one since 2026-12-23.
 
 | # | ADR-009 had | Found here | Section |
 |---:|---|---|---|
@@ -866,9 +922,10 @@ them since 2026-12-22.
 | 9 | mirror "over the second rail" | required, not preferred: on the exchanges' rail one mirror stalls a step by 1.06 ms and eight trip the fallback | §5.6 |
 | 10 | restore from the prefix cache at TP = 2: not covered | a GDP checkpoint on the leader holds both halves; restoring a slot must send the follower its half (14.2 MB, 1.16 ms of one rail per restore), or the follower needs its own pool (2.1 GB for 151 GDP checkpoints). The memory plan of §2.6 assumes the first | §2.6 |
 | 11 | G-T2: "within the tolerances of CUDA_KERNELS.md §6" | holds on partial sums and logits by three to five orders of magnitude; fails on a residual at K02's 1e-5 once one BF16 value flips. Name what is compared, or make TP = 1 sum in the rank-root order and compare exactly | §4.3, §4.4 |
-| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 186 tests, 227 with the RDMA data plane | §5.8, §1 |
+| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 200 tests, 241 with the RDMA data plane | §5.8, §1 |
 | 13 | the exchanges of a draft step carry one row per slot | in the first draft step the Eagle fusion and the mixer carry all 1 + K rows: the engine drafts before the verification says which row counts | §4.5 |
 | 14 | one sum for the update of a latent MoE | **two**: `latent_up` and the shared expert. The engine rounds the first before it adds the second; with one sum a correct TP = 2 emits other tokens on 18 of 32 prompts. With 13: 4,100,608 B per K = 2 step instead of 2,994,688, and 86.4 MB of exchange window instead of 62.8 | §4.5 |
+| 15 | a replay has at most 127 tokens | only if a mirror that is not there when the next one may be due is a fault; and behind a prefill window of more than 64 rows the window counts instead, unless the first token waits for the mirror of the prompt (1.16 ms) | §4.6 |
 
 Two more that are no corrections, and in the text as well. The handshake should compare the plan digest too,
 beside `payload_blake3`, the engine version and the kernel build hash; both transports already compare a digest
@@ -895,8 +952,7 @@ for many streams two engines are what ships, until a row costs the engine less.
   left to right; the bit-exactness route of §4.4 depends on it.
 - **Not modelled:** prefill split by position (ADR-009: × 1.95), a step of several streams on measured kernels
   (§5.8 takes the roofline's gain and c1's for it), the proxy thread's own scheduling, loss and
-  retransmission on the link, the fault path under the overlapped schedule (the fault logic of `session` is
-  unchanged and still runs on one-shot mailboxes).
+  retransmission on the link, the time a fallback takes (§4.6).
 
 Order of work this suggests, once G-D1 has passed and the link exists: G-T0 with the path MTU recorded;
 G-T1 as a loop over one double-buffered exchange point; the rank-root order in K03 and K06 at TP = 1, so

@@ -42,7 +42,7 @@ fn main() {
     }
     use sparkplug_core::backend as b;
     use sparkplug_core::weights::TensorFormat as f;
-    let constants: [(&str, i64); 60] = [
+    let constants: [(&str, i64); 61] = [
         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
         ("SPK_OK", b::SPK_OK as i64),
         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
@@ -103,6 +103,7 @@ fn main() {
         ("SPK_FMT_MXFP4", f::Mxfp4 as i64),
         ("SPK_FMT_Q2G64_CODES", f::Q2G64Codes as i64),
         ("SPK_FMT_Q2G64_PARAMS", f::Q2G64Params as i64),
+        ("SPK_FMT_MXFP4_S2", f::Mxfp4S2 as i64),
     ];
     for (name, v) in constants {
         let _ = writeln!(c, "_Static_assert({name} == {v}, \"{name} differs from sparkplug-core\");");
@@ -125,19 +126,20 @@ fn main() {
         // tests link the stub archive or require a host C++ compiler.
         println!("cargo:rerun-if-changed=shim");
         println!("cargo:rerun-if-changed=tests/capture");
-        println!("cargo:rustc-check-cfg=cfg(capture_stub_failed)");
-        if let Err(e) = cc::Build::new()
-            .cpp(true)
-            .std("c++17")
-            .include("tests/capture")
-            .include("include")
-            .file("tests/capture/shim.cpp")
-            .cargo_metadata(false)
-            .try_compile("capture_test")
-        {
-            println!("cargo:warning=Could not build the capture test shim: {e}");
-            println!("cargo:rustc-cfg=capture_stub_failed");
-        }
+        println!("cargo:rerun-if-changed=kernels/k08_s2.cuh");
+        println!("cargo:rerun-if-changed=tests/mxfp4_s2");
+        host_test_library("capture_test", "capture_stub_failed", "tests/capture/shim.cpp", &["tests/capture", "include"]);
+        host_test_library("s2_scales_test", "s2_scales_failed", "tests/mxfp4_s2/scales.cpp", &["kernels"]);
+    }
+}
+
+/// Compiles a C++ file that only tests link. Where that fails the crate still builds, with `failed` set: the
+/// tests that need the library say so instead of compiling.
+fn host_test_library(name: &str, failed: &str, file: &str, include: &[&str]) {
+    println!("cargo:rustc-check-cfg=cfg({failed})");
+    if let Err(e) = cc::Build::new().cpp(true).std("c++17").includes(include).file(file).cargo_metadata(false).try_compile(name) {
+        println!("cargo:warning=Could not build {file} for the tests: {e}");
+        println!("cargo:rustc-cfg={failed}");
     }
 }
 

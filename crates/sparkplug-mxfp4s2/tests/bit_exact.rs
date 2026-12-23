@@ -67,6 +67,10 @@ fn decoding_through_the_s2_region_is_bit_identical_including_fallbacks_and_nan()
         let (e1, e2) = decode_exponents(&lay, &rec);
         assert_eq!(&e1[..], &src[so[1]..so[2]]);
         assert_eq!(&e2[..], &src[so[3]..]);
+        // The reference backend's K08 has a decoder of its own.
+        assert!(g.mxfp4_s2_exponents(&rec) == (e1, e2), "{g:?}");
+        let (c1, c2) = g.mxfp4_s2_expert_decode(&rec);
+        assert!((bits(&c1), bits(&c2)) == (bits(&b1), bits(&b2)), "{g:?}");
         if g.n_mid == 64 {
             // W2 rows of 2 blocks cannot use the lane layout: every one falls back, still exact.
             assert_eq!(st.w2_fallback, st.w2_rows);

@@ -34,6 +34,10 @@ All notable changes to this project are documented in this file. The format is b
 - `--packed-scales` packs the scales of MXFP4 experts in device memory at start-up, so that a step reads 4% fewer bytes
   of them. The tokens are the same either way. It is off by default and has not run on a GPU yet
   ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
+- MXFP4 experts whose scales are packed in the artifact itself (weight format 22, `MXFP4_S2`) have CUDA kernels, and the
+  reference backend reads them too: 4% fewer bytes an expert, and the same results bit for bit. The kernels have not run
+  on a GPU yet. No command makes such an artifact so far, and the engine does not open one
+  ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.5).
 - `--expert-ring` sends the experts' hidden activations of a prefill pass through a ring that fits the L2 cache: 622 MiB
   less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
@@ -48,6 +52,10 @@ All notable changes to this project are documented in this file. The format is b
   backend; there are no GPU kernels for it yet ([ADR-016](docs/ADRs/ADR-016-qwen4-release.md)).
 - The Qwen4 program can draft one or two tokens a step with the model's own draft layer (`with_drafts`). No command uses
   it yet. `sparkplug convert --shortlist` says which tokens the layer may draft.
+- `sparkplug-prune calibrate` finds the `--router-min-k` and `--router-cum-mass` that keep fewer routes a row, 7 unless
+  told otherwise, at the least divergence of the route weights. It needs the recorded routes of a run. sparkplug does not
+  record them yet, so there is no such setting for a model so far
+  ([docs/V2_DEAD_NEURON_PRUNING.md](docs/V2_DEAD_NEURON_PRUNING.md) §11).
 - `--cpu-affinity off|auto|LIST` (`SPARKPLUG_CPU_AFFINITY`) says which CPUs the threads of `serve`, `run` and `bench` run
   on. `auto` finds the fast ones of a machine that has slower ones too and gives the engine thread a cluster of its own:
   15-19 on a GB10, and 5-9 to all other threads. It is off by default, and what it is worth has not been measured on a

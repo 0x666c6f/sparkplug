@@ -2,14 +2,18 @@
 //!
 //! `sparkplug-prune` depends on neither the format crate nor the engine — it is an offline tool
 //! that must build and run on its own — so it carries its own copy of the numerics, of the
-//! record layouts and of the routed-expert formula. These tests are what keeps the copies
-//! honest: the numerics against `sparkplug_core::numerics`, the layouts and decoders against
-//! `sparkplug_core::layouts` and `sparkplug_format::formats`, the reference evaluator against
-//! the K06 CPU reference, and the two container readers against what the format crate writes.
+//! record layouts, of the routed-expert formula and of the router's pruning. These tests are what
+//! keeps the copies honest: the numerics against `sparkplug_core::numerics`, the layouts and
+//! decoders against `sparkplug_core::layouts` and `sparkplug_format::formats`, the reference
+//! evaluator against the K06 CPU reference, the pruning of routes against that of K05, and the two
+//! container readers against what the format crate writes.
 use std::os::unix::fs::FileExt;
 
+use sparkplug_core::backend::{Backend, KernelCall, SpkRouterArgs, SpkWeight, SPK_ROWS_ALL};
+use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::layouts::{self as el, ExpertGeom};
 use sparkplug_core::numerics as en;
+use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::{RecipeId, TensorDesc, TensorFormat, TensorRole};
 use sparkplug_format::fixture as ffx;
 use sparkplug_format::formats::int4 as fint4;
@@ -17,13 +21,14 @@ use sparkplug_format::header as fh;
 use sparkplug_format::Artifact;
 
 use sparkplug_prune::codec::{decode, decode_record, Int4Dense, Mat};
-use sparkplug_prune::eval::{DenseExpert, FfnSpec};
+use sparkplug_prune::eval::{DenseExpert, FfnSpec, Route};
 use sparkplug_prune::fixture::{input, ExpertFixture, Planted, Rng};
 use sparkplug_prune::mask::{self, Criterion, PackFooter, PackHeader, PackView};
 use sparkplug_prune::numerics as pn;
 use sparkplug_prune::payload::{self, FfnGeom, PayloadKind, RecordLayout};
 use sparkplug_prune::pipeline::{repack_to, verify_parity, MaskSource, ParityOptions, RepackOptions};
 use sparkplug_prune::policy::Policy;
+use sparkplug_prune::routes::{kept_routes, Thresholds};
 use sparkplug_prune::safetensors::SafetensorsSource;
 use sparkplug_prune::source::{ExpertSource, Parts};
 use sparkplug_prune::splug::{self, SplugSource};
@@ -352,6 +357,119 @@ fn the_reference_evaluator_is_the_engines_k06() {
     }
     assert!(outputs >= 2 * 3 * 6 * 64);
     assert_eq!(sign_only, 0, "live experts never produce an exactly-zero output on these inputs");
+}
+
+/// The routes that K05 hands on for rows of router logits, `top_k` slots a row; a slot whose route
+/// it pruned has expert −1. `prune` is `(min_k, cum_mass)`.
+fn k05(logits: &[f32], bias: &[f32], top_k: usize, prune: Option<(usize, f32)>) -> Vec<(i32, f32)> {
+    let (experts, rows) = (bias.len(), logits.len() / bias.len());
+    let mut be = ReferenceBackend::new();
+    let m = be.mem_mut();
+    let [d_logits, d_bias, d_ids, d_weights] = [logits.len(), experts, rows * top_k, rows * top_k].map(|n| m.alloc(4 * n as u64));
+    m.put_f32(d_logits, logits).unwrap();
+    m.put_f32(d_bias, bias).unwrap();
+    let (min_k, cum_mass) = prune.unwrap_or_default();
+    let args = SpkRouterArgs {
+        gate: SpkWeight { n: experts as u32, ..SpkWeight::default() },
+        bias: d_bias,
+        logits_in: d_logits,
+        ids: d_ids,
+        weights: d_weights,
+        routed_scale: 3.16,
+        cum_mass,
+        top_k: top_k as u32,
+        min_k: min_k as u32,
+        prune: prune.is_some() as u32,
+        rows: rows as u32,
+        row_sel: SPK_ROWS_ALL,
+        ..SpkRouterArgs::default()
+    };
+    be.launch(&KernelCall::RouterTopk(&args)).unwrap();
+    be.mem().i32s(d_ids, rows * top_k).unwrap().into_iter().zip(be.mem().f32s(d_weights, rows * top_k).unwrap()).collect()
+}
+
+#[test]
+fn the_routes_that_stay_are_those_of_k05() {
+    let (rows, experts, top_k) = (40, 48, 10);
+    let mut rng = Rng::new(0x105);
+    // In steps of ⅛ some experts of a row have the same logit, and the bias makes the order in
+    // which they are chosen another than that of their weights.
+    let logits: Vec<f32> = (0..rows * experts).map(|_| (rng.normal() * 8.0).round() / 8.0).collect();
+    let bias: Vec<f32> = (0..experts).map(|_| 0.1 * rng.normal()).collect();
+    // What a trace has of these rows: every chosen expert, and σ of its logit.
+    let unpruned = k05(&logits, &bias, top_k, None);
+    let trace: Vec<Vec<Route>> = unpruned
+        .chunks_exact(top_k)
+        .zip(logits.chunks_exact(experts))
+        .map(|(row, logits)| row.iter().map(|&(e, _)| (e as usize, en::sigmoid(logits[e as usize]))).collect())
+        .collect();
+    let falling = |row: &[Route]| row.windows(2).all(|w| w[0].1 >= w[1].1);
+    let has_a_tie = |row: &[Route]| (1..top_k).any(|i| row[..i].iter().any(|r| r.1 == row[i].1));
+    assert!(trace.iter().filter(|row| !falling(row)).count() > rows / 2 && trace.iter().filter(|row| has_a_tie(row)).count() > rows / 2);
+
+    let kept_by_k05 = |min_k: usize, cum_mass: f32| -> Vec<Vec<(i32, u32)>> {
+        let slots = k05(&logits, &bias, top_k, Some((min_k, cum_mass)));
+        slots.chunks_exact(top_k).map(|row| row.iter().filter(|r| r.0 >= 0).map(|r| (r.0, r.1.to_bits())).collect()).collect()
+    };
+    let same_as_k05 = |min_k: usize, cum_mass: f32| {
+        let t = Thresholds::new(min_k, cum_mass).unwrap();
+        for (i, (row, theirs)) in trace.iter().zip(kept_by_k05(min_k, cum_mass)).enumerate() {
+            let mine: Vec<(i32, u32)> = kept_routes(row, t, 3.16).iter().map(|r| (r.0 as i32, r.1.to_bits())).collect();
+            assert_eq!(mine, theirs, "row {i} at {t:?}: {row:?}");
+        }
+    };
+    for min_k in [1, 2, 4, 6, 9, 10, 12] {
+        for cum_mass in [1e-6, 0.1, 0.35, 0.6, 0.75, 0.85, 0.9, 0.97, 0.999_999_9, 1.0] {
+            same_as_k05(min_k, cum_mass);
+        }
+    }
+
+    // Thresholds that are, to the last bit, the share of the weight before a route. K05 drops that
+    // route, and keeps it at the next float: so these tell its FP32 sums from any other.
+    let mut told_apart = 0;
+    for (i, row) in trace.iter().enumerate() {
+        let total: f32 = row.iter().map(|r| r.1).sum();
+        let mut weights: Vec<f32> = row.iter().map(|r| r.1).collect();
+        weights.sort_by(|a, b| b.total_cmp(a));
+        let mut before = 0.0f32;
+        for (rank, w) in weights.iter().enumerate() {
+            let (share, next) = (before / total, f32::from_bits((before / total).to_bits() + 1));
+            if rank > 0 {
+                same_as_k05(1, share);
+                same_as_k05(1, next);
+                assert_eq!((kept_by_k05(1, share)[i].len(), kept_by_k05(1, next)[i].len()), (rank, rank + 1), "row {i}, route {rank}");
+                told_apart += 1;
+            }
+            before += w;
+        }
+    }
+    assert_eq!(told_apart, rows * (top_k - 1));
+
+    // The weights that K05 hands on where it does not prune are as good for a trace as the sigmoids:
+    // only a threshold within their rounding could tell one from the other.
+    for t in [Thresholds::DEFAULT, Thresholds::new(4, 0.8123).unwrap(), Thresholds::new(1, 0.6789).unwrap()] {
+        for (row, normalised) in trace.iter().zip(unpruned.chunks_exact(top_k)) {
+            let normalised: Vec<Route> = normalised.iter().map(|&(e, w)| (e as usize, w)).collect();
+            let ids = |row: &[Route]| kept_routes(row, t, 3.16).iter().map(|r| r.0).collect::<Vec<_>>();
+            assert_eq!(ids(&normalised), ids(row), "{t:?}");
+        }
+    }
+}
+
+#[test]
+fn the_default_thresholds_and_what_is_lossy_are_the_engines() {
+    let engine = RouterConfig::default();
+    let default = Thresholds::DEFAULT;
+    assert_eq!((default.min_k() as u32, default.cum_mass()), (engine.min_k, engine.cum_mass));
+    let mut lossy = 0;
+    for min_k in 1..=10u32 {
+        for cum_mass in [0.5, 0.8999, 0.9, 0.9001, 1.0] {
+            let engine = RouterConfig { min_k, cum_mass, ..RouterConfig::default() }.is_lossy();
+            assert_eq!(Thresholds::new(min_k as usize, cum_mass).unwrap().is_lossy(), engine, "{min_k} and {cum_mass}");
+            lossy += engine as usize;
+        }
+    }
+    assert_eq!(lossy, 5 * 5 + 5 * 2, "every setting below 6 routes, and of the others those below 0.90");
 }
 
 #[test]

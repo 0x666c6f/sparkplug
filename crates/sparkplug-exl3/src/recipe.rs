@@ -590,6 +590,19 @@ impl Recipe {
         counts
     }
 
+    /// The codes of `W1` and `W2` of every routed expert of MoE block `b` at `l_bits` state bits: what the directory
+    /// of its tensor holds ([`crate::tensor::Directory`]). A block with an expert in W25 or MXFP4 has none, because a
+    /// tensor has one format.
+    pub fn block_specs(&self, b: usize, l_bits: u32, codebook: Codebook) -> Result<Vec<(TrellisSpec, TrellisSpec)>, Exl3Error> {
+        let spec = |half_bits: u32| TrellisSpec::new(l_bits, half_bits, SEQ, codebook);
+        let of_expert = |&o: &u8| {
+            let option = &self.ladder[o as usize];
+            let (w1, w2) = option.half_bits.ok_or_else(|| Exl3Error::Spec(format!("{} is not a trellis record", option.name)))?;
+            Ok((spec(w1)?, spec(w2)?))
+        };
+        self.option[b].iter().map(of_expert).collect()
+    }
+
     /// The projection of this recipe at `gb_per_s`.
     pub fn simulate(&self, routes: &RouteModel, gb_per_s: f64) -> Simulation {
         simulate(self.expert_mb(routes), gb_per_s)
