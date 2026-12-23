@@ -76,7 +76,7 @@ pub struct ServeArgs {
     pub max_body_bytes: u64,
     /// Seconds a client may take nothing of what is there for it, or be out of reach, before its
     /// request is cancelled; 0 waits for ever.
-    #[arg(long, env = "SPARKPLUG_CLIENT_TIMEOUT", default_value_t = 30, value_name = "SECS")]
+    #[arg(long, env = "SPARKPLUG_CLIENT_TIMEOUT", default_value_t = 30, value_name = "SECS", value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]
     pub client_timeout: u64,
     /// Seconds the active requests get to finish after the first SIGINT or SIGTERM.
     #[arg(long, env = "SPARKPLUG_SHUTDOWN_GRACE", default_value_t = 30, value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]
