@@ -41,7 +41,9 @@ processes on one machine. The crate still depends on `libc` alone and links neit
   - A message of 4 B goes one way in 3.4–3.5 µs, and 1 MiB moves at 73–75 Gb/s.
   - The mock fabric, the same protocol with no socket, takes 5.8 µs for the all-reduce.
 
-  None of this is gate G-T1, which is an RDMA exchange inside a CUDA Graph between two machines (§4.4).
+  None of this is gate G-T1, which is an RDMA exchange inside a CUDA Graph between two machines (§4.4). The
+  all-reduce figures were measured before #114, when a sample was one call on a rank; a sample is now the mean of
+  the two ranks' calls (§4.1), and they have not been measured again.
 
 ## 1. What exists
 
@@ -50,7 +52,7 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 | `src/tcp/mod.rs` | `TcpTransport`, `TcpOptions`, `RecvMode`, `pin_current_thread`: connection set-up, receive threads, waits, faults |
 | `src/tcp/wire.rs` | the hello and the frame header, byte by byte; `digest_of` |
 | `src/tcp/mailbox.rs` | the receive mailbox: two slots and a reader count per (source rank, channel) |
-| `src/tcp/tests.rs` | 33 tests over 127.0.0.1 inside one process (plus 11 in `wire` and `mailbox`) |
+| `src/tcp/tests.rs` | 34 tests over 127.0.0.1 inside one process (plus 11 in `wire` and `mailbox`) |
 | `tests/tcp_two_process.rs` | 7 tests in which each rank is its own process |
 | `src/verbs/ffi.rs` (feature `rdma`) | mirrors of 19 structs and unions of rdma-core 50.0's `verbs.h`, its constants, the function types, `post_send` and `poll_cq` through the context's function table, `layout()`, `constants()` |
 | `src/verbs/mod.rs` (feature `rdma`) | `Verbs`: 18 functions resolved by name; `discover()`: PCIe functions, verbs devices, ports, GIDs, the rails that are up |
@@ -59,13 +61,13 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 | `src/verbs/transport.rs` (feature `rdma`) | `RdmaTransport`, `RdmaOptions`, `Posting`: start, put and get, the proxy, faults |
 | `src/verbs/mock.rs` (feature `rdma`) | `Net`: a verbs provider inside the process |
 | `tests/verbs_layout.rs` (feature `rdma`) | 241 `_Static_assert`s against the installed header, and a check that a wrong number fails |
-| `tests/rdma_mock.rs` (feature `rdma`) | 28 tests of the data plane, two ranks on mock adapters |
+| `tests/rdma_mock.rs` (feature `rdma`) | 30 tests of the data plane, two ranks on mock adapters |
 | `tests/fixture_step.rs` | the decode step of the engine's tiny fixture on two ranks: over the mock fabric, over TCP in threads and in two processes, and with the feature `rdma` over the data plane on mock adapters ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.5) |
 | `tests/fixture_fallback.rs` | the same step over the same transports, when the link is lost or brings what cannot be used ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.6) |
 | `src/bench.rs` | `Case`, `Pattern`, `run`, `Summary`: the measurement, over any `Transport` |
 | `src/histogram.rs` | `Histogram`: the samples of a run of any length in 114 KiB |
 | `src/bin/sparkplug-tp-bench.rs` | the binary: one command for two processes, or `--listen` / `--connect` for two machines |
-| `tests/bench_binary.rs` | 9 tests of the binary as a user runs it, 11 with the feature `rdma` |
+| `tests/bench_binary.rs` | 13 tests of the binary as a user runs it, 15 with the feature `rdma` |
 
 ## 2. The TCP transport
 
@@ -112,6 +114,10 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 - An `accept` that fails (the connection is gone again, no descriptor is left) is retried until
   `connect_timeout`; the last such error is named if a rank does not arrive. One free descriptor per peer is
   enough `[MEASURED: "a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again"]`.
+- The wait for a rank lasts until `connect_timeout`: a connection that ends before its hello is a stray client to
+  the handshake, or a rank that dials again. A caller that started the rank and saw it end can say so, and its
+  reason ends the wait and is the error (`TcpTransport::establish_unless`, `leader_unless`; the test is
+  `the_wait_for_a_rank_ends_when_its_caller_says_that_it_will_not_come`).
 - The listener is polled without blocking and gets its own mode back at the end `[MEASURED:
   "the_listener_is_left_as_it_was_found"]`.
 
@@ -362,10 +368,14 @@ the message.
 **Who posts** is a choice:
 
 - `Posting::Direct`: the thread that calls `put`. For host code and link measurements. Nobody watches the
-  adapter between two calls, so a rank learns of a failed last write only by its next call or by `close`.
+  adapter between two calls, so a rank learns of a failed last write only by its next call or by `close`. A drop
+  waits for the adapter too, at most `send_timeout`, and says nothing of what it finds.
 - `Posting::Proxy { cpu }`: the pinned thread of ADR-009. It spins over the doorbells, one load per idle
   mailbox, and polls completions. It ends after an abort or a failure and gives its core back, before the
-  transport is dropped.
+  transport is dropped. The loss of the peer is such a failure. No write tells of it while no doorbell rings, so the
+  proxy looks at the control connection whenever an idle round gives its time slice away: it ends when the
+  connection is lost, or when the peer has said goodbye and let go of its end. For a peer that has said goodbye
+  and waits in `close` it goes on.
 
 **Receiving.** `get` spins on the flag, then copies the message out between two looks at the descriptor. A
 write lands front to back, so a payload that changed under the reader shows a changed descriptor at the second
@@ -401,7 +411,8 @@ checked at bring-up]`.
 | `abort()` on one rank | A write into the peer's abort word, which its kernels watch, and an abort frame on the control connection, for when the rail is what failed; the peer copies the second into its own abort word. Waits end with `Aborted` | `an_abort_is_written_into_the_peers_window_and_ends_its_waits`, `an_abort_without_a_rail_goes_over_the_control_connection` |
 | The cable is pulled | The adapter completes the write with an error after its retries (134 ms with the default persistence of 8 attempts of 16.8 ms `[ESTIMATE: 4.096 µs · 2¹² · 8; UNVERIFIED on the ConnectX-7]`). That rank cuts the control connection, so both ranks end with `Unavailable` and the reason; what arrived stays readable | `a_cut_cable_ends_the_waits_of_both_ranks_and_keeps_what_arrived` |
 | The same, in the middle of a decode loop | The leader restores the follower's state from its mirror in the window, replays and goes on alone; its output does not change (the toy session of `session.rs`) | `a_session_survives_a_cut_cable_with_its_output_unchanged` |
-| The peer closes, or drops its end | `Unavailable("rank 1 has closed its end …")` for waits; messages to it still arrive until this rank has closed too | `a_peer_that_goes_away_shows_in_polls_and_in_waits`, `a_goodbye_does_not_stop_the_messages_on_their_way_to_it` |
+| The peer closes, or drops its end | `Unavailable("rank 1 has closed its end …")` for waits; messages to a peer that waits in `close` still arrive until this rank has closed too | `a_peer_that_goes_away_shows_in_polls_and_in_waits`, `a_goodbye_does_not_stop_the_messages_on_their_way_to_it` |
+| A rank is dropped without `close` | The drop waits until the adapter has completed what the rank put, at most `send_timeout`, and says goodbye without waiting for an answer: the peer finds every message behind the goodbye, and what the peer still sends may not arrive. A proxy of the rank that is left ends, and its next `put` is `Unavailable("… rank 1 has closed its end …")` | `a_plain_drop_delivers_what_was_put`; in `src/verbs/transport.rs`, `the_proxy_ends_when_the_peer_is_gone` and `the_proxy_stays_for_a_peer_that_waits_in_close` |
 | A descriptor that cannot be right, from a kernel | The session ends with `Unavailable` on both ranks; nothing is posted | `a_doorbell_with_an_impossible_message_is_refused` |
 | The last packet of a message is lost, or a bit of it flips, behind a descriptor and a flag that are right | The transport does not see it. The benchmark does, since it checks every value. In the decode step the seal of the message is wrong: `Damaged`, and rank 0 goes on alone ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.6) | `the_benchmark_finds_a_torn_and_a_corrupted_message`; in `tests/fixture_fallback.rs`, `a_message_that_an_adapter_damages_changes_no_bit_of_the_generation` |
 | A port that is down, no GID, too few work requests, a call that fails | An error that names the rail and the call, before a peer is waited for; nothing stays allocated | `a_rail_that_cannot_work_says_why` |
@@ -463,8 +474,12 @@ sparkplug-tp-bench --transport rdma --connect A:7400 --rail rocep1s0f0
   for bit. A sample is half the round trip at rank 0: the one-way time of a put and its flag, the quantity
   of ADR-009's link model.
 - **All-reduce.** Both ranks call `Collectives::all_reduce` at one double-buffered exchange point (the loop of
-  G-T1) with values that change every iteration, and check `p0 + p1` bit for bit. A sample is one call on
-  the rank, the wait for the peer included.
+  G-T1) with values that change every iteration, and check `p0 + p1` bit for bit. A sample is the mean of what
+  the two ranks' calls of one iteration took: the time an exchange costs a step whose ranks post together. The
+  call of the rank that posts later is shorter by its lateness and the other's longer by it, so one rank's calls
+  alone are short and long in turn. The ranks therefore meet before every call, in a mailbox of their own, and
+  tell each other what their call before took. Until #114 a sample was one call on the rank, the wait for the
+  peer included: the all-reduce figures of §4.3 were taken that way and have not been measured again.
 - A failed check is an error, not a sample, and ends the run. The checks run outside the timed window. The
   error of a ping-pong says what kind of fault it was, in the words of G-T0: a stale read (the message
   before), a torn one (a mix of two) or a corrupted one. The payload differs in every value from those of the
@@ -540,10 +555,12 @@ rdma:    --rail DEVICE[:PORT[:GID_INDEX]]  --peer-rail ...  --posting direct|pro
   `iters`, `recv`, `spin_us`, `posting`, `idle`, `min_us`, `p50_us`, `p90_us`, `p99_us`, `p999_us`, `max_us`,
   `mean_us` and `gbit_s_p50`. A field that does not apply to the transport is `null`, and so is `spin_us` when a
   wait spins to its end, the default.
-- Rank 1 only echoes in ping-pong, so it prints all-reduce rows only.
+- Rank 1 only echoes in ping-pong, so it prints all-reduce rows only. Of the all-reduce both ranks have the samples:
+  each has the mean of the two calls.
 - The exit code is 0 on success, 1 when a case fails, and 2 for a usage error or when `--transport rdma` finds no
   rail that is up or the build lacks the feature: it then prints the probe and the reason. A rail that `--rail`
-  names and that is not there fails the first case.
+  names and that is not there fails the first case. So does a rank 1 that this command started and that ends
+  before it has met rank 0, also after it dialed: rank 0 does not wait for it, and the error has its exit status.
 - **Two Sparks.** Run `--listen` on Spark A and `--connect` on Spark B with the address of the ConnectX-7's
   network interface. `--transport tcp`, the default, measures TCP over the cable, not RDMA. Pin with `--pin` on
   each side; `--peer-pin` applies only to the rank that one command starts, and is refused here.
@@ -587,7 +604,10 @@ rdma:    --rail DEVICE[:PORT[:GID_INDEX]]  --peer-rail ...  --posting direct|pro
 | 40,448 | 7.14–7.27 · 12.6–14.7 · 16.9–17.9 | 9.14 · 9.7 · 10.2 | 12.06 · 12.8 · 13.2 | 10.95 · 14.4 · 55.2 | 5.72 · 6.2 · 6.5 |
 | 147,456 | 18.96–19.08 · 26.8–84.4 · 31.3–136.9 | 19.17 · 20.4 · 29.9 | 22.45 · 24.2 · 167.2 | 26.07 · 32.0 · 86.7 | 19.50 · 20.2 · 20.5 |
 
-**All-reduce, one call at one double-buffered exchange point** `[MEASURED]`:
+**All-reduce, one call at one double-buffered exchange point** `[MEASURED]`. Measured before #114: a sample here is
+one call on a rank, and not the mean of the two ranks' calls that the tool takes now (§4.1). The all-reduce rows of
+the payload table below, and the all-reduce figures of the placement runs and of §4.4, are of the same runs. None
+has been measured again:
 
 | Bytes | Spin, pinned | Block + 200 µs spin, pinned | Block, nothing spins, pinned | Spin, unpinned | Mock, pinned |
 |---:|---|---|---|---|---|
@@ -687,15 +707,15 @@ to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-2
 
 | Where | Tests | What they hold |
 |---|---:|---|
-| `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 44 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; an abort and a close with a full socket; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers, another format version too; a stray client; silent connections, one, many and in a mesh; a connection that ends before the answer; a rank that hears itself, that has left, that comes again; an answer that trickles in; the listener's mode; connect timeouts; waits without end; a send timeout of zero; a long sleeping wait woken; thread pinning; the wire format, reserved bytes included; the slot protocol, and a reader that panics |
+| `src/tcp/tests.rs`, `wire.rs`, `mailbox.rs` | 45 | put and get in both receive modes; the protocol checks; abort, sever, close, drop; the stuck put and the lost abort; an abort and a close with a full socket; reuse of a mailbox reported, not summed; peek during streaming; 3,000 rounds of one exchange point bit for bit in each mode; reduce-scatter and all-gather; a 3-rank mesh with both algorithms; 1M-value messages; mismatched peers, another format version too; a stray client; silent connections, one, many and in a mesh; a connection that ends before the answer; a rank that hears itself, that has left, that comes again; an answer that trickles in; the listener's mode; connect timeouts; a wait for a rank that its caller ends; waits without end; a send timeout of zero; a long sleeping wait woken; thread pinning; the wire format, reserved bytes included; the slot protocol, and a reader that panics |
 | `tests/tcp_two_process.rs` | 7 | each rank its own process: messages of every size on every channel with the byte counters; the collectives bit for bit; an abort across processes; a killed peer; a refused digest; reduce-scatter's half bytes; a leader without a free descriptor, which then gets one |
-| `tests/bench_binary.rs` | 9 (11 with `rdma`) | the binary in both receive modes, as a table and as JSON; `--listen` / `--connect`; different plans refused; the mock; `rdma` and `devinfo`; more iterations than can be counted; usage errors; no provider linked; with the feature also the mock adapters with both ways of posting, and a rail that is not there |
-| `src/bench.rs` | 6 | the summary, the values, both patterns on the mock, a wrong echo is an error that names the fault; a median of 0 ns; more iterations than can be counted |
+| `tests/bench_binary.rs` | 13 (15 with `rdma`) | the binary in both receive modes, as a table and as JSON; `--listen` / `--connect`; different plans refused; the mock; `rdma` and `devinfo`; more iterations than can be counted; usage errors, an option that the run would not use among them; whose pins a rank knows; a rank that gives up, and one that ends before it dials; no provider linked; with the feature also the mock adapters with both ways of posting, and a rail that is not there. The binary has one unit test of its own: a rank that ended after it dialed is not waited for |
+| `src/bench.rs` | 7 | the summary, the values, both patterns on the mock, a wrong echo is an error that names the fault; a median of 0 ns; more iterations than can be counted; an all-reduce sample is the exchange, whichever rank is behind |
 | `src/histogram.rs` | 7 | the buckets partition the range; percentiles against sorted samples of three distributions, at the ranks that rounding could move, and outside 0 to 1; a run in parts; 10⁹ samples |
-| `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 22 | sizes, offsets and constants against the header; discovery over a fake sysfs tree; models, rates and the choice of the GID; a device that does not open, two of one name, a query that fails; a library without the functions; agreement with the provider probe; the window's areas, its size against the plan, a message through it, a word outside it, a child that does not inherit it; the names and ends of rails, and an end that no peer can have; the proxy gives its core back |
+| `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 24 | sizes, offsets and constants against the header; discovery over a fake sysfs tree; models, rates and the choice of the GID; a device that does not open, two of one name, a query that fails; a library without the functions; agreement with the provider probe; the window's areas, its size against the plan, a message through it, a word outside it, a child that does not inherit it; the names and ends of rails, and an end that no peer can have; the proxy gives its core back, ends when the peer is gone, and stays for a peer that waits in `close` |
 | `tests/fixture_step.rs` | 8 | the engine's decode step on two ranks, 80 generations of 256 tokens over the mock fabric and four of them over TCP, between two processes and over the data plane on mock adapters, posted by the caller and by the proxy: every bit of one rank, and the engine's tokens |
 | `tests/fixture_fallback.rs` | 14 (15 with `rdma`) | a generation that rank 0 finishes alone: the link cut, a message damaged or the ranks apart on the mock fabric; a replay that fails on one rank; a closed connection and a killed follower over TCP; a cut rail and a damaged message on mock adapters, with both ways of posting |
-| `tests/rdma_mock.rs` (feature `rdma`) | 28 | messages of every size on every mailbox, both ways of posting; the protocol checks; waits without end; a greeting that is not acknowledged; the collectives bit for bit; thousands of rounds of one exchange point; a message packet by packet; overwritten and overtaken messages; peek against a writer that does not wait; reuse of a send area; aborts, a cut cable, a lost peer, a goodbye; the fallback of the toy session; two rails; a kernel's use of the window; every refusal at start; MTU and GID; all 222 mailboxes in flight |
+| `tests/rdma_mock.rs` (feature `rdma`) | 30 | messages of every size on every mailbox, both ways of posting; the protocol checks; waits without end; a greeting that is not acknowledged; the collectives bit for bit; thousands of rounds of one exchange point; a message packet by packet; overwritten and overtaken messages; peek against a writer that does not wait; reuse of a send area; aborts, a cut cable, a lost peer, a goodbye; a plain drop that delivers what was put; the fallback of the toy session; two rails; a kernel's use of the window; every refusal at start; MTU and GID; all 222 mailboxes in flight |
 
 Repeated runs with no failure `[MEASURED]`, each a test binary run on its own, three at a time, one of the
 three squeezed onto two A725 cores, while other workers loaded the machine (2026-12-22):
@@ -729,7 +749,9 @@ Two more bugs of the TCP transport were found while its tests were written, and 
 - **No GPU has touched the window.** Registering it with `cudaHostRegister`, and the prologue and epilogue that
   read and write it, belong to the CUDA backend. The layout they need is `verbs::window::Layout`; host threads
   have played their part.
-- **NCCL's GPU-initiated path** (ADR-009's other data plane) is probed for and not written.
+- **NCCL's GPU-initiated path** (ADR-009's other data plane) is probed for and not written. `plan` never chooses it:
+  only `plan_measured` does, on a measurement of both data planes in which it is faster, and no such measurement
+  exists.
 - Nothing ran on two Sparks: the `--listen` / `--connect` pair has run on 127.0.0.1 only.
 - **Unexplained.** Two effects of §4.3–4.4 are measured and not understood:
   - the slow regime of blocking receive above about 128 KiB;
