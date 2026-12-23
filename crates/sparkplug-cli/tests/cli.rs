@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
 use std::ptr::null_mut;
@@ -14,12 +15,13 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use common::{
-    bin, code, dense_fixture, fixture, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s, stderr, stdout,
-    three_tap_artifact, Server,
+    bin, bin_under, code, dense_fixture, fixture, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s,
+    signalled_while_it_writes, stderr, stdout, three_tap_artifact, Server,
 };
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::Tokenizer;
+use sparkplug_eagle3::{LogitDtype, TapSequence, TapShardReader};
 use sparkplug_format::{fixture, ConvertOptions, MemStore, Tekken};
 use sparkplug_models::qwen4;
 
@@ -93,6 +95,22 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "out.bin"])), 2, "output must end in .splug");
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "x.splug", "--recipe", "fp64"])), 2);
 
+    // Of two things asked for at once, one was done, and exit code 0 stood for both.
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.splug");
+    for other in [&["--inspect", s(&f.artifact)][..], &["--verify", s(&f.artifact)], &["--base", s(&f.artifact)], &["--json"]] {
+        let o = run(&[&["convert", "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25), "-o", s(&new)], other].concat());
+        assert!(code(&o) == 2 && stdout(&o).is_empty() && stderr(&o).contains(other[0]), "{other:?}, exit {}: {}", code(&o), stderr(&o));
+        assert!(!new.exists(), "{other:?}");
+    }
+
+    // The artifact had other experts than the ones that were named, and nobody said so.
+    for dry in [&[][..], &["--dry-run"]] {
+        let o = run(&[&["convert", "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25), "--recipe", "mxfp4", "-o", s(&new)], dry].concat());
+        assert!(code(&o) == 2 && stderr(&o).contains("--w25 holds the experts of recipe w25-int4-mxfp8"), "exit {}: {}", code(&o), stderr(&o));
+        assert!(!new.exists());
+    }
+
     // The serve flags of the M3 contract are checked before the artifact is opened.
     for bad in [
         &["--anchor-interval", "100"][..],
@@ -131,9 +149,12 @@ fn serve_refuses_what_could_not_work_before_it_reads_the_artifact() {
         ("SPARKPLUG_DEFAULT_MIN_P", "1", "--default-min-p"),
         ("SPARKPLUG_MAX_BODY_BYTES", "32", "--max-body-bytes"),
         ("SPARKPLUG_HOST", "", "--host"),
+        ("SPARKPLUG_SLOTS", "0", "--slots"),
         ("SPARKPLUG_QUEUE_CAPACITY", "0", "--queue-capacity"),
         ("SPARKPLUG_QUEUE_CAPACITY", "18446744073709551615", "--queue-capacity"),
         ("SPARKPLUG_MAX_CONTEXT", "10", "--max-context"),
+        // A time so far away ended every stream whose client fell behind in a panic.
+        ("SPARKPLUG_CLIENT_TIMEOUT", "18446744073709551615", "--client-timeout"),
         ("SPARKPLUG_SHUTDOWN_GRACE", "18446744073709551615", "--shutdown-grace"),
         ("SPARKPLUG_ROUTER_MIN_K", "0", "--router-min-k"),
         ("SPARKPLUG_ROUTER_CUM_MASS", "nan", "--router-cum-mass"),
@@ -360,6 +381,25 @@ fn convert_force_replaces_an_artifact_only_by_one_that_verified() {
     assert_eq!(code(&run(&["convert", "--verify", s(&target), "--from-safetensors", s(&second)])), 0);
 }
 
+/// Ctrl-C ends a conversion at once, and what it had written stayed: as large as the artifact, under a name that no later one
+/// uses.
+#[test]
+fn an_interrupted_conversion_leaves_nothing_behind() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.splug");
+    let args = ["convert", "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25), "-o", s(&new), "--threads", "1"];
+    let names = || std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let ended = signalled_while_it_writes(bin().args(args), dir.path(), signal);
+        // It is the signal that ends it, as whoever sent that expects.
+        assert_eq!((ended.signal(), names()), (Some(signal), vec![]));
+    }
+    // `nohup sparkplug convert …`: the terminal closes, and the conversion goes on.
+    let ended = signalled_while_it_writes(bin_under("trap '' HUP").args(args), dir.path(), libc::SIGHUP);
+    assert_eq!((ended.code(), names()), (Some(0), vec!["new.splug".to_owned()]));
+}
+
 #[test]
 fn run_generates_greedily_and_reports_json() {
     let f = fixture();
@@ -398,6 +438,19 @@ fn run_reads_the_prompt_from_stdin() {
     assert_eq!(from_stdin["token_ids"], from_flag["token_ids"]);
 }
 
+/// Without telemetry nothing is recorded: the flight record was a first line, a last one, and nothing in between.
+#[test]
+fn a_flight_record_needs_the_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("t.jsonl");
+    for command in [&["serve", "/nonexistent.splug"][..], &["run", "/nonexistent.splug", "-p", "x"], &["bench", "/nonexistent.splug", "--suite", "decode"]] {
+        let o = run(&[command, &["--trace-out", s(&trace), "--no-telemetry"]].concat());
+        let says = "the argument '--trace-out <FILE.jsonl>' cannot be used with '--no-telemetry'";
+        assert!(code(&o) == 2 && stderr(&o).contains(says), "{command:?}, exit {}: {}", code(&o), stderr(&o));
+        assert!(!trace.exists());
+    }
+}
+
 /// As for `serve`: there is no artifact here, which is what would be said next.
 #[test]
 fn run_refuses_what_could_not_work_before_it_reads_the_artifact() {
@@ -408,6 +461,9 @@ fn run_refuses_what_could_not_work_before_it_reads_the_artifact() {
         (&["--temperature", "-1"], 2, "'--temperature <TEMPERATURE>': the temperature is a finite number, 0 or more"),
         (&["--top-p", "0"], 2, "'--top-p <TOP_P>': it is a share, above 0 and up to 1"),
         (&["-i", "--min-p", "nan"], 2, "'--min-p <MIN_P>': it is a share, from 0 to 1"),
+        // What the template has a place for is not in a prompt without one.
+        (&["--raw", "--system", "Be brief."], 2, "the argument '--raw' cannot be used with '--system <SYSTEM>'"),
+        (&["--raw", "--reasoning-effort", "none"], 2, "the argument '--raw' cannot be used with '--reasoning-effort <REASONING_EFFORT>'"),
     ] {
         let o = run(&[&["run", "/nonexistent.splug", "-p", "x"], flags].concat());
         assert!(code(&o) == exit && stderr(&o).contains(says), "{flags:?}, exit {}: {}", code(&o), stderr(&o));
@@ -474,6 +530,39 @@ fn what_could_not_be_printed_is_no_success() {
         let o = bin().args(generate).args(more).stdin(Stdio::null()).stderr(full_disk()).output().unwrap();
         assert_eq!((code(&o), stdout(&o)), (0, answer.clone()), "{more:?}");
     }
+}
+
+/// What the model says goes into a file as it is. A terminal would obey it: the bell, a cursor that moves, another set of
+/// characters for all that follows.
+#[test]
+fn a_terminal_gets_no_control_characters_of_an_answer() {
+    let control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    let whole = (1..=32).find_map(|seed| {
+        // So warm, the tiny model says every byte now and then.
+        let sampling = ["--temperature", "2", "--seed", &seed.to_string(), "--max-tokens", "300"].map(String::from);
+        let o = run(&[&["run", s(&fixture().artifact), "-p", "hello"], &sampling.each_ref().map(String::as_str)[..]].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        stdout(&o).contains(control).then(|| (sampling, stdout(&o)))
+    });
+    let (sampling, whole) = whole.expect("a control character in one of 32 answers");
+
+    let (mut screen, mut its_end) = (0, 0);
+    // SAFETY: two places for descriptors, and null for everything `openpty` may be given beyond that.
+    let opened = unsafe { libc::openpty(&mut screen, &mut its_end, null_mut(), null_mut(), null_mut()) };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `openpty` succeeded, and nothing else owns the two descriptors.
+    let (mut screen, its_end) = unsafe { (File::from_raw_fd(screen), File::from_raw_fd(its_end)) };
+    let mut command = bin();
+    command.args(["run", s(&fixture().artifact), "-p", "hello"]).args(sampling).stdin(Stdio::null()).stdout(its_end);
+    let mut answer = command.spawn().unwrap();
+    // Reading ends with an error once nobody is left who could write, and the command holds the other end as well.
+    drop(command);
+    let mut shown = vec![];
+    let _ = screen.read_to_end(&mut shown);
+    assert_eq!(answer.wait().unwrap().code(), Some(0));
+    // A terminal begins a line at its left edge.
+    let shown = String::from_utf8(shown).unwrap().replace("\r\n", "\n");
+    assert_eq!(shown, whole.replace(control, ""));
 }
 
 /// `run -i` with these messages on stdin.
@@ -1054,4 +1143,72 @@ fn run_takes_qwen4_on_the_reference_backend_alone() {
         assert_eq!(code(&o), 4, "{extra:?}: {}", stderr(&o));
         assert!(stderr(&o).contains(why), "{extra:?}: {}", stderr(&o));
     }
+}
+
+/// `export-taps` writes shards that the trainer's reader takes, and the teacher in them is the model that `run` asks:
+/// what a row predicts first is the token that the model writes behind it.
+#[test]
+fn export_taps_writes_shards_of_what_the_model_predicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = three_tap_artifact(dir.path());
+    let input = dir.path().join("input.jsonl");
+    let export = |lines: &str, out: &Path, extra: &[&str]| {
+        std::fs::write(&input, lines).unwrap();
+        let flags = ["export-taps", "--model", s(&model), "--input", s(&input), "--output", s(out), "--taps", "0,1,2", "--top-k", "8", "--max-context", "256"];
+        run(&[&flags[..], extra].concat())
+    };
+    let read = |out: &Path, shard: usize| {
+        let mut reader = TapShardReader::open(out.join(format!("shard_{shard:06}.spk3taps"))).unwrap();
+        let sequences: Vec<TapSequence> = std::iter::from_fn(|| reader.read_sequence().unwrap()).collect();
+        (*reader.header(), sequences)
+    };
+
+    // A text is tokenised as `run --raw` does it.
+    let first = dir.path().join("first");
+    let o = export("{\"text\":\"The quick brown fox\"}\n", &first, &[]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let prompt = read(&first, 0).1.remove(0).token_ids;
+    let n = prompt.len();
+    assert_eq!(stdout(&o), format!("shard_000000.spk3taps  1 sequences  {n} tokens\n1 shards  1 sequences  {n} tokens  in {}\n", first.display()));
+    let o = run(&["run", s(&model), "--mtp-k", "0", "--raw", "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "12", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let answer: Vec<u32> =
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["token_ids"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap() as u32).collect();
+    assert_eq!(answer.len(), 12);
+
+    // The prompt with all of the answer but its last token, and a sequence of one token in a shard of its own.
+    let text = [&prompt[..], &answer[..11]].concat();
+    let out = dir.path().join("taps");
+    let lines = format!("{}\n\n{}\n", serde_json::json!({"token_ids": text}), serde_json::json!({"tokens": [prompt[0]]}));
+    let o = export(&lines, &out, &["--shard-tokens", &text.len().to_string(), "--logit-dtype", "f16"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o).lines().count(), 3, "{}", stdout(&o));
+    let (header, sequences) = read(&out, 0);
+    let config = header.config;
+    assert_eq!((config.layers, config.hidden_size as usize, config.vocab_size as usize, config.top_k), ([0, 1, 2], fixture::D, fixture::VOCAB, 8));
+    assert_eq!((config.unit_rms, config.logit_dtype, header.num_sequences, header.total_tokens), (true, LogitDtype::F16, 1, text.len() as u64));
+    let [whole] = &sequences[..] else { panic!("one sequence, not {}", sequences.len()) };
+    assert_eq!(whole.token_ids, text);
+    assert_eq!((whole.taps.len(), whole.top_k_ids.len(), whole.top_k_logits.len()), (text.len() * 3 * fixture::D, text.len() * 8, text.len() * 8));
+    for (i, &token) in answer.iter().enumerate() {
+        assert_eq!(whole.top_k_ids[(n - 1 + i) * 8], token, "the token behind row {}", n - 1 + i);
+    }
+    let (header, sequences) = read(&out, 1);
+    assert_eq!((header.num_sequences, header.total_tokens, &sequences[0].token_ids[..]), (1, 1, &prompt[..1]));
+    assert_eq!(sequences[0].taps[..], whole.taps[..3 * fixture::D], "a sequence is read from its first row, whatever was read before");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+
+    // No shard is replaced, and what cannot be is said before anything is made.
+    let o = export(&lines, &out, &[]);
+    assert!(code(&o) == 6 && stderr(&o).contains("shard_000000.spk3taps already exists"), "{}", stderr(&o));
+    let none = dir.path().join("none");
+    let o = export(&lines, &none, &["--taps", "0,1,3"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("--taps"), "{}", stderr(&o));
+    let o = export("{\"token_ids\":[1,2,100000]}\n", &none, &[]);
+    assert!(code(&o) == 2 && stderr(&o).contains("--input line 1: token ID 100000 outside vocabulary"), "{}", stderr(&o));
+    if !sparkplug_cuda::compiled_with_cuda() {
+        let o = export(&lines, &none, &["--backend", "cuda"]);
+        assert!(code(&o) == 4 && stderr(&o).contains("CUDA"), "{}", stderr(&o));
+    }
+    assert!(!none.exists());
 }

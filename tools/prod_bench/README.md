@@ -56,7 +56,7 @@ A real run of every gate against a server on port 8000. A sparkplug server needs
 ```sh
 prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
   --gsm8k-dataset /path/to/gsm8k/test.jsonl \
-  --gsm8k-baseline /path/to/w25-v3/gsm.jsonl \
+  --gsm8k-baseline /path/to/vllm-f3884eb/gsm.jsonl \
   --temperatures 0,0.6 \
   --out-dir results/sparkplug --gate
 ```
@@ -64,7 +64,7 @@ prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
 Then compare it with a control measured the same way:
 
 ```sh
-prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
+prod-bench compare --baseline results/vllm-f3884eb --candidate results/sparkplug \
   --out-md results/compare.md --out-json results/compare.json
 ```
 
@@ -127,7 +127,7 @@ Exit codes:
 
 ## Decode protocol
 
-**Bench prompt.** This is suite prompt 2 of the W25 v3 study's generator (`prompt(2)` in
+**Bench prompt.** This is suite prompt 2 of the generator of the baseline study, the vLLM fork at commit f3884eb (`prompt(2)` in
 `run_bench_config.py`): a French synthesis task over 102 JSON rows. It is 14,133 bytes and 13,892
 characters, and measured 5,633 prompt tokens on the study's server. The harness rebuilds it byte
 for byte. The tests pin the study's eight suite prompts and three Needle prompts against the output
@@ -154,7 +154,7 @@ counted chunks when the server reports no usage (a lower bound).
 
 | metric | definition |
 |---|---|
-| decode tok/s | Σ(nᵢ − 1) ÷ (t_last − t_first). t_first is the earliest first text chunk of any stream, t_last the latest last one. At nᵢ = 256 this is 255 · c ÷ (t_last − t_first). Prefill and TTFT are excluded. A pass has none if the tokens of a stream came in one piece, as through a proxy that holds an answer back until it is whole: nothing says then when they were made. |
+| decode tok/s | Σ(nᵢ − 1) ÷ (t_last − t_first). t_first is the earliest first text chunk of any stream, t_last the latest last one. At nᵢ = 256 this is 255 · c ÷ (t_last − t_first). Prefill and TTFT are excluded. A pass has none if the tokens of a stream came in one piece, as through a proxy that holds an answer back until it is whole: nothing says then when they were made. A stream whose `usage` counts tokens of which no text came at all fails its pass: its tokens would be in tok/s incl. TTFT, and it has no TTFT to be in the percentiles. With MTP the first chunk can carry up to 1 + K tokens, all of them made before t_first; nᵢ − 1 counts all but one of them, so the rate is high by at most K ÷ (nᵢ − 1 − K) (0.8 % at K = 2 and 256 tokens), and exact for a server that sends a token a chunk. |
 | tok/s incl. TTFT | Σnᵢ ÷ (last stream end − first request sent). This is the metric of SPEC G-D1 and of the study. |
 | TTFT | Request written → first chunk carrying text: content, reasoning or a tool call. The role-only chunk doesn't count. |
 | ITL | Gap between consecutive text chunks. With MTP one chunk can carry several tokens (see *tokens/chunk*), so ITL is per chunk. |
@@ -178,6 +178,9 @@ prompt i, at c4, c8 and c16 by default. Everything else is the decode protocol a
 
 - **Prompts.** 0 to 7 are the study's, so c4 and c8 repeat its sweep. The study stopped at eight
   streams. Prompts 8 to 15 are the same tasks over as many rows, with other shipments in them.
+  There are no more than these 16: at c17 and above the first prompts are sent again. Such a batch is
+  still measured, but the run says so, the report marks the setting **shared prompts**, no gate is
+  judged on it and it is never kept as a reference. Its rate is not that of c different texts.
 - **Alone first.** At temperature 0 every prompt first runs alone: one discarded pass, then a
   reference pass whose text is kept (`results.solo`). Each stream of each batch is then held against
   its prompt's reference. The report counts the streams that differ and says where the first one
@@ -289,7 +292,7 @@ than 1 % over days, so after a surprise measure the old revision again next to t
 
 ### How the historical numbers differ
 
-The headline W25 v3 throughput is 92.94 / 180.69 / 237.96 tok/s at c1/c4/c8, T = 0. 92.94 is the
+The headline throughput of the vLLM fork at commit f3884eb is 92.94 / 180.69 / 237.96 tok/s at c1/c4/c8, T = 0. 92.94 is the
 G-D1 baseline. The study's `measure()` produced these numbers in a different way:
 
 - c concurrent non-streaming requests, with stream i sending suite prompt i. At c1 that is prompt 0,
@@ -401,7 +404,7 @@ gives no verdict: a rate is measured once, so nothing says how much of a differe
   being judged. An item the candidate failed is a wrong answer. The rows of the baseline harness have no `error`:
   there a request failed if its `finish_reason` is `abort` or `error`.
 - **Concurrency.** `--gsm8k-concurrency` defaults to 1, a sequential run, which G-Q1 is judged on. A run with 8 is
-  held to the same limits as `G-Q1@c8`. The W25 v3 run used 16.
+  held to the same limits as `G-Q1@c8`. The run on the vLLM fork at commit f3884eb used 16.
   Greedy outputs can still change with batch composition, so pair runs made at the same
   concurrency.
 
@@ -451,9 +454,9 @@ The baseline first, three times, then sparkplug once against those three:
 
 ```sh
 export PROD_BENCH_REAL_BENCH=/path/to/spark-real-bench
-prod-bench real-bench --url http://127.0.0.1:8001 --label vllm-w25v3 --runs 3 --out-dir results/vllm-w25v3
+prod-bench real-bench --url http://127.0.0.1:8001 --label vllm-f3884eb --runs 3 --out-dir results/vllm-f3884eb
 prod-bench real-bench --url http://127.0.0.1:8000 --label sparkplug --out-dir results/sparkplug \
-  --baseline results/vllm-w25v3 --gate
+  --baseline results/vllm-f3884eb --gate
 ```
 
 - **Protocol.** SPEC §9.2's: every task once, temperature 0, `max_tokens 4096`, one request at a time.
@@ -601,8 +604,8 @@ is refused, and then nothing is written, if
   nobody wrote down;
 - its server is not sparkplug, or it is a comparison or a diff.
 
-`check` looks every commit up. In a shallow clone, as in CI, it cannot, and only wants each row to name
-one.
+`check` looks every commit up. In a shallow clone it cannot, and only wants each row to name one. CI's job
+`tools`, which runs `check`, fetches the whole history.
 `test_ledger.py` tests the script and holds the ledger to its own rules.
 
 ## Limits

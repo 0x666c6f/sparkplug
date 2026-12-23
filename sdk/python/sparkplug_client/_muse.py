@@ -12,7 +12,8 @@ from __future__ import annotations
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ._calls import Tags, read_calls
-from ._formats import ChatFormat, Control, Message, Pieces, Prompt, Said, as_text, calls_of, conversation, described, dumps, list_of, parsed, texts
+from ._formats import ChatFormat, Control, Message, Pieces, Prompt, Said
+from ._formats import as_text, calls_of, conversation, described, dumps, list_of, parsed, schema_of, texts
 from ._tools import Tool
 
 _TAGS = Tags(
@@ -237,12 +238,10 @@ def _system(
     functions = [_function(tool) for tool in tools]
     if functions:
         parts.append(_TOOLS + "\n".join(map(_signature, functions)) + _EXAMPLES)
-    response_format = response_format or {}
-    if response_format.get("type") == "json_schema":
-        schema = (response_format.get("json_schema") or {}).get("schema")
-        if isinstance(schema, Mapping):
-            told = "In your final response to the user's latest message the output must adhere to the following json schema: "
-            parts.append(told + _escaped(dumps(schema)))
+    _, schema = schema_of(response_format)
+    if schema is not None:
+        told = "In your final response to the user's latest message the output must adhere to the following json schema: "
+        parts.append(told + _escaped(dumps(schema)))
     if "reasoning strength:" not in instructions.lower():
         parts.append(f"Reasoning strength: {strength}.")
     recipients, names = _RECIPIENTS, '"user".'
@@ -254,11 +253,9 @@ def _system(
 
 
 def _function(tool: Mapping[str, Any]) -> Mapping[str, Any]:
-    function = tool.get("function", tool)
-    if tool.get("type") == "namespace" or function.get("defer_loading"):
-        raise ValueError(f"namespaces of tools and tools to be looked for are not laid out here: {tool!r:.200}")
-    if not isinstance(function.get("name"), str):
-        raise ValueError(f"this tool has no name: {tool!r:.200}")
+    function = tool["function"]
+    if function.get("defer_loading"):
+        raise ValueError(f"tools to be looked for are not laid out here: {tool!r:.200}")
     return function
 
 

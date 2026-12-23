@@ -1,5 +1,5 @@
 //! GSM8K-300, as the baseline's harness ran it (`eval_gsm8k_ab.py`, the source of the 289 / 300
-//! of W25 v3): the first 300 rows of the test set, one non-streaming chat completion each —
+//! of the vLLM fork at commit f3884eb): the first 300 rows of the test set, one non-streaming chat completion each —
 //! the instruction below followed by the question, temperature 0, `max_tokens` 1,024, no seed —
 //! and the answer read from the **content** only (not the reasoning): the last `#### <number>`,
 //! else the last `\boxed{<number>}`, else the last number. Numbers compare as decimals after

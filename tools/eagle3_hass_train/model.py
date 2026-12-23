@@ -246,9 +246,15 @@ def compute_mxfp8_qscale_f32(weight_f32: np.ndarray, group_size: int = QSCALE_GR
 
 
 def unit_rms_bf16_np(x: np.ndarray, eps: float = 1e-5) -> np.ndarray:
-    """u(x) = bf16(x / sqrt(mean(x^2) + eps)) matching forward.rs::unit_rms_bf16."""
+    """u(x) = bf16(x / sqrt(mean(x^2) + eps)), bit for bit forward.rs::unit_rms_bf16.
+
+    The squares are added one after the other in FP32, as the engine adds them. np.mean adds them in pairs, which gives
+    another sum in the last bit, and now and then another BF16 value.
+    """
     xf = np.asarray(x, dtype=np.float32)
-    ms = np.mean(xf * xf, axis=-1, keepdims=True)
+    if xf.shape[-1] == 0:
+        raise ValueError("a vector without values has no RMS")
+    ms = np.cumsum(xf * xf, axis=-1, dtype=np.float32)[..., -1:] / np.float32(xf.shape[-1])
     r = np.float32(1.0) / np.sqrt(ms + np.float32(eps))
     return round_bf16_np(xf * r)
 
@@ -447,6 +453,14 @@ if HAS_TORCH:
             stored = torch.cat(parts, dim=-1).to(x.dtype)
         return stored + (x - x.detach())
 
+    def fp16_torch(x: torch.Tensor) -> torch.Tensor:
+        """An FP32 tensor with the values that it has in FP16, as the engine stores what goes into an expert's matrices.
+
+        The gradient passes through as if nothing had been rounded. A cast would round that to FP16 too, in steps of
+        6e-8 at the least, and in a mean over the rows of a step the gradient of one row is not much more.
+        """
+        return x.detach().to(torch.float16).float() + (x - x.detach())
+
     class _Linear(nn.Linear):
         """FP32 master weights over BF16 rows. Autocast, where it is on, gives the result in BF16.
 
@@ -471,16 +485,21 @@ if HAS_TORCH:
         embed: torch.Tensor  # [vocab, d_model]
         lm_head: torch.Tensor  # [vocab_or_shortlist, d_model], held in FP32: the engine's logits are FP32
         router_bias: torch.Tensor  # [experts]
-        expert_w1: Optional[torch.Tensor] = None  # [experts, n_mid, k_lat]
-        expert_w2: Optional[torch.Tensor] = None  # [experts, k_lat, n_mid]
+        expert_w1: Optional[torch.Tensor] = None  # [experts, n_mid, k_lat], held in FP32 as well
+        expert_w2: Optional[torch.Tensor] = None  # [experts, k_lat, n_mid], held in FP32 as well
         head_ids: Optional[torch.Tensor] = None  # [shortlist] int64: the token of each row of a shortlist head
 
         def __post_init__(self) -> None:
             # Parameters of a loaded model would collect a gradient that nothing uses or clears.
             for name in ("embed", "lm_head", "router_bias", "expert_w1", "expert_w2", "head_ids"):
                 value = getattr(self, name)
+                if value is not None and name != "head_ids" and not value.is_floating_point():
+                    raise ValueError(f"{name} of the trunk is {value.dtype}: bit patterns or codes, and not the values they stand for")
                 setattr(self, name, None if value is None else value.detach())
-            self.lm_head = self.lm_head.float()
+            # Once, here: the backward pass would keep an FP32 copy for each pass of the rollout.
+            for name in ("lm_head", "expert_w1", "expert_w2"):
+                value = getattr(self, name)
+                setattr(self, name, None if value is None else value.float())
             vocab, rows, ids = self.embed.shape[0], self.lm_head.shape[0], self.head_ids
             if rows == 0:
                 raise ValueError("lm_head has no rows")
@@ -627,30 +646,36 @@ if HAS_TORCH:
             topk_w = torch.gather(sig, dim=-1, index=topk_idx)
             topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12) * self.arch.routed_scale
 
-            lat_a = self.routed_expert_down_proj(routed_x).to(torch.float16)  # [B, T, k_lat]
+            lat_a = fp16_torch(self.routed_expert_down_proj(routed_x))  # [B, T, k_lat]
 
             if hooks.expert_w1 is None or hooks.expert_w2 is None:
                 # Lightweight training mode when routed expert tables are omitted: the latent goes through the norm and
                 # up_proj as it is.
-                return lat_a.float()
+                return lat_a
 
             bsz, seqlen, k_lat = lat_a.shape
-            n_tok = bsz * seqlen
-            flat_a = lat_a.view(n_tok, k_lat).float()
-            flat_idx = topk_idx.reshape(n_tok, self.arch.top_k)
-            flat_w = topk_w.reshape(n_tok, self.arch.top_k)
-            lat_sum = torch.zeros(n_tok, k_lat, device=routed_x.device, dtype=torch.float32)
+            n_tok, slots = bsz * seqlen, self.arch.top_k
+            flat_w = topk_w.reshape(n_tok, slots)
 
-            # Gather active experts per slot; clean & exact for both tiny CPU and GPU training
-            for slot in range(self.arch.top_k):
-                e_ids = flat_idx[:, slot]  # [N]
-                rw = flat_w[:, slot].unsqueeze(-1)  # [N, 1]
-                w1_s = hooks.expert_w1[e_ids].float()  # [N, n_mid, k_lat]
-                w2_s = hooks.expert_w2[e_ids].float()  # [N, k_lat, n_mid]
-                h_pre = torch.bmm(w1_s, flat_a.unsqueeze(-1)).squeeze(-1)  # [N, n_mid]
-                h = (clamped_relu2_torch(h_pre, self.arch.clamp, bf16_intermediate=False) * 0.25).to(torch.float16).float()
-                out_s = torch.bmm(w2_s, h.unsqueeze(-1)).squeeze(-1)  # [N, k_lat]
-                lat_sum = lat_sum + out_s * (rw * 4.0)
+            # Each expert runs once, over the rows of all routes that lead to it. The backward pass then keeps the frozen
+            # matrices as they are, and no copy of two of them for each row and route.
+            routes = topk_idx.reshape(n_tok, slots).T.flatten()  # [slots * N]: the best expert of each row, the second, ...
+            order = routes.argsort(stable=True)
+            sizes = torch.bincount(routes, minlength=self.arch.experts).tolist()
+
+            def run(matrices: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+                return torch.cat([F.linear(rows, matrices[e]) for e, rows in enumerate(x.split(sizes)) if len(rows)])
+
+            # A copy of the latent for each route, and not one row read by several: a GPU adds up the gradients of those in
+            # an order of chance, and then a resumed run may end in another file.
+            by_expert = lat_a.view(n_tok, k_lat).expand(slots, -1, -1).reshape(-1, k_lat)[order]
+            h_pre = run(hooks.expert_w1, by_expert)  # [slots * N, n_mid]
+            h = fp16_torch(clamped_relu2_torch(h_pre, self.arch.clamp, bf16_intermediate=False) * 0.25)
+            outs = run(hooks.expert_w2, h)[order.argsort()].view(slots, n_tok, k_lat)
+
+            lat_sum = torch.zeros(n_tok, k_lat, device=routed_x.device, dtype=torch.float32)
+            for slot in range(slots):  # in the engine's order
+                lat_sum = lat_sum + outs[slot] * (flat_w[:, slot].unsqueeze(-1) * 4.0)
             return lat_sum.view(bsz, seqlen, k_lat)
 
         def forward(

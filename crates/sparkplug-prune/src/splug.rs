@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{PruneError, Result};
 use crate::payload::{FfnGeom, PayloadKind, RecordLayout};
-use crate::source::{left_out, ExpertSource, Parts, SourceLayer};
+use crate::source::{head_of, left_out, ExpertSource, Parts, SourceLayer};
 
 pub const MAGIC: [u8; 8] = *b"SPLUG\r\n\x1A";
 const MAGIC_END: [u8; 8] = *b"SPLUGEND";
@@ -54,10 +54,7 @@ impl SplugSource {
         let io = |e| PruneError::io(path.display(), e);
         let file = File::open(path).map_err(io)?;
         let len = file.metadata().map_err(io)?.len();
-        let mut h = [0u8; HEADER_BYTES];
-        if len < HEADER_BYTES as u64 || file.read_exact_at(&mut h, 0).is_err() {
-            return Err(PruneError::Truncated(format!("{} is shorter than a .splug header", path.display())));
-        }
+        let h: [u8; HEADER_BYTES] = head_of(&file, path, "a .splug header")?;
         if h[0..8] != MAGIC {
             return Err(PruneError::BadMagic(format!("{} is not a .splug artifact", path.display())));
         }

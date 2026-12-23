@@ -70,7 +70,7 @@ impl Census {
     /// "siblings": [[3, 9]]}`: the experts of row 0 and of the drafts behind it, and those of rows that
     /// hold another candidate for the position of one of them. Other members are ignored.
     pub fn record(&mut self, r: &Json) -> Result<(), SpecError> {
-        let number = |v: &Json| v.number().filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32);
+        let number = |v: &Json| v.number().filter(|n| (0.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0).map(|n| n as u32);
         let numbers = |v: &Json| -> Option<Vec<u32>> { v.array()?.iter().map(number).collect() };
         if let Some(ranks) = r.get("ranks") {
             let ranks = numbers(ranks).filter(|r| r.len() <= MAX_WINDOW_DRAFTS && r.iter().all(|&r| r as usize <= RANKS));
@@ -108,30 +108,48 @@ impl Census {
     /// Adds what a server counted of its windows between two readings of its `/metrics`: sparkplug, or a
     /// vLLM, whose windows all have as many drafts. sparkplug's have one draft in a large batch and two in
     /// a small one. It counts the windows with a draft at a position, and not how many of them were right
-    /// before it. That is taken to be the share that all windows were right.
+    /// before it. That is taken to be the share that all windows were right, and at least as many as were
+    /// right at the position itself: an engine that goes by the confidence of its drafter has a second draft
+    /// where the first is likely right.
+    ///
+    /// Counters only grow. Where one of a server is less than it was, the server was started again, and what
+    /// it says is what it has counted since.
     pub fn counted(&mut self, before: &str, after: &str) {
-        let since = |name: &str, label: &str| Some(metric(after, name, label)? - metric(before, name, label).unwrap_or(0.0));
-        let vllm = |p: &str| Some((since("vllm:spec_decode_num_drafts_total", "")?, since("vllm:spec_decode_num_accepted_tokens_per_pos_total", p)?));
-        let own = |p: &str| Some((since("sparkplug_mtp_drafted_total", p)?, since("sparkplug_mtp_accepted_total", p)?));
-        for server in [&vllm as &dyn Fn(&str) -> Option<(f64, f64)>, &own] {
+        // The windows of a server, by the position of a draft if it counts them so, and those that were right.
+        let servers = [
+            ("vllm:spec_decode_num_drafts_total", false, "vllm:spec_decode_num_accepted_tokens_per_pos_total"),
+            ("sparkplug_mtp_drafted_total", true, "sparkplug_mtp_accepted_total"),
+        ];
+        for (drafts, by_position, accepted) in servers {
+            let read = |text: &str| -> [[Option<f64>; 2]; MAX_WINDOW_DRAFTS] {
+                std::array::from_fn(|p| {
+                    let at = format!("position=\"{p}\"");
+                    [metric(text, drafts, if by_position { &at } else { "" }), metric(text, accepted, &at)]
+                })
+            };
+            let (was, is) = (read(before), read(after));
+            let anew = was.iter().flatten().zip(is.iter().flatten()).any(|(was, is)| is.unwrap_or(0.0) < was.unwrap_or(0.0));
             // The windows with a draft at the position before, and those of them that were right there.
             let (mut had, mut held) = (1.0, 1.0);
-            for (p, right) in self.right.iter_mut().enumerate() {
-                let Some((drafted, accepted)) = server(&format!("position=\"{p}\"")).filter(|(drafted, _)| *drafted > 0.0) else { break };
-                right.add(accepted, held * drafted / had);
+            for (right, (was, is)) in self.right.iter_mut().zip(was.iter().zip(&is)) {
+                let since = |i: usize| Some(is[i]? - was[i].filter(|_| !anew).unwrap_or(0.0));
+                let (Some(drafted), Some(accepted)) = (since(0).filter(|n| *n > 0.0), since(1)) else { break };
+                right.add(accepted, (held * drafted / had).max(accepted));
                 (had, held) = (drafted, accepted);
             }
         }
     }
 
     /// Adds what the router metrics of a reading say, when every call of a block was one window of
-    /// `rows` rows: of a lone stream.
-    pub fn routed(&mut self, metrics: &str, rows: usize) {
+    /// `rows` rows, 1 to 8: of a lone stream.
+    pub fn routed(&mut self, metrics: &str, rows: usize) -> Result<(), SpecError> {
+        let of_rows = rows.checked_sub(1).and_then(|row| self.distinct.get_mut(row)).ok_or(SpecError::Config("rows: a window has 1 to 8"))?;
         let gauge = |name| metric(metrics, name, "").filter(|v| *v > 0.0);
         if let (Some(routes), Some(distinct)) = (gauge("vllm:moe_active_k"), gauge("vllm:moe_distinct_experts_per_step")) {
             self.routes.add(routes, 1.0);
-            self.distinct[rows - 1].add(distinct, 1.0);
+            of_rows.add(distinct, 1.0);
         }
+        Ok(())
     }
 
     /// The experts that `rows` rows would read of a block if they were drawn as the occupancy model of
@@ -153,12 +171,15 @@ impl Census {
     }
 }
 
-/// The value of a metric in a Prometheus text, over all its series that have `label`.
+/// The value of a metric in a Prometheus text, over all its series that have `label`. One whose value is no
+/// number, or none that a thing counted or an average can have, says nothing.
 fn metric(text: &str, name: &str, label: &str) -> Option<f64> {
     let value = |l: &str| {
-        let (labels, value) = l.strip_prefix(name)?.rsplit_once(' ')?;
-        let of = labels.is_empty() || labels.starts_with('{');
-        (of && labels.contains(label)).then(|| value.parse::<f64>().ok())?
+        // `name{labels} value`, and maybe the time of the sample. A longer name is another metric.
+        let sample = l.strip_prefix(name).filter(|s| s.starts_with(['{', ' ', '\t']))?;
+        let (labels, numbers) = sample.split_at(sample.rfind('}').map_or(0, |end| end + 1));
+        let value = numbers.split_whitespace().next()?.parse::<f64>().ok()?;
+        (labels.contains(label) && (0.0..f64::INFINITY).contains(&value)).then_some(value)
     };
     let mut values = text.lines().filter_map(value).peekable();
     values.peek()?;
@@ -169,12 +190,16 @@ fn metric(text: &str, name: &str, label: &str) -> Option<f64> {
 /// windows, in ms `[ESTIMATE]`: what `costs` has for the third row of every window, with the experts it
 /// reads and no other row of its program does for those that such a row is expected to add, and a jump,
 /// because it starts from another GDP state than the one the row before it left. `shared`: how many of
-/// its experts others read.
+/// its experts others read. From 11 streams on one launch does not serve the third row of every window: then it is
+/// the price of the last rows that it does serve, without a second pass over the weights. No row takes less than no
+/// time, even where `costs` has more for an expert than for the row that reads it.
 pub fn sibling_ms(shared: f64, streams: usize, costs: &BatchCosts) -> f64 {
+    let streams = BatchCosts::sharing(streams);
     let (each, model) = (streams as f64, &StepModel::REFERENCE);
-    let row = (costs.rows_ms[3 * streams] - costs.rows_ms[2 * streams]) / each;
-    let expected = (model.distinct_experts(3.0 * each) - model.distinct_experts(2.0 * each)) / each;
-    row + costs.expert_ms * ((1.0 - shared) * model.shape.active_routes - expected) + costs.alone().jump_ms
+    let rows = (3 * streams).min(BatchCosts::ROWS_PER_LAUNCH as usize);
+    let row = (costs.rows_ms[rows] - costs.rows_ms[rows - streams]) / each;
+    let expected = (model.distinct_experts(rows as f64) - model.distinct_experts((rows - streams) as f64)) / each;
+    (row + costs.expert_ms * ((1.0 - shared) * model.shape.active_routes - expected) + costs.alone().jump_ms).max(0.0)
 }
 
 /// The best window of its kind for each of some streams that all draft alike.
@@ -210,6 +235,7 @@ struct Prices {
 
 impl Prices {
     fn new(shared: f64, streams: usize, costs: &BatchCosts) -> Self {
+        let streams = BatchCosts::sharing(streams);
         let sibling = sibling_ms(shared, streams, costs);
         let row_ms = |drafts: usize| (costs.rows_ms[streams * (1 + drafts)] - costs.rows_ms[streams * drafts]) / streams as f64;
         let chain: [f64; MAX_WINDOW_DRAFTS] = std::array::from_fn(|p| row_ms(p + 1));
@@ -247,14 +273,16 @@ impl Prices {
     fn best(&self, given: &Given, ranks: usize) -> Best {
         let alone = Best { drafts: 0, siblings: 0, tokens: 1.0, ms: self.first };
         let mut best = alone;
-        // What is best at the rate of one window has a higher one, until none has.
+        // What is best at the rate of one window has a higher one, until none has. No rate is higher than NaN, so
+        // costs that are no numbers end this, too.
         loop {
             let mut next = alone;
             self.grow(given, ranks, 0, 1.0, best.rate(), &mut next);
-            if next.rate() <= best.rate() * (1.0 + 1e-9) {
+            if next.rate() - best.rate() > 1e-9 * best.rate().abs() {
+                best = next;
+            } else {
                 return best;
             }
-            best = next;
         }
     }
 }
@@ -273,14 +301,16 @@ impl Verdict {
 
     /// Of a drafter whose candidates are right as `given` says, for each of `streams` streams that share
     /// a program, a sibling at the price of [`sibling_ms`]. A tree of more rows than one launch serves is
-    /// not charged the second pass, which can only speak for it.
+    /// not charged the second pass, which can only speak for it. More than 16 streams run in several programs,
+    /// and are priced as those of a full one.
     pub fn of(given: &Given, shared: f64, streams: usize, costs: &BatchCosts) -> Verdict {
         let prices = Prices::new(shared, streams, costs);
         Verdict { chain: prices.best(given, 1), tree: prices.best(given, RANKS) }
     }
 
-    /// The chain of `drafts` drafts, whether they pay or not.
+    /// The chain of `drafts` drafts, at most the 7 that a window has room for, whether they pay or not.
     pub fn chain(given: &Given, drafts: usize, streams: usize, costs: &BatchCosts) -> Best {
+        let (drafts, streams) = (drafts.min(MAX_WINDOW_DRAFTS), BatchCosts::sharing(streams));
         let mut path = 1.0;
         let tokens = given[..drafts].iter().fold(1.0, |tokens, g| {
             path *= g[0];
@@ -354,6 +384,7 @@ mod tests {
             r#"{"ranks": [1, 1, 1, 1, 1, 1, 1, 1]}"#,
             r#"{"chain": []}"#,
             r#"{"chain": [[1], 2]}"#,
+            r#"{"chain": [[4294967296]]}"#,
             r#"{"chain": [[1]], "siblings": 4}"#,
             r#"{"chain": [[1], [1], [1], [1], [1], [1], [1], [1], [1]]}"#,
             r#"{"siblings": [[1]]}"#,
@@ -382,16 +413,11 @@ mod tests {
         // A second server adds to it, from its start.
         c.counted("", &metrics(100, 60, 30));
         assert_eq!(c.right[..2], [Mean { sum: 200.0, of: 300.0 }, Mean { sum: 100.0, of: 200.0 }]);
-        c.routed(&metrics(0, 0, 0), 3);
+        c.routed(&metrics(0, 0, 0), 3).unwrap();
         assert_eq!((c.routes.get(), c.distinct[2].get(), c.distinct[1].get()), (Some(8.5), Some(19.0), None));
         assert!((c.expected_distinct(3).unwrap() - 22.27).abs() < 0.01);
         // sparkplug's windows have one draft or two: 100 of the 400 have a second one, and 70 of those are taken
         // to have been right before it, as 280 of all are.
-        let own = |drafted: [u32; 2], accepted: [u32; 2]| {
-            let of =
-                |name: &str, n: [u32; 2]| format!("sparkplug_{name}_total{{position=\"0\"}} {}\nsparkplug_{name}_total{{position=\"1\"}} {}\n", n[0], n[1]);
-            of("mtp_drafted", drafted) + &of("mtp_accepted", accepted)
-        };
         let mut s = Census::default();
         s.counted(&own([50, 50], [30, 20]), &own([450, 150], [310, 70]));
         assert_eq!(s.right[..3], [Mean { sum: 280.0, of: 400.0 }, Mean { sum: 50.0, of: 70.0 }, Mean::default()]);
@@ -399,8 +425,71 @@ mod tests {
         let same = c.clone();
         c.counted("", "");
         c.counted(&own([7, 7], [5, 3]), &own([7, 7], [5, 3]));
-        c.routed("vllm:moe_active_k 0.0\nvllm:moe_distinct_experts_per_step 0.0\n", 3);
+        c.routed("vllm:moe_active_k 0.0\nvllm:moe_distinct_experts_per_step 0.0\n", 3).unwrap();
+        // Nor does a window of no size.
+        assert!([0, 9, usize::MAX].iter().all(|&rows| c.routed(&metrics(0, 0, 0), rows).is_err()));
         assert_eq!(c, same);
+    }
+
+    /// What sparkplug counts of its windows, by the position of the draft.
+    fn own(drafted: [u32; 2], accepted: [u32; 2]) -> String {
+        let of = |name: &str, n: [u32; 2]| format!("sparkplug_{name}_total{{position=\"0\"}} {}\nsparkplug_{name}_total{{position=\"1\"}} {}\n", n[0], n[1]);
+        of("mtp_drafted", drafted) + &of("mtp_accepted", accepted)
+    }
+
+    /// An engine that goes by the confidence of its drafter has a second draft where the first is likely right.
+    /// By the share of all windows whose first draft was right there would be fewer than were right in the end.
+    #[test]
+    fn no_draft_was_right_more_often_than_it_was_there() {
+        let mut c = Census::default();
+        c.counted("", &own([1_000, 100], [500, 80]));
+        assert_eq!(c.right[..2], [Mean { sum: 500.0, of: 1_000.0 }, Mean { sum: 80.0, of: 80.0 }]);
+        assert_eq!((c.given()[1][0], c.right[1].error()), (1.0, 0.0));
+    }
+
+    /// What a server counted before it was started again is in no counter, not even in one that has passed its
+    /// old value since. A server beside it has nothing to do with that.
+    #[test]
+    fn a_server_that_was_started_again_is_counted_from_its_start() {
+        let vllm = |n: u32| {
+            let accepted = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
+            format!("vllm:spec_decode_num_drafts_total {n}\n{accepted}{{position=\"0\"}} {n}\n{accepted}{{position=\"1\"}} 0\n")
+        };
+        for (before, after) in [
+            // Every counter fell; all but one have passed their old values since.
+            (own([900, 700], [500, 300]), own([400, 100], [280, 35])),
+            (own([390, 90], [290, 30]), own([400, 100], [280, 35])),
+        ] {
+            let mut c = Census::default();
+            c.counted(&(before + &vllm(10)), &(after + &vllm(11)));
+            let right = |sum, of| Mean { sum, of };
+            assert_eq!(c.right[..3], [right(280.0 + 1.0, 400.0 + 1.0), right(35.0, 70.0 + 1.0), Mean::default()]);
+        }
+    }
+
+    #[test]
+    fn a_metric_is_read_as_a_server_can_write_it() {
+        let read = |line: &str| metric(&format!("# HELP m_total 7\n{line}\n"), "m_total", "position=\"0\"");
+        for line in [
+            "m_total{position=\"0\"} 5",
+            // The time of the sample, and whatever a label holds.
+            "m_total{position=\"0\"} 5.0 1766480000123",
+            "m_total{model=\"a} 7\",position=\"0\"}\t5e0 ",
+        ] {
+            assert_eq!(read(line), Some(5.0), "{line}");
+        }
+        for line in [
+            "m_total{position=\"0\"} NaN",
+            "m_total{position=\"0\"} +Inf",
+            "m_total{position=\"0\"} -5",
+            "m_total{position=\"0\"}",
+            "m_total{position=\"1\"} 5",
+            // Another metric, whatever it begins with.
+            "m_total_created{position=\"0\"} 5",
+        ] {
+            assert_eq!(read(line), None, "{line}");
+        }
+        assert_eq!(metric("m\t1 1766480000123\nm{of=\"b\"} 4\nm NaN\nmm 8\n", "m", ""), Some(5.0), "over all its series");
     }
 
     /// Tokens, ms and rows of every window there is below a node, for a node that holds for sure.
@@ -464,6 +553,43 @@ mod tests {
         let expected = (model.distinct_experts(3.0) - model.distinct_experts(2.0)) / model.shape.active_routes;
         assert!((sibling_ms(1.0 - expected, 1, &costs) - 1.74 - costs.alone().jump_ms).abs() < 1e-9);
         assert!(sibling_ms(1.0, 8, &costs) > 1.5 && sibling_ms(0.0, 1, &costs) < 2.3);
+    }
+
+    /// The third rows of 11 windows and more are not of one launch any more. A second pass over the weights is a
+    /// price of the program, and not of a sibling in it.
+    #[test]
+    fn a_sibling_costs_no_pass_over_the_weights() {
+        for streams in 1..=16 {
+            let [cheap, dear] = [10.0, 1_000.0].map(|pass_ms| sibling_ms(0.5, streams, &BatchCosts::line(pass_ms, 1.0)));
+            assert!((cheap - dear).abs() < 1e-9 && cheap > 0.0, "{streams} streams: {cheap} and {dear}");
+        }
+    }
+
+    /// Streams that no program holds, drafts that no window holds and costs that no program has.
+    #[test]
+    fn there_is_a_verdict_whatever_it_is_asked_for() {
+        let given: Given = std::array::from_fn(|_| [0.7, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let (of, chain) = crate::within_a_minute(move || {
+            let costs = BatchCosts::device();
+            let of = [0, 1, 16, 17, usize::MAX].map(|streams| Verdict::of(&given, 0.5, streams, &costs));
+            let chain = [(7, 1), (8, 0), (7, 16), (usize::MAX, 40)].map(|(drafts, streams)| Verdict::chain(&given, drafts, streams, &costs));
+            for (pass_ms, row_ms) in [(f64::NAN, 1.0), (0.0, f64::NAN), (f64::INFINITY, 1.0), (-1e3, 0.0)] {
+                for given in [given, [[0.0; RANKS]; MAX_WINDOW_DRAFTS]] {
+                    assert!(!Verdict::of(&given, 0.5, 1, &BatchCosts::line(pass_ms, row_ms)).go(), "{pass_ms} ms and {row_ms}");
+                }
+            }
+            // Of rows that cost next to nothing the best windows are full ones, and a chain is a tree, too.
+            for row_ms in [0.0, 0.5, 1.0] {
+                let v = Verdict::of(&given, 1.0, 1, &BatchCosts::line(10.0, row_ms));
+                assert!(v.gain() >= 0.0 && v.chain.drafts > 2, "{row_ms} ms: {v:?}");
+            }
+            (of, chain)
+        });
+        assert_eq!((of[0], of[3], of[4]), (of[1], of[2], of[2]), "none is one, and more than 16 run in full programs");
+        assert_eq!((chain[1], chain[3]), (chain[0], chain[2]), "a window has room for 7");
+        assert!(of[1] != of[2] && chain[0] != chain[2]);
+        let sibling = |streams| sibling_ms(0.5, streams, &BatchCosts::device());
+        assert_eq!([0, 17, usize::MAX].map(sibling), [1, 16, 16].map(sibling));
     }
 
     #[test]

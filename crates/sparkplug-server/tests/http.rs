@@ -525,10 +525,12 @@ async fn a_wrong_method_is_a_405_that_names_the_right_one() {
 #[tokio::test]
 async fn api_key_guards_the_api_but_not_health_or_metrics() {
     let app = app(Some("s3cret"));
-    let (s, _, body) = call(&app, get("/v1/models")).await;
+    let (s, headers, body) = call(&app, get("/v1/models")).await;
     assert_eq!((s, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"));
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["error"]["type"], "authentication_error");
+    // A 401 names the scheme that it asks for (RFC 9110 §15.5.2).
+    assert!(headers.contains(&("www-authenticate".into(), "Bearer realm=\"sparkplug\"".into())), "{headers:?}");
     let wrong = Request::get("/v1/models").header("authorization", "Bearer nope").body(Body::empty()).unwrap();
     assert_eq!(call(&app, wrong).await.0, StatusCode::UNAUTHORIZED);
     let basic = Request::get("/v1/models").header("authorization", "Basic s3cret").body(Body::empty()).unwrap();
@@ -769,6 +771,7 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("mean_accepted_tokens", "gauge"),
         ("head_rescore_candidates_total", "counter"),
         ("sampler_steps_total", "counter"),
+        ("constraint_redrawn_total", "counter"),
         ("head_steps_total", "counter"),
         ("head_screen_fallback_total", "counter"),
         ("head_audits_total", "counter"),

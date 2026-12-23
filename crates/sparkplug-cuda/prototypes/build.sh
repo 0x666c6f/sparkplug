@@ -15,7 +15,8 @@ quiet() {
 }
 
 objects=()
-for src in prototypes/bench/bench.cu prototypes/k03_small_m/k03_small_m.cu kernels/{k03_linear,k03_batch,k06_experts,k06_batch}.cu shim/rt.cpp; do
+# k06_experts.cu calls into k07_ring.cu (the ring of a long prefill window) and k08_s2.cu (packed scales).
+for src in prototypes/bench/bench.cu prototypes/k03_small_m/k03_small_m.cu kernels/{k03_linear,k03_batch,k06_experts,k06_batch,k07_ring,k08_s2}.cu shim/rt.cpp; do
   o=$out/$(basename "${src%.*}").o
   objects+=("$o")
   # An object is good while no source, header or script is newer.

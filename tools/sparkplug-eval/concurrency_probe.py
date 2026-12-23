@@ -67,12 +67,24 @@ def run_pass(target: kit.Target, prompts: list[str], config: dict, leavers: dict
         return kit.stream_chat(target.client, body, barrier.wait, (leavers or {}).get(index))
 
     with ThreadPoolExecutor(len(prompts)) as pool:
-        return list(pool.map(one, range(len(prompts))))
+        try:
+            return list(pool.map(one, range(len(prompts))))
+        except RuntimeError as e:
+            raise kit.UsageError(f"{len(prompts)} streams at once are too many for this host: {e}") from e
+        finally:
+            barrier.abort()  # If a thread could not be started, the others would wait for it for ever.
+
+
+def trouble(stream: kit.ChatStream) -> str | None:
+    """What went wrong with a stream. One that nobody hung up on says why it ends, or nobody knows that it is whole."""
+    if stream.error or stream.left or stream.finish_reason:
+        return stream.error
+    return "the stream ended without a finish_reason"
 
 
 def failures(streams: Sequence[kit.ChatStream]) -> list[str]:
     """What went wrong, stream by stream. A 429 is a refusal and not a failure."""
-    return [f"stream {i}: {s.error}" for i, s in enumerate(streams) if s.error and s.status != 429]
+    return [f"stream {i}: {why}" for i, s in enumerate(streams) if (why := trouble(s)) and s.status != 429]
 
 
 def of_stream(index: int, stream: kit.ChatStream) -> dict:
@@ -81,7 +93,7 @@ def of_stream(index: int, stream: kit.ChatStream) -> dict:
         "prompt_tokens": stream.usage("prompt_tokens"),
         "completion_tokens": stream.usage("completion_tokens"),
         "finish_reason": stream.finish_reason,
-        "error": stream.error,
+        "error": trouble(stream),
     }
 
 
@@ -92,10 +104,10 @@ def summarize(streams: list[kit.ChatStream]) -> dict:
     """How a pass went in which nobody hung up."""
     return {
         "streams": len(streams),
-        "finished": sum(not s.error for s in streams),
+        "finished": sum(not trouble(s) for s in streams),
         "refused": sum(s.status == 429 for s in streams),
         "failed": failures(streams),
-        "protocol_problems": list(dict.fromkeys(one for s in streams if not s.error for one in s.chunks.problems)),
+        "protocol_problems": list(dict.fromkeys(one for s in streams if not trouble(s) for one in s.chunks.problems)),
     }
 
 
@@ -104,8 +116,9 @@ def wait_idle(target: kit.Target) -> float | None:
     started = time.perf_counter()
     while time.perf_counter() - started < DRAIN_TIMEOUT:
         health = target.health() or {}
-        if health.get("active") == 0 and health.get("queue_depth") == 0:
-            return time.perf_counter() - started
+        took = time.perf_counter() - started  # an answer may take longer than all the time there is
+        if health.get("active") == 0 and not health.get("queue_depth"):
+            return took if took <= DRAIN_TIMEOUT else None
         time.sleep(0.02)
     return None
 
@@ -119,10 +132,10 @@ def disturb(target: kit.Target, before: list[kit.ChatStream], prompts: list[str]
     leaving = range(1, level, 2) if level > 1 else range(1)
     # In turn: after a few chunks, and before the first token, when the prompt is still queued or prefilled.
     leavers = {index: LEAVE_AFTER if turn % 2 == 0 else 0 for turn, index in enumerate(leaving)}
-    counters = target.metrics()
+    # Asked before anybody hangs up: a server that no longer answers this afterwards has not come to rest.
+    counters, has_health = target.metrics(), "active" in (target.health() or {})
     streams = run_pass(target, prompts, config, leavers)
     stayed = {i: s for i, s in enumerate(streams) if i not in leavers}
-    has_health = "active" in (target.health() or {})
     drained_s = wait_idle(target) if has_health else None
     cancelled = kit.counted(counters, target.metrics()).get("cancelled")
     after = run_pass(target, fresh, config)
@@ -130,10 +143,12 @@ def disturb(target: kit.Target, before: list[kit.ChatStream], prompts: list[str]
         "left_mid_stream": sum(streams[i].left for i, chunks in leavers.items() if chunks),
         "left_before_first_token": sum(streams[i].left for i, chunks in leavers.items() if not chunks),
         "stayed": len(stayed),
-        "stayed_finished": sum(not s.error for s in stayed.values()),
+        "stayed_finished": sum(not trouble(s) for s in stayed.values()),
         "refused": sum(s.status == 429 for s in streams),
         "failed": failures(streams),
-        "text_changed": [i for i, s in stayed.items() if not (s.error or before[i].error) and s.text != before[i].text],
+        "text_changed": [
+            i for i, s in stayed.items() if not (trouble(s) or trouble(before[i])) and s.text != before[i].text
+        ],
         "has_health": has_health,
         "drained_s": drained_s,
         "cancelled_counted": cancelled,
@@ -192,7 +207,7 @@ def judge_aborts(level: int, aborts: dict, same_text_promised: bool) -> kit.Gate
         return kit.Gate(f"aborts@c{level}", criterion, value, kit.FAIL, "; ".join(wrong))
     if aborts["refused"] or aborts["after_refused"]:
         return kit.Gate(f"aborts@c{level}", criterion, value, kit.UNJUDGED, refused(level))
-    if not left:
+    if not aborts["left_mid_stream"]:
         return kit.Gate(f"aborts@c{level}", criterion, value, kit.UNJUDGED, "no client got to hang up mid-stream")
     return kit.Gate(f"aborts@c{level}", criterion, value, kit.PASS)
 

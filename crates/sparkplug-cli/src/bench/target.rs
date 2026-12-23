@@ -222,6 +222,21 @@ pub fn drafts_between(before: Option<&str>, after: Option<&str>) -> Option<Draft
     Some(Drafts { steps, drafted: by_position("drafted")?, accepted: by_position("accepted")? })
 }
 
+/// The experts a row of a decode step went to in a MoE block of the trunk, on average: the routes its routers kept
+/// over the rows they routed (`router_routes_total` ÷ `router_rows_total`). `None` where no row was counted: the
+/// telemetry is off, the model has no routed experts, or no step ran.
+pub fn mean_active_k(routes: u64, rows: u64) -> Option<f64> {
+    (rows > 0).then(|| routes as f64 / rows as f64)
+}
+
+/// [`mean_active_k`] of the steps a server ran between two scrapes of its `/metrics`; `None` for one that does
+/// not count its routes.
+pub fn mean_active_k_between(before: Option<&str>, after: Option<&str>) -> Option<f64> {
+    let (before, after) = (before?, after?);
+    let count = |series: &str| Some((metric(after, series)? - metric(before, series).unwrap_or(0.0)).max(0.0) as u64);
+    mean_active_k(count("sparkplug_router_routes_total")?, count("sparkplug_router_rows_total")?)
+}
+
 /// The modes of the requests a server finished between two scrapes of its `/metrics`, each once; none
 /// for a server that does not count requests by mode.
 pub fn modes_between(before: Option<&str>, after: Option<&str>) -> Vec<String> {
@@ -443,6 +458,19 @@ mod tests {
         assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(3, 1))), "external", "nothing counted: not a server that says");
         assert_eq!(mode_between(None, Some(&scrape(1, 1))), "external");
         assert_eq!(modes_between(Some(&scrape(3, 1)), Some(&scrape(4, 7))), ["lossless_k0", "speculative"], "what is mixed is not lost");
+    }
+
+    #[test]
+    fn mean_active_k_is_routes_over_rows_of_what_ran_between_two_scrapes() {
+        assert_eq!((mean_active_k(0, 0), mean_active_k(7, 0)), (None, None), "no row was routed");
+        assert_eq!((mean_active_k(0, 4), mean_active_k(34, 4)), (Some(0.0), Some(8.5)));
+        let scrape = |routes: u64, rows: u64| format!("sparkplug_router_routes_total {routes}\nsparkplug_router_rows_total {rows}\n");
+        let between = |before: &str, after: &str| mean_active_k_between(Some(before), Some(after));
+        assert_eq!(between(&scrape(1000, 100), &scrape(1070, 110)), Some(7.0), "of these steps, not of all the server ever ran");
+        assert_eq!(between("", &scrape(84, 12)), Some(7.0), "a server that had counted nothing yet");
+        assert_eq!(between(&scrape(84, 12), &scrape(84, 12)), None, "the counters stood still");
+        assert_eq!(between(&scrape(84, 12), "sparkplug_router_rows_total 20\n"), None, "an older server");
+        assert_eq!((mean_active_k_between(None, Some(&scrape(84, 12))), mean_active_k_between(Some(""), None)), (None, None));
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //!
 //! For every file it holds two contents: what the process sees, and what was durable at the last
 //! `sync_data`. For every directory it holds the entries as the process sees them and as they
-//! were at the last `sync_dir`, plus the operations in between, in order. A test schedules a
+//! were at the last `sync_dir`, plus the operations in between, in order. A directory is an entry
+//! of the one above it like any other: if a power cut takes it, it takes along everything in it,
+//! however often that was flushed. A test schedules a
 //! crash at the n-th mutating operation; the store then sees every operation fail, and the test
 //! takes the [`CrashImage`] and materializes the filesystems a real crash could leave behind:
 //! unsynced bytes kept, dropped, torn block by block or replaced by noise, and unsynced directory
@@ -28,10 +30,12 @@ use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
 
 const B: usize = BLOCK as usize;
 
-/// The kinds of operation. The first ten change the filesystem, and each one of them is a crash
+/// The kinds of operation. The first eleven change the filesystem, and each one of them is a crash
 /// point; the others only look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpKind {
+    /// Creating one directory. One that is there already takes none.
+    CreateDir,
     Create,
     Write,
     Sync,
@@ -154,6 +158,8 @@ impl FileObj {
 
 #[derive(Clone, Debug)]
 enum DirOp {
+    CreateDir(PathBuf),
+    RemoveDir(PathBuf),
     Create(PathBuf, usize),
     Rename(PathBuf, PathBuf, usize),
     Remove(PathBuf),
@@ -162,13 +168,19 @@ enum DirOp {
 impl DirOp {
     fn dir(&self) -> &Path {
         let p = match self {
-            DirOp::Create(p, _) | DirOp::Remove(p) | DirOp::Rename(_, p, _) => p,
+            DirOp::CreateDir(p) | DirOp::RemoveDir(p) | DirOp::Create(p, _) | DirOp::Remove(p) | DirOp::Rename(_, p, _) => p,
         };
         p.parent().unwrap_or(Path::new(""))
     }
 
-    fn apply(&self, names: &mut BTreeMap<PathBuf, usize>) {
+    fn apply(&self, dirs: &mut BTreeSet<PathBuf>, names: &mut BTreeMap<PathBuf, usize>) {
         match self {
+            DirOp::CreateDir(p) => {
+                dirs.insert(p.clone());
+            }
+            DirOp::RemoveDir(p) => {
+                dirs.remove(p);
+            }
             DirOp::Create(p, id) => {
                 names.insert(p.clone(), *id);
             }
@@ -187,10 +199,18 @@ impl DirOp {
 struct Tree {
     files: Vec<FileObj>,
     names: BTreeMap<PathBuf, usize>,
+    /// The entries of every directory that its last `sync_dir` found. Whether they can be reached after a
+    /// power cut is a question of the directories above them.
     durable_names: BTreeMap<PathBuf, usize>,
     dirs: BTreeSet<PathBuf>,
+    durable_dirs: BTreeSet<PathBuf>,
     /// Directory operations not yet covered by a `sync_dir`, oldest first.
     journal: Vec<DirOp>,
+}
+
+/// Whether every directory above `path` is one of `dirs`.
+fn reachable(path: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).all(|a| dirs.contains(a))
 }
 
 struct Inner {
@@ -205,7 +225,13 @@ struct Inner {
     crashed: Option<CrashImage>,
     faults: Vec<Fault>,
     capacity: Option<u64>,
+    quota: bool,
+    /// Somebody else, who strikes before one in so many operations.
+    rival: Option<(Rng, u64)>,
+    /// The least that `free_bytes` has said since [`SimFs::set_late`].
+    shown: Option<u64>,
     punch_supported: bool,
+    reserve_supported: bool,
     direct_supported: bool,
     clock: u64,
 }
@@ -246,16 +272,19 @@ impl Rng {
 impl CrashImage {
     /// One filesystem this crash could have left, ready to be opened.
     pub fn materialize(&self, bytes: Unsynced, dirs: DirOps) -> SimFs {
-        let mut names = match dirs {
-            DirOps::Kept => self.tree.names.clone(),
-            DirOps::Undone | DirOps::Prefix(_) => self.tree.durable_names.clone(),
+        let (mut there, mut names) = match dirs {
+            DirOps::Kept => (self.tree.dirs.clone(), self.tree.names.clone()),
+            DirOps::Undone | DirOps::Prefix(_) => (self.tree.durable_dirs.clone(), self.tree.durable_names.clone()),
         };
         if let DirOps::Prefix(seed) = dirs {
             let keep = Rng::new(seed).below(self.tree.journal.len() as u64 + 1) as usize;
             for op in &self.tree.journal[..keep] {
-                op.apply(&mut names);
+                op.apply(&mut there, &mut names);
             }
         }
+        let all = there.clone();
+        there.retain(|d| reachable(d, &all));
+        names.retain(|p, _| reachable(p, &there));
         let mut files = Vec::with_capacity(self.tree.files.len());
         for (id, f) in self.tree.files.iter().enumerate() {
             let content = match bytes {
@@ -267,7 +296,7 @@ impl CrashImage {
             let alloc = content.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
             files.push(FileObj { durable: content.clone(), data: content, alloc, bad: f.bad.clone(), ..FileObj::new(f.modified) });
         }
-        let tree = Tree { files, durable_names: names.clone(), names, dirs: self.tree.dirs.clone(), journal: vec![] };
+        let tree = Tree { files, durable_names: names.clone(), names, durable_dirs: there.clone(), dirs: there, journal: vec![] };
         SimFs::from_tree(tree)
     }
 
@@ -341,13 +370,23 @@ fn crashed() -> io::Error {
     io::Error::other("simulated crash: the filesystem is gone")
 }
 
-fn full_up() -> io::Error {
+fn full_up(quota: bool) -> io::Error {
+    if quota {
+        return io::Error::new(io::ErrorKind::QuotaExceeded, "the quota of the simulated filesystem is used up");
+    }
     io::Error::new(io::ErrorKind::StorageFull, "the simulated filesystem is full")
 }
 
 impl SimFs {
+    /// A filesystem with nothing but its root directory.
     pub fn new() -> SimFs {
-        SimFs::from_tree(Tree::default())
+        SimFs::with_dir(Path::new("/"))
+    }
+
+    /// A filesystem on which `dir` has been for long: it and what is above it is durable.
+    pub fn with_dir(dir: &Path) -> SimFs {
+        let dirs: BTreeSet<PathBuf> = dir.ancestors().map(Path::to_path_buf).collect();
+        SimFs::from_tree(Tree { durable_dirs: dirs.clone(), dirs, ..Tree::default() })
     }
 
     /// The filesystem of `image` as a process that starts now finds it when only the last process
@@ -368,7 +407,11 @@ impl SimFs {
             crashed: None,
             faults: vec![],
             capacity: None,
+            quota: false,
+            rival: None,
+            shown: None,
             punch_supported: true,
+            reserve_supported: true,
             direct_supported: true,
             clock: 1,
         };
@@ -445,15 +488,39 @@ impl SimFs {
         self.inner.lock().unwrap().capacity = Some(bytes);
     }
 
+    /// Whether that limit is a quota: then `free_bytes` knows nothing of it, and what goes beyond it fails with another
+    /// error.
+    pub fn set_quota(&self, yes: bool) {
+        self.inner.lock().unwrap().quota = yes;
+    }
+
+    /// Whether `free_bytes` leaves out what is given back from now on, as a filesystem does that counts it at its next
+    /// commit. A write finds it there all the same.
+    pub fn set_late(&self, yes: bool) {
+        self.inner.lock().unwrap().shown = yes.then_some(u64::MAX);
+    }
+
     /// Somebody else takes all that is left.
     pub fn fill(&self) {
         let mut g = self.inner.lock().unwrap();
         g.capacity = Some(g.used());
     }
 
+    /// Somebody else goes on writing: before one in `n` operations that change something, by chance, they take all that is
+    /// left. With an `n` of 0 they have stopped.
+    pub fn set_rival(&self, seed: u64, n: u64) {
+        self.inner.lock().unwrap().rival = (n > 0).then(|| (Rng::new(seed), n));
+    }
+
     /// Whether `punch` and `reserve` work (a filesystem without them answers `Ok(false)`).
     pub fn set_punch_supported(&self, yes: bool) {
-        self.inner.lock().unwrap().punch_supported = yes;
+        let mut g = self.inner.lock().unwrap();
+        (g.punch_supported, g.reserve_supported) = (yes, yes);
+    }
+
+    /// Whether `reserve` works, whatever `punch` does: FAT has the one and not the other.
+    pub fn set_reserve_supported(&self, yes: bool) {
+        self.inner.lock().unwrap().reserve_supported = yes;
     }
 
     /// Whether there is direct I/O. Without it every handle is a buffered one, and nobody can tell what the drive has.
@@ -511,6 +578,9 @@ impl Inner {
         self.ops += 1;
         self.clock += 1;
         self.trace.push((kind, name));
+        if self.rival.as_mut().is_some_and(|(rng, n)| rng.below(*n) == 0) {
+            self.capacity = Some(self.used());
+        }
         Ok(())
     }
 
@@ -563,10 +633,11 @@ impl Vfs for SimFs {
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
         let mut g = self.inner.lock().unwrap();
         g.alive()?;
-        for a in dir.ancestors() {
-            if !a.as_os_str().is_empty() {
-                g.tree.dirs.insert(a.to_path_buf());
-            }
+        let missing: Vec<&Path> = dir.ancestors().filter(|a| !a.as_os_str().is_empty() && !g.tree.dirs.contains(*a)).collect();
+        for d in missing.into_iter().rev() {
+            g.begin(OpKind::CreateDir, d)?;
+            g.tree.dirs.insert(d.to_path_buf());
+            g.tree.journal.push(DirOp::CreateDir(d.to_path_buf()));
         }
         Ok(())
     }
@@ -621,16 +692,18 @@ impl Vfs for SimFs {
         Ok(Arc::new(SimFile { fs: self.inner.clone(), id, handle, direct, writable: opts.write }))
     }
 
-    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> bool {
+    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> io::Result<Option<bool>> {
         let mut g = self.inner.lock().unwrap();
-        if g.look(OpKind::Read, |_| path.to_path_buf()).is_err() || !g.direct_supported {
-            return false;
+        g.look(OpKind::Read, |_| path.to_path_buf())?;
+        let Some(&id) = g.tree.names.get(path) else { return Err(io::Error::new(io::ErrorKind::NotFound, "no such file")) };
+        if !g.direct_supported {
+            return Ok(None);
         }
-        let Some(&id) = g.tree.names.get(path) else { return false };
         let f = &g.tree.files[id];
         let there = |at: usize| if f.stranded.contains(&(at / B)) { f.durable.get(at) } else { f.data.get(at) };
         let start = offset as usize;
-        f.readable(start..start + bytes.len()).is_ok() && bytes.iter().enumerate().all(|(i, byte)| there(start + i) == Some(byte))
+        f.readable(start..start + bytes.len())?;
+        Ok(Some(bytes.iter().enumerate().all(|(i, byte)| there(start + i) == Some(byte))))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -664,26 +737,34 @@ impl Vfs for SimFs {
         }
         g.begin(OpKind::RemoveDir, dir)?;
         g.tree.dirs.remove(dir);
+        g.tree.journal.push(DirOp::RemoveDir(dir.to_path_buf()));
         Ok(())
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let mut g = self.inner.lock().unwrap();
         g.alive()?;
+        if !g.tree.dirs.contains(dir) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
+        }
         g.begin(OpKind::SyncDir, dir)?;
         let t = &mut g.tree;
         t.durable_names.retain(|p, _| p.parent() != Some(dir));
         for (p, &id) in t.names.iter().filter(|(p, _)| p.parent() == Some(dir)) {
             t.durable_names.insert(p.clone(), id);
         }
+        t.durable_dirs.retain(|d| d.parent() != Some(dir));
+        t.durable_dirs.extend(t.dirs.iter().filter(|d| d.parent() == Some(dir)).cloned());
         t.journal.retain(|op| op.dir() != dir);
         Ok(())
     }
 
     fn free_bytes(&self, _dir: &Path) -> io::Result<u64> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         g.alive()?;
-        Ok(g.free())
+        let free = if g.quota { u64::MAX / 4 } else { g.free() };
+        g.shown = g.shown.map(|shown| shown.min(free));
+        Ok(g.shown.unwrap_or(free))
     }
 }
 
@@ -729,7 +810,7 @@ impl VFile for SimFile {
         self.check_direct(offset, data)?;
         let path = g.path_of(self.id);
         g.begin(OpKind::Write, &path)?;
-        let (clock, mut left) = (g.clock, g.free() / BLOCK);
+        let (clock, quota, mut left) = (g.clock, g.quota, g.free() / BLOCK);
         let f = &mut g.tree.files[self.id];
         let (start, end) = (offset as usize, offset as usize + data.len());
         // The first block that there is no storage for.
@@ -750,7 +831,7 @@ impl VFile for SimFile {
             f.modified = clock;
         }
         match full {
-            Some(_) => Err(full_up()),
+            Some(_) => Err(full_up(quota)),
             None => Ok(()),
         }
     }
@@ -822,17 +903,17 @@ impl VFile for SimFile {
     fn reserve(&self, offset: u64, len: u64) -> io::Result<bool> {
         let mut g = self.fs.lock().unwrap();
         g.alive()?;
-        if !g.punch_supported {
+        if !g.reserve_supported {
             return Ok(false);
         }
         let path = g.path_of(self.id);
         g.begin(OpKind::Reserve, &path)?;
-        let mut left = g.free() / BLOCK;
+        let (quota, mut left) = (g.quota, g.free() / BLOCK);
         let f = &mut g.tree.files[self.id];
         for i in offset as usize / B..((offset + len) as usize).div_ceil(B) {
             if !f.has(i) {
                 // As ext4 does it: what there was room for stays reserved.
-                left = left.checked_sub(1).ok_or_else(full_up)?;
+                left = left.checked_sub(1).ok_or_else(|| full_up(quota))?;
                 f.allocate(i..i + 1);
             }
         }
@@ -874,10 +955,43 @@ mod tests {
     use crate::vfs::AlignedBuf;
 
     fn fs_with_dir() -> (SimFs, PathBuf) {
-        let fs = SimFs::new();
         let dir = PathBuf::from("/c/ns");
+        (SimFs::with_dir(&dir), dir)
+    }
+
+    /// Flushing a directory says nothing about the entry it has in the one above it.
+    #[test]
+    fn a_new_directory_can_vanish_with_all_that_was_flushed_in_it() {
+        let (fs, above) = fs_with_dir();
+        let (new, dir) = (above.join("new"), above.join("new/dir"));
+        let ops = fs.ops();
         fs.create_dir_all(&dir).unwrap();
-        (fs, dir)
+        fs.create_dir_all(&dir).unwrap();
+        assert_eq!((fs.ops() - ops, fs.trace().last().unwrap().0), (2, OpKind::CreateDir), "one for each that was missing");
+        let f = fs.open(&dir.join("f"), OpenOpts::CREATE).unwrap();
+        f.write_at(0, b"flushed").unwrap();
+        f.sync_data().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        let after = |dirs| {
+            let fs = fs.image().materialize(Unsynced::Dropped, dirs);
+            (fs.list(&new).is_ok(), fs.list(&dir).is_ok(), fs.read_file(&dir.join("f")).is_some())
+        };
+        assert_eq!((after(DirOps::Kept), after(DirOps::Undone)), ((true, true, true), (false, false, false)));
+        // The journal has the two directories, and a crash keeps none, one or both.
+        let some: BTreeSet<_> = (0..64).map(|seed| after(DirOps::Prefix(seed))).collect();
+        assert_eq!(some, BTreeSet::from([(false, false, false), (true, false, false), (true, true, true)]));
+        // The lower one is safe, and cannot be reached without the upper one.
+        fs.sync_dir(&new).unwrap();
+        assert_eq!(after(DirOps::Undone), (false, false, false));
+        fs.sync_dir(&above).unwrap();
+        assert_eq!(after(DirOps::Undone), (true, true, true));
+        // A removal that was not flushed can be undone as well, and with it that of what was inside.
+        fs.remove_file(&dir.join("f")).unwrap();
+        fs.remove_dir(&dir).unwrap();
+        assert_eq!((after(DirOps::Kept), after(DirOps::Undone)), ((true, false, false), (true, true, true)));
+        fs.sync_dir(&new).unwrap();
+        assert_eq!(after(DirOps::Undone), (true, false, false));
+        assert_eq!(fs.sync_dir(&dir).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -1013,6 +1127,47 @@ mod tests {
     }
 
     #[test]
+    fn a_rival_takes_what_comes_free() {
+        let (fs, dir) = fs_with_dir();
+        let f = fs.open(&dir.join("seg"), OpenOpts::CREATE).unwrap();
+        f.write_at(0, &[1; 4 * B]).unwrap();
+        fs.set_capacity(10 * BLOCK);
+        fs.set_rival(1, 1);
+        assert_eq!(f.write_at(4 * BLOCK, &[1; B]).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(f.punch(0, BLOCK).unwrap());
+        assert_eq!(fs.free_bytes(&dir).unwrap(), BLOCK, "it takes that with the next operation");
+        assert_eq!(f.reserve(4 * BLOCK, BLOCK).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        fs.set_rival(0, 0);
+        assert!(f.punch(BLOCK, BLOCK).unwrap());
+        f.write_at(4 * BLOCK, &[1; B]).unwrap();
+    }
+
+    #[test]
+    fn a_quota_and_storage_that_comes_back_late_do_not_show_in_what_is_free() {
+        let (fs, dir) = fs_with_dir();
+        fs.set_capacity(10 * BLOCK);
+        let f = fs.open(&dir.join("seg"), OpenOpts::CREATE).unwrap();
+        f.write_at(0, &[1; 8 * B]).unwrap();
+        fs.set_late(true);
+        assert_eq!(fs.free_bytes(&dir).unwrap(), 2 * BLOCK);
+        assert!(f.punch(0, 4 * BLOCK).unwrap());
+        assert_eq!(fs.free_bytes(&dir).unwrap(), 2 * BLOCK, "it does not show yet");
+        f.write_at(8 * BLOCK, &[2; 6 * B]).unwrap();
+        assert_eq!(fs.free_bytes(&dir).unwrap(), 0);
+        fs.set_late(false);
+        assert_eq!(fs.free_bytes(&dir).unwrap(), 0, "and all of it is used again");
+        assert!(f.punch(4 * BLOCK, BLOCK).unwrap());
+        assert_eq!(fs.free_bytes(&dir).unwrap(), BLOCK);
+
+        fs.set_quota(true);
+        assert!(fs.free_bytes(&dir).unwrap() > 1 << 40, "nobody asks the quota");
+        let error = f.write_at(14 * BLOCK, &[3; 2 * B]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(f.size().unwrap(), 15 * BLOCK, "with as much of it done as there was room for");
+        assert_eq!(f.reserve(16 * BLOCK, BLOCK).unwrap_err().kind(), io::ErrorKind::QuotaExceeded);
+    }
+
+    #[test]
     fn locks_exclude_other_handles_and_faults_fire_once() {
         let (fs, dir) = fs_with_dir();
         let a = fs.open(&dir.join("LOCK"), OpenOpts::CREATE).unwrap();
@@ -1068,7 +1223,7 @@ mod tests {
         f.write_at(0, &[1; B + 10]).unwrap();
         f.sync_data().unwrap();
         f.write_at(BLOCK, &[2; B]).unwrap();
-        let has = |offset: u64, bytes: &[u8]| fs.on_drive(&path, offset, bytes);
+        let has = |offset: u64, bytes: &[u8]| fs.on_drive(&path, offset, bytes).unwrap() == Some(true);
         assert!(has(BLOCK, &[2; B]), "whoever asks has it written first");
         fs.inject(Fault { kind: OpKind::Sync, path_contains: "m".into(), nth: 0, error: io::ErrorKind::Other });
         assert!(f.sync_data().is_err());
@@ -1076,12 +1231,12 @@ mod tests {
         assert_eq!((has(BLOCK, &[2; B]), has(BLOCK, &[1; 10]), has(0, &[1; B])), (false, true, true));
         f.write_at(BLOCK, &[2; B]).unwrap();
         assert_eq!((has(BLOCK, &[2; B]), has(BLOCK, &[2; B + 1])), (true, false));
-        assert!(!fs.on_drive(&dir.join("another"), 0, &[1]));
-        // Nobody can tell when the read fails, nor without direct I/O.
+        assert_eq!(fs.on_drive(&dir.join("another"), 0, &[1]).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // A read that fails is no answer, and without direct I/O nobody can tell.
         fs.inject(Fault { kind: OpKind::Read, path_contains: "m".into(), nth: 0, error: io::ErrorKind::Other });
-        assert_eq!((has(0, &[1; B]), has(0, &[1; B])), (false, true));
+        assert!(fs.on_drive(&path, 0, &[1; B]).is_err() && has(0, &[1; B]));
         fs.set_direct_supported(false);
-        assert!(!has(0, &[1; B]));
+        assert_eq!(fs.on_drive(&path, 0, &[1; B]).unwrap(), None);
         assert!(!fs.open(&path, OpenOpts::READ.direct(true)).unwrap().is_direct());
     }
 
@@ -1098,7 +1253,7 @@ mod tests {
         let good = |f: &Arc<dyn VFile>| (0..6).filter(|i| f.read_at(i * BLOCK, &mut [0; B]).is_ok()).collect::<Vec<u64>>();
         assert_eq!((good(&f), good(&f)), (vec![0, 1, 4, 5], vec![0, 1, 4, 5]), "again and again");
         assert!(f.read_at(BLOCK, &mut [0; 2 * B]).is_err() && f.read_at(BLOCK, &mut [0; B]).is_ok());
-        assert!(!fs.on_drive(&path, 2 * BLOCK, &[1; B]) && fs.on_drive(&path, BLOCK, &[1; B]));
+        assert!(fs.on_drive(&path, 2 * BLOCK, &[1; B]).is_err() && fs.on_drive(&path, BLOCK, &[1; B]).unwrap() == Some(true));
         // Neither a crash nor a new process mends it. What was there is still in the file for whoever looks past the drive.
         for next in [fs.image().materialize(Unsynced::Dropped, DirOps::Undone), SimFs::resume(&fs.image())] {
             let f = next.open(&path, OpenOpts::WRITE).unwrap();

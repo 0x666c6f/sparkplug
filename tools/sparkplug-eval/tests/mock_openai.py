@@ -48,7 +48,7 @@ FAULTS = frozenset("""
     prediction_echoed prediction_param
     completion_default_long completion_order echo_ignored tokens_miscounted columns_uneven
     response_sequence response_event_name response_done_marker response_text_differs response_says_completed
-    response_no_text previous_ignored instructions_dropped input_unchecked response_call_missing
+    response_pieces_differ response_no_text previous_ignored instructions_dropped input_unchecked response_call_missing
     response_format_ignored
     tokenize_count detokenize_lossy detokenize_unchecked chat_count
     error_plain error_200 error_param error_stream_200 key_unchecked no_allow context_unchecked json_unchecked
@@ -60,7 +60,7 @@ FAULTS = frozenset("""
 
 FEATURES = frozenset("model_page n format prediction completions responses tokenize error_bodies".split())
 MAIN_LACKS = FEATURES
-"""What the server did not have at eb5799b. Since Wave 6 it only lacks ``format``."""
+"""What the server did not have at eb5799b. It has ``format`` since adef490, and the others since Wave 6."""
 
 KEPT_ALIVE_S = 10.0
 """How long the mock keeps a stream alive that gets no slot. sparkplug has no such limit; here it makes a client that
@@ -1110,6 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_events()
 
     def pour(self, event, kind: str, at: dict, key: str, text: str) -> None:
+        text += "?" * self.bad("response_pieces_differ")  # the deltas and their end agree, and the item has another text
         for group in steps(pieces(text)):
             event(f"{kind}.delta", **at, delta="".join(group))
         event(f"{kind}.done", **at, **{key: text + "!" * self.bad("response_text_differs")})

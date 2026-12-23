@@ -16,7 +16,7 @@ pub struct Geometry {
     pub dim: u64,
 }
 
-/// NemoChonk-Nano: 262,144 vocabulary rows of 3,072 (SPEC.md §2).
+/// NemoChonk-Nano: 262,144 vocabulary rows of 3,072 (SPEC.md §3.2).
 pub const NEMOCHONK: Geometry = Geometry { vocab: 262_144, dim: 3_072 };
 /// Half of it: the 131,072 rows the task statement of this work names.
 pub const HALF_VOCAB: Geometry = Geometry { vocab: 131_072, dim: 3_072 };
@@ -29,8 +29,9 @@ pub const LAUNCHES_TODAY: f64 = 2.0;
 pub const VECTORS_PER_STEP: f64 = 3.0;
 
 impl Geometry {
+    /// `vocab · dim`; `u64::MAX` for sides whose product is beyond a count.
     pub fn weights(&self) -> u64 {
-        self.vocab * self.dim
+        self.vocab.saturating_mul(self.dim)
     }
 }
 
@@ -76,6 +77,8 @@ pub struct HeadCost {
     pub launches: f64,
     /// MB of the costliest step: for a two-stage head the one whose certificate fails.
     pub worst_mb: f64,
+    /// Launches of that step.
+    pub worst_launches: f64,
 }
 
 impl HeadCost {
@@ -86,14 +89,14 @@ impl HeadCost {
 
     /// Time of the head in its costliest step.
     pub fn worst_ms(&self, gb_per_s: f64) -> f64 {
-        self.worst_mb / gb_per_s + (self.launches.ceil() + 1.0) * LAUNCH_MS
+        self.worst_mb / gb_per_s + self.worst_launches * LAUNCH_MS
     }
 }
 
 /// One pass over every vocabulary row in `format`.
 pub fn full_head(geometry: Geometry, format: HeadFormat, name: &str) -> HeadCost {
     let mb = format.mb(geometry, geometry.vocab as f64);
-    HeadCost { name: name.into(), mb, launches: 1.0, worst_mb: mb }
+    HeadCost { name: name.into(), mb, launches: 1.0, worst_mb: mb, worst_launches: 1.0 }
 }
 
 /// The head of today (K13): the Q2 screen, an empirical margin, a rescore of INT4 tiles. Its
@@ -105,6 +108,7 @@ pub fn today(geometry: Geometry) -> HeadCost {
         mb,
         launches: LAUNCHES_TODAY,
         worst_mb: mb + HeadFormat::Int4G32.mb(geometry, geometry.vocab as f64),
+        worst_launches: LAUNCHES_TODAY + 1.0,
     }
 }
 
@@ -139,6 +143,8 @@ pub fn two_stage(geometry: Geometry, head: &TwoStage) -> HeadCost {
         mb: screen + VECTORS_PER_STEP * head.exact.mb(geometry, head.rows_read) + step_fallback * full,
         launches: 2.0 + step_fallback,
         worst_mb: screen + VECTORS_PER_STEP * head.exact.mb(geometry, head.rows_read_worst) + full,
+        // The screen, the rescore and the full pass.
+        worst_launches: 3.0,
     }
 }
 
@@ -211,13 +217,11 @@ fn level_exceeded_by(share: f64) -> f64 {
 
 /// The same from a measured step: `gap` is the top logit minus the best logit left out, `row_norm`
 /// the norm of a row, `gauge` the gauge of the screen (`‖h‖` for a quantized screen, the norm of
-/// the hidden vector outside the basis for a screen with one).
+/// the hidden vector outside the basis for a screen with one). 0 without a gap, whatever the norms, and
+/// where one of the three is not a number.
 pub fn tolerated_relative_error(gap: f64, row_norm: f64, gauge: f64) -> f64 {
-    if row_norm > 0.0 && gauge > 0.0 {
-        (gap / (row_norm * gauge)).max(0.0)
-    } else {
-        f64::INFINITY
-    }
+    // A gap over 0 is infinite. No gap over 0 is not a number, and `max` makes 0 of that.
+    (gap / (row_norm * gauge)).max(0.0)
 }
 
 /// `P(X > x)` for a standard Gaussian and `x ≥ 0` (Abramowitz and Stegun 26.2.17, absolute error below 7.5e-8).
@@ -253,8 +257,13 @@ mod tests {
             close(head.ms(PRACTICAL_GB_S), practical, 0.0006, "ms at 225 GB/s");
             close(head.ms(PEAK_GB_S), peak, 0.0006, "ms at 273 GB/s");
             assert_eq!((head.worst_mb, head.launches), (head.mb, 1.0));
+            // Every step is the same pass: none is costlier than the mean.
+            assert_eq!(head.worst_ms(PRACTICAL_GB_S), head.ms(PRACTICAL_GB_S));
         }
         assert_eq!(NEMOCHONK.weights(), 805_306_368);
+        // More weights than a count holds are as many as it holds, and no fewer for having wrapped around.
+        assert_eq!(Geometry { vocab: u64::MAX, dim: 2 }.weights(), u64::MAX);
+        assert_eq!(Geometry { vocab: 1 << 40, dim: 1 << 40 }.weights(), u64::MAX);
         // head_int4_full of WEIGHT_FORMAT.md: 465,567,744 bytes; a tile of 16 rows: 28,416.
         close(HeadFormat::Int4G32.mb(NEMOCHONK, 262_144.0) * 1e6, 465_567_744.0, 1e-3, "head_int4_full");
         close(HeadFormat::Int4G32.mb(NEMOCHONK, 16.0) * 1e6, 28_416.0, 1e-9, "one tile");
@@ -272,6 +281,7 @@ mod tests {
         assert_eq!((step.one_spark.label, step.two_sparks.label), (Label::Roofline, Label::Estimate));
         close(project(&now, PEAK_GB_S).one_spark.tokens_per_second, 132.7, 0.06, "SPEC.md §4.3 at the peak bandwidth");
         close(now.worst_mb, 255.06 + 465.57, 0.01, "an overflow adds the full INT4 head");
+        close(now.worst_ms(PRACTICAL_GB_S), now.worst_mb / PRACTICAL_GB_S + 3.0 * LAUNCH_MS, 1e-12, "and its launch");
     }
 
     #[test]
@@ -285,7 +295,7 @@ mod tests {
         let half = project(&full_head(HALF_VOCAB, HeadFormat::Fp16, "FP16"), PRACTICAL_GB_S);
         close(half.one_spark.tokens_per_second, 98.5, 0.06, "tok/s on one Spark");
         // No head at all: the bound of anything this crate can gain.
-        let none = project(&HeadCost { name: "none".into(), mb: 0.0, launches: 0.0, worst_mb: 0.0 }, PRACTICAL_GB_S);
+        let none = project(&HeadCost { name: "none".into(), mb: 0.0, launches: 0.0, worst_mb: 0.0, worst_launches: 0.0 }, PRACTICAL_GB_S);
         close(none.one_spark.tokens_per_second, 117.9, 0.06, "tok/s without a head");
         close(none.two_sparks.tokens_per_second, 184.6, 0.06, "tok/s without a head on two Sparks");
     }
@@ -309,7 +319,12 @@ mod tests {
         close(cost.launches, 2.0 + fallback, 1e-12, "launches");
         close(cost.worst_mb, screen + 3.0 * 4_096.0 * 6_144.0 / 1e6 + 805.306368, 1e-9, "MB of a step that falls back");
         close(cost.ms(PRACTICAL_GB_S), 1.139, 0.001, "ms per step");
-        close(cost.worst_ms(PRACTICAL_GB_S), 4.823, 0.001, "ms of a step that falls back");
+        // The screen, the rescore and the full pass are three launches, whatever share of the steps takes the third.
+        let worst = cost.worst_mb / PRACTICAL_GB_S + 3.0 * LAUNCH_MS;
+        close(worst, 4.820, 0.001, "ms of a step that falls back");
+        for fallback_rate in [0.0, 1e-9, 0.02, 0.5, 1.0] {
+            close(two_stage(HALF_VOCAB, &TwoStage { fallback_rate, ..head.clone() }).worst_ms(PRACTICAL_GB_S), worst, 1e-12, "at any rate of fallbacks");
+        }
         // 3.2 times fewer bytes than the FP16 pass it replaces.
         close(full_head(HALF_VOCAB, HeadFormat::Fp16, "FP16").mb / cost.mb, 3.16, 0.01, "reduction");
         // A basis is paid once per step.
@@ -345,5 +360,13 @@ mod tests {
         // Measured: a gap of 13.2 logits, rows of norm 1, a hidden vector of norm 110.9.
         close(tolerated_relative_error(13.2, 1.0, 110.9), 0.1190, 0.0005, "from a gap");
         assert_eq!((tolerated_relative_error(-1.0, 1.0, 110.9), tolerated_relative_error(1.0, 1.0, 0.0)), (0.0, f64::INFINITY));
+        // Without a gap there is no proof, with a hidden vector or a row of zeros neither: every logit is the same then.
+        for (gap, row_norm, gauge) in [(0.0, 1.0, 0.0), (-1.0, 1.0, 0.0), (0.0, 0.0, 110.9), (-1.0, 0.0, 0.0), (0.0, 1.0, 110.9)] {
+            assert_eq!(tolerated_relative_error(gap, row_norm, gauge), 0.0, "a gap of {gap}, norms of {row_norm} and {gauge}");
+        }
+        // What is not a number tolerates nothing.
+        for (gap, row_norm, gauge) in [(f64::NAN, 1.0, 110.9), (13.2, f64::NAN, 110.9), (13.2, 1.0, f64::NAN), (13.2, f64::NAN, 0.0)] {
+            assert_eq!(tolerated_relative_error(gap, row_norm, gauge), 0.0, "a gap of {gap}, norms of {row_norm} and {gauge}");
+        }
     }
 }

@@ -181,7 +181,8 @@ impl<'a> Finisher<'a> {
         }
         match self.text.last() {
             Some(b) if b"0123456789+-.E".contains(b) || self.text.ends_with(b"e") && !self.text.ends_with(b"true") && !self.text.ends_with(b"false") => {
-                self.search(b"e-+0123456789.", 6, 5000, &|f| f.is_after_value())
+                // A number that began as 0 is between 100 and 101 as 0.1005e3.
+                self.search(b"e-+0123456789.", 9, 5000, &|f| f.is_after_value())
             }
             _ => {
                 while let Some(b) = b"ruelsa".iter().copied().find(|b| self.state.advance(&[*b])) {

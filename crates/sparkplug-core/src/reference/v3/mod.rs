@@ -67,6 +67,13 @@ pub fn run(m: &mut dyn Memory, call: &V3Call<'_>) -> Result<(), BackendError> {
 pub trait Memory {
     fn load(&mut self, at: Dev, out: &mut [u8]) -> Result<(), BackendError>;
     fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError>;
+    /// The `n` bytes at `at`. A memory that can tell whether they are there does so before it makes room
+    /// for them: `n` may be whatever a descriptor says.
+    fn fetch(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
+        let mut b = vec![0u8; n];
+        self.load(at, &mut b)?;
+        Ok(b)
+    }
 }
 
 impl Memory for Mem {
@@ -76,13 +83,14 @@ impl Memory for Mem {
     fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError> {
         self.write(at, bytes)
     }
+    fn fetch(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
+        self.read(at, n)
+    }
 }
 
 impl dyn Memory + '_ {
     fn bytes(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
-        let mut b = vec![0u8; n];
-        self.load(at, &mut b)?;
-        Ok(b)
+        self.fetch(at, n)
     }
 
     fn f32s(&mut self, at: Dev, n: usize) -> Result<Vec<f32>, BackendError> {
@@ -141,7 +149,7 @@ impl dyn Memory + '_ {
         let (n, k) = (w.n as usize, w.k as usize);
         let bytes = self.bytes(w.dev, w.bytes as usize)?;
         match TensorFormat::from_u16(w.format as u16) {
-            Some(TensorFormat::RawBf16) if bytes.len() == 2 * n * k => Ok(Matrix::Dense { n, k, w: bf16_slice_to_f32(&bytes) }),
+            Some(TensorFormat::RawBf16) if bytes.len() as u128 == 2 * n as u128 * k as u128 => Ok(Matrix::Dense { n, k, w: bf16_slice_to_f32(&bytes) }),
             Some(TensorFormat::Int4G32T16) if n % 16 == 0 && k % 32 == 0 && bytes.len() as u64 == (n / 16) as u64 * layouts::int4_stride(k as u64) => {
                 Ok(Matrix::Group(layouts::int4_decode(&bytes, n, k)))
             }

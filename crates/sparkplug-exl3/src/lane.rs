@@ -1,12 +1,12 @@
 //! A sub-tile as a kernel decodes it: lane by lane, from aligned words, without a table (ADR-010
 //! "The layout").
 //!
-//! [`crate::trellis::Decoder`] reads a window at whatever byte it starts and looks its value up. A
-//! device can do neither: its loads are aligned, and a table of 65,536 values is one more thing to
-//! stream. This is the same decode in the operations a K06 variant has, and what one is compared
-//! with. Lane `ℓ` of a warp holds the weights `8·ℓ … 8·ℓ + 7` of the trellis sequence, the elements
-//! of its A-operand fragment. Weight `8·ℓ + e` starts at bit `4·ℓ·h + ((e·h) >> 1)`: every lane cuts
-//! the same eight windows out of a few aligned 32-bit words, each at its own shift.
+//! [`crate::trellis::Decoder`] reads a window at whatever byte it starts. The loads of a device are
+//! aligned, and a table of 65,536 values would be one more thing to stream. This is the same decode
+//! in the operations a K06 variant has, and what one is compared with. Lane `ℓ` of a warp holds the
+//! weights `8·ℓ … 8·ℓ + 7` of the trellis sequence, the elements of its A-operand fragment. Weight
+//! `8·ℓ + e` starts at bit `4·ℓ·h + ((e·h) >> 1)`: every lane cuts the same eight windows out of a
+//! few aligned 32-bit words, each at its own shift.
 //!
 //! | Rate | Words per lane | Lanes that read past the end of the bit stream, into its start |
 //! |---|---|---|
@@ -44,9 +44,12 @@ impl LaneRead {
     }
 }
 
-/// The trellis states of the eight weights of lane `lane`.
+/// The trellis states of the eight weights of lane `lane`. Panics if there is no such lane, if `stream` is not that of a
+/// sub-tile, or if `spec` is not a code that [`TrellisSpec::new`] accepts: the fields of a spec are public.
 pub fn states(spec: &TrellisSpec, stream: &[u8], lane: usize) -> [u32; LANE_WEIGHTS] {
+    spec.check().expect("a lane decodes a valid code");
     assert_eq!((spec.seq_len, stream.len()), (SEQ, spec.stream_bytes()));
+    assert!(lane < LANES, "lane {lane} of a warp of {LANES}");
     let read = LaneRead::new(spec, lane);
     let word = |i: usize| {
         let at = 4 * (i % (stream.len() / 4));
@@ -77,10 +80,42 @@ mod tests {
                 let stream = random_bytes(h as u64, l, spec.stream_bytes());
                 let by_lane: Vec<u32> = (0..LANES).flat_map(|lane| states(&spec, &stream, lane)).collect();
                 assert_eq!(by_lane, decode_states(&spec, &stream), "L {l}, h {h}");
-                let mut table = [0f32; SEQ];
-                Decoder::new(spec).decode(&stream, &mut table);
-                let hash: Vec<f32> = (0..LANES).flat_map(|lane| fragment(&spec, &stream, lane)).collect();
-                assert_eq!(hash, table, "L {l}, h {h}");
+                let mut decoded = [0f32; SEQ];
+                Decoder::new(spec).decode(&stream, &mut decoded);
+                let fragments: Vec<f32> = (0..LANES).flat_map(|lane| fragment(&spec, &stream, lane)).collect();
+                assert_eq!(fragments, decoded, "L {l}, h {h}");
+            }
+        }
+    }
+
+    /// The bit stream is circular, so lane 32 looked like lane 0.
+    #[test]
+    #[should_panic(expected = "lane 32 of a warp of 32")]
+    fn a_warp_has_32_lanes() {
+        let spec = TrellisSpec::recipe(4).unwrap();
+        fragment(&spec, &vec![0; spec.stream_bytes()], LANES);
+    }
+
+    /// A state of 20 bits was decoded as if the format had one, and one of 32 bits was a shift too far: a panic without a
+    /// name in a debug build, and eight states of zero in any other.
+    #[test]
+    fn a_lane_says_what_is_wrong_with_its_code() {
+        let good = TrellisSpec::recipe(4).unwrap();
+        let bad = [
+            (TrellisSpec { l_bits: 20, ..good }, 64, "state width 20 is outside 2..=16"),
+            (TrellisSpec { l_bits: 32, ..good }, 64, "state width 32 is outside 2..=16"),
+            (TrellisSpec { l_bits: 0, ..good }, 64, "state width 0 is outside 2..=16"),
+            (TrellisSpec { half_bits: 0, ..good }, 0, "rate of 0 half-bits is outside 2..=16"),
+            (TrellisSpec { half_bits: 64, ..good }, 1024, "rate of 64 half-bits is outside 2..=16"),
+            (TrellisSpec { l_bits: 2, half_bits: 16, ..good }, 256, "a shift of 8 bits exceeds the 2-bit state"),
+        ];
+        for (spec, bytes, what) in bad {
+            let stream = vec![0xFF; bytes];
+            assert_eq!(stream.len(), spec.stream_bytes(), "{spec:?}: a bit stream of the length such a code would have");
+            let decoded = [std::panic::catch_unwind(|| states(&spec, &stream, 3).len()), std::panic::catch_unwind(|| fragment(&spec, &stream, 3).len())];
+            for decoded in decoded {
+                let message = decoded.expect_err("no states").downcast::<String>().expect("a message");
+                assert!(message.starts_with("a lane decodes a valid code") && message.contains(what), "{spec:?}: {message}");
             }
         }
     }

@@ -16,8 +16,10 @@ use sparkplug_shortlist::synth::{ContextSpec, HeadSpec, SynthHead};
 use sparkplug_shortlist::trellis::trellis_screen;
 use sparkplug_shortlist::{Basis, ByteModel, ExactHead, ExactRows, LowRankScreen, QuantizedScreen, Request, Screen, Tally, TieredScreen, TwoStageHead};
 
-fn env(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+/// A setting from the environment. What is not a number ends the run: with the default in its place the tables
+/// would be of another head than the one asked for.
+fn env(name: &str, default: u32) -> u32 {
+    std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|e| panic!("{name}={v}: {e}")))
 }
 
 struct Entry {
@@ -187,7 +189,11 @@ fn header(first: &str, regimes: &[(String, ContextSpec)]) {
 }
 
 fn main() {
-    let (vocab, dim, contexts) = (env("SHORTLIST_VOCAB", 131_072), env("SHORTLIST_DIM", 3_072), env("SHORTLIST_CONTEXTS", 32));
+    // All of them before the first head is built, which takes a while.
+    let [vocab, dim, contexts] =
+        [("SHORTLIST_VOCAB", 131_072), ("SHORTLIST_DIM", 3_072), ("SHORTLIST_CONTEXTS", 32)].map(|(name, default)| env(name, default) as usize);
+    let l_bits = env("SHORTLIST_TRELLIS_L", 10);
+    assert!(contexts > 0, "without a context every rate of the tables is one of nothing");
     let geometry = Geometry { vocab: vocab as u64, dim: dim as u64 };
     println!("sparkplug-shortlist benchmark: head [{vocab}, {dim}], {contexts} contexts per regime, {} threads, CPU only", rayon::current_num_threads());
     let start = Instant::now();
@@ -227,7 +233,6 @@ fn main() {
         screens.push(entry(|| (LowRankScreen::new(head, basis.clone(), Some(bits)).expect("a basis of the head"), None)));
     }
     // The trellis code of ADR-010 at 2.0, 3.0, 3.5 and 4.0 bits.
-    let l_bits = env("SHORTLIST_TRELLIS_L", 10) as u32;
     for half_bits in [4u32, 6, 7, 8].into_iter().filter(|_| l_bits > 0) {
         screens.push(entry(|| {
             let screen = trellis_screen(head, half_bits, l_bits).expect("rows and columns in sixteens");

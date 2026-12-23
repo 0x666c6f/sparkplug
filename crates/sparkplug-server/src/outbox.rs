@@ -132,9 +132,11 @@ impl Outbox {
     /// Hands on the oldest held frame.
     async fn hand_on(&mut self) -> Result<(), Gone> {
         let room = self.ready.reserve();
-        let room = match self.patience {
+        // A limit beyond the end of the clock is none.
+        let by = self.patience.and_then(|patience| Some((self.moved.checked_add(patience)?, patience)));
+        let room = match by {
             None => room.await,
-            Some(patience) => match tokio::time::timeout_at(self.moved + patience, room).await {
+            Some((by, patience)) => match tokio::time::timeout_at(by, room).await {
                 Ok(room) => room,
                 Err(_) => return Err(Gone::Silent(patience)),
             },
@@ -236,6 +238,18 @@ mod tests {
         }
         assert!(next(&mut frames).await.unwrap().is_err());
         assert!(next(&mut frames).await.is_none());
+    }
+
+    /// Whoever wants to wait for ever may say so with the longest time there is.
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_that_the_clock_does_not_reach_is_none() {
+        let (mut out, mut frames) = outbox(1 << 20, Some(Duration::MAX));
+        (0..READY + 2).for_each(|i| out.push(frame(i)).unwrap());
+        assert!(timeout(1_000 * LIMIT, out.gone()).await.is_err());
+        assert_eq!(next(&mut frames).await.unwrap().unwrap(), frame(0));
+        assert!(timeout(1_000 * LIMIT, out.clear()).await.is_err(), "one of the two still waits");
+        drop(frames);
+        assert_eq!(out.gone().await, Gone::Left);
     }
 
     #[tokio::test(start_paused = true)]

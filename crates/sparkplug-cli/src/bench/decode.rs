@@ -16,6 +16,8 @@
 //!
 //! G-D0 has two halves. This suite measures its rate and never its kernel bandwidths, so it can fail
 //! the gate and not pass it: `bench --suite kernels --gate` runs both ([`kernels_gate`]).
+use std::sync::atomic::Ordering::Relaxed;
+
 use serde_json::{json, Map, Value};
 use sparkplug_core::telemetry::Quantiles;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -23,10 +25,11 @@ use sparkplug_core::tokenizer::Tokenizer;
 use super::k::{self, K};
 use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
+use super::room::Room;
 use super::target::{self, Drafts, Pass, Remote};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
-use crate::model::{self, PoolArgs};
+use crate::model::PoolArgs;
 
 /// G-D0, G-D1, G-D2 (SPEC.md §10).
 const G_D0_TOK_S: f64 = 60.0;
@@ -91,9 +94,9 @@ struct Measured {
     lost: Option<Fail>,
 }
 
-fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
+fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32, room: &mut Room) -> Result<Measured> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
-    let mut m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
+    let mut m = room.open(artifact, &a.engine, &PoolArgs::single())?;
     let prompt = crate::chat::render(&m.tokenizer, None, text, None);
     let mut passes = vec![];
     for i in 0..=a.warm_passes {
@@ -111,8 +114,9 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resul
                "alloc_s": l.alloc_s, "copy_s": l.copy_s, "check_s": l.check_s, "weights_s": l.total_s, "pmd_mapped_bytes": pmd, "payload_bytes": payload,
                "timeline": m.startup.to_json()}),
     );
-    // The router's route and row counters are not exported by this build.
-    extra.insert("mean_active_k".into(), Value::Null);
+    // The trunk's routers add up in every decode step of the passes; `null` where they counted nothing.
+    let live = &m.engine.telemetry().live;
+    extra.insert("mean_active_k".into(), json!(target::mean_active_k(live.routes.load(Relaxed), live.routed_rows.load(Relaxed))));
     let mut notes = vec![format!(
         "cold start: ready in {:.3} s · residency {} · map {:.3} s · populate {:.3} s · register {:.3} s · alloc {:.3} s · copy {:.3} s · check {:.3} s · weights {:.3} s · {:.3} of {:.3} GiB in 2 MiB pages",
         m.ready_s,
@@ -168,6 +172,10 @@ fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resu
     let mut extra = Map::new();
     if let Some(m) = after.as_deref().and_then(|t| target::metric(t, "sparkplug_mean_accepted_tokens")) {
         extra.insert("mean_accepted_tokens".into(), json!(m));
+    }
+    // Of the steps of these passes, on a server that nobody else asks meanwhile.
+    if let Some(k) = target::mean_active_k_between(before.as_deref(), after.as_deref()) {
+        extra.insert("mean_active_k".into(), json!(k));
     }
     // The K the server drafted at while the passes ran, where it counts its steps, else the K it says it runs.
     let drafts = target::drafts_between(before.as_deref(), after.as_deref());
@@ -327,9 +335,9 @@ impl Ran<'_> {
 /// Runs the suite at one temperature; `name` is the section's (`decode`, or `decode-t0.6` as the
 /// second run of `--suite all`). `asked` is a K of the axis, which a request to a server names; the
 /// engine in process was given it by `a`.
-pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str) -> Result<Section> {
+pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: &mut Room) -> Result<Section> {
     let (text, source) = target::bench_prompt(a)?;
-    let m = if a.url.is_some() { remote(a, asked, &text, temperature)? } else { local(a, asked, &text, temperature)? };
+    let m = if a.url.is_some() { remote(a, asked, &text, temperature)? } else { local(a, asked, &text, temperature, room)? };
     let mode = target::mode_of(&m.modes);
     let k = k::show(m.k);
     let warm = || m.passes.iter().skip(1);

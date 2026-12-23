@@ -2,7 +2,8 @@
 
 **Status:** accepted (2026-12-21), decided on the maintainer's behalf in a non-interactive session; amended
 (2026-12-22: the end of a prompt is stored too, format version 2; the store opens beside the weights;
-2026-12-23: a damaged record costs what hangs from it, not the whole restore). The answers of
+2026-12-23: a damaged record costs what hangs from it, not the whole restore; a damaged manifest costs the frames it
+hits, and a write that finds no room costs its transaction). The answers of
 [Adversarial Grill-Me Q&A](#adversarial-grill-me-qa) are the decisions; overturning one means changing its
 answer and the consequences listed under it. Roadmap: [ROADMAP.md](../ROADMAP.md) §11, Version 2 Track 2
 (`--ssd-cache DIR`).
@@ -116,7 +117,8 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
   on purpose: a kernel fix changes state bytes, and nobody remembers to bump a number (Q1).
 - The build is the BLAKE3 of the running executable (`pool::this_build`), not `version+git sha` as first
   decided: `SPARKPLUG_GIT_SHA` is the last commit's also for a tree with changes on top of it, and Cargo
-  does not refresh it when a commit is added to the checked-out branch.
+  does not refresh it when a commit is added to the checked-out branch. (2026-12-23: it does since 690c7d6,
+  whose build script watches the branch too. The first reason holds as before.)
 - Every link hashes a fixed-length input, so a collision between two different (namespace, prefix) pairs
   is a SHA-256 collision at some link. The chain costs one link — five compression calls — per 64 tokens
   and a child's key follows from its parent's.
@@ -138,6 +140,8 @@ DIR/
     seg-<id>.log                 log segments: append-only, written with O_DIRECT
 ```
 
+(2026-12-23: a `DIR` that has nothing but `ns-*` directories and `lost+found` counts as empty, and gets the marker.)
+
 **Record** (in a log segment). Starts on a 4,096 B boundary and occupies whole 4,096 B blocks,
 little-endian:
 
@@ -147,7 +151,7 @@ little-endian:
 | 8 | 4 | `version` | 2 (1 had no prompt ends) |
 | 12 | 4 | `header_bytes` | 256 |
 | 16 | 4 | `kind` | 1 = KV strip, 2 = GDP checkpoint |
-| 20 | 4 | `segment_id` | the log segment this record was written to |
+| 20 | 4 | `segment_id` | the log segment this record was written to (2026-12-23: the code calls it `segment`) |
 | 24 | 8 | `offset` | its own offset in that segment (a record read from the wrong place fails here) |
 | 32 | 8 | `stored_bytes` | header + payload + zero padding |
 | 40 | 8 | `payload_bytes` | |
@@ -177,6 +181,12 @@ price is one block per transaction until the next rewrite. A new generation is w
 `MANIFEST-<n>.tmp` (a snapshot of the live index), `fdatasync`, `rename`, `fsync` of the directory, and
 only then is the previous generation unlinked. Behind its end the file holds storage for the frames to
 come, which changes neither its length nor what a reader sees ([A full filesystem](#a-full-filesystem)).
+
+(2026-12-23: a frame of the snapshot holds 32 operations, in the order in which their records were written. A
+frame is valid as a whole or not at all, so a bad block costs the few conversations that it has records of; in an
+order by position it would cost nearly all of them a KV strip. Earlier builds put 4,096 operations into such a frame,
+and their generations are still read whole. A snapshot of an empty index has one frame, which keeps the next free
+`seq` and segment id: no record number is used twice.)
 
 ### The commit protocol
 
@@ -216,6 +226,10 @@ What a crash leaves, by where it lands:
 | in an open, after it is durable | bytes that generation does not name, partly reclaimed | reclaimed as above |
 | in an open that goes on with the old generation | that generation, with or without the `Del`s of what was lost | the open starts over |
 
+(2026-12-23, to the row of the manifest rewrite: where the snapshot of the highest generation is damaged and the
+generation before it is still there, because it could not be removed, the frames of that one are replayed first, if it
+is not damaged itself. It says what the snapshot has lost. It no longer takes the place of the newest.)
+
 The writer answers each transaction with a **receipt**: durable and in the index, or not there and not
 going to be. Before it says yes it looks at the path once more, because a flush can take a while, and a reader
 may have come to a damaged record above it meanwhile. A transaction fails without a crash too: refused for want
@@ -247,6 +261,15 @@ record and punch whatever else no live record covers. If the budget was lowered,
 follows. No scan of the log, no read of any payload: opening is proportional to the manifest. Records
 written after opening go to a new log segment, so a torn tail is never appended to, and the process only
 ever appends to a manifest it wrote itself.
+
+(2026-12-23: the replay no longer stops at the first frame that is not valid. Every valid frame counts, wherever it
+lies, in the order of its transaction number. Nothing is written behind a frame before its flush has returned, so a
+crash can tear the last frame only; an invalid one before that was acknowledged and has been damaged since, or is what
+a shorter frame has left of a longer torn one. What hangs from a lost frame goes with it, by the two tree invariants,
+and nothing else does. With a header whose CRC fails the frames still say what is there. Where a `Del` is lost and a
+later `Put` has the same name, the later record counts and the earlier one goes. A `DIR` that gets its marker is
+first made durable in the directories above it, since a power cut could take a new directory with all that was saved
+in it.)
 
 Three rules, each found by a review or by the random crash histories of G-K2:
 
@@ -301,7 +324,8 @@ What the damage left is used (amendment of 2026-12-23, Q13):
   and by unlinking empty log segments. Nothing is ever rewritten.
 - **Stale namespaces first.** Other `ns-*` directories of `DIR` count against the budget and are deleted
   oldest first, whole, when the active namespace needs their room — never while another process holds
-  their lock, and only files of this format are removed.
+  their lock, and only files of this format are removed. (2026-12-23: so they are emptied. The directory and its
+  `LOCK` stay, because two processes could serve one namespace if the lock file went.)
 - **A free-space reserve** (default 16 GiB): no chunk is written that would leave the filesystem with
   less, and restore points are given up for it as for the budget, also by an open. `DIR` shares the root
   filesystem on Spark A, and when others fill that, the SSD prefix cache makes way.
@@ -326,7 +350,9 @@ is as it was. What is new:
   pages for written. So the open reads that frame past the page cache, with direct I/O. If the drive has it, it stays
   untouched: somebody may have been told of it, and a drive can lose the block that it is writing when the power goes.
   If not, or if nobody can tell because there is no direct I/O, the open writes it once more, in place, which needs no
-  room. Then it flushes the file and the directory. What it found to be lost it appends as `Del`s.
+  room. Then it flushes the file and the directory. What it found to be lost it appends as `Del`s. (2026-12-23: a
+  look past the page cache that fails says nothing about the drive. It is tried once more, and if it fails again the
+  open fails and writes nothing.)
 - **A rewrite that finds no room is put off** until the manifest has grown by another 1 MiB. The LRU ticks that it would
   have taken along are kept for the next frame.
 - **What was refused is tried again**, by `serve` every 30 s and once more when it stops: `SsdMonitor::retry_every` and
@@ -337,6 +363,24 @@ is as it was. What is new:
 
 On a filesystem that cannot hold storage for a file the first deletion that finds no room still ends the writing, as any
 write or flush does that fails otherwise (Q10).
+
+(2026-12-23: a lack of room costs the transaction that meets it, and not the writing. This is the filesystem that took
+no write where the store had seen room, under a quota or because somebody else was faster.
+
+- A chunk that finds no room is cut off again. Something is evicted for it, and it is written once more. If that was in
+  vain, because a snapshot of the filesystem holds the old blocks or somebody else took what came free, the
+  transaction is refused, and so are the next one, then three, then seven and so on, without an eviction, until one
+  commits.
+- A transaction says how long it is when it begins. One that the budget cannot hold beside the KV strips that lead to
+  it, the manifest and the other namespaces in use is refused before anything is evicted.
+- No manifest frame is written before there is storage for it. A commit first takes storage for its own frame and, behind
+  that, for the next deletions. A deletion that finds none all the same is not recorded: its bytes stay counted, and the
+  next open may find the record again.
+- Deletions are recorded in frames no longer than a quarter of the storage that the manifest holds: 4,096 `Del`s with
+  the default of 1 MiB, fewer with less.
+- A use of a restore point that finds no storage to be recorded in waits for the next frame.
+
+A write or a flush that fails for another reason still ends the writing.)
 
 ### How the engine meets it
 
@@ -402,7 +446,8 @@ prompt would resume from what the pool has besides its slots.
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
   ([Measured](#measured-on-spark-a)).
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
-  passes through until an adapter needs it.
+  passes through until an adapter needs it. (2026-12-23: the dense models have none. With them `--ssd-cache` is
+  not used, and the log says so.)
 - **The very end of the prompt is worth a restore however little it gains.** A prefill pass costs the same
   whatever its length: 73 ms of TTFT for 33 rows, against 17 ms for a request that starts with its first
   decode step `[MEASURED: ADR-006, amendment]`. So a prompt that was here before resumes at its last token and

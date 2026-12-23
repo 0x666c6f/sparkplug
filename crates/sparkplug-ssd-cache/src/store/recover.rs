@@ -3,7 +3,8 @@
 //! The manifest is the only source of truth. Nothing in a log segment is read here: an entry the
 //! manifest names is kept if its segment is long enough to hold it, and proven byte for byte only
 //! when a restore reads it. The result is written as a new manifest generation, and then whatever
-//! no live entry covers is truncated, punched or unlinked, before the store accepts any work.
+//! no live entry covers is truncated, punched or unlinked, before the store accepts any work. What
+//! the drive does not give back stays for the next open, and counts as dead until then.
 //!
 //! In that order, because what is read here need not be durable: a deletion whose flush failed, or
 //! whose process was killed before it, is in the page cache and nowhere else. If its bytes went
@@ -20,9 +21,10 @@ use std::sync::Arc;
 use super::manifest::{read_all, replay, resume_generation, snapshot_ops, write_generation, Manifest, Replayed};
 use super::{IoMode, OpenReport, Segment, State};
 use crate::format::{
-    manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX,
+    manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, ManifestHeader, Op, BLOCK, LOCK_FILE, MARKER_FILE,
+    TMP_SUFFIX,
 };
-use crate::index::{Index, Rec};
+use crate::index::{Index, InsertError, Rec};
 use crate::key::Namespace;
 use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
 use crate::{is_full, SsdCacheError};
@@ -82,6 +84,23 @@ pub(crate) fn foreign_namespaces(vfs: &Arc<dyn Vfs>, root: &Path, own: &str) -> 
     others
 }
 
+/// Makes the entry of `root` durable in the directory above it, and so on up to the top: what is flushed in a new
+/// directory is gone after a power cut if the directory is.
+fn sync_above(vfs: &Arc<dyn Vfs>, root: &Path) -> io::Result<()> {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    for above in root.ancestors().skip(1) {
+        // A relative path begins in the working directory.
+        let above = if above.as_os_str().is_empty() { Path::new(".") } else { above };
+        match vfs.sync_dir(above) {
+            // One that this process may not even open was made by somebody else, and so was one on a filesystem that
+            // takes no writes or flushes no directories.
+            Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem | InvalidInput | Unsupported) => {}
+            done => done?,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMode) -> Result<(Recovered, State), SsdCacheError> {
     let layout = ns.layout();
     let own = ns.dir_name();
@@ -100,6 +119,9 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
                 stranger.name
             )));
         }
+        // Which of the directories are new nobody can say: whoever made them may have been stopped before this. Once the
+        // marker is there, they are safe.
+        sync_above(vfs, root).map_err(|e| SsdCacheError::io(at("flushing the directories above"), e))?;
         let marker = vfs.open(&root.join(MARKER_FILE), OpenOpts::CREATE).map_err(|e| SsdCacheError::io(at("creating the marker"), e))?;
         marker
             .write_at(0, b"sparkplug SSD prefix cache (ADR-008)\n")
@@ -112,9 +134,6 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     let dir = root.join(&own);
     let io_err = |what: &str, e: io::Error| SsdCacheError::io(format!("{what} in {}", dir.display()), e);
     vfs.create_dir_all(&dir).map_err(|e| io_err("creating the namespace", e))?;
-    if !listing.iter().any(|e| e.is_dir && e.name == own) {
-        vfs.sync_dir(root).map_err(|e| io_err("flushing the directory", e))?;
-    }
     let lock = vfs.open(&dir.join(LOCK_FILE), OpenOpts::CREATE).map_err(|e| io_err("opening the lock", e))?;
     if !lock.try_lock().map_err(|e| io_err("locking", e))? {
         return Err(SsdCacheError::Locked(format!("another process serves this namespace from {}", dir.display())));
@@ -143,8 +162,14 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         }
     }
     generations.sort_unstable_by(|a, b| b.cmp(a));
+    if generations.is_empty() {
+        // The namespace is new, or was when an open was stopped before this. What is saved in it is as safe as the
+        // entry that it has itself, so there is no manifest before that is.
+        vfs.sync_dir(root).map_err(|e| io_err("flushing the directory above", e))?;
+    }
 
-    // The highest generation that is ours and whole; failing that, the valid head of the highest.
+    // The highest generation that is ours. If its snapshot is damaged, the generation before it still says what that did,
+    // where it could not be removed: the snapshot was taken at its end. Then its frames come first.
     let mut chosen: Option<Replayed> = None;
     for &g in &generations {
         let name = manifest_file_name(g);
@@ -154,18 +179,30 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
             // It names entries this open would otherwise take for orphans and delete.
             Err(e) => return Err(io_err(&format!("reading {name} (nothing was changed; if it stays unreadable, delete the namespace to start empty)"), e)),
         };
-        let Some(r) = replay(&bytes) else { continue };
-        if r.header.generation != g || r.header.namespace != ns.key() || r.header.layout != layout {
-            continue;
-        }
-        if r.complete {
-            chosen = Some(r);
+        let own = ManifestHeader { generation: g, namespace: ns.key(), layout, snapshot_frames: 0, first_txn: 0 };
+        let Some(r) = replay(&bytes, &own) else { continue };
+        if let Some(newest) = &mut chosen {
+            // One from further back would bring back all that has been deleted since. That is only better than nothing.
+            if !r.is_damaged() && (g + 1 == newest.header.generation || newest.frames.is_empty()) {
+                newest.frames.splice(..0, r.frames);
+            }
             break;
         }
-        chosen.get_or_insert(r);
+        let complete = r.complete;
+        chosen = Some(r);
+        if complete {
+            break;
+        }
     }
-    if chosen.is_none() && !generations.is_empty() {
-        tracing::warn!(dir = %dir.display(), generations = generations.len(), "SSD prefix cache: no manifest is valid; starting empty");
+    match &chosen {
+        None if !generations.is_empty() => {
+            tracing::warn!(dir = %dir.display(), generations = generations.len(), "SSD prefix cache: no manifest is valid; starting empty");
+        }
+        Some(r) if r.is_damaged() => {
+            let (generation, frames, lost) = (r.header.generation, r.frames.len(), r.lost_frames);
+            tracing::warn!(dir = %dir.display(), generation, frames, lost, "SSD prefix cache: the manifest is damaged; what the lost frames said is gone, with all that hangs from it, unless an older one says it too");
+        }
+        _ => {}
     }
 
     // Replay.
@@ -176,8 +213,9 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     if let Some(r) = &chosen {
         report.replayed_generation = Some(r.header.generation);
         report.replayed_frames = r.frames.len() as u64;
-        report.torn_tail = r.torn_tail || !r.complete;
-        next_txn = r.header.first_txn + r.frames.len() as u64;
+        report.lost_frames = r.lost_frames;
+        report.torn_tail = r.torn_tail;
+        next_txn = r.next_txn;
         let snapshot = r.frames.iter().take(r.header.snapshot_frames as usize).flat_map(|f| &f.ops);
         index.reserve(snapshot.filter(|op| matches!(op, Op::Put { kind: Kind::Kv, .. })).count());
         let sane = |kind: Kind, loc: &Loc| loc.offset % BLOCK == 0 && loc.stored_bytes == layout.stored_bytes(kind);
@@ -189,12 +227,18 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
                     Op::Put { kind, key, parent, position, seq, loc, tick, .. } => {
                         next_seq = next_seq.max(seq + 1);
                         let rec = Rec { loc: *loc, seq: *seq };
-                        let put = match kind {
-                            _ if !sane(*kind, loc) => false,
-                            Kind::Kv => index.insert_kv(*key, *parent, *position, rec).is_ok(),
-                            Kind::Checkpoint => index.set_ckpt(*key, rec, *tick).is_ok(),
+                        let put = |index: &mut Index| match kind {
+                            Kind::Kv => index.insert_kv(*key, *parent, *position, rec),
+                            Kind::Checkpoint => index.set_ckpt(*key, rec, *tick),
                         };
-                        dropped += !put as u64;
+                        let done = sane(*kind, loc)
+                            && match put(&mut index) {
+                                // A snapshot repeats what the generation before it says.
+                                Err(InsertError::Exists) if index.holds(*kind, key, &rec) => true,
+                                Err(InsertError::Exists) => index.supersede(*kind, key, *seq, &mut gone) && put(&mut index).is_ok(),
+                                done => done.is_ok(),
+                            };
+                        dropped += !done as u64;
                     }
                     Op::Del { kind, key, loc } => {
                         index.remove_exact(*kind, key, loc, &mut gone);
@@ -258,26 +302,39 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
             extents.entry(loc.segment).or_default().push((loc.offset, loc.stored_bytes));
         }
     }
+    // A drive that does not take that is no reason to go without the cache. What stays is counted as dead, and the next
+    // open tries again.
+    let stays = |error: &io::Error, id: u32| {
+        tracing::warn!(%error, dir = %dir.display(), segment = id, "SSD prefix cache: what no live record covers could not be given back; it stays until the next start");
+    };
+    // A record counts as live again if the frame that deleted it is lost, and it may have no storage any more. If that was
+    // the last frame, it looks like one that a crash has torn.
+    let phantoms = chosen.as_ref().is_some_and(|r| r.is_damaged() || r.torn_tail);
     let mut segments = HashMap::new();
     let mut dead_bytes = 0u64;
     for id in ids {
         let entry = &on_disk[&id];
         let path = dir.join(segment_file_name(id));
         let Some(live) = extents.get_mut(&id) else {
-            vfs.remove_file(&path).map_err(|e| io_err("removing an orphan log segment", e))?;
             report.orphan_segments += 1;
-            report.reclaimed_bytes += entry.allocated;
+            match vfs.remove_file(&path) {
+                Ok(()) => report.reclaimed_bytes += entry.allocated,
+                Err(e) => {
+                    stays(&e, id);
+                    dead_bytes += entry.allocated;
+                }
+            }
             continue;
         };
         live.sort_unstable();
         let file = vfs.open(&path, OpenOpts::WRITE.direct(direct)).map_err(|e| io_err("opening a log segment", e))?;
         let end = live.last().map_or(0, |(o, l)| o + l);
         let live_bytes: u64 = live.iter().map(|(_, l)| l).sum();
-        let reconcile = || -> io::Result<u64> {
+        let reclaim = || -> io::Result<()> {
             if entry.len > end {
                 file.set_len(end)?;
             }
-            if file.allocated()? > live_bytes {
+            if file.allocated()? > live_bytes || phantoms {
                 // Something between the live records still holds storage: an aborted transaction,
                 // or a deletion whose punch a crash prevented.
                 let mut at = 0;
@@ -288,9 +345,12 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
                     at = offset + len;
                 }
             }
-            file.allocated()
+            Ok(())
         };
-        let allocated = reconcile().map_err(|e| io_err("reclaiming a log segment", e))?;
+        if let Err(e) = reclaim() {
+            stays(&e, id);
+        }
+        let allocated = file.allocated().map_err(|e| io_err("looking at a log segment", e))?;
         report.reclaimed_bytes += entry.allocated.saturating_sub(allocated);
         let dead = allocated.saturating_sub(live_bytes);
         dead_bytes += dead;

@@ -106,7 +106,7 @@ pub struct ByteReport {
 
 impl ByteReport {
     /// Milliseconds the expert records of the plan take to stream at `bandwidth_gb_s`: 225 is the
-    /// practical bandwidth of the GB10 (SPEC.md §2).
+    /// practical bandwidth of the GB10 (SPEC.md §3.1).
     pub fn stream_ms(&self, bandwidth_gb_s: f64) -> f64 {
         self.expert_bytes as f64 / (bandwidth_gb_s * 1e6)
     }
@@ -120,6 +120,8 @@ pub struct CoRouter {
     max_rows: usize,
     rows_per_pass: usize,
     rows: usize,
+    /// Rows of the last plan: 0 until the routed window has one.
+    planned: usize,
     /// Routes as selected (K05): expert id or −1, and weight, per (row, slot).
     ids: Vec<i32>,
     weights: Vec<f32>,
@@ -149,7 +151,8 @@ fn sigmoid(x: f32) -> f32 {
 
 impl CoRouter {
     /// A planner for windows of up to `max_rows` rows routing `top_k` of `n_experts` experts.
-    /// `rows_per_pass` is how many rows one read of an expert record serves (16 in K06).
+    /// `rows_per_pass` is how many rows one read of an expert record serves: 8 in the kernels of K06 for a
+    /// program of 5 rows or more (`kRoutes` in `k06_batch.cu`).
     pub fn new(n_experts: usize, top_k: usize, max_rows: usize, rows_per_pass: usize) -> Result<Self, SpecError> {
         if n_experts == 0 || n_experts >= NONE as usize {
             return Err(SpecError::Config("n_experts must be 1 to 65,534"));
@@ -168,6 +171,7 @@ impl CoRouter {
             max_rows,
             rows_per_pass,
             rows: 0,
+            planned: 0,
             ids: vec![-1; routes],
             weights: vec![0.0; routes],
             plan_ids: vec![-1; routes],
@@ -209,17 +213,19 @@ impl CoRouter {
     /// Router selection for `rows` rows, as K05 computes it: `logits` is `[rows, n_experts]`,
     /// `bias` is `[n_experts]`. Given the same logits the ids and the weights are those of the
     /// reference backend, bit for bit (`tests/seam.rs`). A row whose experts all have weight 0 is
-    /// refused: K05 divides by their sum. After an error in a row nothing is routed.
+    /// refused: K05 divides by their sum. After an error in a row nothing is routed, and nothing is planned
+    /// before the next [`plan`](Self::plan).
     pub fn route(&mut self, logits: &[f32], bias: &[f32], cfg: &RouterConfig, rows: usize) -> Result<(), SpecError> {
         let (e, k) = (self.n_experts, self.top_k);
         if rows == 0 || rows > self.max_rows {
-            return Err(SpecError::Capacity("more rows than the planner was built for"));
+            return Err(SpecError::Capacity("a window has a row, and no more than the planner was built for"));
         }
         if logits.len() != rows * e || bias.len() != e {
             return Err(SpecError::Rows("router logits are [rows, n_experts] and the bias [n_experts]"));
         }
         // From here on the routes of the last window are written over.
         self.rows = 0;
+        self.forget_plan();
         for r in 0..rows {
             let row = &logits[r * e..(r + 1) * e];
             // The `top_k` largest keys, largest first; equal keys keep the lower expert id first.
@@ -293,10 +299,10 @@ impl CoRouter {
     }
 
     /// Takes routes selected elsewhere (the `ids` and `weights` K05 wrote): `[rows, top_k]`,
-    /// id −1 for a pruned route.
+    /// id −1 for a pruned route. The last plan is not of these: it is forgotten.
     pub fn set_routes(&mut self, ids: &[i32], weights: &[f32], rows: usize) -> Result<(), SpecError> {
         if rows == 0 || rows > self.max_rows {
-            return Err(SpecError::Capacity("more rows than the planner was built for"));
+            return Err(SpecError::Capacity("a window has a row, and no more than the planner was built for"));
         }
         let n = rows * self.top_k;
         if ids.len() != n || weights.len() != n {
@@ -305,7 +311,14 @@ impl CoRouter {
         self.ids[..n].copy_from_slice(ids);
         self.weights[..n].copy_from_slice(weights);
         self.rows = rows;
+        self.forget_plan();
         Ok(())
+    }
+
+    /// What the last plan says is of the window it was made for, which may have had other rows.
+    fn forget_plan(&mut self) {
+        (self.planned, self.n_union, self.live_out, self.altered) = (0, 0, 0, 0);
+        self.report = ByteReport::default();
     }
 
     /// The routes as selected: `(ids, weights)`, `[rows, top_k]`.
@@ -444,19 +457,21 @@ impl CoRouter {
                 self.gather[r * k + s] = u;
             }
         }
+        self.planned = rows;
         self.n_union = n_union;
         self.live_out = live_out;
         self.altered = altered;
         let record_bytes = format.record_bytes();
+        let (expert_bytes, per_row_bytes) = (passes.saturating_mul(record_bytes), u64::from(entries).saturating_mul(record_bytes));
         self.report = ByteReport {
             rows: rows as u32,
             live_rows: live_out.count_ones(),
             routes: entries,
             union_experts: n_union as u32,
             record_bytes,
-            expert_bytes: passes * record_bytes,
-            per_row_bytes: entries as u64 * record_bytes,
-            saved_bytes: (entries as u64 - passes) * record_bytes,
+            expert_bytes,
+            per_row_bytes,
+            saved_bytes: per_row_bytes - expert_bytes,
             dropped_rows: (live.count_ones() - live_out.count_ones()),
             trimmed_routes: trimmed,
         };
@@ -487,20 +502,21 @@ impl CoRouter {
 
     /// The rows, slots and weights the `u`-th expert of the union serves, in (row, slot) order.
     pub fn entries(&self, u: usize) -> (&[u8], &[u8], &[f32]) {
-        let (a, b) = (self.offsets[u] as usize, self.offsets[u + 1] as usize);
+        let offsets = &self.offsets[..=self.n_union];
+        let (a, b) = (offsets[u] as usize, offsets[u + 1] as usize);
         (&self.entry_row[a..b], &self.entry_slot[a..b], &self.entry_weight[a..b])
     }
 
     /// For each `(row, slot)`, `[rows, top_k]`: the index in the union of the expert the route
     /// reads, or `u16::MAX` for a route that is pruned, trimmed or on a dropped row.
     pub fn gather(&self) -> &[u16] {
-        &self.gather[..self.rows * self.top_k]
+        &self.gather[..self.planned * self.top_k]
     }
 
     /// The routes as planned, `(ids, weights)`, `[rows, top_k]`: what replaces the output of K05
     /// when a policy dropped rows or trimmed routes.
     pub fn planned_routes(&self) -> (&[i32], &[f32]) {
-        let n = self.rows * self.top_k;
+        let n = self.planned * self.top_k;
         (&self.plan_ids[..n], &self.plan_weights[..n])
     }
 
@@ -515,9 +531,12 @@ impl CoRouter {
         (self.n_experts + (self.rows * self.top_k).div_ceil(16), self.n_experts * 32 + self.rows * self.top_k)
     }
 
-    /// Writes the last plan as the `Groups` record K06 consumes, little-endian, one group per
-    /// distinct expert. Only the used part of each array is written. Returns the record size.
+    /// Writes the plan of the routed window as the `Groups` record K06 consumes, little-endian, one group
+    /// per distinct expert. Only the used part of each array is written. Returns the record size.
     pub fn write_groups(&self, out: &mut [u8]) -> Result<usize, SpecError> {
+        if self.planned == 0 {
+            return Err(SpecError::Rows("the routed window has no plan yet"));
+        }
         let bytes = self.groups_bytes();
         if out.len() < bytes {
             return Err(SpecError::Capacity("no room for the Groups record"));
@@ -755,6 +774,12 @@ mod tests {
         assert!(CoRouter::new(8, 2, 65, 16).is_err() && CoRouter::new(8, 2, 0, 16).is_err() && CoRouter::new(8, 2, 8, 0).is_err());
         let mut c = CoRouter::new(8, 2, 4, 16).unwrap();
         assert!(matches!(c.set_routes(&[0, 1, 2], &[1.0; 3], 2), Err(SpecError::Rows(_))));
+        // No row at all is as little a window as one row too many.
+        for rows in [0, 5] {
+            let refused = Err(SpecError::Capacity("a window has a row, and no more than the planner was built for"));
+            assert_eq!(c.set_routes(&vec![0; rows * 2], &vec![1.0; rows * 2], rows), refused, "{rows} rows");
+            assert_eq!(c.route(&vec![0.0; rows * 8], &[0.0; 8], &plain(), rows), refused, "{rows} rows");
+        }
         c.set_routes(&[0, 1, 9, -1], &[1.0, 2.0, 1.0, 0.0], 2).unwrap();
         // A tree of another size is not this window.
         assert!(matches!(c.plan(&DraftTree::new(0), 1, CoRoutePolicy::Exact, 0, ExpertFormat::W25), Err(SpecError::Rows(_))));
@@ -803,6 +828,49 @@ mod tests {
         // Next to an expert that has some weight, one that has none is a route like any other.
         c.route(&[0.0, -100.0, -100.0, -100.0], &[0.0; 4], &plain(), 1).unwrap();
         assert_eq!(c.routes(), (&[0, 1][..], &[3.16, 0.0][..]));
+    }
+
+    /// Of a window that is routed and not planned yet, the plan before it says nothing: it may have had other rows,
+    /// and its record would be read as this one's.
+    #[test]
+    fn a_plan_is_of_the_window_that_is_routed() {
+        let tree = DraftTree::chain(0, &[1, 2]).unwrap();
+        let mut c = CoRouter::new(8, 2, 4, 16).unwrap();
+        let mut out = vec![0u8; 4 * (1 + 2 * (8 + 1) + 3 * (8 * 32 + 8))];
+        let trim = CoRoutePolicy::TrimRoutes { max_experts: 3, min_keep: 1 };
+        type Next = fn(&mut CoRouter) -> Result<(), SpecError>;
+        let next: [(&str, Next, bool); 4] = [
+            ("selected elsewhere", |c| c.set_routes(&[7, 0], &[1.0; 2], 1), true),
+            ("routed here", |c| c.route(&[1.0; 8], &[0.0; 8], &plain(), 1), true),
+            ("a row that cannot be routed", |c| c.route(&[f32::NAN; 8], &[0.0; 8], &plain(), 1), false),
+            ("selected elsewhere, as many rows", |c| c.set_routes(&[7, 0, 7, 0, 7, 0], &[1.0; 6], 3), true),
+        ];
+        for (what, next, routed) in next {
+            assert_eq!(c.write_groups(&mut out), Err(SpecError::Rows("the routed window has no plan yet")), "before {what}");
+            c.set_routes(&[5, 1, 5, 6, 3, 1], &[1.0; 6], 3).unwrap();
+            c.plan(&tree, u64::MAX, trim, 0, ExpertFormat::W25).unwrap();
+            assert!((c.union().len(), c.altered(), c.gather().len()) == (3, 0b100, 6) && c.write_groups(&mut out).is_ok());
+            // What is refused at once leaves everything as it was.
+            assert!(c.set_routes(&[0], &[1.0], 1).is_err() && c.route(&[0.0; 7], &[0.0; 8], &plain(), 1).is_err());
+            assert!(c.write_groups(&mut out).is_ok());
+
+            assert_eq!(next(&mut c).is_ok(), routed, "{what}");
+            assert_eq!((c.union(), c.gather(), c.planned_routes()), (&[][..], &[][..], (&[][..], &[][..])), "{what}");
+            assert_eq!((c.live_out(), c.altered(), *c.report()), (0, 0, ByteReport::default()), "{what}");
+            // Where the union holds no expert there is none whose entries could be read.
+            assert!(std::panic::catch_unwind(|| c.entries(0).0.len()).is_err(), "{what}");
+        }
+    }
+
+    /// Three experts for four routes, in records of any size: a sum that 64 bits do not hold is the largest they do.
+    #[test]
+    fn a_plan_counts_the_bytes_of_records_of_any_size() {
+        let mut c = CoRouter::new(8, 2, 4, 16).unwrap();
+        c.set_routes(&[0, 1, 1, 2], &[1.0; 4], 2).unwrap();
+        for (record, union, apart) in [(0, 0, 0), (7, 21, 28), (1 << 62, 3 << 62, u64::MAX), (1 << 63, u64::MAX, u64::MAX), (u64::MAX, u64::MAX, u64::MAX)] {
+            let rep = c.plan(&DraftTree::chain(0, &[1]).unwrap(), u64::MAX, CoRoutePolicy::Exact, 0, ExpertFormat::Custom(record)).unwrap();
+            assert_eq!((rep.expert_bytes, rep.per_row_bytes, rep.saved_bytes), (union, apart, apart - union), "{record} bytes");
+        }
     }
 
     #[test]

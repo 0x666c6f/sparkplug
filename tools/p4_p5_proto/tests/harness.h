@@ -39,7 +39,7 @@ struct Rng {
 };
 
 /* Memory on a page of its own, garbage to begin with, between two guards: one ends where it begins, and one begins
- * where it ends, to the byte. */
+ * where it ends, to the byte. Each is longer than what a kernel writes in one go, a row of h. */
 class Memory {
  public:
   explicit Memory(size_t bytes) : bytes_(bytes), all_(2 * kGuard + (bytes + 4095) / 4096 * 4096), base_((uint8_t*)aligned_alloc(4096, all_)) {
@@ -62,7 +62,7 @@ class Memory {
   size_t bytes() const { return bytes_; }
 
  private:
-  static constexpr size_t kGuard = 4096;
+  static constexpr size_t kGuard = 16384;
   static constexpr uint8_t kMark = 0xA7;
   size_t bytes_, all_;
   uint8_t* base_;
@@ -92,11 +92,16 @@ struct Groups {
   Memory mem;
   Groups(std::vector<Route> r, uint32_t n_experts, uint32_t rows, uint32_t top_k);
   uint32_t slot_of(size_t entry) const { return routes[entry].token * top_k + routes[entry].slot; }
+  void too_many() const { *mem.as<int32_t>() = INT32_MAX; } /* it says so many groups; those past the last are garbage, with a count below zero */
 };
 
 /* Every row draws between `least` and `most` experts of the first `pool`, no more than top_k; they take its first
  * slots, as the router leaves them, or (`scattered`) any. */
 std::vector<Route> random_routes(Rng& rng, uint32_t rows, uint32_t top_k, uint32_t pool, uint32_t least, uint32_t most, bool scattered);
+/* Five routes that K05 never writes and that every kernel leaves out: of two rows, of a slot and of two experts there
+ * are not. The last three experts must have none: no kernel looks at more groups than there are experts, and that is
+ * room for the strays' two and for one of `too_many`. */
+void add_strays(std::vector<Route>& routes, uint32_t rows, uint32_t top_k, uint32_t n_experts);
 
 enum Format { W25, MXFP4 };
 constexpr uint64_t kRecord[2] = {1769472, 3342336};

@@ -16,8 +16,6 @@ use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, Sampler, Sa
 /// The logits of a step on the host, and who draws tokens from them. Their memory is kept from one step to the
 /// next: a row of 262,144 is a megabyte, and a step of eight slots at K = 2 has 24.
 pub(super) struct HostHead {
-    /// The logits as the device has them.
-    bytes: Vec<u8>,
     logits: Arc<Logits>,
     /// Which of the rows read last are all numbers.
     finite: Vec<bool>,
@@ -72,7 +70,7 @@ pub(super) struct Path {
 impl HostHead {
     pub fn new(vocab: usize) -> HostHead {
         let logits = Arc::new(Logits { data: vec![], vocab });
-        HostHead { bytes: vec![], logits, finite: vec![], rows: RowSampler::default(), workers: Workers::new() }
+        HostHead { logits, finite: vec![], rows: RowSampler::default(), workers: Workers::new() }
     }
 
     /// Reads `rows` rows of the full head's logits from `src` on. Before anybody samples from them, they have to be
@@ -83,15 +81,17 @@ impl HostHead {
         let n = rows * logits.vocab;
         // Never smaller again: what a shorter read leaves behind its end is not looked at.
         if logits.data.len() < n {
-            self.bytes.resize(n * 4, 0);
             logits.data.resize(n, 0.0);
         }
-        backend.read(src, &mut self.bytes[..n * 4])?;
+        let data = &mut logits.data[..n];
+        // Straight to where they stay: by way of a buffer of bytes, rows take 1.3 to 1.6 times as long `[MEASURED-CPU]`.
+        // SAFETY: the `n * 4` bytes of `data`, which nobody else looks at until they are read. Any four bytes are an f32.
+        backend.read(src, unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), n * 4) })?;
         self.finite.clear();
-        for (row, bytes) in logits.data[..n].chunks_exact_mut(logits.vocab).zip(self.bytes[..n * 4].chunks_exact(logits.vocab * 4)) {
+        for row in data.chunks_exact_mut(logits.vocab) {
             let mut finite = true;
-            for (l, b) in row.iter_mut().zip(bytes.chunks_exact(4)) {
-                *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for l in row {
+                *l = f32::from_bits(u32::from_le(l.to_bits()));
                 finite &= l.is_finite();
             }
             self.finite.push(finite);
@@ -248,5 +248,39 @@ impl Logits {
         let about = |top| path.tokens.iter().enumerate().map(|(r, &token)| self.logprobs(e.first + r, token, top)).collect();
         let logprobs = e.drawing.req.logprobs.map(about);
         Drawn { path, logprobs }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MemClass;
+    use crate::reference::ReferenceBackend;
+
+    #[test]
+    fn the_rows_read_are_the_devices_bit_for_bit_and_one_with_a_nan_or_an_infinity_is_not_sound() {
+        let rows = [[0.5, -0.0, f32::from_bits(1)], [f32::MAX, f32::MIN, 1.0], [1.0, 2.0, f32::from_bits(0x7fa0_1234)], [f32::NEG_INFINITY, 3.0, 4.0]];
+        let bits = |rows: &[[f32; 3]]| rows.iter().flatten().map(|l| l.to_bits()).collect::<Vec<_>>();
+        let mut backend = ReferenceBackend::new();
+        let logits = backend.alloc(4 * 12, MemClass::Scratch).unwrap().dev;
+        backend.write(logits, &bits(&rows).into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+
+        let mut head = HostHead::new(3);
+        // The longest read first: the ones after it leave some of its rows where they are.
+        for (first, n) in [(0, 4), (1, 1), (2, 2), (0, 2)] {
+            head.read(&mut backend, logits + first as u64 * 12, n).unwrap();
+            for r in 0..n {
+                let (row, mut ctl) = (rows[first + r], SpkStepCtl::default());
+                assert_eq!(bits(&[head.logits.row(r).try_into().unwrap()]), bits(&[row]), "row {r} from row {first} on");
+                assert_eq!(head.sound(r, 1, &mut ctl), row.iter().all(|l| l.is_finite()), "row {r} from row {first} on");
+                assert_eq!(ctl.flags_out & CTL_NUMERIC_FAULT != 0, first + r >= 2);
+            }
+        }
+        // One of them is enough for a window.
+        head.read(&mut backend, logits, 4).unwrap();
+        let sound = |first, n| head.sound(first, n, &mut SpkStepCtl::default());
+        assert_eq!([sound(0, 2), sound(0, 3), sound(1, 3), sound(3, 1)], [true, false, false, false]);
+        // Nothing is read from behind the device's memory.
+        assert!(head.read(&mut backend, logits, 5).is_err());
     }
 }

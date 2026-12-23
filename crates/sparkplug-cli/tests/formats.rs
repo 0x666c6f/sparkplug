@@ -1,5 +1,5 @@
-//! `serve` on the models whose chats are not laid out like Mistral's: the tiny Muse-Glimmer and the tiny
-//! Qwen4 MoE, with their prompts from `sparkplug_format::chat` and the two tokens that can end an answer.
+//! `serve` and `run` on the models whose chats are not laid out like Mistral's: the tiny Muse-Glimmer and the
+//! tiny Qwen4 MoE, with their prompts from `sparkplug_format::chat` and the two tokens that can end an answer.
 mod common;
 
 use common::*;
@@ -42,4 +42,31 @@ fn a_model_with_a_chat_format_of_its_own_is_served_in_it() {
             assert_eq!(answer["usage"]["prompt_tokens"], json!(prompt.len()), "{format:?}");
         }
     }
+}
+
+/// Behind a server either end token is an end, as above. In the terminal the model went on after the one that is not the
+/// architecture's EOS, whatever it had come to the end of.
+#[test]
+fn run_ends_an_answer_at_either_end_token() {
+    let models = [(muse_fixture(), muse::EOS), (qwen4_fixture(), [qwen4::EOS, qwen4::TURN_END])];
+    let check = |model: &Converted, ends: [u32; 2]| {
+        // So warm, the tiny model says every token now and then: one of the two ends most answers.
+        let mut ended_with = std::collections::BTreeSet::new();
+        for seed in 1..=32 {
+            let sampling = ["--temperature", "2", "--seed", &seed.to_string(), "--max-context", "1024", "--max-tokens", "400"];
+            let o = run(&[&["run", s(&model.artifact), "-p", "hello", "--json"], &sampling[..]].concat());
+            assert_eq!(code(&o), 0, "{}", stderr(&o));
+            let answer: Value = serde_json::from_str(&stdout(&o)).unwrap();
+            let ids: Vec<u32> = serde_json::from_value(answer["token_ids"].clone()).unwrap();
+            let first = ids.iter().position(|id| ends.contains(id));
+            let last = (answer["finish_reason"] == "stop").then(|| ids.len() - 1);
+            assert_eq!(first, last, "seed {seed}: {} tokens, {}", ids.len(), answer["finish_reason"]);
+            ended_with.extend(first.map(|at| ids[at]));
+            if ended_with.len() == ends.len() {
+                break;
+            }
+        }
+        assert_eq!(Vec::from_iter(ended_with), ends, "{}", s(&model.artifact));
+    };
+    std::thread::scope(|scope| models.map(|(model, ends)| scope.spawn(move || check(model, ends))).map(|t| t.join().unwrap()));
 }

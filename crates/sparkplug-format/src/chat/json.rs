@@ -4,6 +4,8 @@
 //! the order the client sent them, integers with all their digits, floats as `repr` writes them. The
 //! prompt is the reference's, token for token, only if that text is; `serde_json` sorts the members of
 //! an object here.
+use std::collections::HashMap;
+
 use serde::de::IgnoredAny;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +37,14 @@ impl Json {
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The member `key` itself, for which null stays behind.
+    pub(super) fn take(&mut self, key: &str) -> Option<Json> {
+        match self {
+            Json::Object(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| std::mem::replace(v, Json::Null)),
             _ => None,
         }
     }
@@ -125,6 +135,33 @@ fn repr(x: f64) -> String {
     }
 }
 
+/// The members of an object while it is read. A client decides how many there are, and with a million of them it
+/// must not take a look at each one to place the next.
+#[derive(Default)]
+struct Members {
+    list: Vec<(String, Json)>,
+    /// Where each key is in the list, from [`Members::FEW`] keys on.
+    places: HashMap<String, usize>,
+}
+
+impl Members {
+    /// As many are looked through faster than they are hashed.
+    const FEW: usize = 16;
+
+    fn set(&mut self, key: String, value: Json) {
+        let place = if self.list.len() < Members::FEW { self.list.iter().position(|(k, _)| *k == key) } else { self.places.get(&key).copied() };
+        if let Some(i) = place {
+            self.list[i].1 = value;
+            return;
+        }
+        self.list.push((key, value));
+        if self.list.len() >= Members::FEW {
+            let new = if self.places.is_empty() { 0 } else { self.list.len() - 1 };
+            self.places.extend(self.list.iter().enumerate().skip(new).map(|(i, (k, _))| (k.clone(), i)));
+        }
+    }
+}
+
 /// Cuts a text that is known to be JSON.
 struct Walk<'a> {
     text: &'a str,
@@ -188,7 +225,7 @@ impl Walk<'_> {
                 self.word(1, Json::List(items))
             }
             b'{' => {
-                let mut members: Vec<(String, Json)> = Vec::new();
+                let mut members = Members::default();
                 self.at += 1;
                 while self.peek() != b'}' {
                     self.at += (self.peek() == b',') as usize;
@@ -197,12 +234,9 @@ impl Walk<'_> {
                     self.peek();
                     self.at += 1; // the colon
                     let v = self.value(depth + 1)?;
-                    match members.iter_mut().find(|(k, _)| *k == key) {
-                        Some(m) => m.1 = v,
-                        None => members.push((key, v)),
-                    }
+                    members.set(key, v);
                 }
-                self.word(1, Json::Object(members))
+                self.word(1, Json::Object(members.list))
             }
             _ => self.number()?,
         })
@@ -212,6 +246,27 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every key once: where it first stood, with the value it had last. In an object of any size, on both sides of
+    /// the one from which the keys are hashed.
+    #[test]
+    fn a_key_that_comes_again_keeps_its_place_and_takes_the_last_value() {
+        let few = Members::FEW;
+        for (keys, members) in [(1, 5), (few - 1, 3 * few), (few, 3 * few), (few + 1, 3 * few), (3 * few, 10 * few), (1000, 3000)] {
+            // As many keys, in an order that comes again only after all of them, and then backwards.
+            let key = |i: usize| if i / keys % 2 == 0 { i * 7 % keys } else { keys - 1 - i % keys };
+            let text = (0..members).map(|i| format!("\"k{}\": {i}", key(i))).collect::<Vec<_>>().join(", ");
+            let mut want: Vec<(String, Json)> = Vec::new();
+            for i in 0..members {
+                let (k, v) = (format!("k{}", key(i)), Json::Int(i.to_string()));
+                match want.iter_mut().find(|(have, _)| *have == k) {
+                    Some(m) => m.1 = v,
+                    None => want.push((k, v)),
+                }
+            }
+            assert_eq!(Json::parse(&format!("{{{text}}}")), Ok(Json::Object(want)), "{members} members with {keys} keys");
+        }
+    }
 
     #[test]
     fn a_document_is_printed_as_python_prints_it() {

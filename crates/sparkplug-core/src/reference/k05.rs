@@ -1,5 +1,5 @@
 //! K05 `router_topk`: router scores, top-k, adaptive pruning, weights and route grouping.
-use super::common::{invalid, read_ctl, selected_rows, write_ctl, Matrix};
+use super::common::{invalid, larger_first, read_ctl, selected_rows, write_ctl, Matrix};
 use super::Mem;
 use crate::backend::{entry_count, SpkRouterArgs, SpkStepCtl};
 use crate::error::BackendError;
@@ -7,20 +7,27 @@ use crate::geometry::GroupsLayout;
 use crate::numerics::sigmoid;
 
 /// Selection for one row: `(expert id or −1, weight)` per slot, in selection order.
+///
+/// The device's rules for a NaN (k05_router.cu, `k_router_select`): as a key it is −∞. As a weight it has rank 0, since
+/// none is larger, and the mass is then a NaN as well: `min_k` alone decides who stays.
 pub fn select(logits: &[f32], bias: &[f32], top_k: usize, prune: bool, min_k: usize, cum_mass: f32, routed_scale: f32) -> Vec<(i32, f32)> {
+    let keys = logits.iter().zip(bias).map(|(&l, b)| sigmoid(l) + b);
+    let keys: Vec<f32> = keys.map(|k| if k.is_nan() { f32::NEG_INFINITY } else { k }).collect();
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    let key = |e: usize| sigmoid(logits[e]) + bias[e];
-    order.sort_by(|&a, &b| key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| larger_first(keys[a], keys[b]).then(a.cmp(&b)));
     let chosen = &order[..top_k];
     let mut routes: Vec<(i32, f32)> = chosen.iter().map(|&e| (e as i32, sigmoid(logits[e]))).collect();
     if prune {
-        let mut by_w: Vec<usize> = (0..top_k).collect();
-        by_w.sort_by(|&a, &b| routes[b].1.partial_cmp(&routes[a].1).unwrap_or(std::cmp::Ordering::Equal).then(routes[a].0.cmp(&routes[b].0)));
+        // A route's rank: how many have more weight, or as much and a lower id.
+        let ahead = |a: &(i32, f32), b: &(i32, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
+        let ranks: Vec<usize> = routes.iter().map(|b| routes.iter().filter(|a| ahead(a, b)).count()).collect();
+        let mut by_rank: Vec<usize> = (0..top_k).collect();
+        by_rank.sort_by_key(|&slot| ranks[slot]);
         let total: f32 = routes.iter().map(|r| r.1).sum();
         let mut before = 0.0f32;
-        for (rank, &slot) in by_w.iter().enumerate() {
+        for slot in by_rank {
             let w = routes[slot].1;
-            let keep = rank < min_k || before / total < cum_mass;
+            let keep = ranks[slot] < min_k || before / total < cum_mass;
             before += w;
             if !keep {
                 routes[slot] = (-1, 0.0);

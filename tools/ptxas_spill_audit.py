@@ -2,7 +2,7 @@
 """Register, shared-memory and spill audit of the CUDA kernels, from the compiler alone.
 
 Compiles each .cu file with the flags of crates/sparkplug-cuda/build.rs plus `-Xptxas -v`, and
-reads three sources per kernel:
+reads four sources per kernel:
 
   ptxas -v   registers, barriers, stack frame, spill stores and loads
   cuobjdump -res-usage
@@ -16,6 +16,9 @@ reads three sources per kernel:
 
 With --compare, a second ptxas compiles the same PTX. That is a comparison only: nothing it
 writes is used, and the default toolkit is not touched.
+
+Every file is compiled in a directory of its own, and read there: two files of one name, or two
+audits at a time, cannot get each other's numbers. What the compiler made is then in <work>/<stem>.
 
 Nothing here runs on a GPU: CUDA_VISIBLE_DEVICES is empty for every child process.
 
@@ -31,13 +34,19 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ckpt_inventory import read_json, write_whole  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE = ROOT / "crates" / "sparkplug-cuda"
 QUIET = Path("/tmp/sparkplug-quiet")
+TIMEOUT_S = 3600  # for one run of a tool: the slowest kernel file takes seconds, and minutes on a machine that is busy
 
 # sm_121a (GB10), from docs/M1_NOTES.md: 48 SMs of four sub-cores.
 REGS_PER_SM = 65536
@@ -62,18 +71,30 @@ def wait_quiet():
         time.sleep(3)
 
 
+def child(cmd, **options):
+    return subprocess.run([str(c) for c in cmd], env=dict(os.environ, CUDA_VISIBLE_DEVICES=""), capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=TIMEOUT_S, **options)
+
+
 def run(cmd, cwd=None):
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
-    p = subprocess.run(["nice", "-n", "15", *map(str, cmd)], cwd=cwd, env=env, capture_output=True, text=True)
+    line = " ".join(map(str, cmd))
+    try:
+        p = child(["nice", "-n", "15", *cmd], cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        sys.exit(f"{line}\n{e}")
     if p.returncode != 0:
-        sys.exit(f"{' '.join(map(str, cmd))}\nexit {p.returncode}\n{p.stdout}{p.stderr}")
+        sys.exit(f"{line}\nexit {p.returncode}\n{p.stdout}{p.stderr}")
     return p.stdout + p.stderr
 
 
 def demangle(tool, names):
+    """{name: what a reader calls it}, or the names as they are where the tool cannot say."""
     if not names:
         return {}
-    p = subprocess.run([str(tool)], input="\n".join(names), capture_output=True, text=True)
+    try:
+        p = child([tool], input="\n".join(names))
+    except (OSError, subprocess.TimeoutExpired):
+        return {n: n for n in names}
     out = p.stdout.splitlines()
     if p.returncode != 0 or len(out) != len(names):
         return {n: n for n in names}
@@ -138,7 +159,9 @@ def parse_usage(text):
             continue
         if cur and "REG:" in line:
             v = {k: int(x) for k, x in re.findall(r"([A-Z]+(?:\[\d+\])?):(\d+)", line)}
-            out[cur] = {"smem": v["SHARED"], "cmem0": v.get("CONSTANT[0]", 0), "local": v["LOCAL"], "file_stack": v["STACK"]}
+            if missing := [k for k in ("SHARED", "CONSTANT[0]", "LOCAL", "STACK") if k not in v]:
+                sys.exit(f"cuobjdump -res-usage printed no value for {cur}: {', '.join(missing)} - has its format changed?")
+            out[cur] = {"smem": v["SHARED"], "cmem0": v["CONSTANT[0]"], "local": v["LOCAL"], "file_stack": v["STACK"]}
             cur = None
     return out
 
@@ -264,59 +287,111 @@ def left_out(bounds, used, usage, sass):
     return [f"{report} has nothing on {k}" for report, names in reports.items() for k in dict.fromkeys([*bounds, *entries]) if k not in names]
 
 
-def audit_file(src, cuda, compare, work, flags, use_quiet):
+def labelled(files):
+    """{what the report calls a file: the file}. That is its name, or the path as it was given where another one has
+    the same name: the numbers of one, or its kernels under --fail-on-spill, must not pass for those of the other."""
+    files = list(dict.fromkeys(files))
+    names = Counter(f.name for f in files)
+    return {f.name if names[f.name] == 1 else str(f): f for f in files}
+
+
+def places(work, files):
+    """Where what the compiler made of each file goes: `<work>/<stem>`, and `<work>/<stem>.2` for the second one of that stem."""
+    seen, out = Counter(), []
+    for f in files:
+        seen[f.stem] += 1
+        out.append(work / (f.stem if seen[f.stem] == 1 else f"{f.stem}.{seen[f.stem]}"))
+    return out
+
+
+def keep(made, place):
+    """Moves what the compiler made of a file to where a reader looks for it. The audit does not read it there."""
+    try:
+        place.mkdir(exist_ok=True)
+        for f in made.iterdir():
+            os.replace(f, place / f.name)
+    except OSError as e:
+        print(f"note: the files of the compiler are not in {place}: {e}", file=sys.stderr)
+
+
+def audit_file(label, src, place, cuda, compare, flags, use_quiet):
     """The rows of one file, the compiler's remarks, and the PTX version and target."""
-    src = src.resolve()
-    d = work / src.stem
-    d.mkdir(parents=True, exist_ok=True)
-    obj = d / f"{src.stem}.o"
     if use_quiet:
         wait_quiet()
+    with tempfile.TemporaryDirectory(prefix=f"{place.name}.", dir=place.parent) as d:
+        try:
+            return audit_in(Path(d), label, src.resolve(), cuda, compare, flags)
+        finally:
+            keep(Path(d), place)
+
+
+def audit_in(d, label, src, cuda, compare, flags):
+    obj = d / f"{src.stem}.o"
     t0 = time.time()
     log = run([cuda / "bin/nvcc", "-arch=sm_121a", "-O3", "-std=c++17", "-Xcompiler", "-fPIC", "-Iinclude", "-Ishim", "-Ikernels", *flags,
                "-Xptxas", "-v", "--keep", "--keep-dir", d, "-c", src, "-o", obj], cwd=CRATE)
     secs = time.time() - t0
-    (d / "ptxas.log").write_text(log)
+    (d / "ptxas.log").write_text(log, encoding="utf-8")
     # nvcc also makes PTX for plain compute_121; the machine code comes from this one.
     ptx = d / f"{src.stem}.compute_121a.ptx"
     used, notes = parse_ptxas(log)
     usage = parse_usage(run([cuda / "bin/cuobjdump", "-res-usage", d / f"{src.stem}.compute_121a.sm_121a.cubin"]))
-    bounds, ver, tgt = parse_ptx(ptx.read_text())
+    try:
+        bounds, ver, tgt = parse_ptx(ptx.read_text(encoding="utf-8", errors="replace"))
+    except OSError as e:
+        sys.exit(f"{label}: nvcc kept no {ptx.name}: {e.strerror}")
     sass = parse_sass(run([cuda / "bin/cuobjdump", "-sass", obj]))
     if gaps := left_out(bounds, used, usage, sass):
-        sys.exit(f"{src.name}: {'; '.join(gaps[:4])} - has the format changed?")
+        sys.exit(f"{label}: {'; '.join(gaps[:4])} - has the format changed?")
     other = {}
     if compare and used:
         olog = run([compare, "-arch=sm_121a", "-m64", "-O3", "-v", ptx, "-o", d / "compare.cubin"])
-        (d / "compare.log").write_text(olog)
+        (d / "compare.log").write_text(olog, encoding="utf-8")
         other, _ = parse_ptxas(olog)
+        if gaps := [k for k, u in used.items() if u["entry"] and k not in other]:
+            sys.exit(f"{label}: {compare} -v has nothing on {', '.join(gaps[:4])} - has the format changed?")
     names = demangle(cuda / "bin/cu++filt", list(used))
     rows = []
     for k, u in used.items():
         b = bounds.get(k, {})
         if not u["entry"]:
             usage.setdefault(k, {"smem": 0, "cmem0": 0, "local": 0, "file_stack": u["stack"]})
-        r = {"file": src.name, "kernel": short(names[k]), "mangled": k, **u, **usage[k], **{f"b_{x}": y for x, y in b.items()}, **sass.get(k, {})}
+        r = {"file": label, "kernel": short(names[k]), "mangled": k, **u, **usage[k], **{f"b_{x}": y for x, y in b.items()}, **sass.get(k, {})}
         if r["file_stack"] != r["stack"]:
-            sys.exit(f"{src.name}: {r['kernel']}: ptxas printed a stack frame of {r['stack']} bytes, the object file has {r['file_stack']}")
+            sys.exit(f"{label}: {r['kernel']}: ptxas printed a stack frame of {r['stack']} bytes, the object file has {r['file_stack']}")
         if k in other:
             r["cmp"] = {x: other[k][x] for x in ("regs", "stack", "spill_st", "spill_ld")}
         t = r.get("b_threads")
         if t and u["regs"]:
             r["cap"] = reg_cap(t, r.get("b_min_blocks") or 1)
         rows.append(r)
-    print(f"{src.name}: {sum(u['entry'] for u in used.values())} kernels, {secs:.0f} s", file=sys.stderr)
-    return rows, [f"{src.name}: {n}" for n in notes], (ver, tgt)
+    print(f"{label}: {sum(u['entry'] for u in used.values())} kernels, {secs:.0f} s", file=sys.stderr)
+    return rows, [f"{label}: {n}" for n in notes], (ver, tgt)
+
+
+def version(tool):
+    text = run([tool, "--version"])
+    found = re.search(r"V[\d.]+", text)
+    if not found:
+        sys.exit(f"{tool} --version names no version: {text.strip()[:200]}")
+    return found.group(0)
 
 
 def audit(files, cuda, compare, work, flags, use_quiet, jobs):
-    version = lambda tool: re.search(r"V[\d.]+", run([tool, "--version"])).group(0)
+    """The rows and the remarks of `labelled` files."""
+    # nvcc runs in the crate, for its -I: a relative path would be looked for there. Of --compare a bare name may be on the PATH.
+    cuda, work, compare = cuda.absolute(), work.absolute(), compare and (compare.absolute() if compare.is_file() else compare)
     meta = {"notes": [], "versions": {"ptxas": version(cuda / "bin/ptxas")}}
     if compare:
         meta["versions"]["compare"] = version(compare)
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        sys.exit(f"{work}: {e.strerror}")
+    one = lambda label, src, place: audit_file(label, src, place, cuda, compare, flags, use_quiet)
     rows = []
     with ThreadPoolExecutor(jobs) as pool:
-        for r, notes, (ver, tgt) in pool.map(lambda f: audit_file(f, cuda, compare, work, flags, use_quiet), files):
+        for r, notes, (ver, tgt) in pool.map(one, files, files.values(), places(work, files.values())):
             rows += r
             meta["notes"] += notes
             meta["versions"].update(ptx=ver, target=tgt)
@@ -371,6 +446,23 @@ def hot_loops(rows):
     return "\n".join(out)
 
 
+def saved_audit(path):
+    """Rows and meta of a saved --json. Exits where it lacks a number: that would pass for zero, or end the tables half way."""
+    saved = read_json(path)
+    try:
+        rows, meta = saved["rows"], saved["meta"]
+        lacks = [f"meta: {k}" for k in ("notes", "versions") if k not in meta] + ["the version of ptxas"] * ("ptxas" not in meta.get("versions", {}))
+        for r in rows:
+            need = ["file", "kernel", "entry", "regs", "stack", "spill_st", "spill_ld", "smem", "cmem0", "local"]
+            need += ["instr", "ldl", "stl", "loops", "local_outside", "ulea"] if r.get("entry") else []
+            lacks += [f"{r.get('kernel', 'a kernel')}: {k}" for k in need if k not in r]
+    except (AttributeError, KeyError, TypeError) as e:
+        sys.exit(f"{path}: not a saved --json: {e!r}")
+    if lacks:
+        sys.exit(f"{path}: not a saved --json, it lacks {', '.join(lacks[:4])}")
+    return rows, meta
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="*", type=Path, help="default: crates/sparkplug-cuda/kernels/*.cu")
@@ -385,17 +477,30 @@ def main():
     ap.add_argument("--no-quiet", action="store_true", help="do not wait for /tmp/sparkplug-quiet")
     ap.add_argument("--fail-on-spill", action="store_true", help="exit 1 on any spill, stack frame or local access, and where there is no kernel to check")
     a = ap.parse_args()
+    if a.jobs < 1:
+        ap.error("--jobs has to be at least 1")
+    if a.saved and (a.files or a.compare):
+        ap.error("--from compiles nothing: it takes neither a file nor --compare")
+    for out in filter(None, (a.json, a.md)):  # now, and not after minutes of compiling
+        if out.is_dir() or not out.parent.is_dir():
+            ap.error(f"no file can be written to {out}")
+    asked = labelled(a.files)
     if a.saved:
-        saved = json.loads(a.saved.read_text())
-        rows, meta = saved["rows"], saved["meta"]
+        rows, meta = saved_audit(a.saved)
     else:
-        files = a.files or sorted((CRATE / "kernels").glob("*.cu"))
+        files = asked or labelled(sorted((CRATE / "kernels").glob("*.cu")))
+        if not files:
+            sys.exit(f"{CRATE / 'kernels'}: no .cu file")
         rows, meta = audit(files, a.cuda, a.compare, a.work, a.flag, not a.no_quiet, a.jobs)
-    if a.json:
-        a.json.write_text(json.dumps({"meta": meta, "rows": rows}, indent=1))
     text = table(rows, meta["versions"].get("compare")) + "\n\n" + hot_loops(rows)
-    if a.md:
-        a.md.write_text(text + "\n")
+    unwritten = False
+    for out, content in ((a.json, json.dumps({"meta": meta, "rows": rows}, indent=1, allow_nan=False)), (a.md, text + "\n")):
+        try:
+            if out:
+                write_whole(out, content)
+        except OSError as e:  # the table is still to come: what was compiled for it is not lost
+            print(f"{out}: {e.strerror}", file=sys.stderr)
+            unwritten = True
     print(text)
     bad = [r for r in rows if spilled(r) or on_stack(r)]
     print(f"\n{sum(r['entry'] for r in rows)} kernels in {len({r['file'] for r in rows})} files, ptxas {meta['versions']['ptxas']}, PTX {meta['versions'].get('ptx')}, {len(bad)} with a spill, a stack frame or local accesses", file=sys.stderr)
@@ -406,11 +511,13 @@ def main():
         print("32-bit uniform LEA used as an address (build.rs refuses it):", x, file=sys.stderr)
     if a.fail_on_spill:
         checked = {r["file"] for r in rows if r["entry"]}
-        empty = [f.name for f in a.files if f.name not in checked]
+        empty = [label for label in asked if label not in checked]
         if empty or not checked:
             sys.exit(f"no kernel to check in {', '.join(empty) or 'any file'}")
         if bad or lea:
             sys.exit(1)
+    if unwritten:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

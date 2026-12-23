@@ -1,0 +1,622 @@
+//! The launchers without a device and without nvcc: what they launch, and the calls they refuse.
+//!
+//! A launcher is host code in a kernel file. [`host_code`] takes the device code out of the files; the host's C++
+//! compiler builds the rest, with the real `shim/rt.cpp`, against a stand-in for CUDA (`launchers/cuda_runtime.h`),
+//! which writes a launch down instead of running it. `tools/kernel_lab/test_limits.py` holds the grids of launchers
+//! that nvcc built against its model of them.
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::mem::offset_of;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use sparkplug_core::backend::*;
+use sparkplug_core::layouts::ExpertGeom;
+use sparkplug_core::weights::TensorFormat::{self, *};
+use sparkplug_cuda::levers::{SPK_M2_FMT_MXFP4_W2T, SPK_M2_HEAD_DRAFT};
+use sparkplug_cuda::step_graph::glue::SpkSgArgs;
+
+#[path = "launchers/source.rs"]
+mod source;
+use source::{body, without_comments};
+
+/// A kernel file as the host compiler takes it, every line where it was: a kernel only says its name, any other
+/// function of the device is only declared, and `k<<<grid, …>>>(…)` is `launch(k, grid, …)(…)`.
+fn host_code(file: &str) -> String {
+    let text = without_comments(file);
+    let (mut out, mut rest) = (String::new(), text.as_str());
+    while let Some(at) = ["__global__ ", "__device__ "].iter().filter_map(|mark| rest.find(mark)).min() {
+        let line = rest[..at].rfind('\n').map_or(0, |end| end + 1);
+        let host = rest[line..].starts_with('#') || rest[line..at].contains("__host__");
+        let (before, function) = rest.split_at(at);
+        out += before;
+        let Some(body) = body(function).filter(|_| !host) else {
+            out += &function[..1];
+            rest = &function[1..];
+            continue;
+        };
+        let declaration = &function[..body.start];
+        out += declaration;
+        if function.starts_with("__global__") {
+            let name = declaration.split(|c: char| !c.is_alphanumeric() && c != '_').find(|word| word.starts_with("k_"));
+            out += &format!("{{ ran(\"{}\"); }}", name.unwrap_or_else(|| panic!("a kernel without a name: {declaration}")));
+        } else {
+            out.push(';');
+        }
+        out.extend(function[body.clone()].chars().filter(|&c| c == '\n'));
+        rest = &function[body.end..];
+    }
+    out += rest;
+    while let Some(open) = out.find("<<<") {
+        let kernel = out[..open].rfind(char::is_whitespace).map_or(0, |space| space + 1);
+        let close = open + out[open..].find(">>>").expect("the end of a launch");
+        out.replace_range(close..close + 3, ")");
+        let launch = format!("launch({}, ", &out[kernel..open]);
+        out.replace_range(kernel..open + 3, &launch);
+    }
+    out
+}
+
+unsafe extern "C" {
+    fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// All launchers and the runtime in a shared library, built and loaded once.
+fn library() -> usize {
+    static LIBRARY: OnceLock<usize> = OnceLock::new();
+    *LIBRARY.get_or_init(|| {
+        let (krate, dir) = (Path::new(env!("CARGO_MANIFEST_DIR")), tempfile::tempdir().unwrap());
+        let mut sources = vec![krate.join("tests/launchers/shim.cpp")];
+        for file in std::fs::read_dir(krate.join("kernels")).unwrap() {
+            let (from, to) = (file.as_ref().unwrap().path(), dir.path().join(file.unwrap().file_name()));
+            std::fs::write(&to, host_code(&std::fs::read_to_string(&from).unwrap())).unwrap();
+            if to.extension().is_some_and(|x| x == "cu") {
+                sources.push(to);
+            }
+        }
+        let compiler = || {
+            let mut c = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
+            c.current_dir(krate).args(["-std=c++17", "-O0", "-w", "-fPIC", "-Itests/launchers", "-Iinclude", "-Ishim", "-Ikernels"]);
+            c
+        };
+        let run = |c: &mut Command| {
+            let out = c.output().unwrap_or_else(|e| panic!("these tests need a host C++17 compiler: {c:?}: {e}"));
+            assert!(out.status.success(), "{c:?}\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let object = |source: &PathBuf| dir.path().join(source.file_name().unwrap()).with_extension("o");
+        std::thread::scope(|s| {
+            for source in &sources {
+                s.spawn(move || run(compiler().args(["-x", "c++", "-c"]).arg(source).arg("-o").arg(object(source))));
+            }
+        });
+        let file = dir.path().join("launchers.so");
+        run(compiler().arg("-shared").args(sources.iter().map(object)).arg("-o").arg(&file));
+        let file = CString::new(file.to_str().unwrap()).unwrap();
+        // SAFETY: the library just built; what it runs when it is loaded are the constructors of a map and a mutex.
+        let library = unsafe { dlopen(file.as_ptr(), 2) }; // RTLD_NOW
+        assert!(!library.is_null(), "{file:?} does not load");
+        library as usize
+    })
+}
+
+/// A function of the library as the function pointer `F`.
+fn function<F: Copy>(name: &str) -> F {
+    let symbol = CString::new(name).unwrap();
+    // SAFETY: the library is never closed, and `F` is a function pointer: an address, like the symbol.
+    unsafe {
+        let at = dlsym(library() as *mut c_void, symbol.as_ptr());
+        assert!(!at.is_null(), "{name} is not in the library");
+        std::mem::transmute_copy(&at)
+    }
+}
+
+/// What a launcher made of a call.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    status: i32,
+    error: String,
+    kernels: Vec<&'static str>,
+}
+
+/// The words of an argument struct.
+fn words<A: Copy>(args: &A) -> Vec<u64> {
+    assert_eq!((size_of::<A>() % 8, align_of::<A>()), (0, 8));
+    // SAFETY: as many words as the struct has, all of them initialized: it is #[repr(C)], and its padding has names.
+    unsafe { std::slice::from_raw_parts(std::ptr::from_ref(args).cast(), size_of::<A>() / 8) }.to_vec()
+}
+
+/// Calls a launcher as the backend does, on a runtime of its own.
+fn call(launcher: &str, args: &[u64]) -> Outcome {
+    type Rt = *mut c_void;
+    let create: unsafe extern "C" fn(u32, *mut Rt) -> i32 = function("spk_rt_create");
+    let destroy: unsafe extern "C" fn(Rt) = function("spk_rt_destroy");
+    let last_error: unsafe extern "C" fn(Rt) -> *const c_char = function("spk_rt_last_error");
+    let launch: unsafe extern "C" fn(Rt, *const u64) -> i32 = function(launcher);
+    let next_launch: unsafe extern "C" fn() -> *const c_char = function("next_launch");
+    let (mut rt, mut kernels) = (std::ptr::null_mut(), vec![]);
+    // SAFETY: the C interface as src/ffi.rs declares it, on a live runtime of this thread. A launcher reads its
+    // arguments and no buffer. A kernel's name is a constant of the library, and null when there is none left.
+    unsafe {
+        assert_eq!(create(0, &mut rt), SPK_OK);
+        let status = launch(rt, args.as_ptr());
+        let error = CStr::from_ptr(last_error(rt)).to_str().unwrap().to_owned();
+        while let Some(kernel) = next_launch().as_ref() {
+            kernels.push(CStr::from_ptr(kernel).to_str().unwrap());
+        }
+        destroy(rt);
+        Outcome { status, error, kernels }
+    }
+}
+
+/// `call` launches these kernels.
+#[track_caller]
+fn launches<A: Copy>(launcher: &str, args: &A, kernels: &[&str]) {
+    let got = call(launcher, &words(args));
+    assert_eq!((got.status, got.kernels), (SPK_OK, kernels.to_vec()), "{launcher}: {}", got.error);
+}
+
+/// `call` is refused with this status, for a reason in these words, before anything is launched.
+#[track_caller]
+fn refused<A: Copy>(launcher: &str, args: &A, status: i32, reason: &str) {
+    let got = call(launcher, &words(args));
+    assert!(got.status == status && got.error.contains(reason) && got.kernels.is_empty(), "{launcher}: {got:?}, not {status} for {reason:?}");
+}
+
+/// The upper half of every address of [`mem`]: no other word of an argument struct looks like one.
+const BUFFER: u64 = 0x77 << 48;
+
+/// A buffer of its own, on a page boundary. No launcher reads one.
+fn mem() -> Dev {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    BUFFER | NEXT.fetch_add(1, Ordering::Relaxed) << 32
+}
+
+/// The weight, so many bytes further on.
+fn moved(w: SpkWeight, bytes: u64) -> SpkWeight {
+    SpkWeight { dev: w.dev + bytes, ..w }
+}
+
+fn weight(format: TensorFormat, n: u32, k: u32) -> SpkWeight {
+    let (codes, stride) = (n as u64 * k as u64, |group: u32| (k / 32 * group).next_multiple_of(128) as u64);
+    let (stride_bytes, bytes) = match format {
+        Int4G32T16 => (stride(296), n as u64 / 16 * stride(296)),
+        Mxfp8T16 => (stride(528), n as u64 / 16 * stride(528)),
+        Q2G64Codes => (0, codes / 4),
+        Q2G64Params => (0, codes / 16),
+        _ => (2 * k as u64, 2 * codes),
+    };
+    SpkWeight { dev: mem(), bytes, format: format as u32, n, k, stride_bytes, ..Default::default() }
+}
+
+// Calls of the model's geometry, as its programs make them, with the buffers they cannot do without.
+
+fn embed() -> SpkEmbedGatherArgs {
+    SpkEmbedGatherArgs { ids: mem(), table: weight(RawBf16, 1024, 3072), streams: mem(), rows: 3, d_model: 3072, ..Default::default() }
+}
+
+fn norm() -> SpkResidNormArgs {
+    SpkResidNormArgs { plain_in: mem(), out_a: mem(), weight_a: mem(), ops: SPK_RN_PLAIN, rows: 3, d_model: 3072, ..Default::default() }
+}
+
+fn linear(w: SpkWeight, rows: u32) -> SpkLinearArgs {
+    SpkLinearArgs { w, x: mem(), y: mem(), rows, ..Default::default() }
+}
+
+fn fusion(format: TensorFormat) -> SpkLinearArgs {
+    SpkLinearArgs { add: mem(), epilogue: SPK_EPI_ADD_ROUNDED_BF16, ..linear(weight(format, 1024, 3072), 3) }
+}
+
+fn router(rows: u32) -> SpkRouterArgs {
+    let gate = weight(RawBf16, 512, 3072);
+    SpkRouterArgs { gate, bias: mem(), x: mem(), logits: mem(), ids: mem(), weights: mem(), groups: mem(), top_k: 10, rows, ..Default::default() }
+}
+
+fn experts(format: TensorFormat, rows: u32) -> SpkExpertArgs {
+    let (n, k) = (4096u32, 768u32);
+    let geom = ExpertGeom { n_mid: n as usize, k_lat: k as usize };
+    let (stride_bytes, aux) = match format {
+        W25Q2 => (geom.w25_sub_offsets().1, 0),
+        Mxfp4 => (geom.mxfp4_sub_offsets().1, 0),
+        _ => (geom.mxfp4_s2_offsets().end.next_multiple_of(4096), geom.mxfp4_sub_offsets().1),
+    };
+    SpkExpertArgs {
+        experts: SpkWeight { bytes: 512 * stride_bytes, stride_bytes, aux, ..weight(format, n, k) },
+        a: mem(),
+        groups: mem(),
+        h: mem(),
+        y: mem(),
+        out: mem(),
+        latent_norm_weight: mem(),
+        rows,
+        chunk_rows: rows,
+        top_k: 10,
+        ..Default::default()
+    }
+}
+
+fn sparse_w2() -> SpkExpertArgs {
+    let stride_bytes = 4096 * 768 / 2 + 4096 / 32 * 768;
+    let e = experts(Mxfp4, 3);
+    SpkExpertArgs { experts: SpkWeight { format: SPK_M2_FMT_MXFP4_W2T, stride_bytes, bytes: 512 * stride_bytes, ..e.experts }, a: 0, ..e }
+}
+
+fn mixer() -> SpkGdpDecodeArgs {
+    SpkGdpDecodeArgs {
+        u: mem(),
+        x: mem(),
+        out: mem(),
+        decay_beta: mem(),
+        conv: mem(),
+        decay_params: mem(),
+        o_norm_weight: mem(),
+        ctl: mem(),
+        slot: mem(),
+        records: mem(),
+        rows: 3,
+        heads: 24,
+        key_dim: 128,
+        value_dim: 64,
+        householder: 3,
+        d_model: 3072,
+        ..Default::default()
+    }
+}
+
+fn mixer_pass(rows: u32) -> SpkGdpPrefillArgs {
+    let SpkGdpDecodeArgs { u, x, out, decay_beta, conv, decay_params, o_norm_weight, slot, records, heads, key_dim, value_dim, householder, d_model, .. } =
+        mixer();
+    SpkGdpPrefillArgs {
+        u,
+        x,
+        out,
+        records,
+        decay_beta,
+        conv,
+        decay_params,
+        o_norm_weight,
+        slot,
+        rows,
+        heads,
+        key_dim,
+        value_dim,
+        householder,
+        d_model,
+        ..Default::default()
+    }
+}
+
+/// The indexer: the buffers of the append, or those of the top-k.
+fn index(ops: u32) -> SpkDsaIndexArgs {
+    let only = |op: u32| if ops & op != 0 { mem() } else { 0 };
+    let wk_wp = if ops & SPK_DSA_APPEND != 0 { weight(RawBf16, 132, 3072) } else { SpkWeight::default() };
+    SpkDsaIndexArgs {
+        qkv: only(SPK_DSA_APPEND),
+        x: only(SPK_DSA_APPEND),
+        q_idx: only(SPK_DSA_TOPK),
+        wk_wp,
+        q_norm: only(SPK_DSA_APPEND),
+        k_norm: only(SPK_DSA_APPEND),
+        head_w: mem(),
+        x_ln: only(SPK_DSA_APPEND),
+        sel: only(SPK_DSA_TOPK),
+        ctl: mem(),
+        slot: mem(),
+        ops,
+        rows: 3,
+        topk: 2048,
+        from_ctl: 1,
+        q_heads: 16,
+        head_dim: 256,
+        idx_heads: 4,
+        idx_dim: 128,
+        scores: mem(),
+        scores_stride: 262_144,
+        scores_rows: 8,
+        ..Default::default()
+    }
+}
+
+fn attend() -> SpkSmqaArgs {
+    SpkSmqaArgs {
+        qkv: mem(),
+        sel: mem(),
+        out: mem(),
+        slot: mem(),
+        rows: 3,
+        heads: 16,
+        head_dim: 256,
+        topk: 2048,
+        parts: mem(),
+        parts_floats: 1 << 20,
+        ..Default::default()
+    }
+}
+
+fn screen(v: u32) -> SpkHeadArgs {
+    SpkHeadArgs {
+        head: weight(Int4G32T16, v, 3072),
+        q2_codes: weight(Q2G64Codes, v, 3072),
+        q2_params: weight(Q2G64Params, v, 3072),
+        x: mem(),
+        approx: mem(),
+        cand_ids: mem(),
+        cand_logits: mem(),
+        ctl: mem(),
+        margin: 1.0,
+        ops: SPK_HEAD_SCREEN | SPK_HEAD_RESCORE,
+        rows: 3,
+        cap: 512,
+        min_rank: 16,
+        ..Default::default()
+    }
+}
+
+fn draft_screen() -> SpkHeadArgs {
+    let a = screen(44_800);
+    SpkHeadArgs { ops: a.ops | SPK_HEAD_ARGMAX, argmax_out: mem(), ctl: 0, cap: 256, reserved: SPK_M2_HEAD_DRAFT, ..a }
+}
+
+fn full_head() -> SpkHeadArgs {
+    SpkHeadArgs { head: weight(Int4G32T16, 262_144, 3072), x: mem(), logits: mem(), ops: SPK_HEAD_FULL, rows: 3, ..Default::default() }
+}
+
+fn sample() -> SpkSampleArgs {
+    let ops = SPK_SV_SAMPLE | SPK_SV_VERIFY;
+    SpkSampleArgs { ctl: mem(), logits: mem(), sampled: mem(), ops, rows: 3, vocab: 262_144, ring_entries: 4, ..Default::default() }
+}
+
+fn glue() -> SpkSgArgs {
+    SpkSgArgs { ctls: mem(), batch: mem(), entries: 4, k: 2, ..Default::default() }
+}
+
+/// Calls of every launcher: its name, the arguments, and the kernels it launches.
+fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
+    let update = SpkResidNormArgs { streams: mem(), update: mem(), out_b: mem(), weight_b: mem(), ..norm() };
+    let tiles = |format| weight(format, 4096, 3072);
+    vec![
+        ("spk_k_embed_gather", words(&embed()), vec!["k_embed_gather"]),
+        ("spk_k_resid_norm", words(&norm()), vec!["k_resid_norm"]),
+        ("spk_k_resid_norm", words(&SpkResidNormArgs { ops: SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | SPK_RN_SUM, ..update }), vec!["k_resid_norm"]),
+        ("spk_k_eagle3_tap", words(&SpkResidNormArgs { ops: SPK_RN_TAP, weight_a: 0, ..norm() }), vec!["k_tap"]),
+        ("spk_k_eagle3_fuse", words(&fusion(RawBf16)), vec!["k_fc_bf16"]),
+        ("spk_k_eagle3_fuse", words(&fusion(Int4G32T16)), vec!["k_fc_group"]),
+        ("spk_k_linear_decode", words(&linear(tiles(Int4G32T16), 1)), vec!["k_linear_u4"]),
+        ("spk_k_linear_decode", words(&linear(tiles(Int4G32T16), 3)), vec!["k_linear_u4_rows"]),
+        ("spk_k_linear_decode", words(&linear(tiles(Int4G32T16), 12)), vec!["k_linear_u4_batch", "k_linear_parts"]),
+        ("spk_k_linear_decode", words(&linear(tiles(Mxfp8T16), 3)), vec!["k_linear_decode"]),
+        ("spk_k_linear_decode", words(&linear(tiles(RawBf16), 3)), vec!["k_linear_decode_bf16"]),
+        ("spk_k_linear_prefill", words(&linear(tiles(Int4G32T16), 256)), vec!["k_linear_gemm"]),
+        ("spk_k_linear_prefill", words(&linear(tiles(RawBf16), 256)), vec!["k_linear_gemm"]),
+        ("spk_k_router_topk", words(&router(3)), vec!["k_router_gate", "k_router_select"]),
+        ("spk_k_router_topk", words(&router(256)), vec!["k_linear_gemm", "k_router_select", "k_router_fill"]),
+        ("spk_k_w25_decode", words(&experts(W25Q2, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
+        ("spk_k_w25_decode", words(&experts(W25Q2, 12)), vec!["k_expert_batch_w1", "k_expert_batch_w2", "k_expert_reduce"]),
+        ("spk_k_w25_prefill", words(&experts(W25Q2, 256)), vec!["k_expert_gemm", "k_expert_gemm", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 256)), vec!["k_expert", "k_expert", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&experts(Mxfp4S2, 3)), vec!["k_s2_line", "k_s2_line", "k_expert_reduce"]),
+        ("spk_m2_mxfp4_w2_sparse", words(&sparse_w2()), vec!["k_w2_sparse", "k_expert_reduce"]),
+        ("spk_k_gdp_decode", words(&mixer()), vec!["k_gdp_step"]),
+        ("spk_k_gdp_prefill", words(&mixer_pass(8)), vec!["k_gdp_prep", "k_gdp_scan"]),
+        ("spk_k_gdp_prefill", words(&mixer_pass(256)), vec!["k_gdp_gates", "k_gdp_prep_scan", "k_gdp_norm"]),
+        ("spk_k_dsa_index", words(&index(SPK_DSA_APPEND)), vec!["k_dsa_dots", "k_dsa_append"]),
+        ("spk_k_dsa_index", words(&index(SPK_DSA_TOPK)), vec!["k_dsa_scan", "k_dsa_select"]),
+        ("spk_k_smqa_attend", words(&attend()), vec!["k_smqa_tc", "k_smqa_merge"]),
+        ("spk_k_head_screen", words(&screen(262_144)), vec!["k_head_screen", "k_head_collect", "k_head_order", "k_rescore_u4"]),
+        ("spk_k_head_screen", words(&draft_screen()), vec!["k_q2_screen", "k_q2_select", "k_rescore_u4", "k_pick"]),
+        ("spk_k_head_screen", words(&full_head()), vec!["k_linear_u4_rows"]),
+        ("spk_k_sample_verify", words(&sample()), vec!["k_pick_parts", "k_sample_verify"]),
+        ("spk_sg_begin", words(&SpkSgArgs { entry_slots: mem(), ..glue() }), vec!["k_sg_begin"]),
+        ("spk_sg_end", words(&glue()), vec!["k_sg_end"]),
+    ]
+}
+
+#[test]
+fn every_launcher_launches_its_kernels() {
+    for (launcher, args, kernels) in calls() {
+        assert_eq!(call(launcher, &args), Outcome { status: SPK_OK, error: String::new(), kernels }, "{launcher}");
+    }
+}
+
+/// Whatever the number of rows, a launcher refuses a call itself or launches what CUDA takes (`launch_kernel` of
+/// launchers/cuda_runtime.h): no empty grid, and no more threads or shared memory than a block of the kernel may have.
+#[test]
+fn no_number_of_rows_makes_a_launch_that_cuda_refuses() {
+    let (int4, mxfp8, gate) = (weight(Int4G32T16, 12_288, 3072), weight(Mxfp8T16, 4608, 3072), weight(RawBf16, 512, 3072));
+    let mut launched = 0;
+    for rows in (1..=40).chain([255, 256, 2049, 8192]) {
+        for entry_rows in [0, 1, 2, 3, 8].into_iter().filter(|&e| e == 0 || rows % e == 0) {
+            let calls = [
+                ("spk_k_embed_gather", words(&SpkEmbedGatherArgs { rows, entry_rows, ..embed() })),
+                ("spk_k_resid_norm", words(&SpkResidNormArgs { rows, ..norm() })),
+                ("spk_k_eagle3_fuse", words(&SpkLinearArgs { rows, ..fusion(Mxfp8T16) })),
+                ("spk_k_linear_decode", words(&linear(int4, rows))),
+                ("spk_k_linear_decode", words(&linear(mxfp8, rows))),
+                ("spk_k_linear_prefill", words(&linear(int4, rows))),
+                ("spk_k_linear_prefill", words(&linear(mxfp8, rows))),
+                ("spk_k_linear_prefill", words(&linear(gate, rows))),
+                ("spk_k_router_topk", words(&SpkRouterArgs { entry_rows, ..router(rows) })),
+                ("spk_k_w25_decode", words(&experts(W25Q2, rows))),
+                ("spk_k_w25_prefill", words(&experts(W25Q2, rows))),
+                ("spk_k_w25_prefill", words(&SpkExpertArgs { chunk_rows: 231, ..experts(W25Q2, rows) })),
+                ("spk_k_mxfp4_moe", words(&experts(Mxfp4, rows))),
+                ("spk_k_mxfp4_moe", words(&experts(Mxfp4S2, rows))),
+                ("spk_m2_mxfp4_w2_sparse", words(&SpkExpertArgs { rows, ..sparse_w2() })),
+                ("spk_k_gdp_decode", words(&SpkGdpDecodeArgs { rows, entry_rows, flags: SPK_GDP_FACTOR_COMMIT, ..mixer() })),
+                ("spk_k_gdp_prefill", words(&mixer_pass(rows))),
+                ("spk_k_dsa_index", words(&SpkDsaIndexArgs { rows, entry_rows, ..index(SPK_DSA_APPEND) })),
+                ("spk_k_dsa_index", words(&SpkDsaIndexArgs { rows, entry_rows, ..index(SPK_DSA_TOPK) })),
+                ("spk_k_smqa_attend", words(&SpkSmqaArgs { rows, entry_rows, ..attend() })),
+                ("spk_k_head_screen", words(&SpkHeadArgs { rows, entry_rows, ..screen(262_144) })),
+                ("spk_k_head_screen", words(&SpkHeadArgs { rows, entry_rows, ..draft_screen() })),
+                ("spk_k_sample_verify", words(&SpkSampleArgs { rows, ..sample() })),
+            ];
+            for (launcher, args) in calls {
+                let got = call(launcher, &args);
+                assert_ne!(got.status, SPK_E_CUDA, "{launcher}, {rows} rows, {entry_rows} an entry: {}", got.error);
+                launched += got.kernels.len();
+            }
+        }
+    }
+    assert!(launched > 3000, "{launched} launches: most calls were refused");
+}
+
+#[test]
+fn without_one_of_its_buffers_a_call_launches_nothing() {
+    // Two can be left out: K05 then writes no record of the groups, and K12 gives a row one block.
+    let optional = [("spk_k_router_topk", offset_of!(SpkRouterArgs, groups) / 8), ("spk_k_smqa_attend", offset_of!(SpkSmqaArgs, parts) / 8)];
+    for (launcher, args, _) in calls() {
+        for at in (0..args.len()).filter(|&at| args[at] >> 48 == BUFFER >> 48 && !optional.contains(&(launcher, at))) {
+            let mut args = args.clone();
+            args[at] = 0;
+            let got = call(launcher, &args);
+            assert!(got.kernels.is_empty(), "{launcher} without word {at}: {got:?}");
+        }
+    }
+}
+
+/// A launch that CUDA refuses ends the call, and is reported as CUDA's.
+#[test]
+fn nothing_is_launched_behind_a_launch_that_failed() {
+    let fail_launch_in: unsafe extern "C" fn(c_int) = function("fail_launch_in");
+    for (launcher, args, kernels) in calls() {
+        for at in 0..kernels.len() {
+            // SAFETY: a counter of this thread.
+            unsafe { fail_launch_in(at as c_int + 1) };
+            let got = call(launcher, &args);
+            assert_eq!((got.status, &got.kernels[..]), (SPK_E_CUDA, &kernels[..at]), "{launcher}: {}", got.error);
+        }
+    }
+}
+
+/// K01 copies eight columns at a time where the width is a multiple of eight.
+#[test]
+fn embeddings_off_a_16_byte_boundary_are_refused() {
+    let a = embed();
+    let table = moved(a.table, 8);
+    for bad in [SpkEmbedGatherArgs { table, ..a }, SpkEmbedGatherArgs { streams: a.streams + 8, ..a }, SpkEmbedGatherArgs { plain: a.streams + 8, ..a }] {
+        refused("spk_k_embed_gather", &bad, SPK_E_INVALID, "must be 16-byte aligned");
+    }
+    let table = moved(weight(RawBf16, 1024, 60), 2);
+    launches("spk_k_embed_gather", &SpkEmbedGatherArgs { table, d_model: 60, streams: a.streams + 2, ..a }, &["k_embed_gather"]);
+}
+
+/// The kernels that walk tiles load codes by eight bytes, and activations, addends and results by pairs.
+#[test]
+fn tiles_and_rows_off_their_boundary_are_refused() {
+    let cases = [
+        ("spk_k_linear_decode", Int4G32T16, 1),
+        ("spk_k_linear_decode", Int4G32T16, 12),
+        ("spk_k_linear_decode", Mxfp8T16, 3),
+        ("spk_k_linear_prefill", Int4G32T16, 256),
+        ("spk_k_linear_prefill", Mxfp8T16, 256),
+        ("spk_k_linear_prefill", RawBf16, 256),
+    ];
+    for (launcher, format, rows) in cases {
+        let a = linear(weight(format, 4096, 3072), rows);
+        let add = SpkLinearArgs { add: mem() + 2, epilogue: SPK_EPI_ADD_BF16, ..a };
+        let floats = SpkLinearArgs { epilogue: SPK_EPI_F32, y: a.y + 4, ..a };
+        for bad in [SpkLinearArgs { w: moved(a.w, 4), ..a }, SpkLinearArgs { x: a.x + 2, ..a }, SpkLinearArgs { y: a.y + 2, ..a }, add, floats] {
+            refused(launcher, &bad, SPK_E_INVALID, "a tile must be 8-byte aligned");
+        }
+        assert_eq!(call(launcher, &words(&SpkLinearArgs { y: a.y + 4, ..a })).status, SPK_OK, "{launcher}: a pair of BF16");
+    }
+    let a = fusion(Int4G32T16);
+    refused("spk_k_eagle3_fuse", &SpkLinearArgs { w: moved(a.w, 4), ..a }, SPK_E_INVALID, "invalid tiled matrix");
+}
+
+/// The expert kernels load the input and `h` by pairs of BF16, and add up `y` by pairs of floats.
+#[test]
+fn expert_buffers_off_their_boundary_are_refused() {
+    let cases = [
+        ("spk_k_w25_decode", W25Q2, 3),
+        ("spk_k_w25_decode", W25Q2, 12),
+        ("spk_k_w25_prefill", W25Q2, 256),
+        ("spk_k_mxfp4_moe", Mxfp4, 3),
+        ("spk_k_mxfp4_moe", Mxfp4, 256),
+        ("spk_k_mxfp4_moe", Mxfp4S2, 3),
+    ];
+    for (launcher, format, rows) in cases {
+        let e = experts(format, rows);
+        for bad in [SpkExpertArgs { a: e.a + 2, ..e }, SpkExpertArgs { h: e.h + 2, ..e }, SpkExpertArgs { y: e.y + 4, ..e }] {
+            refused(launcher, &bad, SPK_E_UNSUPPORTED, "the input and h must be 4-byte aligned, y 8-byte aligned");
+        }
+    }
+}
+
+/// K07's GEMM writes `h` and `y` by 16 bytes: other buffers take the kernel that writes them value by value.
+#[test]
+fn expert_buffers_off_a_16_byte_boundary_take_the_plain_kernel() {
+    let e = experts(W25Q2, 256);
+    for other in [SpkExpertArgs { h: e.h + 8, ..e }, SpkExpertArgs { y: e.y + 8, ..e }] {
+        launches("spk_k_w25_prefill", &other, &["k_expert", "k_expert", "k_expert_reduce"]);
+    }
+}
+
+/// K10's prep and scan in one kernel are for the geometry of the model: another one has its vectors in the records, between two kernels.
+#[test]
+fn a_window_of_another_geometry_goes_through_the_records() {
+    let a = mixer_pass(256);
+    for other in [SpkGdpPrefillArgs { householder: 2, ..a }, SpkGdpPrefillArgs { key_dim: 64, ..a }, SpkGdpPrefillArgs { value_dim: 48, ..a }] {
+        launches("spk_k_gdp_prefill", &other, &["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan_rows", "k_gdp_norm"]);
+    }
+}
+
+/// K10's kernels for a window load records by 16 bytes and gates by 4: other buffers take the scan that loads by words.
+#[test]
+fn records_off_a_16_byte_boundary_take_the_plain_scan() {
+    let a = mixer_pass(256);
+    for other in [SpkGdpPrefillArgs { records: a.records + 4, ..a }, SpkGdpPrefillArgs { records: a.records + 8, ..a }, SpkGdpPrefillArgs { u: a.u + 2, ..a }] {
+        launches("spk_k_gdp_prefill", &other, &["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan"]);
+    }
+}
+
+#[test]
+fn rows_of_the_attention_off_their_boundary_are_refused() {
+    let i = index(SPK_DSA_APPEND);
+    for bad in [SpkDsaIndexArgs { x: i.x + 2, ..i }, SpkDsaIndexArgs { wk_wp: moved(i.wk_wp, 2), ..i }] {
+        refused("spk_k_dsa_index", &bad, SPK_E_INVALID, "x and wk_wp must be 4-byte aligned");
+    }
+    let a = attend();
+    for bad in [SpkSmqaArgs { qkv: a.qkv + 4, ..a }, SpkSmqaArgs { parts: a.parts + 4, ..a }, SpkSmqaArgs { out: a.out + 2, ..a }] {
+        refused("spk_k_smqa_attend", &bad, SPK_E_INVALID, "qkv and parts must be 8-byte aligned, out 4-byte aligned");
+    }
+}
+
+/// A slot has pointers to the KV rows of 16 layers; the kernels index them by the layer.
+#[test]
+fn a_kv_layer_that_a_slot_does_not_have_is_refused() {
+    let (i, a) = (index(SPK_DSA_TOPK), attend());
+    launches("spk_k_dsa_index", &SpkDsaIndexArgs { kv_layer: 15, ..i }, &["k_dsa_scan", "k_dsa_select"]);
+    launches("spk_k_smqa_attend", &SpkSmqaArgs { kv_layer: 15, ..a }, &["k_smqa_tc", "k_smqa_merge"]);
+    for kv_layer in [16, u32::MAX] {
+        refused("spk_k_dsa_index", &SpkDsaIndexArgs { kv_layer, ..i }, SPK_E_INVALID, "a slot has 16");
+        refused("spk_k_smqa_attend", &SpkSmqaArgs { kv_layer, ..a }, SPK_E_INVALID, "a slot has 16");
+    }
+}
+
+/// The width and the heads of the indexer add up to 0 in 32 bits.
+#[test]
+fn an_indexer_whose_size_wraps_is_refused() {
+    let i = SpkDsaIndexArgs { idx_heads: 4, idx_dim: 4u32.wrapping_neg(), ..index(SPK_DSA_TOPK) };
+    refused("spk_k_dsa_index", &i, SPK_E_UNSUPPORTED, "is outside what the kernel handles");
+}
+
+/// K13 loads the Q2 parameters by 16 bytes, like the codes.
+#[test]
+fn q2_parameters_off_a_16_byte_boundary_are_refused() {
+    let a = screen(262_144);
+    for bytes in [4, 8] {
+        refused("spk_k_head_screen", &SpkHeadArgs { q2_params: moved(a.q2_params, bytes), ..a }, SPK_E_UNSUPPORTED, "must be 16-byte aligned");
+    }
+}
+
+/// L2 ends in the reduction of K08, which keeps the routes of a row as the bits of a word.
+#[test]
+fn a_row_of_sparse_w2_has_at_most_32_routes() {
+    let e = sparse_w2();
+    launches("spk_m2_mxfp4_w2_sparse", &SpkExpertArgs { top_k: 32, ..e }, &["k_w2_sparse", "k_expert_reduce"]);
+    refused("spk_m2_mxfp4_w2_sparse", &SpkExpertArgs { top_k: 33, ..e }, SPK_E_INVALID, "1..=32 routes");
+}

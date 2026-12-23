@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde_json::{json, Value};
 
-use crate::examine::{count, plain, quantile, time, Case};
+use crate::examine::{count, harmless, plain, quantile, time, Case};
 use crate::{utc, Bundle, Finding, Manifest, Reason};
 
 /// What a bundle says.
@@ -72,7 +72,7 @@ impl Report {
         Report {
             manifest: bundle.manifest.clone(),
             state: case.state().map(plain),
-            uptime_s: field("/frame/uptime_s").and_then(Value::as_f64),
+            uptime_s: case.number("/frame/uptime_s"),
             active: case.active(),
             queued: case.queued(),
             serves: serves.or_else(by_metrics),
@@ -82,12 +82,13 @@ impl Report {
         }
     }
 
-    /// For `--json`.
+    /// For `--json`. That may be printed on a terminal too, and JSON escapes only some of what does more there than to be read.
     pub fn to_json(&self) -> Value {
         let m = &self.manifest;
+        let whole = |text: &str| harmless(text, usize::MAX);
         let reason = match &m.reason {
             Reason::Asked => json!("asked"),
-            Reason::Fault { message } => json!({"fault": {"message": message}}),
+            Reason::Fault { message } => json!({"fault": {"message": whole(message)}}),
         };
         let files: Vec<Value> = m.files.iter().map(|f| json!({"path": f.path, "bytes": f.bytes, "crc32": format!("{:08x}", f.crc32)})).collect();
         let findings: Vec<Value> =
@@ -98,7 +99,8 @@ impl Report {
                 "tokens_per_step": s.tokens_per_step, "acceptance": s.acceptance,
             })
         });
-        let bundle = json!({"created_unix_ms": m.created_unix_ms, "reason": reason, "version": m.version, "git_sha": m.git_sha, "files": files});
+        let bundle =
+            json!({"created_unix_ms": m.created_unix_ms, "reason": reason, "version": whole(&m.version), "git_sha": whole(&m.git_sha), "files": files});
         json!({
             "bundle": bundle, "state": self.state, "uptime_s": self.uptime_s, "active": self.active, "queued": self.queued, "serves": self.serves,
             "findings": findings, "trace_s": self.trace_s, "steps": steps.collect::<Vec<_>>(),
@@ -115,7 +117,7 @@ impl fmt::Display for Report {
             Reason::Fault { .. } => "the engine failed",
         };
         writeln!(f, "{:<9}of {}, because {why}", "bundle", utc(m.created_unix_ms, "-"))?;
-        let bytes: u64 = m.files.iter().map(|f| f.bytes).sum();
+        let bytes = m.files.iter().fold(0, |sum: u64, f| sum.saturating_add(f.bytes));
         writeln!(f, "{:<9}{} with {bytes} bytes, as the manifest says", "files", count(m.files.len() as u64, "file"))?;
         writeln!(f, "{:<9}sparkplug {}, commit {}", "version", plain(&m.version), plain(&m.git_sha))?;
         if let Some(serves) = &self.serves {

@@ -35,11 +35,16 @@ RULES = {
     "griddepcontrol.wait;": ";",
     "griddepcontrol.launch_dependents;": ";",
     "prefetch.global.L2 [%0];": "(void)({0});",
+    "ex2.approx.ftz.f32 %0, %1;": "{0} = emu::ex2({1});",
+    "rcp.approx.ftz.f32 %0, %1;": "{0} = emu::rcp({1});",
+    "rsqrt.approx.ftz.f32 %0, %1;": "{0} = emu::rsqrt({1});",
+    "cvt.rn.f16x2.f32 %0, %1, %2;": "{0} = emu::f16x2({1}, {2});",
+    "cvt.rn.bf16x2.f32 %0, %1, %2;": "{0} = emu::bf16x2({1}, {2});",
     "createpolicy.fractional.L2::evict_first.b64 %0, 1.0;": "{0} = 0;",
     "createpolicy.fractional.L2::evict_last.b64 %0, 1.0;": "{0} = 0;",
     "ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];":
-        "{{ const uint32_t* p_ = (const uint32_t*)({8}); {0} = emu::load(p_); {1} = emu::load(p_ + 1); {2} = emu::load(p_ + 2); {3} = emu::load(p_ + 3); "
-        "{4} = emu::load(p_ + 4); {5} = emu::load(p_ + 5); {6} = emu::load(p_ + 6); {7} = emu::load(p_ + 7); }}",
+        "{{ const emu::Words8 v_ = emu::load((const emu::Words8*)({8})); {0} = v_.w[0]; {1} = v_.w[1]; {2} = v_.w[2]; {3} = v_.w[3]; "
+        "{4} = v_.w[4]; {5} = v_.w[5]; {6} = v_.w[6]; {7} = v_.w[7]; }}",
 }
 # The other loads of spk_l2hint.cuh, from a `const void*`. The path, the hint and the policy mean nothing here.
 for path, hint in itertools.product((".nc", ""), ("L2::256B", "L2::cache_hint.L2::256B", "L2::cache_hint")):

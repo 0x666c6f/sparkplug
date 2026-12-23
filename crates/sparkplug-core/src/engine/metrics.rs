@@ -23,7 +23,8 @@ pub struct EngineStats {
     /// Steps of a request whose tokens the host drew: of one that needs its sampler, of one that shared a
     /// program with such a request, and of one that K14 could not serve in that step.
     pub host_sampler_steps: u64,
-    /// Tokens drawn again because a [`Constraint`](super::Constraint) does not allow the first one.
+    /// Tokens drawn again because a [`Constraint`](super::Constraint) does not allow the first one. `/metrics`
+    /// has them as `sparkplug_constraint_redrawn_total` (ADR-015).
     pub redrawn: u64,
     /// Steps with drafts of a [`HostDrafter`](super::HostDrafter), the drafts that ran and the ones kept.
     pub host_draft_steps: u64,

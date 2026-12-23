@@ -35,21 +35,21 @@ class FilesTest(unittest.TestCase):
             self.assertEqual(one.reasoning["suites"], "low", one.name)
             self.assertLessEqual({"tools", "json", "quote", "gsm8k"}, one.suites.keys())
 
-    def test_what_is_stock(self):
-        stock = {one.name: [*one.recipes["stock"]] for one in model_settings.every()}
-        self.assertEqual(stock, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8", "nvfp4"]})
+    def test_which_recipes_are_judged(self):
+        judged = {one.name: [*one.recipes["stock"]] for one in model_settings.every()}
+        self.assertEqual(judged, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8", "nvfp4"]})
         qwen = model_settings.named("qwen4")
-        self.assertIsNone(qwen.not_stock("fp8"))
-        self.assertIsNone(qwen.not_stock("nvfp4"))
-        self.assertIsNone(qwen.not_stock(None), "a server that is not sparkplug does not name a recipe")
-        self.assertIn("out of the stock-only scope", qwen.not_stock("int4-fp8"))
-        self.assertIn("no stock form", model_settings.named("muse-glimmer").not_stock("int4"))
-        self.assertEqual(qwen.not_stock("int3"), "models/qwen4.json does not list it")
+        self.assertIsNone(qwen.not_judged("fp8"))
+        self.assertIsNone(qwen.not_judged("nvfp4"))
+        self.assertIsNone(qwen.not_judged(None), "a server that is not sparkplug does not name a recipe")
+        self.assertIn("out of the stock-only scope", qwen.not_judged("int4-fp8"))
+        self.assertIn("no stock form", model_settings.named("muse-glimmer").not_judged("int4"))
+        self.assertEqual(qwen.not_judged("int3"), "models/qwen4.json does not list it")
 
     def test_every_comparison_applies_or_says_why_not(self):
         for one in model_settings.every():
             reasons = {name for name, applies in one.comparisons.items() if applies is not True}
-            expected = {"nemochonk-nano": set(), "muse-glimmer": {"constraint"}, "qwen4": {"k", "constraint"}}
+            expected = {"nemochonk-nano": set(), "muse-glimmer": set(), "qwen4": {"k"}}
             self.assertEqual(reasons, expected[one.name], one.name)
 
 
@@ -89,12 +89,26 @@ class BrokenFilesTest(HarnessTest):
             (changed("suites.essays", 9), "there is no suite essays"),
             (changed("comparisons.k"), "`comparisons` has to name k, streams, cache, constraint"),
             (changed("comparisons.k", False), "a comparison that does not apply needs its reason, not false"),
-            (changed("recipes.reference_only.fp8", "x"), "fp8 cannot be stock and for reference only"),
+            (changed("recipes.reference_only.fp8", "x"), "fp8 cannot be judged and for reference only"),
+            (changed("title", ""), "`title` has an empty text"),
+            (changed("served_as", ["qwen4", ""]), "`served_as` has an empty text"),
+            (changed("markers", [*self.good["markers"], ""]), "`markers` has an empty text"),
+            (changed("comparisons.k", " "), "`comparisons` has an empty text"),
+            (changed("context", 0), "`context` is 0, and no number of tokens"),
+            (changed("suites.json", -1), "`suites.json` is -1, and no number of tokens"),
+            (changed("sampling.temperature", float("inf")), "`sampling.temperature` is not a finite number"),
+            (changed("sampling.temperature", float("nan")), "`sampling.temperature` is not a finite number"),
         ):
             self.assertEqual(model_settings.problems(found), [said])
 
     def test_a_file_that_cannot_be_used_is_named(self):
-        for content, said in (("{", r"bad\.json: Expecting"), ("{}", r"bad\.json: `title` is missing; ")):
+        good = json.dumps(self.good)
+        for content, said in (
+            ("{", r"bad\.json: Expecting"), ("{}", r"bad\.json: `title` is missing; "),
+            (good[:-1] + ', "context": 9}', r"bad\.json: a name occurs twice in an object"),
+            (good[:-1] + ', "context": NaN}', r"bad\.json: NaN is not JSON"),
+            ("[" * 100_000, r"bad\.json: it has more than 256 levels"),
+        ):
             path = self.scratch / "bad.json"
             path.write_text(content, encoding="utf-8")
             with self.assertRaisesRegex(kit.UsageError, said):

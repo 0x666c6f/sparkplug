@@ -15,10 +15,12 @@ pub mod rope;
 
 use std::sync::Arc;
 
+use serde_json::Value;
 use sparkplug_core::arch::{ModelArch, WindowLimits};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
-use sparkplug_core::weights::WeightStore;
+use sparkplug_core::layouts::{int4_stride, mxfp8_stride, packed_int4, ExpertGeom};
+use sparkplug_core::weights::{TensorFormat, TensorRole, WeightStore};
 
 pub use dense::{BoundDense, DenseArch, DenseDims, MuseBlock, WindowBuffers};
 pub use dflash::DflashDims;
@@ -61,6 +63,75 @@ pub(crate) fn check_tensors(arch: &dyn ModelArch, store: &dyn WeightStore) -> Re
         }
     }
     Ok(())
+}
+
+/// Every tensor `arch` needs has the bytes and the strides that its format gives its shape. A launch reads what
+/// an address, a shape and a stride say, whatever is there. `MmapStore` compares them when it opens a file;
+/// binding asks any store.
+pub(crate) fn check_layouts(arch: &dyn ModelArch, store: &dyn WeightStore) -> Result<(), ArchError> {
+    use TensorFormat::*;
+    const RUN: u64 = packed_int4::RUN as u64;
+    for req in arch.required_tensors(store.recipe()) {
+        let d = store.tensor(req.role, req.layer)?.desc;
+        let [n, k, m] = [0, 1, 2].map(|i| req.shape.get(i).map_or(1, |x| *x as u64));
+        let values = |bytes: u64| req.shape.iter().try_fold(bytes, |b, x| b.checked_mul(*x as u64)) == Some(d.bytes);
+        let every = |count: u64, stride: u64| d.stride_bytes == stride && count.checked_mul(stride) == Some(d.bytes);
+        let tiles = |rows: u64, columns: u64, stride: u64| d.tile_rows as u64 == rows && n % rows == 0 && k % columns == 0 && every(n / rows, stride);
+        let experts = |(planes, record): ([u64; 4], u64)| d.sub_offsets == planes && every(n, record);
+        let geom = ExpertGeom { n_mid: k as usize, k_lat: m as usize };
+        let as_shaped = match req.format {
+            RawBf16 => values(2),
+            RawF32 | RawU32 => values(4),
+            Int4G32T16 => tiles(16, 32, int4_stride(k)),
+            Mxfp8T16 => tiles(16, 32, mxfp8_stride(k)),
+            // The embeddings are looked up by the row.
+            PackedInt4G256 if req.role == TensorRole::EmbedTok => tiles(1, RUN, packed_int4::row_stride(k)),
+            PackedInt4G256 => tiles(16, RUN, packed_int4::tile_stride(k)),
+            W25Q2 => experts(geom.w25_sub_offsets()),
+            Mxfp4 => experts(geom.mxfp4_sub_offsets()),
+            Q2G64Codes => every(n, k * 256),
+            Q2G64Params => every(n, k * 64),
+            // Of no program that asks here.
+            RawE4M3 | Mxfp4S2 | Fp8B128 | Nvfp4 => false,
+        };
+        if !as_shaped {
+            let has = format!("{} bytes, a stride of {} and planes at {:?}", d.bytes, d.stride_bytes, d.sub_offsets);
+            return Err(ArchError::BadShape(format!("{:?} layer {:?}: {has} are not {} {:?}", req.role, req.layer, req.format.name(), req.shape)));
+        }
+    }
+    Ok(())
+}
+
+/// A number above 0 that is one in FP32 too.
+pub(crate) fn positive(v: &Value) -> Option<f32> {
+    v.as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0)
+}
+
+/// `v`, the parameter `name` that activations are divided or scaled by; `default` if the file has none.
+pub(crate) fn scale(v: &Value, name: &str, default: f32) -> Result<f32, ArchError> {
+    if v.is_null() {
+        return Ok(default);
+    }
+    positive(v).ok_or_else(|| ArchError::BadShape(format!("params.json: {name} is {v}, expected a number above 0")))
+}
+
+/// The positions a model is served over: `max_position_embeddings` if the file has it, and `cap` at most.
+pub(crate) fn context(params: &Value, cap: u32) -> Result<u32, ArchError> {
+    let v = &params["max_position_embeddings"];
+    match v.as_f64() {
+        None if v.is_null() => Ok(cap),
+        Some(n) if n >= 1.0 => Ok(n.min(cap as f64) as u32),
+        _ => Err(ArchError::BadShape(format!("params.json: max_position_embeddings is {v}, expected a number of tokens"))),
+    }
+}
+
+/// Four times the product of `sizes` (`what`) is a number of 32 bits. The rows of a projection, the widths of the
+/// scratch and the bytes of a KV row are at most that, and are counted in `u32`.
+pub(crate) fn fits(what: &str, sizes: &[u32]) -> Result<(), ArchError> {
+    match sizes.iter().try_fold(4u32, |n, s| n.checked_mul(*s)) {
+        Some(_) => Ok(()),
+        None => Err(ArchError::BadShape(format!("params.json: {what} {sizes:?} is more than this runtime counts"))),
+    }
 }
 
 /// The tiny dense test architecture: three blocks of GQA (4 q heads over 2 KV heads, head_dim 16)

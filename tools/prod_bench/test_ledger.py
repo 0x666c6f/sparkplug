@@ -3,8 +3,11 @@
 import contextlib
 import io
 import json
+import os
 import re
+import resource
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -163,6 +166,12 @@ class OfBench(unittest.TestCase):
         far = {**DECODE, "passes": [{"kind": "warm", "event_gap_us": {"p50": 19180}}]}
         self.assertIn("ITL p50 19.18 ms, TTFT 16.4 ms", row(bench("decode", far, WARM))[1])
         self.assertNotIn("a step", row(bench("decode", far, WARM))[1])
+
+    def test_the_gaps_are_of_one_kind(self):
+        """A report with the gaps between tokens of one pass only: the median took in a gap between events of another."""
+        first, second = {"kind": "warm", "itl_us": {"p50": 10000}, "event_gap_us": {"p50": 30000}}, {"kind": "warm", "event_gap_us": {"p50": 30000}}
+        self.assertIn("ITL p50 10.00 ms", row(bench("decode", {**DECODE, "passes": [first, second]}, WARM))[1])
+        self.assertIn("ITL p50 30.00 ms", row(bench("decode", {**DECODE, "passes": [{**first, "itl_us": None}, second]}, WARM))[1])
 
     def test_a_run_that_does_not_know_its_k_names_none(self):
         section = {**DECODE, "k": None}
@@ -333,6 +342,34 @@ class Refused(Files):
         self.assertEqual(status, 1)
         self.assertIn("No such file", err)
 
+    def test_numbers_that_are_none(self):
+        """NaN, infinity and 9 right answers of 5 went into a row, with status 0."""
+        config = {"temperature": 0.0, "concurrency": 1, "max_tokens": 1024}
+        gsm = lambda summary, **more: json.dumps(prod("gsm8k", config, {"summary": summary, **more}))
+        good = {"correct": 4, "n": 5, "errors": 0, "agg_tok_s": 100.0}
+        paired = lambda p: {"exact_two_sided_p": p, "control_correct": 3, "control_label": "x"}
+        self.refused(gsm({**good, "correct": float("nan")}), "`None` of `5` is not a count of what it asked")
+        self.refused(gsm(good, paired=paired(float("inf"))), "`None` is not a probability")
+        self.refused(gsm(good, paired=paired(1)).replace('"exact_two_sided_p": 1,', '"exact_two_sided_p": -1e999,'), "`None` is not a probability")
+        # A rate that is none was not measured, and is left out as a null is.
+        for rate in ("1e999", "NaN", "-Infinity"):
+            self.assertEqual(run("show", self.report(gsm(good).replace("100.0", rate)))[:2], (0, f"| 2026-12-22 | {SHORT} | 4.1 → 5.9 | prod-bench gsm8k, T = 0, K up to 2, c1, max_tokens 1024 | 4 of 5 correct | `run.json` |\n"), rate)
+        self.refused(gsm({**good, "correct": 9}), "`9` of `5` is not a count of what it asked")
+        self.refused(gsm({**good, "correct": 4.5}), "`4.5` of `5` is not a count of what it asked")
+        self.refused(gsm(good, paired=paired(1.5)), "`1.5` is not a probability")
+        real = lambda **summary: prod("real-bench", {"concurrency": 1, "temperature": 0.0}, {"summary": {"passed": 2, "n": 3, "errors": 0, **summary}})
+        self.refused(real(passed=4), "`4` of `3` is not a count of what it asked")
+        self.refused(real(errors=-1), "`-1` of `3` is not a count of what it asked")
+        self.assertEqual(run("show", self.report(gsm(good, paired=paired(0.5))))[:2], (0, f"| 2026-12-22 | {SHORT} | 4.1 → 5.9 | prod-bench gsm8k, T = 0, K up to 2, c1, max_tokens 1024 | 4 of 5 correct, 100.0 tok/s, McNemar p = 0.5000 against 3 (x) | `run.json` |\n"))
+
+    def test_words_are_no_numbers(self):
+        """`add` wrote a row of "decode failed" alone, which `check` then held against the ledger."""
+        self.refused(prod("long", {"window": 4096}, {"cases": [], "decode": {"error": "HTTP 500"}}), "it has no numbers")
+
+    def test_a_report_nested_without_end(self):
+        """One line and status 1, not a traceback."""
+        self.refused("[" * 200_000, "it is nested deeper than a report is")
+
     def test_wrong_calls(self):
         for args in (("add",), ("show",), ("check", self.report(decode())), ("remove", "x"), ()):
             self.assertEqual(run(*args)[0], 2, args)
@@ -394,6 +431,22 @@ class Add(Files):
     def test_the_day_is_utc(self):
         rows = ledger.rows_of({**decode(), "started_unix": 1797895800}, "x")  # 23:30 UTC, half past midnight in Paris
         self.assertEqual(rows[0][0], "2026-12-21")
+
+    def test_a_write_that_fails_half_way_leaves_the_ledger_whole(self):
+        """Written in place, a ledger of 4 KB was 1 KB long after a write that the system cut off."""
+        text = EMPTY + "\n" + "what the numbers above are held to\n" * 120
+        self.ledger.write_text(text, encoding="utf-8")
+        os.chmod(self.ledger, 0o640)
+        call = [sys.executable, "-IB", str(Path(ledger.__file__)), "add", str(self.report(decode())), "--ledger", str(self.ledger)]
+        cut = subprocess.run(call, capture_output=True, text=True, timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024)))
+        self.assertEqual((cut.returncode, cut.stdout), (1, ""), cut.stderr)
+        self.assertIn("File too large", cut.stderr)
+        self.assertEqual((self.ledger.read_text(encoding="utf-8"), sorted(p.name for p in self.folder.iterdir())), (text, ["LEDGER.md", "run.json"]))
+        # And with room for it, the row is in it, and the file is whose it was.
+        whole = subprocess.run(call, capture_output=True, text=True, timeout=60)
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertEqual(self.ledger.read_text(encoding="utf-8"), text.replace("|---|---|---|---|---|---|\n", "|---|---|---|---|---|---|\n" + whole.stdout, 1))
+        self.assertEqual((self.ledger.stat().st_mode & 0o7777, sorted(p.name for p in self.folder.iterdir())), (0o640, ["LEDGER.md", "run.json"]))
 
     def test_a_file_without_a_ledger(self):
         self.ledger.write_text("# Notes\n", encoding="utf-8")

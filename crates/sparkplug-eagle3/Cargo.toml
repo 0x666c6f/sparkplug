@@ -19,3 +19,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 sparkplug-models = { workspace = true }
+
+[[bench]]
+name = "hot_path"
+harness = false

@@ -84,6 +84,8 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
   SPK_REQUIRE(rt, w.stride_bytes == record && w.bytes % record == 0, "%s: expert record size does not match the geometry", what);
   if (((uintptr_t)w.dev | record | so[1] | so[2] | so[3]) & 3u) return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: expert records are not 4-byte aligned", what);
   SPK_REQUIRE(rt, a->h && a->y, "%s: the CUDA expert kernels need the h and y scratch buffers", what);
+  if ((((uintptr_t)a->a | (uintptr_t)a->h) & 3u) || ((uintptr_t)a->y & 7u)) /* a kernel reads and writes them by pairs */
+    return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: the input and h must be 4-byte aligned, y 8-byte aligned", what);
   const bool norm = (a->flags & 1u) == 0;
   SPK_REQUIRE(rt, !norm || (a->out && a->latent_norm_weight), "%s: null output or norm weight", what);
   SPK_REQUIRE(rt, kl <= 8192u, "%s: latent width %u exceeds the reduction's shared memory", what, kl);

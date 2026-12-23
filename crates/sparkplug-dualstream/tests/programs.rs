@@ -1,8 +1,12 @@
 //! Random step programs, the same ones on every run. What `check`, `sources` and `schedule` say of each is held to what
 //! comes out when its streams run, in orders that the events allow, and to what follows from the time model.
+use std::collections::BTreeSet;
+
 use sparkplug_dualstream::ir::{NodeId, StreamId};
+use sparkplug_dualstream::validate::MOST;
 use sparkplug_dualstream::{
-    check, estimate, schedule, sources, try_estimate, validate, well_formed, Node, Op, Program, Range, Rejected, Source, TimeModel, Violation, ORIGIN,
+    check, estimate, schedule, sources, try_estimate, validate, well_formed, Estimate, HazardKind, Node, Op, Program, Range, Rejected, Report, Schedule,
+    Source, TimeModel, Violation, ORIGIN,
 };
 
 /// xorshift64*: the same numbers every time.
@@ -168,6 +172,104 @@ fn the_sources_of_a_read_add_up_to_it() {
     }
 }
 
+/// The same by definition: all the writes before the launch, the last one first, and of each what the later ones left
+/// open.
+fn looked_up(p: &Program) -> Vec<Vec<Source>> {
+    let mut found = vec![vec![]; p.nodes.len()];
+    let mut written: Vec<(Range, NodeId)> = vec![];
+    for (_, node) in p.launches() {
+        for &read in &p.nodes[node].reads {
+            let (mut parts, mut open) = (vec![], vec![read]);
+            for &(w, writer) in written.iter().rev() {
+                let mut left = vec![];
+                for o in open {
+                    if !o.overlaps(&w) {
+                        left.push(o);
+                        continue;
+                    }
+                    let at = Range { start: o.start.max(w.start), end: o.end.min(w.end), ..o };
+                    parts.push(Source { at, writer: Some(writer) });
+                    left.extend([Range { end: at.start, ..o }, Range { start: at.end, ..o }].into_iter().filter(|r| r.start < r.end));
+                }
+                open = left;
+            }
+            parts.extend(open.into_iter().map(|at| Source { at, writer: None }));
+            parts.sort_by_key(|s| s.at.start);
+            found[node].extend(parts);
+        }
+        written.extend(p.nodes[node].writes.iter().map(|&w| (w, node)));
+    }
+    found
+}
+
+/// Long programs of ranges that begin and end at the same few places, at the start of a resource and at the end of the
+/// address space.
+#[test]
+fn a_read_is_cut_where_a_look_through_all_the_writes_cuts_it() {
+    let mut rng = Rng(0xF10);
+    let mut parts = 0;
+    for i in 0..300 {
+        let mut p = Program::new();
+        let resources = [p.resource("memory", u64::MAX), p.resource("state", u64::MAX)];
+        for n in 0..1 + rng.below(80) {
+            let mut node = Node::new(&format!("n{n}"), "K00");
+            for _ in 0..rng.below(5) {
+                let (a, b) = (rng.below(16), rng.below(16));
+                let (start, end) = (a.min(b) as u64 * 32, a.max(b) as u64 * 32 + 1 + rng.below(32) as u64);
+                let from = if rng.one_in(2) { 0 } else { u64::MAX - 512 };
+                let at = Range { res: resources[rng.below(2)], start: from + start, end: from + end };
+                node = match rng.below(4) {
+                    0 => node.reads(at),
+                    1 => node.updates(at),
+                    _ => node.writes(at),
+                };
+            }
+            p.launch(ORIGIN, node);
+        }
+        let s = sources(&p).unwrap();
+        assert_eq!(s, looked_up(&p), "program {i}");
+        parts += s.iter().flatten().count();
+    }
+    assert!(parts > 20_000, "{parts}");
+    for (i, p) in programs().filter(|(_, p)| check(p).is_ok()) {
+        assert_eq!(sources(&p).unwrap(), looked_up(&p), "program {i}:\n{p}");
+    }
+}
+
+/// Two launches race over bytes that one of them writes if there is no way from the one to the other along the streams and
+/// from records to their waits. The validator finds every such pair, and no other.
+#[test]
+fn the_hazards_are_the_launches_that_no_way_leads_between() {
+    let mut raced = 0;
+    for (i, p) in programs() {
+        let records = records(&p);
+        let mut before: Vec<BTreeSet<usize>> = vec![];
+        for (op, &(s, _)) in p.ops.iter().enumerate() {
+            let last = p.ops[..op].iter().rposition(|o| o.0 == s);
+            let ways = [last, records[op]].into_iter().flatten().flat_map(|from| before[from].iter().copied().chain([from]).collect::<Vec<_>>());
+            before.push(ways.collect());
+        }
+        let meet = |xs: &[Range], ys: &[Range]| xs.iter().any(|x| ys.iter().any(|y| x.overlaps(y)));
+        let launches: Vec<(usize, NodeId)> =
+            p.ops.iter().enumerate().filter_map(|(op, &(_, what))| if let Op::Launch(n) = what { Some((op, n)) } else { None }).collect();
+        let mut found = vec![];
+        for (x, &(at, a)) in launches.iter().enumerate() {
+            for &(_, b) in launches[x + 1..].iter().filter(|(later, _)| !before[*later].contains(&at)) {
+                let (first, second) = (&p.nodes[a], &p.nodes[b]);
+                let kinds = [
+                    (HazardKind::Raw, meet(&first.writes, &second.reads)),
+                    (HazardKind::War, meet(&first.reads, &second.writes)),
+                    (HazardKind::Waw, meet(&first.writes, &second.writes)),
+                ];
+                found.extend(kinds.into_iter().filter(|(_, met)| *met).map(|(kind, _)| (kind, a, b)));
+            }
+        }
+        assert_eq!(validate(&p).hazards(), found, "program {i}:\n{p}");
+        raced += !found.is_empty() as usize;
+    }
+    assert!(raced > PROGRAMS / 4, "{raced}");
+}
+
 const MODEL: TimeModel = TimeModel { gb_s: 233.0, edge_us: 2.75, pdl_us: 2.5 };
 
 /// The same but for rounding. An infinite time is near no other.
@@ -198,7 +300,7 @@ fn a_schedule_lies_between_the_bounds_and_one_launch_at_a_time() {
             // With no end to the bandwidth only the longest path is left.
             assert!(gb_s < 1e300 || near(s.us, e.critical_us), "program {i} at {gb_s} GB/s: {s:?} {e:?}");
             // And on one stream, one after the other.
-            assert!(near(schedule(&one, &m).unwrap().us, sum), "program {i} at {gb_s} GB/s");
+            assert!(near(schedule(&one, &m).unwrap().us, sum) && near(e.serial_us, sum), "program {i} at {gb_s} GB/s");
         }
     }
 }
@@ -258,11 +360,64 @@ fn a_schedule_keeps_the_order_and_the_bandwidth() {
     }
 }
 
+/// The host issues the ops of all streams one after the other. Which of two on different streams comes first makes no
+/// difference, unless both name the same event.
+#[test]
+fn the_order_of_issue_across_streams_makes_no_difference() {
+    let mut rng = Rng(0x0DD);
+    let mut moved = 0;
+    for (i, p) in programs().filter(|(_, p)| check(p).is_ok() && p.streams > 1) {
+        let mut q = p.clone();
+        let event = |op: Op| if let Op::Record(e) | Op::Wait(e) = op { Some(e) } else { None };
+        for _ in 0..4 * q.ops.len() {
+            let at = 1 + rng.below(q.ops.len() - 1);
+            let ((s, a), (t, b)) = (q.ops[at - 1], q.ops[at]);
+            if s != t && (event(a).is_none() || event(a) != event(b)) {
+                q.ops.swap(at - 1, at);
+            }
+        }
+        moved += (q.ops != p.ops) as usize;
+        let edges = |r: Report| (r.cross_edges, r.launches, r.warnings.len());
+        assert_eq!(check(&q).map(edges), check(&p).map(edges), "program {i}:\n{p}\n{q}");
+        assert_eq!(sources(&q), sources(&p), "program {i}:\n{p}\n{q}");
+        let (e, f) = (estimate(&p, &MODEL), estimate(&q, &MODEL));
+        assert!(near(e.us, f.us) && near(e.critical_us, f.critical_us) && near(e.serial_us, f.serial_us), "program {i}: {e:?} {f:?}");
+        let times = |s: Schedule| {
+            let spans = s.spans.into_iter().flat_map(|x| [x.stream as f64, x.start_us, x.end_us]);
+            spans.chain(s.lanes.into_iter().flat_map(|l| [l.busy_us, l.alone_us, l.wait_us])).chain([s.us]).collect::<Vec<f64>>()
+        };
+        let (s, t) = (times(schedule(&p, &MODEL).unwrap()), times(schedule(&q, &MODEL).unwrap()));
+        assert!(s.len() == t.len() && s.iter().zip(&t).all(|(a, b)| near(*a, *b)), "program {i}:\n{p}\n{q}");
+    }
+    assert!(moved > PROGRAMS / 5, "{moved}");
+}
+
+/// No answer depends on what was asked before, or is being asked elsewhere.
+#[test]
+fn threads_that_share_a_program_get_the_same_answers() {
+    type Answers = (Result<Report, Rejected>, Result<Estimate, Rejected>, Result<Schedule, Rejected>, Result<Vec<Vec<Source>>, Rejected>);
+    let all: Vec<Program> = programs().take(500).map(|(_, p)| p).collect();
+    let ask = |p: &Program| -> Answers { (check(p), try_estimate(p, &MODEL), schedule(p, &MODEL), sources(p)) };
+    let alone: Vec<Answers> = all.iter().map(ask).collect();
+    std::thread::scope(|s| {
+        // Each begins somewhere else.
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                s.spawn({
+                    let (all, alone) = (&all, &alone);
+                    move || (0..all.len()).map(|i| (i + t * 125) % all.len()).all(|i| ask(&all[i]) == alone[i])
+                })
+            })
+            .collect();
+        assert!(threads.into_iter().all(|t| t.join().unwrap()));
+    });
+}
+
 /// One mistake of form in a sound program, of every kind and anywhere: it is found, and nothing panics or answers.
 #[test]
 fn no_mistake_of_form_gets_an_answer() {
     let mut rng = Rng(0xBAD);
-    let mut made = [0; 9];
+    let mut made = [0; 11];
     for (i, sound) in programs().filter(|(_, p)| check(p).is_ok() && !p.nodes.is_empty()) {
         let mut p = sound.clone();
         let (op, node) = (rng.below(p.ops.len()), rng.below(p.nodes.len()));
@@ -282,7 +437,9 @@ fn no_mistake_of_form_gets_an_answer() {
                 [Range { end: range.start, ..range }, Range { end: BYTES + 1 + far as u64, ..range }, Range { start: range.end, end: range.start, ..range }]
                     [rng.below(3)],
             ),
-            _ => p.nodes[node].us = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-9][rng.below(4)],
+            8 => p.nodes[node].us = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-9][rng.below(4)],
+            9 => p.streams = [MOST + 1, usize::MAX - far][rng.below(2)],
+            _ => p.events = [MOST + 1, usize::MAX - far][rng.below(2)],
         }
         made[kind] += 1;
         assert!(well_formed(&p).is_err(), "program {i}, mistake {kind}:\n{sound}");

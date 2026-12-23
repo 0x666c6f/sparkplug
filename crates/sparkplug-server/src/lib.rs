@@ -24,6 +24,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::body::HttpBody;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Uri};
@@ -132,7 +133,7 @@ pub struct ServerConfig {
     pub stream_granularity: StreamGranularity,
     /// `--strict-requests`: unknown request fields are errors.
     pub strict_requests: bool,
-    /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling.
+    /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling. Zero: none.
     pub keep_alive: Duration,
     /// `--client-timeout`: a client that takes nothing for this long while there is something for
     /// it, that stops for this long in the middle of a request, or that has vanished for this long,
@@ -441,7 +442,8 @@ pub fn router(state: AppState) -> Router {
 /// [`router`] with routes of the program that runs the server beside its own. They get what every route
 /// has: the limit on the size of a body, an answer when a handler panics, and `Connection: close` once the
 /// server shuts down. `--api-key` does not hold for them: they ask for a key themselves if they want one.
-/// Panics if one of their paths is taken. A fallback of theirs is never asked.
+/// Panics if one of their paths is taken. A fallback of theirs is never asked. One that takes a body has to begin
+/// its answer within [`ServerConfig::client_timeout`]: when all of the body is there only their handler knows.
 pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
     let limit = state.0.cfg.max_body_bytes;
     let answers = Router::new()
@@ -513,12 +515,15 @@ pub async fn serve_with(
 
 /// A server that is shutting down answers, and says that the connection ends with that: what a client
 /// asks next goes over a new one, to whichever server a balancer picks, and not into a socket that is
-/// closed under it.
+/// closed under it. So does any server where the body of the request is in the way of the next one.
 async fn say_goodbye(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let conn = conn::of(&req);
+    if let Some(conn) = &conn {
+        conn.begun(req.body().is_end_stream());
+    }
     let mut answer = next.run(req).await;
-    if let Some(conn) = conn {
-        conn.arrived();
+    if let Some(conn) = &conn {
+        conn.answered().await;
     }
     if matches!(s.0.guard.health(), Health::Draining | Health::Stopped | Health::Failed) {
         answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -600,30 +605,35 @@ async fn model(State(s): State<AppState>, id: Result<Path<String>, PathRejection
 
 /// `POST /selfcheck`: asks the engine for the answers that are known, and waits for them.
 async fn self_check(State(s): State<AppState>, req: Request) -> Response {
-    // Whatever body it has is not read. The answer may take longer than a client may be silent before that.
-    if let Some(conn) = conn::of(&req) {
-        conn.arrived();
+    // Whatever body it has is ignored, also if it is still to come. The answer may take longer than a client may be
+    // silent before that.
+    let conn = conn::of(&req);
+    if let Some(conn) = &conn {
+        conn.waive();
     }
     let guard = s.guard();
-    if guard.known_answers() == 0 {
-        return ApiError::no_self_check().into_response();
-    }
-    // The conversations in the slots are being saved, and a check would take slots from them. Whoever shuts the
-    // server down has it checked once more after that.
-    if guard.health() == Health::Draining {
-        return ApiError::shutting_down().into_response();
-    }
-    let error = match guard.self_check(1).await {
-        Checked::Passed { prompts, tokens, took } => {
-            return axum::Json(json!({"status": "passed", "prompts": prompts, "tokens": tokens, "seconds": took.as_secs_f64()})).into_response()
+    let answer = async {
+        if guard.known_answers() == 0 {
+            return Err(ApiError::no_self_check());
         }
-        Checked::Wrong(how) => ApiError::self_check_failed(how),
-        Checked::NotRun => match guard.health() {
-            Health::Failed => ApiError::engine_failed(),
-            _ => ApiError::shutting_down(),
-        },
+        // The conversations in the slots are being saved, and a check would take slots from them. Whoever shuts the
+        // server down has it checked once more after that.
+        if guard.health() == Health::Draining {
+            return Err(ApiError::shutting_down());
+        }
+        match guard.self_check(1).await {
+            Checked::Passed { prompts, tokens, took } => {
+                Ok(axum::Json(json!({"status": "passed", "prompts": prompts, "tokens": tokens, "seconds": took.as_secs_f64()})).into_response())
+            }
+            Checked::Wrong(how) => Err(ApiError::self_check_failed(how)),
+            Checked::NotRun => Err(match guard.health() {
+                Health::Failed => ApiError::engine_failed(),
+                _ => ApiError::shutting_down(),
+            }),
+        }
     };
-    error.into_response()
+    // Others wait for this check to end: it is not made for a client that has left.
+    chat::unless_left(conn.as_ref(), answer).await
 }
 
 async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {

@@ -28,7 +28,7 @@ use rayon::prelude::*;
 use sparkplug_core::numerics::round_f16;
 use sparkplug_exl3::synth::normal_at;
 
-use crate::fp::{dot, norm, norm_up, reach, up_f32, widen, MAX_LEN, SLACK};
+use crate::fp::{dot, larger, norm, norm_up, reach, unit_scale, up_f32, widen, MAX_LEN, SLACK};
 use crate::head::ExactHead;
 use crate::spectral::operator_norm_up;
 use crate::ShortlistError;
@@ -263,7 +263,7 @@ impl QuantizedScreen {
         }
         let sums: Vec<(f64, f64, f64)> =
             decoded.par_chunks_exact(dim).enumerate().map(|(i, q)| row_sums(head.row(rows.start + i), q.iter().map(|&v| v as f64))).collect();
-        let bytes = stored_bytes + 4 * rows.len() as u64;
+        let bytes = stored_bytes.saturating_add(4 * rows.len() as u64);
         Ok(Self::assemble(head, rows, Stored::Decoded(decoded), sums.into_iter(), bytes, name.into()))
     }
 
@@ -275,7 +275,7 @@ impl QuantizedScreen {
             error += s.0;
             energy += s.1;
         }
-        let relative_error = if energy > 0.0 { (error / energy).sqrt() } else { 0.0 };
+        let relative_error = if error > 0.0 { (error / energy).sqrt() } else { 0.0 };
         QuantizedScreen {
             first: rows.start,
             rows: rows.len(),
@@ -327,7 +327,8 @@ impl QuantizedScreen {
         norm_up(h) * (1.0 + SLACK)
     }
 
-    /// `‖W − Q‖_F / ‖W‖_F`: the radius of a typical row as a share of its norm.
+    /// `‖W − Q‖_F / ‖W‖_F`: the radius of a typical row as a share of its norm. 0 for a perfect copy alone, and
+    /// infinite for any other of a head of zeros.
     pub fn relative_error(&self) -> f64 {
         self.relative_error
     }
@@ -412,6 +413,14 @@ impl Basis {
         for j in 0..basis.rank {
             let (done, rest) = basis.vectors.split_at_mut(kept * dim);
             let v = &mut rest[(j - kept) * dim..(j - kept + 1) * dim];
+            let most = v.iter().map(|x| x.abs()).fold(0.0, larger);
+            if most == 0.0 {
+                continue;
+            }
+            // At a scale of its own, which changes no digit: near the ends of the range of a double the coordinates of the
+            // vector along the others would lose theirs, or overflow.
+            let scale = unit_scale(most);
+            v.iter_mut().for_each(|x| *x *= scale);
             let before = norm(v);
             for _ in 0..2 {
                 for u in done.chunks_exact(dim) {
@@ -420,7 +429,7 @@ impl Basis {
                 }
             }
             let after = norm(v);
-            if after > 1e-9 * before && after.is_finite() {
+            if after > 1e-9 * before {
                 v.iter_mut().for_each(|x| *x /= after);
                 basis.vectors.copy_within(j * dim..(j + 1) * dim, kept * dim);
                 kept += 1;
@@ -436,10 +445,11 @@ impl Basis {
 
     /// The `rank` orthonormal directions that hold most of the energy of `samples`, final hidden
     /// vectors a calibration run recorded: block power iteration on their second moment, `sweeps`
-    /// rounds from a start that `seed` fixes. The bits do not depend on the number of threads.
+    /// rounds from a start that `seed` fixes. The bits do not depend on the number of threads. Fewer than `rank` where
+    /// the samples span fewer: a direction none of them has is dropped by the first round.
     pub fn calibrate(samples: &[Vec<f32>], rank: usize, sweeps: usize, seed: u64) -> Result<Self, ShortlistError> {
         let dim = samples.first().map_or(0, |s| s.len());
-        if rank == 0 || dim == 0 || rank > dim || samples.iter().any(|s| s.len() != dim) {
+        if rank == 0 || dim == 0 || dim > MAX_LEN || rank > dim || samples.iter().any(|s| s.len() != dim) {
             return Err(ShortlistError::Shape(format!("a basis of rank {rank} from {} samples of {dim}", samples.len())));
         }
         if samples.iter().flatten().any(|v| !v.is_finite()) {
@@ -796,7 +806,11 @@ impl TieredScreen {
         if tiers.is_empty() || tiers.iter().any(|t| t.dim() != dim) {
             return Err(ShortlistError::Shape("a tiered screen needs tiers of one dimension".into()));
         }
-        let vocab = tiers.iter().map(|t| t.vocab()).sum();
+        // What a tier says of its size is any number: more rows together than a count holds are those of no head.
+        let vocab = tiers
+            .iter()
+            .try_fold(0usize, |rows, t| rows.checked_add(t.vocab()))
+            .ok_or_else(|| ShortlistError::Shape("the tiers of a tiered screen have more rows together than can be counted".into()))?;
         Ok(TieredScreen { tiers, vocab, dim })
     }
 }
@@ -816,7 +830,7 @@ impl Screen for TieredScreen {
     }
 
     fn bytes_per_step(&self) -> u64 {
-        self.tiers.iter().map(|t| t.bytes_per_step()).sum()
+        self.tiers.iter().fold(0, |sum, t| sum.saturating_add(t.bytes_per_step()))
     }
 
     fn bounds(&self, h: &[f64], score: &mut [f64], radius: &mut [f64]) {
@@ -844,7 +858,9 @@ impl Screen for TieredScreen {
         let mut at = first;
         self.tiers.iter().try_for_each(|tier| {
             tier.check_source(head, at)?;
-            at += tier.vocab();
+            // Behind a tier that cannot refuse its rows the next one may stand beyond any count: that is no row of the head,
+            // and a count that wrapped around would name one.
+            at = at.checked_add(tier.vocab()).ok_or_else(|| ShortlistError::Shape(format!("tiers from row {first} on reach beyond any head")))?;
             Ok(())
         })
     }
@@ -1017,8 +1033,21 @@ mod tests {
                 assert!((dot(basis.vector(i), basis.vector(j)) - want).abs() < 1e-12, "vectors of {scale:e}");
             }
         }
-        // More vectors than the slack of a sum covers are refused, whatever their length.
+        // At the very ends, too, where products with a unit vector round to a few of the smallest doubles, or overflow.
+        for scale in [1e-323, 1e-321, 1e-318, 1e-310, 4e307] {
+            let there: Vec<f64> = directions.iter().map(|&v| v as f64 * scale).collect();
+            let basis = Basis::orthonormal(there.clone(), dim).unwrap();
+            assert_eq!(basis.rank(), 2, "vectors of {scale:e}");
+            for (i, j, want) in [(0, 0, 1.0), (1, 1, 1.0), (0, 1, 0.0)] {
+                assert!((dot(basis.vector(i), basis.vector(j)) - want).abs() < 1e-12, "vectors of {scale:e}");
+            }
+            // One the others span is dropped, whatever its own scale.
+            let half: Vec<f64> = there[..dim].iter().map(|v| v * 2f64.powi(if scale < 1.0 { 900 } else { -900 })).collect();
+            assert_eq!(Basis::orthonormal([&there[..], &there[..dim], &half, &vec![0.0; dim]].concat(), dim).unwrap(), basis, "vectors of {scale:e}");
+        }
+        // More vectors than the slack of a sum covers are refused, whatever their length, and longer ones before any is drawn.
         assert!(matches!(Basis::raw(vec![1.0; MAX_LEN + 1], 1), Err(ShortlistError::Shape(_))));
+        assert!(matches!(Basis::calibrate(&[vec![1.0; MAX_LEN + 1]], MAX_LEN + 1, 1, 1), Err(ShortlistError::Shape(_))));
     }
 
     #[test]
@@ -1215,10 +1244,14 @@ mod tests {
                 joint_tightness(&head, 0, &screen, &h);
             }
         }
-        // A head of zeros has no error at all.
+        // A head of zeros has no error at all, unless something else is stored for it.
         let nothing = ExactHead::new(3, dim, vec![0.0; 3 * dim]).unwrap();
         let screen = QuantizedScreen::uniform(&nothing, 4).unwrap().with_joint_radius(&nothing).unwrap();
-        assert_eq!(screen.joint_radius(&vec![1.0; dim]), 0.0);
+        assert_eq!((screen.joint_radius(&vec![1.0; dim]), screen.relative_error()), (0.0, 0.0));
+        let (mut decoded, mut along) = (vec![0.0; 3 * dim], vec![0.0; dim]);
+        (decoded[dim], along[0]) = (0.5, 1.0);
+        let screen = QuantizedScreen::from_decoded(&nothing, 0..3, decoded, 0, "one value").unwrap().with_joint_radius(&nothing).unwrap();
+        assert!(joint_tightness(&nothing, 0, &screen, &along) > 0.98 && screen.relative_error() == f64::INFINITY);
     }
 
     #[test]
@@ -1356,6 +1389,47 @@ mod tests {
         assert_eq!(of([0.0, 0.0]), 0.0);
     }
 
+    /// A screen of no head: it says how large it is and bounds nothing, nor can it refuse any rows.
+    struct Claims(usize, usize);
+
+    impl Screen for Claims {
+        fn vocab(&self) -> usize {
+            self.0
+        }
+        fn dim(&self) -> usize {
+            self.1
+        }
+        fn name(&self) -> String {
+            format!("{} rows of no head", self.0)
+        }
+        fn bytes_per_step(&self) -> u64 {
+            0
+        }
+        fn bounds(&self, _h: &[f64], score: &mut [f64], radius: &mut [f64]) {
+            score.fill(0.0);
+            radius.fill(f64::INFINITY);
+        }
+    }
+
+    #[test]
+    fn tiers_beyond_any_count_of_rows_are_refused_and_never_wrap_around() {
+        let dim = 4;
+        let head = head(91, 8, dim);
+        // More rows together than a count holds.
+        let tiers: Vec<Box<dyn Screen>> = vec![Box::new(Claims(usize::MAX, dim)), Box::new(Claims(2, dim))];
+        assert!(matches!(TieredScreen::new(tiers), Err(ShortlistError::Shape(_))));
+        // Behind a tier that cannot refuse any rows stands one of rows 3..7. From a first row at the end of the count its place is
+        // beyond every head: not row 3, where a count that wrapped around would find its rows and say they are the right ones.
+        let tiers: Vec<Box<dyn Screen>> = vec![Box::new(Claims(4, dim)), Box::new(ExactRows::new(&head, 3..7, 16.0).unwrap())];
+        let tiered = TieredScreen::new(tiers).unwrap();
+        assert!(matches!(tiered.check_source(&head, usize::MAX), Err(ShortlistError::Shape(_))));
+        assert!(matches!(tiered.check_source(&head, usize::MAX - 3), Err(ShortlistError::Shape(_))));
+        assert!(matches!(tiered.check_source(&head, 0), Err(ShortlistError::Screen(_))), "rows 4..8 are not rows 3..7");
+        // One sample spans one direction, whatever rank is asked for.
+        assert_eq!(Basis::calibrate(&[gaussian(92, 24)], 3, 4, 1).unwrap().rank(), 1);
+        assert_eq!(Basis::calibrate(&[gaussian(92, 24)], 3, 0, 1).unwrap().rank(), 3, "without a sweep the start is all there is");
+    }
+
     #[test]
     fn tiers_put_their_screens_side_by_side() {
         let (vocab, dim) = (96, 64);
@@ -1381,5 +1455,10 @@ mod tests {
         let other: Vec<Box<dyn Screen>> =
             vec![Box::new(ExactRows::new(&head, 0..16, 16.0).unwrap()), Box::new(QuantizedScreen::uniform(&self::head(1, 8, 32), 4).unwrap())];
         assert!(TieredScreen::new(other).is_err(), "tiers of two dimensions");
+        // What a quantizer says it stores is any number, and ends at the largest.
+        let most = QuantizedScreen::from_decoded(&head, 0..48, head.values()[..48 * dim].to_vec(), u64::MAX - 1, "a copy").unwrap();
+        assert_eq!(most.bytes_per_step(), u64::MAX);
+        let tiers: Vec<Box<dyn Screen>> = vec![Box::new(most), Box::new(ExactRows::new(&head, 48..96, 16.0).unwrap())];
+        assert_eq!(TieredScreen::new(tiers).unwrap().bytes_per_step(), u64::MAX);
     }
 }

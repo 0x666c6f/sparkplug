@@ -51,14 +51,16 @@ groups:
           description: "It restarted {{ $value }} times within an hour. The journal has how each run ended."
 
       # ------------------------------------------------------------------------ what clients see
+      # `for` and a short range: under load a request is turned away now and then, and its client comes again. One
+      # rejection is forgotten after two minutes. A server that goes on with it for five raises this.
       - alert: SparkplugRejecting
-        expr: increase(sparkplug_requests_total{outcome="rejected"}[10m]) > 0
+        expr: increase(sparkplug_requests_total{outcome="rejected"}[2m]) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "sparkplug on {{ $labels.instance }} turns requests away"
-          description: "The queue is full or the machine has no memory for another request (429), or the engine is not accepting (503). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time. sparkplug_memory_refused_total counts the ones refused for memory."
+          summary: "sparkplug on {{ $labels.instance }} keeps turning requests away"
+          description: "It has done so for 5 minutes and more. The queue is full or the machine has no memory for another request (429), or the server is stopping (503) or has failed (500). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time. sparkplug_memory_refused_total counts the ones refused for memory."
 
       # `for` and not a range of 10 minutes: a server that has been up for less than that would raise it at once.
       - alert: SparkplugBacklog
@@ -106,8 +108,8 @@ groups:
           summary: "Decode steps on {{ $labels.instance }} got slower"
           description: "A step of {{ $labels.streams }} streams at K = {{ $labels.k }} ({{ $labels.source }}) takes {{ $value | humanizePercentage }} of its time of the day before. Look for longer contexts, other load on the machine, a lower clock, then a new build."
 
-      # The stock drafter's first draft was accepted 65 % of the time on the baseline (SPEC.md §3.3).
-      # Its row pays from 22 % on with one stream, and from more with more (../README.md).
+      # The stock drafter's first draft was accepted 65 % of the time on the baseline (SPEC.md §3.3). With several
+      # streams it pays from 28 to 40 % on (../README.md).
       - alert: SparkplugDraftsRejected
         expr: |
           increase(sparkplug_mtp_accepted_total{position="0"}[1h])
@@ -117,7 +119,7 @@ groups:
           severity: warning
         annotations:
           summary: "The MTP drafts on {{ $labels.instance }} are mostly wrong"
-          description: "{{ $value | humanizePercentage }} of the first drafts are accepted, against 65 % measured on the baseline. The output stays right; the drafts cost more than they bring. Unusual text, or a broken drafter: compare with x_mtp_k = 0."
+          description: "{{ $value | humanizePercentage }} of the first drafts are accepted, against 65 % measured on the baseline. The output stays right, and the engine makes fewer drafts when they do not pay, but the speed they bring is gone. Unusual text, or a broken drafter: compare with x_mtp_k = 0."
 
       - alert: SparkplugLowMemory
         expr: |
@@ -155,7 +157,7 @@ groups:
           severity: warning
         annotations:
           summary: "Nobody knows whether {{ $labels.instance }} still answers right"
-          description: "The last self-check that passed was {{ $value | humanizeDuration }} ago. A check waits for a free slot like any other request, so the server may just be full; POST /selfcheck asks at once and says how it went."
+          description: "The last self-check that passed was {{ $value | humanizeDuration }} ago. A check waits for a free slot like any other request, so the server may just be full; POST /selfcheck (with the API key, if there is one) asks at once and says how it went."
 
       - alert: SparkplugNoKnownAnswers
         expr: sparkplug_self_check_prompts == 0

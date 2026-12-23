@@ -330,8 +330,8 @@ fn requests(lengths: &[(usize, u32)], k: u8) -> Vec<GenerateRequest> {
     lengths.iter().zip(0..).map(|(&(prompt, answer), seed)| GenerateRequest { k: Some(k), ..fixed(&text(seed, prompt), answer) }).collect()
 }
 
-/// Four requests at a time and in passes of a few tokens. The more of them decode, the fewer drafts each
-/// gets, and the last one alone has seven.
+/// Four requests at a time and in passes of a few tokens. A dense step program advances one slot, so each
+/// of them has a program to itself and drafts for itself, however many decode.
 #[test]
 fn requests_side_by_side_draft_each_for_itself() {
     let f = fixture(Favourites::Four);

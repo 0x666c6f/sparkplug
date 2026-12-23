@@ -42,12 +42,12 @@ use sparkplug_core::backend_v3::{SpkRowsAt, V3Call, V3Op};
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::numerics::f32_slice;
-use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore};
+use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
 
-use crate::check_tensors;
 use crate::dflash::{self, BoundDflash, DflashDims};
 use crate::hybrid::{spk_weight, SCREEN_CAP, SCREEN_MIN_RANK};
 use crate::rope::RopeParams;
+use crate::{check_layouts, check_tensors, context, fits, scale};
 
 mod kv;
 mod muse;
@@ -133,24 +133,32 @@ impl DenseDims {
             kv_heads: int("n_kv_heads")?,
             head_dim: int("head_dim")?,
             hidden: int("hidden_dim")?,
-            eps: v["norm_eps"].as_f64().unwrap_or(1e-5) as f32,
-            max_context: v["max_position_embeddings"].as_u64().unwrap_or(MAX_CONTEXT_CAP as u64).min(MAX_CONTEXT_CAP as u64) as u32,
+            eps: scale(&v["norm_eps"], "norm_eps", 1e-5)?,
+            max_context: context(&v, MAX_CONTEXT_CAP)?,
             rope: RopeParams::from_params(&v)?,
             block: if v["block"].is_null() { None } else { Some(MuseBlock::from_params(&v["block"], layers)?) },
             drafter: None,
             kv_ring: 0,
             bos: if v["bos_token_id"].is_null() { BOS } else { token(&v["bos_token_id"])? },
-            eos: match v["eos_token_ids"].as_array() {
-                None => vec![EOS],
-                Some(ids) => ids.iter().map(token).collect::<Result<_, _>>()?,
+            eos: match &v["eos_token_ids"] {
+                Value::Null => vec![EOS],
+                Value::Array(ids) => ids.iter().map(token).collect::<Result<_, _>>()?,
+                x => return Err(ArchError::BadShape(format!("params.json: eos_token_ids is {x}, expected a list of token ids"))),
             },
         };
-        if d.layers == 0 || d.q_heads == 0 || d.kv_heads == 0 || d.q_heads % d.kv_heads != 0 {
+        if d.d_model == 0 || d.hidden == 0 {
+            return Err(ArchError::BadShape(format!("params.json: dim is {} and hidden_dim {}", d.d_model, d.hidden)));
+        }
+        // A tensor names its layer in 16 bits, and one value of them is that of a tensor without a layer.
+        if d.layers == 0 || d.layers > LAYER_GLOBAL as u32 || d.q_heads == 0 || d.kv_heads == 0 || d.q_heads % d.kv_heads != 0 {
             return Err(ArchError::BadShape(format!("{} q heads over {} KV heads in {} layers", d.q_heads, d.kv_heads, d.layers)));
         }
         if d.head_dim == 0 || d.head_dim % 2 != 0 {
             return Err(ArchError::BadShape(format!("head_dim {} is not even", d.head_dim)));
         }
+        fits("dim", &[d.d_model])?;
+        fits("n_heads and head_dim", &[d.q_heads, d.head_dim])?;
+        fits("n_layers, n_kv_heads and head_dim", &[d.layers, d.kv_heads, d.head_dim])?;
         if d.eos.is_empty() || d.eos.iter().chain([&d.bos]).any(|&t| t >= d.vocab) {
             return Err(ArchError::BadShape(format!("special tokens {} and {:?} in a vocabulary of {}", d.bos, d.eos, d.vocab)));
         }
@@ -231,7 +239,8 @@ impl DenseArch {
             max_window_k: max_k,
             bos: dims.bos,
             eos: dims.eos[0],
-            // Muse-Glimmer's chat format is not one this engine renders.
+            // Muse-Glimmer's chat format is no `ChatDialect`: `serve` renders it by the artifact's own format
+            // (`sparkplug_format::chat`), and `run` and `bench` render no chat format.
             dialect: if dims.block.is_some() { ChatDialect::Raw } else { ChatDialect::MistralV15 },
         };
         DenseArch { id, spec, dims, screen, packed }
@@ -244,6 +253,7 @@ impl DenseArch {
             return Err(ArchError::Unsupported(format!("binding recipe {} to an artifact of recipe {}", recipe.name(), weights.recipe().name())));
         }
         check_tensors(self, weights)?;
+        check_layouts(self, weights)?;
         let d = &self.dims;
         let get = |role: TensorRole, layer: Option<u16>| -> Result<TensorView<'_>, ArchError> {
             weights.tensor(role, layer).map_err(|e| ArchError::MissingTensor(format!("{role:?} layer {layer:?}: {e}")))
@@ -273,12 +283,10 @@ impl DenseArch {
         let s = |name: &str| scratch.get(name);
         let opt = |name: &str| scratch.buffers.get(name).map(|b| b.dev).unwrap_or(0);
         let step_rows = scratch.buffers.get("logits").map(|b| (b.bytes / (d.vocab as u64 * F32)) as u32).unwrap_or(1);
-        if d.kv_ring != 0 {
-            let rows = scratch.buffers.get("x").map_or(1, |b| b.bytes / bf16_rows(1, d.d_model)) as u32;
-            if d.kv_ring < d.kv_ring_rows(rows) {
-                let why = format!("a ring of {} KV rows, and passes of {rows} rows need {}", d.kv_ring, d.kv_ring_rows(rows));
-                return Err(ArchError::Unsupported(why));
-            }
+        let pass_rows = scratch.buffers.get("x").map_or(1, |b| b.bytes / bf16_rows(1, d.d_model)) as u32;
+        if d.kv_ring != 0 && d.kv_ring < d.kv_ring_rows(pass_rows) {
+            let why = format!("a ring of {} KV rows, and passes of {pass_rows} rows need {}", d.kv_ring, d.kv_ring_rows(pass_rows));
+            return Err(ArchError::Unsupported(why));
         }
         let bufs = Bufs {
             x: s("x")?,
@@ -297,6 +305,7 @@ impl DenseArch {
             win_ids: s("win_ids")?,
             win_tree: s("win_tree")?,
             win_moves: s("win_moves")?,
+            pass_rows,
             step_rows,
         };
         let (embed, head, inv_freq) = (w(TensorRole::EmbedTok, None)?, w(TensorRole::HeadInt4, None)?, addr(TensorRole::RopeInvFreq, None)?);
@@ -465,6 +474,8 @@ struct Bufs {
     win_ids: Dev,
     win_tree: Dev,
     win_moves: Dev,
+    /// Rows of the largest pass: those `x` holds.
+    pass_rows: u32,
     /// Rows `logits`, `fin` and the window buffers hold.
     step_rows: u32,
 }
@@ -594,6 +605,14 @@ impl BoundDense {
             ..Default::default()
         };
         sink.launch_dense(&DenseCall::GqaKv(&a))?;
+        Ok(())
+    }
+
+    /// The scratch has room for the `rows` rows of a prefill pass.
+    fn check_pass(&self, rows: u32) -> Result<(), ArchError> {
+        if rows > self.bufs.pass_rows {
+            return Err(ArchError::Unsupported(format!("a pass of {rows} rows (scratch holds {})", self.bufs.pass_rows)));
+        }
         Ok(())
     }
 
@@ -834,6 +853,7 @@ impl BoundArch for BoundDense {
         if !self.packs_prefill() || prefill.prompts().iter().any(|p| p.mtp) {
             return Err(ArchError::Unsupported("packed prefill requires plain dense GQA".into()));
         }
+        self.check_pass(prefill.rows())?;
         let pass = Pass::Prefill(PrefillRows { len: prefill.rows(), ..prefill.prompts()[0] });
         let segments = prefill.segments().map(|s| (Pass::Prefill(s.prompt), s.slot(&self.control), s.first));
         self.plain_trunk(pass, segments, sink)
@@ -843,6 +863,7 @@ impl BoundArch for BoundDense {
         if rows.len == 0 {
             return Err(ArchError::Unsupported("empty prefill pass".into()));
         }
+        self.check_pass(rows.len)?;
         let (pass, drafter) = (Pass::Prefill(rows), self.drafter(rows.mtp)?);
         self.trunk(pass, drafter, sink)?;
         let at = self.rows_at(pass);
@@ -858,7 +879,7 @@ impl BoundArch for BoundDense {
 
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let drafter = self.drafter(shape.drafter != Drafter::Off)?;
-        if shape.entries as u32 > MAX_STEP_ENTRIES {
+        if shape.entries as u32 != MAX_STEP_ENTRIES {
             return Err(ArchError::Unsupported(format!("a dense step program of {} slots (K15 and K16 take one)", shape.entries)));
         }
         let rows = 1 + shape.k as u32;

@@ -37,7 +37,8 @@ impl Interval {
             let windows = after("Drafted: ")?.split(' ').next()?.parse::<f64>().ok()? / 2.0;
             let rates: Vec<f64> = after("Per-position acceptance rate: ")?.split(", ").map_while(|r| r.parse().ok()).collect();
             let [first, both] = rates[..] else { return None };
-            (windows > 0.0).then_some(Interval { from: to - LOG_SECONDS, to, windows, right: [first * windows, both * windows] })
+            let shares = rates.iter().all(|r| (0.0..=1.0).contains(r));
+            (windows > 0.0 && shares).then_some(Interval { from: to - LOG_SECONDS, to, windows, right: [first * windows, both * windows] })
         };
         log.lines().filter_map(one).collect()
     }
@@ -230,9 +231,11 @@ mod tests {
                    acceptance rate: 56.8%\n\
                    (APIServer pid=1) INFO 12-20 22:03:54 [loggers.py:1] Engine 000: Running: 4 reqs\n\
                    INFO 12-20 22:03:54 [metrics.py:136] SpecDecoding metrics: Drafted: 0 tokens, Per-position acceptance rate: 0.0, 0.0, Avg\n\
-                   INFO 12-20 22:04:04 [metrics.py:136] SpecDecoding metrics: Drafted: 30 tokens, Per-position acceptance rate: 0.6, 0.4, 0.3, Avg\n";
+                   INFO 12-20 22:04:04 [metrics.py:136] SpecDecoding metrics: Drafted: 30 tokens, Per-position acceptance rate: 0.6, 0.4, 0.3, Avg\n\
+                   INFO 12-20 22:04:14 [metrics.py:136] SpecDecoding metrics: Drafted: 30 tokens, Per-position acceptance rate: nan, nan, Avg\n\
+                   INFO 12-20 22:04:24 [metrics.py:136] SpecDecoding metrics: Drafted: 30 tokens, Per-position acceptance rate: 1.6, 0.4, Avg\n";
         let to = f64::from(((20 * 24 + 22) * 60 + 3) * 60 + 44);
-        // Three drafts, or none, are not what this is for.
+        // Three drafts, or none, are not what this is for, and one line with a rate that is none would spoil the fit.
         assert_eq!(Interval::logged(log), [Interval { from: to - 10.0, to, windows: 22.0, right: [0.682 * 22.0, 0.455 * 22.0] }]);
     }
 }

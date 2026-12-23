@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import re
 import sys
 import time
@@ -58,8 +59,8 @@ class NotApplicable(Exception):
     """The check does not concern this server as it is set up."""
 
 
-MISSHAPEN = (AttributeError, IndexError, KeyError, TypeError, ValueError)
-"""What reading a reply raises when it is not shaped as it should be."""
+MISSHAPEN = (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError)
+"""What reading a reply raises when it is not shaped as it should be, or has a number that no float can hold."""
 
 
 # --- Shapes -------------------------------------------------------------------------------------
@@ -117,7 +118,7 @@ def some_text(value) -> bool:
 
 
 def a_log_probability(value) -> bool:
-    return type(value) in (int, float) and value <= 1e-4
+    return type(value) in (int, float) and -math.inf < value <= 1e-4
 
 
 def a_recent_time(value) -> bool:
@@ -354,7 +355,7 @@ def adds_up(usage: dict, *parts: str):
 def json_object(text: str, what: str) -> dict:
     """The JSON object a text must be. Raises what the runner reports as a failure."""
     try:
-        value = json.loads(text)
+        value = kit.read_json(text)
     except ValueError:
         raise kit.RunFailed(f"{what} is not JSON: {shown(text)}") from None
     if not isinstance(value, dict):
@@ -872,7 +873,7 @@ def completions_stream(s: Suite):
     events = s.events(COMPLETIONS, {**ask, "stream_options": {"include_usage": True}})
     if not events or events[-1].data != "[DONE]":
         yield "the stream does not end with [DONE]"
-    chunks = [json.loads(event.data) for event in events if event.data != "[DONE]"]
+    chunks = [kit.read_json(event.data) for event in events if event.data != "[DONE]"]
     if any(chunk.get("object") != "text_completion" for chunk in chunks):
         yield "a chunk's `object` is not \"text_completion\""
     if len({chunk.get("id") for chunk in chunks}) != 1:
@@ -1009,7 +1010,7 @@ def replay(events: list[kit.SseEvent]) -> tuple[dict | None, list[str]]:
         if event.data == "[DONE]":
             problems.append("[DONE] ends chat streams, not these")
             continue
-        body = json.loads(event.data)
+        body = kit.read_json(event.data)
         bodies.append(body)
         if event.name != body.get("type"):
             problems.append(f"event {number} is named {shown(event.name)} and has the type {shown(body.get('type'))}")
@@ -1051,7 +1052,24 @@ def replay(events: list[kit.SseEvent]) -> tuple[dict | None, list[str]]:
                 problems.append(f"the deltas of {what} read {shown(pieces.get(place, ''))}, their end {shown(whole)}")
     if [done.get(index) for index in range(len(items))] != final["output"]:
         problems.append("the items that were streamed are not the final response's output")
+    for index, item in done.items():
+        for place, text in texts_of(index, item).items():
+            if pieces.get(place, "") != text:
+                problems.append(f"the deltas of {place[2]} read {shown(pieces.get(place, ''))}, item {index} {shown(text)}")
     return final, problems
+
+
+def texts_of(index: int, item) -> dict[tuple, str]:
+    """The texts of a finished item that a stream sends in pieces, by the place its deltas name."""
+    if not isinstance(item, dict):
+        return {}
+    if item.get("type") == "function_call":
+        return {(index, None, "function_call_arguments"): item.get("arguments")}
+    parts = item.get("content") if isinstance(item.get("content"), list) else []
+    return {
+        (index, number, part.get("type")): part["text"]
+        for number, part in enumerate(parts) if isinstance(part, dict) and "text" in part
+    }
 
 
 @check("responses.items")
@@ -1337,7 +1355,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     checks, left_out = select(args.only, args.wire_only)
     if args.list:
-        print(kit.table(["Check", "What must hold"], [[f"`{one.name}`", one.about] for one in checks]))
+        kit.say(kit.table(["Check", "What must hold"], [[f"`{one.name}`", one.about] for one in checks]))
         return kit.OK
     report = kit.Report("parity", args)
     target = kit.target_of(args)

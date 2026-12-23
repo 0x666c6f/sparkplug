@@ -140,7 +140,7 @@ pub struct GraphPolicy {
     /// `--max-concurrency`.
     pub max_concurrency: u32,
     pub precapture: Precapture,
-    /// `--allow-eager`: a default graph that cannot be captured runs eagerly instead of failing.
+    /// When set, a default graph that cannot be captured runs eagerly instead of failing.
     pub allow_eager: bool,
     /// The levers applied to every launch list.
     pub levers: Levers,
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn batches_pad_to_the_next_graph_size_and_split_above_eight() {
+    fn batches_pad_to_the_next_graph_size_and_nine_to_sixteen_are_one_launch() {
         let p = GraphPolicy::default();
         // Two slots verify the longest draft either holds.
         assert_eq!(p.plan(2, &[1, 2]), [PlannedLaunch { key: GraphKey::batched(2, 2, 2, HeadMode::Screen), first: 0, live: 2 }]);

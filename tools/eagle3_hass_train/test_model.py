@@ -246,6 +246,13 @@ class TestTrunkHooks(unittest.TestCase):
             FrozenTrunkHooks(**self._tensors(head_ids=ids[:0], lm_head=torch.zeros(0, a.d_model)))
         self.assertEqual(FrozenTrunkHooks(**self._tensors(head_ids=ids.int())).head_ids.dtype, torch.int64)
 
+    def test_bit_patterns_are_not_taken_for_values(self) -> None:
+        """NumPy has no BF16, so that a table read with it is one of integers until someone views it as BF16."""
+        for name in ("embed", "lm_head", "router_bias", "expert_w1", "expert_w2"):
+            patterns = self._tensors()[name].to(torch.bfloat16).view(torch.int16)
+            with self.subTest(name), self.assertRaisesRegex(ValueError, f"{name} of the trunk is torch.int16"):
+                FrozenTrunkHooks(**self._tensors(**{name: patterns}))
+
     def test_half_of_the_experts_are_not_taken_for_none(self) -> None:
         for name in ("expert_w1", "expert_w2"):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "belong together"):
@@ -319,11 +326,49 @@ class TestDrafter(_InTempDir):
             for bf16 in (False, True):
                 seen: List[int] = []
                 table = mock.MagicMock(wraps=hooks.expert_w1)
-                table.__getitem__.side_effect = lambda ids: (seen.extend(ids.tolist()), hooks.expert_w1[ids])[1]
+                table.__getitem__.side_effect = lambda e: (seen.append(e), hooks.expert_w1[e])[1]
                 watched = mock.Mock(router_bias=hooks.router_bias, expert_w1=table, expert_w2=hooks.expert_w2)
                 with self.subTest(low=low, autocast=bf16), torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
                     layer._routed_moe(x, watched)
                     self.assertEqual(set(seen), picked)
+
+    def test_the_backward_pass_keeps_no_copy_of_an_expert(self) -> None:
+        """One is 12.6 MB at full size, where a pass over 4 x 1,024 tokens has some 40,000 routes."""
+        a = Eagle3Arch.tiny()
+        layer = Eagle3ThreeTapDrafter(a).mtp_layers[0]
+        hooks = FrozenTrunkHooks.random_synthetic(a, torch.device("cpu"))  # in BF16, as a trunk has them
+        own = {t.untyped_storage().data_ptr() for t in (hooks.expert_w1, hooks.expert_w2)}
+        experts, copies = 0, []
+
+        def keep(t: "torch.Tensor") -> "torch.Tensor":
+            nonlocal experts
+            if set(t.shape[-2:]) == {a.n_mid, a.k_lat}:
+                experts += 1
+                if t.untyped_storage().data_ptr() not in own:
+                    copies.append(tuple(t.shape))
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+            layer._routed_moe(torch.randn(3, 5, a.d_model), hooks)  # 30 routes, so that no table of rows is as large as a matrix
+        self.assertGreater(experts, 0)
+        self.assertEqual(copies, [])
+
+    def test_a_small_gradient_is_as_exact_as_a_large_one(self) -> None:
+        """A step's loss is a mean over thousands of rows. FP16 would leave the gradient of one a digit or two, or none."""
+        model, hooks, tokens, taps = golden_case()
+        for bf16 in (False, True):
+            grads = []
+            for scale in (1.0, 2.0**-20):
+                model.zero_grad()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                    normed, _ = model.forward_block(tokens, model.fuse_taps(*taps.unbind(dim=2)), hooks)
+                    loss = model.project_logits(normed, hooks).logsumexp(dim=-1).sum()
+                (loss * scale).backward()
+                grads.append({name: weight.grad / scale for name, weight in model.named_parameters()})
+            differ = [name for name, grad in grads[0].items() if not torch.equal(grad, grads[1][name])]
+            with self.subTest(autocast=bf16):
+                self.assertGreater(min(float(grad.abs().max()) for grad in grads[0].values()), 0.0)
+                self.assertEqual(differ, [])
 
     def test_a_drafter_that_is_not_finite_is_not_exported(self) -> None:
         path = self.dir / "drafter.safetensors"

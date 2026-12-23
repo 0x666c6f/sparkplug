@@ -221,7 +221,7 @@ impl Sampler {
         if input.lost > 0 {
             self.table.lost();
         }
-        input.events.iter().for_each(|e| self.take(e));
+        input.events.iter().for_each(|e| self.take(&e.read_at(now)));
         if self.program.end + LATE < now {
             self.flush();
         }
@@ -364,7 +364,7 @@ impl Sampler {
     fn second(&mut self, ending: &Ending) {
         let now = self.now;
         let running = (self.sensed.active + self.sensed.queued) as usize;
-        self.table.reconcile(now, running, std::mem::take(&mut self.unsure), ending);
+        self.table.reconcile(now, [self.sensed.active, self.sensed.queued], std::mem::take(&mut self.unsure), ending);
         self.table.percentiles();
         self.minute = self.steps.minute(now);
         self.first_tokens = self.table.first_tokens(now);
@@ -389,7 +389,7 @@ impl Sampler {
         let silent = silent.map(|longest| longest.min(self.silence + self.now.saturating_sub(looked).min(2 * SECOND)));
         self.silence = silent.unwrap_or(0);
         // One that waits for a place waits for the engine as long as there is one, and then for the clients of those that run.
-        let [active, queued] = self.table.counts();
+        let [active, queued] = self.counts();
         let full = active >= self.facts.max_concurrency.min(self.facts.slots);
         let unread = active > 0 && (queued == 0 || full) && !self.table.waits_for_the_engine(HELD_FOR_A_CLIENT);
         // A graph that was captured in the same second explains a long step, and is counted once the step is on record.
@@ -484,10 +484,18 @@ impl Sampler {
         Some(Bandwidth { step_bytes, bytes_per_s, of_peak: self.facts.peak_bytes_per_s.map(|peak| bytes_per_s / peak), basis })
     }
 
+    /// Requests that run, and requests that wait. An engine that tells of none before it runs still counts those that wait, and so it
+    /// does where the table does not have them all.
+    fn counts(&self) -> [u32; 2] {
+        if self.tells_waiting && !self.table.partial() {
+            self.table.counts()
+        } else {
+            [self.sensed.active, self.sensed.queued]
+        }
+    }
+
     fn load(&self) -> Load {
-        // An engine that tells of no request before it runs still counts those that wait.
-        let [active, queued] = if self.tells_waiting { self.table.counts() } else { [self.sensed.active, self.sensed.queued] };
-        let f = &self.facts;
+        let ([active, queued], f) = (self.counts(), &self.facts);
         let streams_per_step = self.minute.streams_per_step;
         Load { active, queued, max_concurrency: f.max_concurrency, slots: f.slots, slots_leased: self.sensed.leased, streams_per_step }
     }

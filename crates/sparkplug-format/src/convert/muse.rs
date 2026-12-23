@@ -31,7 +31,7 @@
 use serde_json::{json, Value};
 use sparkplug_core::RecipeId;
 
-use super::dense::{arch_name, canonical, DenseDims, SourceLayout, HF_INERT};
+use super::dense::{arch_name, canonical, DenseDims, SourceLayout, HF_INERT, MOST_LAYERS};
 use super::inventory::Dims;
 use super::keys::{eos_ids, Keys};
 use super::muse_packed;
@@ -207,6 +207,9 @@ pub fn canonical_from_config(json: &[u8], generation: Option<&[u8]>) -> Result<V
     }
 
     let layers = t.need_int("num_hidden_layers")?;
+    if layers > MOST_LAYERS {
+        return t.shape_error(format!("{layers} layers"));
+    }
     let shape = [
         t.need_int("hidden_size")?,
         layers,
@@ -217,6 +220,9 @@ pub fn canonical_from_config(json: &[u8], generation: Option<&[u8]>) -> Result<V
         t.need_int("vocab_size")?,
     ];
     let max = t.int("max_position_embeddings")?.unwrap_or(131_072);
+    if max == 0 {
+        return t.shape_error("a context of 0 tokens");
+    }
     if t.get("rope_parameters").is_none() && t.get("rope_theta").is_none() {
         return t.refuse("no `rope_parameters`: the base of the rotation is not known");
     }
@@ -261,7 +267,9 @@ pub fn canonical_from_config(json: &[u8], generation: Option<&[u8]>) -> Result<V
     }
     .checked(&t)?;
 
-    let mut p = canonical(arch_name(&c)?, shape, number(&t, "rms_norm_eps", 1e-5)?, &rope, max, false);
+    let eps = number(&t, "rms_norm_eps", 1e-5)?;
+    t.factor("rms_norm_eps")?;
+    let mut p = canonical(arch_name(&c)?, shape, eps, &rope, max, false);
     p["block"] = block.to_canonical();
     p["bos_token_id"] = json!(t.int("bos_token_id")?.unwrap_or(200_000));
     p["eos_token_ids"] = json!(eos_ids(&t, generation)?);

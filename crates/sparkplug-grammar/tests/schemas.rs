@@ -214,11 +214,19 @@ fn the_names_of_an_object_may_be_any() {
         r#"{"anyOf": [{"const": "a"}, {"type": "string"}]}"#,
         r##"{"$ref": "#"}"##,
         r##"{"allOf": [{"$ref": "#"}, {"$ref": "#/propertyNames/allOf/0"}]}"##,
+        // Any but the empty one, and the empty one.
+        r#"{"anyOf": [{"minLength": 1}, {"const": ""}]}"#,
+        r#"{"anyOf": [{"maxLength": 0}, {"type": "string", "minLength": 1}], "allOf": [{"minLength": 0}]}"#,
     ] {
         let schema = format!(r#"{{"additionalProperties": {{"type": ["integer", "string"]}}, "propertyNames": {any}}}"#);
         check(&schema, &["{}", r#"{"a":1,"":2,"😀":"x"}"#, "1", "\"a\""], &[r#"{"a":null}"#, r#"{"a":1,"a":1}"#]);
     }
-    for but_none in [r#"{"minLength": 1}"#, r#"{"allOf": [{"type": "string"}, {"minLength": 1}]}"#, r#"{"anyOf": [{"minLength": 1}, {"minLength": 2}]}"#] {
+    for but_none in [
+        r#"{"minLength": 1}"#,
+        r#"{"allOf": [{"type": "string"}, {"minLength": 1}]}"#,
+        r#"{"anyOf": [{"minLength": 1}, {"minLength": 2}]}"#,
+        r#"{"anyOf": [{"minLength": 1}, {"const": ""}], "minLength": 1}"#,
+    ] {
         let schema = format!(r#"{{"propertyNames": {but_none}, "properties": {{"a": {{"type": "integer"}}}}}}"#);
         check(&schema, &["{}", r#"{"a":1," ":2}"#, r#"{"b":null}"#, "1"], &[r#"{"":1}"#, r#"{"a":1,"":1}"#, r#"{"a":null}"#]);
     }
@@ -507,6 +515,10 @@ fn a_number_is_one_that_a_double_can_hold() {
         &["1e308", "-1.7976931348623157e308", &written_out(292), "1e-400", "0e99999"],
         &["1.7976931348623158e308", "1e309", "-2e308", &written_out(293), "1e99999"],
     );
+    // One that a schema spells out as well, also within a container.
+    let listed = r#"{"enum": [1e400, 1, [1e309], [2], {"a": -1e309}, 1.7976931348623157e308]}"#;
+    let refused = ["1e400", "10e399", "[1e309]", r#"{"a":-1e309}"#, "-1", "[1]"];
+    check_with(&GrammarOptions::complete(), listed, &["1", "[2]", "1.7976931348623157e308"], &refused);
 }
 
 #[test]

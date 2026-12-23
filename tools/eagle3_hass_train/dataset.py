@@ -3,7 +3,7 @@
 Shard layout (.e3hs, little-endian):
   Header (64 bytes):
     magic        : 4s   = b"E3HS"
-    version      : u32  = 1
+    version      : u32  = 1, or 2 for a shard with prompt_lens
     d_model      : u32  (e.g. 3072)
     top_k        : u32  (e.g. 64)
     n_taps       : u32  (3 for {2, 20, 39})
@@ -15,6 +15,9 @@ Shard layout (.e3hs, little-endian):
     reserved     : 16s  (zeros)
   Arrays (contiguous, immediately following header):
     seq_offsets        : int64  [num_seqs + 1]
+    prompt_lens        : int64  [num_seqs]        (version 2 only)
+                         how many tokens at the start of each sequence the trunk was given: the first that it wrote
+                         itself is tokens[prompt_len]. A shard of version 1 does not say, and a reader takes 0
     tokens             : int32  [total_tokens]
                          tokens[i] is what the trunk read at row i, not what it answered. The teacher's logits of row i
                          are for the token after it, tokens[i + 1], as in the SPK3TAPS files of
@@ -38,7 +41,7 @@ import operator
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -54,8 +57,10 @@ except ImportError:  # pragma: no cover
     HAS_TORCH = False
 
 
+LONG_SEQUENCES = ("error", "truncate", "skip")  # what becomes of a sequence of more than max_seq_len tokens
 SHARD_MAGIC = b"E3HS"
 SHARD_VERSION = 1
+SHARD_VERSION_PROMPTS = 2  # with prompt_lens
 HEADER_STRUCT = struct.Struct("<4sIIIIQQIII16s")
 assert HEADER_STRUCT.size == 64
 
@@ -68,11 +73,13 @@ class ShardHeader:
     num_seqs: int
     total_tokens: int
     taps: Tuple[int, int, int] = (2, 20, 39)
+    version: int = SHARD_VERSION
 
     @property
     def file_bytes(self) -> int:
         per_token = 4 + 2 * self.n_taps * self.d_model + 6 * self.top_k
-        return HEADER_STRUCT.size + 8 * (self.num_seqs + 1) + self.total_tokens * per_token
+        per_seq = 16 if self.version == SHARD_VERSION_PROMPTS else 8
+        return HEADER_STRUCT.size + 8 + per_seq * self.num_seqs + self.total_tokens * per_token
 
 
 def _token_ids(name: str, ids: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
@@ -86,7 +93,11 @@ def _token_ids(name: str, ids: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray
 
 
 class ShardWriter:
-    """Buffers on-policy sequences and writes one contiguous .e3hs mmap shard."""
+    """Buffers on-policy sequences and writes one contiguous .e3hs mmap shard.
+
+    With a prompt_len for its sequences the shard is of version 2, and without one of version 1, byte for byte the
+    file that this wrote before there were prompt lengths.
+    """
 
     def __init__(
         self,
@@ -105,6 +116,7 @@ class ShardWriter:
         self._taps_u16: List[np.ndarray] = []
         self._topk_ids: List[np.ndarray] = []
         self._topk_logits: List[np.ndarray] = []
+        self._prompt_lens: List[int] = []  # as many as there are sequences, or none
         self._offsets: List[int] = [0]
 
     def add_sequence(
@@ -113,14 +125,25 @@ class ShardWriter:
         taps: np.ndarray,
         teacher_topk_ids: np.ndarray,
         teacher_topk_logits: np.ndarray,
+        prompt_len: Optional[int] = None,
     ) -> None:
         """Append one trajectory of length L. The writer keeps copies, so that the caller can fill its arrays again.
 
-        taps may be uint16 (raw BF16 bit patterns) or floating point (rounded to BF16).
+        taps may be uint16 (raw BF16 bit patterns) or floating point (rounded to BF16). prompt_len is how many of the
+        tokens the trunk was given, 0 to L: all sequences of a shard have one, or none has.
         """
         length = np.shape(tokens)[0] if np.ndim(tokens) == 1 else 0
         if length == 0:
             raise ValueError(f"tokens must be 1D non-empty, got {np.shape(tokens)}")
+        if prompt_len is not None:
+            try:
+                prompt_len = operator.index(prompt_len)
+            except TypeError:
+                raise ValueError(f"prompt_len must be a whole number of tokens, not {prompt_len!r}") from None
+            if not 0 <= prompt_len <= length:
+                raise ValueError(f"prompt_len is {prompt_len}, and the sequence has {length} tokens")
+        if self._tokens and (prompt_len is None) != (not self._prompt_lens):
+            raise ValueError("a shard has the prompt_len of every sequence or of none: its readers go by its version")
         tok = _token_ids("tokens", tokens, (length,))
         ids = _token_ids("teacher_topk_ids", teacher_topk_ids, (length, self.top_k))
 
@@ -145,6 +168,8 @@ class ShardWriter:
         self._taps_u16.append(taps_u16)
         self._topk_ids.append(ids)
         self._topk_logits.append(logits)
+        if prompt_len is not None:
+            self._prompt_lens.append(prompt_len)
         self._offsets.append(self._offsets[-1] + length)
 
     def write(self, path: Union[str, Path]) -> Path:
@@ -156,7 +181,7 @@ class ShardWriter:
         out = Path(path)
         hdr = HEADER_STRUCT.pack(
             SHARD_MAGIC,
-            SHARD_VERSION,
+            SHARD_VERSION_PROMPTS if self._prompt_lens else SHARD_VERSION,
             self.d_model,
             self.top_k,
             self.n_taps,
@@ -170,6 +195,7 @@ class ShardWriter:
         with atomic_write(out) as f:
             f.write(hdr)
             f.write(np.asarray(self._offsets, dtype="<i8"))
+            f.write(np.asarray(self._prompt_lens, dtype="<i8"))  # nothing in version 1
             for dtype, parts in (
                 ("<i4", self._tokens),
                 ("<u2", self._taps_u16),
@@ -179,6 +205,80 @@ class ShardWriter:
                 for part in parts:
                     f.write(np.ascontiguousarray(part, dtype=dtype))
         return out
+
+
+def write_shard_in_blocks(
+    path: Union[str, Path],
+    d_model: int,
+    top_k: int,
+    taps: Tuple[int, int, int],
+    lengths: Sequence[int],
+    prompt_lens: Optional[Sequence[int]],
+    tokens: Iterable[np.ndarray],
+    taps_u16: Iterable[np.ndarray],
+    teacher_topk_ids: Iterable[np.ndarray],
+    teacher_topk_logits: Iterable[np.ndarray],
+) -> Path:
+    """Writes one .e3hs shard whose rows come in blocks, so that no more than a block of them is in memory.
+
+    `lengths` are the tokens of each sequence, and `prompt_lens` how many of them were given to the trunk, or None for a
+    shard of version 1. The four iterables are read one after the other, as the file has its arrays: each gives blocks of
+    rows, of any sizes, that together are the rows of all sequences in order. Tokens and ids are integers, taps BF16 bit
+    patterns in uint16, logits float16. The values are held to what ShardWriter holds them to, and the file takes the
+    place of `path` only when all of it is written: an error leaves no trace of it.
+    """
+    lengths = [operator.index(n) for n in lengths]
+    total = sum(lengths)
+    if not lengths or min(lengths) < 1:
+        raise ValueError("a shard has one sequence or more, each of one token or more")
+    if min(d_model, top_k) < 1 or len(taps) != 3 or min(taps) < 0:
+        raise ValueError(f"no shard has d_model={d_model}, top_k={top_k}, taps={taps}")
+    if prompt_lens is not None:
+        prompt_lens = [operator.index(p) for p in prompt_lens]
+        if len(prompt_lens) != len(lengths) or any(not 0 <= p <= n for p, n in zip(prompt_lens, lengths)):
+            raise ValueError("prompt_lens are one for each sequence, from 0 to its length")
+
+    def ids(name: str, block: np.ndarray) -> np.ndarray:
+        if block.dtype.kind not in "iu" or (block.size and (block.min() < 0 or block.max() > np.iinfo(np.int32).max)):
+            raise ValueError(f"{name} must be token ids: integers from 0 to 2**31 - 1")
+        return block.astype("<i4")
+
+    def bits(name: str, block: np.ndarray) -> np.ndarray:
+        if block.dtype != np.uint16:
+            raise ValueError(f"{name} must be BF16 bit patterns in uint16, not {block.dtype}")
+        if ((block & 0x7F80) == 0x7F80).any():
+            raise ValueError(f"{name} that are not finite in BF16")
+        return block.astype("<u2")
+
+    def logits(name: str, block: np.ndarray) -> np.ndarray:
+        if block.dtype != np.float16:
+            raise ValueError(f"{name} must be float16, not {block.dtype}")
+        if not (block < np.inf).all():
+            raise ValueError(f"{name} that are not numbers, or beyond float16")
+        return block.astype("<f2")
+
+    version = SHARD_VERSION if prompt_lens is None else SHARD_VERSION_PROMPTS
+    out = Path(path)
+    with atomic_write(out) as f:
+        f.write(HEADER_STRUCT.pack(SHARD_MAGIC, version, d_model, top_k, 3, len(lengths), total, *taps, b"\x00" * 16))
+        f.write(np.concatenate([[0], np.cumsum(lengths)]).astype("<i8"))
+        f.write(np.asarray(prompt_lens or [], dtype="<i8"))
+        for name, blocks, row, checked in (
+            ("tokens", tokens, (), ids),
+            ("taps", taps_u16, (3, d_model), bits),
+            ("teacher_topk_ids", teacher_topk_ids, (top_k,), ids),
+            ("teacher_topk_logits", teacher_topk_logits, (top_k,), logits),
+        ):
+            rows = 0
+            for block in blocks:
+                block = np.asarray(block)
+                if block.shape[1:] != row:
+                    raise ValueError(f"a block of {name} has the shape {block.shape}, and a row of them {row}")
+                f.write(checked(name, block))
+                rows += len(block)
+            if rows != total:
+                raise ValueError(f"{rows} rows of {name} for sequences of {total} tokens")
+    return out
 
 
 class MmapShard:
@@ -205,7 +305,7 @@ class MmapShard:
         ) = HEADER_STRUCT.unpack(raw_hdr)
         if magic != SHARD_MAGIC:
             raise ValueError(f"Invalid shard magic {magic!r} in {self.path}")
-        if version != SHARD_VERSION:
+        if version not in (SHARD_VERSION, SHARD_VERSION_PROMPTS):
             raise ValueError(f"Unsupported shard version {version} in {self.path}")
 
         self.header = ShardHeader(
@@ -215,7 +315,9 @@ class MmapShard:
             num_seqs=num_seqs,
             total_tokens=total_tokens,
             taps=(t0, t1, t2),
+            version=version,
         )
+        self.knows_prompts = version == SHARD_VERSION_PROMPTS
 
         if reserved.strip(b"\x00") or min(d_model, top_k, n_taps, num_seqs) < 1 or total_tokens < num_seqs:
             raise ValueError(f"Corrupt shard header in {self.path}: {self.header}")
@@ -227,6 +329,7 @@ class MmapShard:
         self._at = HEADER_STRUCT.size
         # In memory, since every sequence is found through them
         self.seq_offsets = np.array(self._array("<i8", (num_seqs + 1,)))
+        self.prompt_lens = np.array(self._array("<i8", (num_seqs,))) if self.knows_prompts else np.zeros(num_seqs, dtype=np.int64)
         self.tokens = self._array("<i4", (total_tokens,))
         self.taps_u16 = self._array("<u2", (total_tokens, n_taps, d_model))
         self.teacher_topk_ids = self._array("<i4", (total_tokens, top_k))
@@ -236,6 +339,9 @@ class MmapShard:
         if starts[0] != 0 or ends[-1] != total_tokens or not (starts < ends).all():
             self.close()
             raise ValueError(f"Corrupt sequence offsets in {self.path}")
+        if self.prompt_lens.min() < 0 or (self.prompt_lens > ends - starts).any():
+            self.close()
+            raise ValueError(f"Corrupt prompt lengths in {self.path}: a sequence has no more of a prompt than it has tokens")
 
     def _array(self, dtype: str, shape: Tuple[int, ...]) -> np.ndarray:
         """The next array of the file."""
@@ -261,13 +367,25 @@ class MmapShard:
         return self.header.num_seqs
 
     def check_teacher(self, vocab: int) -> None:
-        """Raises a ValueError for a token outside the vocabulary, or a row that does not have its best token first."""
+        """Raises a ValueError for a token outside the vocabulary, a row that does not have its best token first, or a
+        teacher that is a row early or late.
+
+        A run would not show the last one. It would look good: a teacher that is late is for the token that the drafter reads.
+        """
         for name in ("tokens", "teacher_topk_ids"):
             ids = getattr(self, name)
             if ids.min() < 0 or ids.max() >= vocab:
                 raise ValueError(f"{self.path}: {name} go from {ids.min()} to {ids.max()}, and there are {vocab} tokens")
         if not (self.teacher_topk_logits[:, :1] >= self.teacher_topk_logits).all():
             raise ValueError(f"{self.path}: rows of teacher_topk_logits do not have their best token first")
+        # The trunk wrote much of the text, so its best token is often the next one. Chance puts no other a fifth ahead of that.
+        best = np.array(self.teacher_topk_ids[:-2, 0])
+        own, following, after = (int(np.count_nonzero(self.tokens[i : i + len(best)] == best)) for i in range(3))
+        if max(own, after) > following + len(best) // 5:
+            raise ValueError(
+                f"{self.path}: of {len(best)} rows, the teacher's best token is the row's own in {own}, the next one in {following} "
+                f"and the one after that in {after}. Tokens and teacher are a row apart: the teacher of row i is for token i + 1"
+            )
 
     def get_sequence(self, idx: int, max_len: Optional[int] = None) -> Dict[str, np.ndarray]:
         if self._map is None:
@@ -282,6 +400,7 @@ class MmapShard:
         if max_len is not None and (end - start) > max_len:
             end = start + max_len
         return {
+            "prompt_len": min(int(self.prompt_lens[idx]), end - start),  # of the tokens that are read
             "tokens": np.array(self.tokens[start:end], dtype=np.int64, copy=True),
             "taps_u16": np.array(self.taps_u16[start:end], dtype=np.uint16, copy=True),
             "teacher_topk_ids": np.array(self.teacher_topk_ids[start:end], dtype=np.int64, copy=True),
@@ -290,7 +409,12 @@ class MmapShard:
 
 
 class MmapShardDataset:
-    """Multi-shard trajectory dataset compatible with PyTorch DataLoader and pure NumPy."""
+    """Multi-shard trajectory dataset compatible with PyTorch DataLoader and pure NumPy.
+
+    A sequence of more than max_seq_len tokens is an error unless `long_sequences` says what to do with it: "truncate"
+    reads its first max_seq_len tokens, and "skip" none of it. Either way `long` and `tokens_left_out` count what that
+    took: most of a long sequence is what the trunk wrote, and its end is all of it that a cut leaves out.
+    """
 
     def __init__(
         self,
@@ -298,9 +422,12 @@ class MmapShardDataset:
         max_seq_len: int = 1024,
         min_seq_len: int = 8,
         return_torch: bool = False,
+        long_sequences: str = "error",
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be at least 1, not {max_seq_len}")
+        if long_sequences not in LONG_SEQUENCES:
+            raise ValueError(f"long_sequences must be one of {', '.join(LONG_SEQUENCES)}, not {long_sequences!r}")
         self.shards: List[MmapShard] = [MmapShard(p) for p in shard_paths]
         if not self.shards:
             raise ValueError("No shard files provided")
@@ -309,21 +436,45 @@ class MmapShardDataset:
         self.top_k = first.top_k
         self.n_taps = first.n_taps
         self.taps = first.taps
+        self.knows_prompts = self.shards[0].knows_prompts  # where the prompt of each sequence ends
         self.max_seq_len = int(max_seq_len)
         self.min_seq_len = int(min_seq_len)
         self.return_torch = bool(return_torch)
 
+        self.long_sequences = long_sequences
+
         self._index: List[Tuple[int, int]] = []
         self.longest = 0  # tokens of the longest sequence, as it is read
+        self.tokens = 0  # of all sequences, as they are read
+        self.long = 0  # sequences of more than max_seq_len tokens, among those of min_seq_len or more
+        self.tokens_left_out = 0  # of them: what a cut or a skip takes
+        longest_there_is = 0
         for s_idx, shard in enumerate(self.shards):
             h = shard.header
-            if (h.d_model, h.top_k, h.n_taps, h.taps) != (self.d_model, self.top_k, self.n_taps, self.taps):
+            # Not one with prompt lengths beside one without: the rows of its prompts would count, and those of the other not.
+            if (h.d_model, h.top_k, h.n_taps, h.taps, h.version) != (self.d_model, self.top_k, self.n_taps, self.taps, first.version):
                 raise ValueError(f"Shard header mismatch in {shard.path}: {h}, and the first shard has {first}")
             lengths = np.diff(shard.seq_offsets)
-            long_enough = np.flatnonzero(lengths >= self.min_seq_len)
-            self._index += [(s_idx, seq_i) for seq_i in long_enough.tolist()]
-            if len(long_enough):
-                self.longest = max(self.longest, min(int(lengths.max()), self.max_seq_len))
+            read = lengths >= self.min_seq_len
+            long = read & (lengths > self.max_seq_len)
+            self.long += int(long.sum())
+            longest_there_is = max(longest_there_is, int(lengths[read].max(initial=0)))
+            if long_sequences == "skip":
+                self.tokens_left_out += int(lengths[long].sum())
+                read &= ~long
+            else:
+                self.tokens_left_out += int((lengths[long] - self.max_seq_len).sum())
+            as_read = np.minimum(lengths[read], self.max_seq_len)
+            self._index += [(s_idx, seq_i) for seq_i in np.flatnonzero(read).tolist()]
+            self.tokens += int(as_read.sum())
+            self.longest = max(self.longest, int(as_read.max(initial=0)))
+        if self.long and long_sequences == "error":
+            self.close()
+            raise ValueError(
+                f"{self.long} of {len(self._index)} sequences are longer than max_seq_len={self.max_seq_len}, the longest of "
+                f"{longest_there_is} tokens. A larger max_seq_len reads them whole. long_sequences='truncate' reads the first "
+                f"{self.max_seq_len} tokens of each and leaves out {self.tokens_left_out} tokens, and 'skip' reads none of them"
+            )
 
     @classmethod
     def from_dir(
@@ -341,6 +492,21 @@ class MmapShardDataset:
         """MmapShard.check_teacher for every shard. It reads all of the ids and logits, and none of the taps."""
         for shard in self.shards:
             shard.check_teacher(vocab)
+
+    def chains(self, ahead: int, from_prompts: bool = False) -> int:
+        """How many rows have a row `ahead` rows behind them in their sequence, as it is read: the chains that a pass
+        `ahead - 1` is held against.
+
+        Without from_prompts only the rows from which the engine drafts count: the last of a prompt, and all that follow.
+        """
+        total = 0
+        for s_idx in sorted({s for s, _ in self._index}):
+            shard = self.shards[s_idx]
+            seqs = np.array([seq_i for s, seq_i in self._index if s == s_idx])
+            lengths = np.minimum(np.diff(shard.seq_offsets)[seqs], self.max_seq_len)
+            first = np.zeros_like(lengths) if from_prompts else np.maximum(np.minimum(shard.prompt_lens[seqs], lengths) - 1, 0)
+            total += int(np.maximum(lengths - ahead - first, 0).sum())
+        return total
 
     def close(self) -> None:
         for shard in self.shards:
@@ -366,6 +532,7 @@ class MmapShardDataset:
             raise ImportError("PyTorch is required when return_torch=True")
         taps_bf16 = torch.from_numpy(item["taps_u16"].view(np.int16)).view(torch.bfloat16)
         return {
+            "prompt_len": torch.tensor(item["prompt_len"]),
             "tokens": torch.from_numpy(item["tokens"]),
             "taps": taps_bf16,
             "teacher_topk_ids": torch.from_numpy(item["teacher_topk_ids"]),
@@ -374,7 +541,10 @@ class MmapShardDataset:
 
 
 def collate_trajectories_torch(batch: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
-    """Right-pad variable-length trajectories in a batch to max length with attention mask."""
+    """Right-pad variable-length trajectories in a batch to max length with attention mask.
+
+    prompt_len is 0 for a trajectory that does not say where its prompt ends.
+    """
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for collate_trajectories_torch")
     bsz = len(batch)
@@ -402,4 +572,5 @@ def collate_trajectories_torch(batch: Sequence[Dict[str, "torch.Tensor"]]) -> Di
         "teacher_topk_ids": topk_ids,
         "teacher_topk_logits": topk_logits,
         "mask": mask,
+        "prompt_len": torch.tensor([int(item.get("prompt_len", 0)) for item in batch], dtype=torch.long),
     }

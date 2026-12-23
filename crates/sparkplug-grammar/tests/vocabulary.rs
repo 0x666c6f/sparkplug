@@ -1,9 +1,12 @@
 //! The index over the vocabulary against the automaton, which is asked about every token.
 mod common;
+#[path = "common/wide.rs"]
+mod wide;
 
 use common::*;
 use serde_json::{json, Value as Schema};
 use sparkplug_grammar::*;
+use wide::wide;
 
 /// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
 fn setting(name: &str, default: usize) -> usize {
@@ -128,7 +131,7 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
     let mut rng = Rng(7 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
     let (mut states, mut free, mut limited) = (0, 0, 0);
     for round in 0..3000 * setting("GRAMMAR_FUZZ", 1) {
-        let schema = document(&mut rng);
+        let schema = if rng.one_in(12) { wide(&mut rng) } else { document(&mut rng) };
         let options = match round % 3 {
             0 => GrammarOptions::complete(),
             1 => GrammarOptions { max_depth: 3 + rng.below(3) as u16, ..GrammarOptions::canonical() },
@@ -180,6 +183,60 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
     }
     println!("{states} states, {free} in free text, {limited} of limited length");
     assert!(states > 50_000 && free > 4000 && limited > 300, "{states} states, {free} in free text, {limited} of limited length");
+}
+
+/// Objects with many names, and tokens that end another in as many ways.
+#[test]
+fn a_name_that_an_object_has_does_not_come_again() {
+    const LETTERS: [&str; 5] = ["a", "b", "é", "\\n", "😀"];
+    let mut rng = Rng(23 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
+    // Every text of up to three letters, alone and with what may follow a name.
+    let mut texts = vec![String::new()];
+    for from in 0..31 {
+        LETTERS.iter().for_each(|letter| texts.push(format!("{}{letter}", texts[from])));
+    }
+    let after = ["", "\"", "\":", "\": 0", "\": 0, \"a", "\": 0, \"ab\": 0", "\"}", "\", "];
+    let vocab: Vec<Vec<u8>> = texts.iter().flat_map(|text| after.map(|after| format!("{text}{after}").into_bytes())).collect();
+    let index = VocabMaskIndex::new(&vocab);
+    let mut mask = vec![0; index.words()];
+    let (declared, any) = (json!({"properties": {"ab": {}, "ba": {}}}), json!({}));
+    let mut refused = 0;
+    for round in 0..300 * setting("GRAMMAR_FUZZ", 1) {
+        let mut state = state(if round % 2 == 0 { &declared } else { &any }, &GrammarOptions::complete());
+        // Names in one object, some more in another within it, and a third time in the first.
+        let mut object = |state: &mut GrammarState, most: usize| {
+            for _ in 0..rng.below(most) {
+                let here = state.checkpoint();
+                let name: String = (0..rng.below(5)).map(|_| *rng.pick(&LETTERS)).collect();
+                if !state.advance(format!("\"{name}\": 0, ").as_bytes()) {
+                    state.rollback(&here);
+                }
+            }
+            rng.pick(&texts).clone()
+        };
+        assert!(state.advance(b"{"));
+        let mut names = vec![object(&mut state, 250)];
+        assert!(state.advance(b"\"outer\": {"));
+        names.push(object(&mut state, 80));
+        for (level, text) in names.iter().enumerate().rev() {
+            for opening in ["\"", "\"within\": \""] {
+                let here = state.checkpoint();
+                assert!(state.advance(opening.as_bytes()) && state.advance(text.as_bytes()));
+                index.mask(&mut state, &mut mask);
+                let within = state.checkpoint();
+                for (id, token) in vocab.iter().enumerate() {
+                    let follows = !token.is_empty() && state.advance(token);
+                    state.rollback(&within);
+                    assert_eq!(mask_has(&mask, id as u32), follows, "{} after {opening}{text} in object {level}", show(token));
+                    refused += (!follows && token.ends_with(b"\":")) as usize;
+                }
+                state.rollback(&here);
+            }
+            assert!(level == 0 || state.advance(b"\"last\": 0}, "));
+        }
+    }
+    println!("{refused} names were refused");
+    assert!(refused > 5000, "{refused} names were refused");
 }
 
 /// The bytes that may follow, by asking about each.

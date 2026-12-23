@@ -160,8 +160,39 @@ fn a_listening_rank_and_a_dialing_rank_measure_together() {
     let (ours, theirs) = (rows(&leader), rows(&follower));
     let patterns = |rows: &[String]| rows.iter().map(|r| format!("{} {}", field(r, "pattern"), field(r, "bytes"))).collect::<Vec<_>>();
     assert_eq!(patterns(&ours), ["\"pingpong\" 4", "\"pingpong\" 9216", "\"allreduce\" 4", "\"allreduce\" 9216"]);
-    // Rank 1 only echoes in ping-pong: it times its all-reduce calls and nothing else.
+    // Rank 1 only echoes in ping-pong. Of the all-reduce both ranks have the samples: the mean of their two calls.
     assert_eq!(patterns(&theirs), ["\"allreduce\" 4", "\"allreduce\" 9216"]);
+}
+
+/// A CPU that this process may run on, so that a rank can be pinned to it.
+fn a_cpu() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).expect("the CPUs of this process");
+    allowed.trim().split([',', '-']).next().expect("a CPU").to_owned()
+}
+
+/// The line of the pins had rank 0 for whoever printed it. A rank 1 that dialed, pinned to CPU 3, said
+/// "rank 0 main 3, receive -, rank 1 unpinned": of itself that it was not pinned, and its own pin of the other.
+#[test]
+fn a_rank_says_whose_pins_it_knows() {
+    let cpu = a_cpu();
+    let pins = |out: &Output| text(&out.stdout).lines().find(|line| line.starts_with("pins: ")).map(str::to_owned).unwrap_or_default();
+    let plan = ["--sizes", "4", "--iters", "20", "--pattern", "allreduce", "--recv", "block", "--timeout-ms", "30000"];
+    let (leader, addr, leader_stderr) = listen(&plan);
+    let follower = run(&[&["--connect", addr.as_str(), "--pin", cpu.as_str()], &plan[..]].concat());
+    let leader = wait(leader, "the leader");
+    let leader_stderr = leader_stderr.join().expect("the stderr reader");
+    assert!(leader.status.success(), "the leader failed with {}:\n{leader_stderr}", leader.status);
+    assert_success(&follower, "the follower");
+    assert_eq!(pins(&follower), format!("pins: rank 1 main {cpu}, receive -, rank 0 as its own run says; timeout 30000 ms"));
+    assert_eq!(pins(&leader), "pins: rank 0 unpinned, rank 1 as its own run says; timeout 30000 ms");
+    // One command knows both, and names no thread that a rank does not have.
+    let both = run(&["--transport", "mock", "--sizes", "4", "--iters", "20", "--pin", &cpu, "--peer-pin", &cpu]);
+    assert_success(&both, "mock");
+    assert_eq!(pins(&both), format!("pins: rank 0 main {cpu}, rank 1 main {cpu}; timeout 10000 ms"));
+    let both = run(&["--sizes", "4", "--iters", "20", "--peer-pin", &format!("{cpu},{cpu}")]);
+    assert_success(&both, "tcp");
+    assert_eq!(pins(&both), format!("pins: rank 0 unpinned, rank 1 main {cpu}, receive {cpu}; timeout 10000 ms"));
 }
 
 #[test]
@@ -249,6 +280,38 @@ fn the_rdma_data_plane_runs_on_mock_adapters() {
     }
 }
 
+/// Rank 1 could not start, and rank 0 waited for its first message until the timeout: an hour, if that was asked for.
+#[test]
+fn a_rank_that_gives_up_ends_the_wait_of_the_other() {
+    let networks: &[&str] = if cfg!(feature = "rdma") { &["mock", "rdma-mock"] } else { &["mock"] };
+    for network in networks {
+        for pattern in ["pingpong", "allreduce"] {
+            let start = Instant::now();
+            // No machine has a CPU 1023 for the thread of rank 1.
+            let out =
+                run(&["--transport", network, "--json", "--pattern", pattern, "--sizes", "4", "--iters", "20", "--peer-pin", "1023", "--timeout-ms", "40000"]);
+            let (why, took) = (text(&out.stderr), start.elapsed());
+            assert_eq!(out.status.code(), Some(1), "{network}, {pattern}: {why}");
+            assert!(why.contains("pinning rank 1 to CPU 1023"), "{network}, {pattern}: {why}");
+            assert!(took < Duration::from_secs(20), "{network}, {pattern}: rank 0 waited {took:?} for a rank that had given up");
+            assert!(out.stdout.is_empty(), "{network}, {pattern}: a row of a case that failed");
+        }
+    }
+}
+
+/// The rank that this command starts could not start, and rank 0 waited a minute for it to dial, whatever the timeout.
+#[test]
+fn a_rank_that_ends_before_it_dials_is_not_waited_for() {
+    let start = Instant::now();
+    // No machine has a CPU 1023 for the main thread of rank 1.
+    let out = run(&["--transport", "tcp", "--json", "--sizes", "4", "--iters", "20", "--peer-pin", "1023", "--timeout-ms", "2000"]);
+    let (why, took) = (text(&out.stderr), start.elapsed());
+    assert_eq!(out.status.code(), Some(1), "{why}");
+    assert!(why.contains("to CPU 1023") && why.contains("rank 1 ended with exit status: 1 before it had met rank 0"), "{why}");
+    assert!(took < Duration::from_secs(20), "rank 0 waited {took:?} for a rank that had ended");
+    assert!(out.stdout.is_empty(), "a row of a case that failed");
+}
+
 /// Added up around the end of a `usize` they were no iterations at all: no row, and exit code 0.
 #[test]
 fn a_run_of_more_iterations_than_can_be_counted_fails() {
@@ -284,6 +347,60 @@ fn bad_arguments_print_the_usage_and_exit_2() {
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(2));
     assert!(text(&help.stderr).starts_with("usage: sparkplug-tp-bench"));
+}
+
+/// Each of these was accepted, and the run went on without it: `--posting proxy --idle 220` gave the rows of
+/// TCP, and `--transport mock --spin-us 50` rows that say `"spin_us":50` of waits that only ever spin.
+#[test]
+fn an_option_that_the_run_would_not_use_is_refused() {
+    const PLAN: [&str; 6] = ["--json", "--sizes", "4", "--iters", "20", "--timeout-ms"];
+    for (args, names) in [
+        (&["--transport", "mock", "--spin-us", "50"][..], "--spin-us"),
+        (&["--transport", "mock", "--recv", "block"], "--recv"),
+        (&["--transport", "rdma-mock", "--recv", "spin"], "--recv"),
+        (&["--transport", "rdma-mock", "--spin-us", "forever"], "--spin-us"),
+        (&["--posting", "proxy"], "--posting"),
+        (&["--posting", "direct"], "--posting"),
+        (&["--idle", "220"], "--idle"),
+        (&["--transport", "mock", "--idle", "0"], "--idle"),
+        (&["--rail", "mlx5_0"], "--rail"),
+        (&["--peer-rail", "mlx5_0"], "--peer-rail"),
+        (&["--transport", "mock", "--rail", "mlx5_0"], "--rail"),
+        (&["--transport", "rdma-mock", "--rail", "mlx5_0"], "--rail"),
+        (&["--transport", "rdma-mock", "--peer-rail", "mlx5_0"], "--peer-rail"),
+        (&["--transport", "mock", "--pin", "0,1"], "--pin: the second CPU"),
+        (&["--transport", "mock", "--peer-pin", "0,1"], "--peer-pin: the second CPU"),
+        (&["--transport", "rdma-mock", "--pin", "0,1"], "--pin: the second CPU"),
+        (&["--transport", "rdma-mock", "--posting", "direct", "--peer-pin", "0,1"], "--peer-pin: the second CPU"),
+        // Before, these two went on to wait for a rank 1, and to dial a rank 0.
+        (&["--listen", "127.0.0.1:0", "--peer-pin", "0"], "--peer-pin"),
+        (&["--connect", "127.0.0.1:9", "--listen", "127.0.0.1:0"], "--listen and --connect"),
+    ] {
+        let out = run(&[args, &PLAN[..], &["2000"]].concat());
+        let why = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {why}");
+        assert!(why.starts_with(&format!("sparkplug-tp-bench: {names}")) && why.contains("usage: sparkplug-tp-bench"), "{args:?}: {why}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+    }
+    // What a run does use is taken as before: wherever the option stands, and with the other rank's share of it.
+    for args in [
+        &["--spin-us", "50", "--recv", "block", "--pin", "0,0", "--peer-pin", "0,0"][..],
+        &["--pin", "0", "--transport", "mock", "--peer-pin", "0"],
+        &["--idle", "3", "--pin", "0,0", "--posting", "proxy", "--peer-pin", "0,0", "--transport", "rdma-mock"],
+        &["--transport", "rdma-mock", "--posting", "direct", "--idle", "3", "--pin", "0", "--peer-pin", "0"],
+    ] {
+        let out = run(&[args, &PLAN[..], &["30000"]].concat());
+        // Without the feature there is no rdma-mock, and a machine may keep CPU 0 from this process: both are said.
+        let refused = text(&out.stderr).contains("rebuild with `--features rdma`") || text(&out.stderr).contains("pinning");
+        assert!(out.status.success() || refused, "{args:?}: {}", text(&out.stderr));
+        assert!(!text(&out.stderr).contains("usage:"), "{args:?}: {}", text(&out.stderr));
+        if out.status.success() {
+            let rows = rows(&out);
+            assert_eq!(rows.len(), 2, "{args:?}: {rows:?}");
+            let tcp = !args.contains(&"--transport");
+            assert!(rows.iter().all(|row| field(row, "spin_us") == if tcp { "50" } else { "null" }), "{args:?}: {rows:?}");
+        }
+    }
 }
 
 /// The binary, like the library, links no provider (tests/no_link_dependency.rs): the dynamic

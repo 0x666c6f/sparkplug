@@ -2,9 +2,10 @@
 //! quantized INT4 head by transcribing the baseline's `quantize_rows_to_q2`.
 use rayon::prelude::*;
 use sparkplug_core::layouts::q2_pos;
-use sparkplug_core::numerics::{f16_to_f32, f32_to_f16, round_bf16};
+use sparkplug_core::numerics::round_bf16;
 
 use super::int4::Int4Matrix;
+use super::round::{f16_to_f32, f32_to_f16};
 
 /// The candidate range factors, tried as (lower, upper) pairs in this order.
 pub const FACTORS: [f32; 3] = [0.70, 0.85, 1.00];
@@ -23,12 +24,17 @@ pub fn quantize_row(v: &[f32]) -> ([u8; 64], u16, u16) {
             let step_bits = f32_to_f16((center + (high - center) * upper - offset) / 3.0);
             let step = f16_to_f32(step_bits);
             let denom = step.max(1e-12);
+            // Four codes are four values, whatever the row.
+            let values = [0f32, 1.0, 2.0, 3.0].map(|q| f16_to_f32(f32_to_f16(q * step + offset)));
+            let mut nearest = [0f32; 64];
+            for (q, &x) in nearest.iter_mut().zip(v) {
+                *q = ((x - offset) / denom).round_ties_even().clamp(0.0, 3.0);
+            }
             let mut codes = [0u8; 64];
             let mut err = 0f32;
-            for (c, &x) in codes.iter_mut().zip(v) {
-                let q = ((x - offset) / denom).round_ties_even().clamp(0.0, 3.0);
+            for ((c, &q), &x) in codes.iter_mut().zip(&nearest).zip(v) {
                 *c = q as u8;
-                let r = f16_to_f32(f32_to_f16(q * step + offset));
+                let r = values[*c as usize];
                 err += (r - x) * (r - x);
             }
             if best.as_ref().is_none_or(|b| err < b.3) {
@@ -86,6 +92,7 @@ pub fn build(head: &Int4Matrix) -> (Vec<u8>, Vec<u8>) {
 mod tests {
     use super::*;
     use sparkplug_core::layouts::q2_decode;
+    use sparkplug_core::numerics;
 
     #[test]
     fn row_search_worked_example() {
@@ -98,6 +105,51 @@ mod tests {
     const EXPECT_STEP: u16 = 0x3759;
     const EXPECT_OFF: u16 = 0xB9A3;
     const EXPECT_CODES: [u8; 8] = [0, 0, 1, 2, 3, 0, 0, 1];
+
+    /// What [`quantize_row`] gives.
+    type Row = ([u8; 64], u16, u16);
+
+    /// One weight after the other (§6.7), and which of the candidates it is.
+    fn by_definition(v: &[f32]) -> (Row, usize) {
+        let low = v.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let center = v.iter().sum::<f32>() / 64.0;
+        let mut best: Option<(Row, usize, f32)> = None;
+        for (i, (lower, upper)) in FACTORS.into_iter().flat_map(|l| FACTORS.map(|u| (l, u))).enumerate() {
+            let off_bits = numerics::f32_to_f16(center + (low - center) * lower);
+            let offset = numerics::f16_to_f32(off_bits);
+            let step_bits = numerics::f32_to_f16((center + (high - center) * upper - offset) / 3.0);
+            let step = numerics::f16_to_f32(step_bits);
+            let (mut codes, mut err) = ([0u8; 64], 0f32);
+            for (c, &x) in codes.iter_mut().zip(v) {
+                let q = ((x - offset) / step.max(1e-12)).round_ties_even().clamp(0.0, 3.0);
+                *c = q as u8;
+                let r = numerics::f16_to_f32(numerics::f32_to_f16(q * step + offset));
+                err += (r - x) * (r - x);
+            }
+            if best.as_ref().is_none_or(|b| err < b.2) {
+                best = Some(((codes, step_bits, off_bits), i, err));
+            }
+        }
+        best.map(|(row, i, _)| (row, i)).unwrap()
+    }
+
+    #[test]
+    fn a_row_is_what_the_definition_says() {
+        let mut won = [0; 9];
+        for (i, v) in super::super::weights_of_every_kind(3, 11 * 64).chunks(64).enumerate() {
+            let (want, candidate) = by_definition(v);
+            assert_eq!(quantize_row(v), want, "{v:?}");
+            won[candidate] += 1;
+            // The head has no such value, but whoever asks for a row of them gets the same.
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut v = v.to_vec();
+                v[i % 64] = bad;
+                assert_eq!(quantize_row(&v), by_definition(&v).0, "{v:?}");
+            }
+        }
+        assert!(won.iter().all(|&n| n > 0), "each candidate is the best of some row: {won:?}");
+    }
 
     #[test]
     fn packing_places_codes_per_spec() {

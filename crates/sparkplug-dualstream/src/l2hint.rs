@@ -226,7 +226,7 @@ impl Access {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rules {
     /// The most extra DRAM traffic a prefetch size may add over 32-byte sectors (a fraction). A negative number, or
-    /// none at all (NaN), allows no extra traffic.
+    /// none at all (NaN), allows no extra traffic. Less than 1e-12 of the bytes used counts as none: the ratios are that good.
     pub max_extra: f64,
     /// A read-once stream at least this large in a step is evict-first.
     pub evict_first_from: u64,
@@ -234,8 +234,9 @@ pub struct Rules {
     pub l2_bytes: u64,
     /// Let small re-read tensors be evict-last: together at most a quarter of L2 ([`plan`]). Off by default: whether a PTX
     /// evict-last line needs the persisting-L2 carve-out (`cudaLimitPersistingL2CacheSize`) to stay longer is
-    /// `[UNVERIFIED]` on GB10, and lines kept that way must later be released. Nor has `spk_l2hint.cuh` a load for it that
-    /// activations can take: `spk_ld_keep16` is [`Order::Free`].
+    /// `[UNVERIFIED]` on GB10, and lines kept that way must later be released. `spk_l2hint.cuh` has two loads for it, which no
+    /// kernel uses: `spk_ld_keep16` is [`Order::Free`], for weights alone, and what a kernel of the step wrote takes
+    /// `spk_ld_keep16_ordered`, which is [`Order::Kept`].
     pub evict_last: bool,
 }
 
@@ -260,20 +261,33 @@ const fn gcd(a: u64, b: u64) -> u64 {
     }
 }
 
-/// DRAM bytes fetched per byte used when runs of `a` are fetched at `p`'s granularity: the mean over
-/// the run starts `align` allows, which modulo the granularity are the multiples of
-/// `gcd(align, granularity)`, equally often. 1 for an access without bytes, which fetches none in vain.
+/// The bytes fetched for a run of `a` at `p`'s granularity: the mean over the run starts `align` allows,
+/// which modulo the granularity are the multiples of `gcd(align, granularity)`, equally often.
+///
+/// In steps of that size, a run of n lies in (n + m − 1) ÷ m blocks of m on average. Those are n + m − 1 steps.
+fn fetched(a: &Access, p: Prefetch) -> u128 {
+    let step = gcd(a.align.max(1), p.bytes());
+    // A run may be all of an address space.
+    (a.run as u128).next_multiple_of(step as u128) + (p.bytes() - step) as u128
+}
+
+/// DRAM bytes fetched per byte used when runs of `a` are fetched at `p`'s granularity. 1 for an access without
+/// bytes, which fetches none in vain.
 pub fn fetched_per_used(a: &Access, p: Prefetch) -> f64 {
     if a.run == 0 {
         return 1.0;
     }
-    let g = p.bytes();
-    let step = gcd(a.align.max(1), g);
-    let starts = g / step;
-    // At most 256 starts, and a run may be all of an address space.
-    let (block, run) = (g as u128, a.run as u128);
-    let fetched: u128 = (0..starts).map(|i| ((i * step) as u128 + run).div_ceil(block) * block).sum();
-    fetched as f64 / (starts as u128 * run) as f64
+    fetched(a, p) as f64 / a.run as f64
+}
+
+/// How much of L2 the bytes that a step reads of `a` take up, fetched at `p`'s granularity: whole sectors or blocks, and so
+/// more than the bytes themselves if the runs are short. At most `u64::MAX`.
+pub fn footprint(a: &Access, p: Prefetch) -> u64 {
+    if a.run == 0 {
+        return 0;
+    }
+    let bytes = (a.step_bytes as u128).saturating_mul(fetched(a, p)).div_ceil(a.run as u128);
+    bytes.min(u64::MAX as u128) as u64
 }
 
 /// The extra traffic `p` adds over 32-byte sectors, as a fraction of the bytes used.
@@ -299,7 +313,7 @@ pub fn choose(a: &Access, r: &Rules) -> Hint {
     let allowed = r.max_extra.max(0.0) + 1e-12;
     let prefetch = [Prefetch::B256, Prefetch::B128, Prefetch::B64].into_iter().find(|&p| extra(a, p) <= allowed).unwrap_or(Prefetch::None);
     let evict = match (a.reread, a.step_bytes) {
-        (true, b) if r.evict_last && b <= r.kept_bytes() => Evict::Last,
+        (true, _) if r.evict_last && footprint(a, prefetch) <= r.kept_bytes() => Evict::Last,
         (true, _) => Evict::Normal,
         (false, b) if b >= r.evict_first_from => Evict::First,
         (false, _) => Evict::Normal,
@@ -308,15 +322,16 @@ pub fn choose(a: &Access, r: &Rules) -> Hint {
 }
 
 /// The hints of all the accesses of a step: for each what [`choose`] says, as long as those that are evict-last fit
-/// together into the quarter of L2 that is for them. The smallest go in first, which keeps the most tensors. The others
-/// are left to the normal policy.
+/// together into the quarter of L2 that is for them, with all that is fetched for them ([`footprint`]). The smallest go in
+/// first, which keeps the most tensors. The others are left to the normal policy.
 pub fn plan(step: &[Access], r: &Rules) -> Vec<Hint> {
     let mut hints: Vec<Hint> = step.iter().map(|a| choose(a, r)).collect();
-    let mut kept: Vec<usize> = (0..step.len()).filter(|&i| hints[i].evict == Evict::Last).collect();
-    kept.sort_by_key(|&i| step[i].step_bytes);
+    let kept = hints.iter().zip(step).enumerate().filter(|(_, (h, _))| h.evict == Evict::Last);
+    let mut kept: Vec<(u64, usize)> = kept.map(|(i, (h, a))| (footprint(a, h.prefetch), i)).collect();
+    kept.sort_unstable();
     let mut room = r.kept_bytes();
-    for i in kept {
-        match room.checked_sub(step[i].step_bytes) {
+    for (bytes, i) in kept {
+        match room.checked_sub(bytes) {
             Some(left) => room = left,
             None => hints[i].evict = Evict::Normal,
         }
@@ -462,6 +477,8 @@ mod tests {
                     let touched: u64 = (0..g).map(|i| (i * align + run - 1) / g - i * align / g + 1).sum();
                     let mean = (touched * g) as f64 / (g * run) as f64;
                     assert!((fetched_per_used(&a, p) - mean).abs() < 1e-12 * mean, "{run} bytes at multiples of {align}, {p:?}");
+                    // `g` starts, and blocks of `g` bytes. A step reads one run here.
+                    assert_eq!(footprint(&a, p), touched, "{run} bytes at multiples of {align}, {p:?}");
                     assert!(extra(&a, p) > -1e-12, "a sector is in a block of any size");
                 }
                 // The largest size that is let through, whatever is.
@@ -502,6 +519,13 @@ mod tests {
             assert_eq!(choose(&access(528, 528), &r).prefetch, Prefetch::None);
         }
         assert_eq!(choose(&access(1, 1), &Rules { max_extra: f64::INFINITY, ..Rules::default() }).prefetch, Prefetch::B256);
+        // A stream of a petabyte from any byte brings part of a block along at either end. That is traffic, and none to speak
+        // of: a limit of nothing lets through what is less than a millionth of a millionth.
+        let none = Rules { max_extra: 0.0, ..Rules::default() };
+        for (run, prefetch) in [(1 << 50, Prefetch::B256), (1 << 47, Prefetch::B128), (1 << 45, Prefetch::B64), (1 << 44, Prefetch::None)] {
+            assert!(extra(&access(run, 1), Prefetch::B64) > 0.0);
+            assert_eq!(choose(&access(run, 1), &none).prefetch, prefetch, "{run} bytes");
+        }
     }
 
     /// A 256-bit load at a multiple of 16 faults, and one that starts in the last bytes of a tensor reads what is behind it.
@@ -547,6 +571,48 @@ mod tests {
         assert!(plan(&step, &r).iter().zip(&step).all(|(h, a)| h.prefetch == choose(a, &r).prefetch));
     }
 
+    /// A run of 4 bytes brings a sector of 32 with it. By the bytes that a step uses, 40 MiB of an L2 of 24 were to stay.
+    #[test]
+    fn what_is_to_stay_in_l2_counts_with_all_that_is_fetched_for_it() {
+        let r = Rules { evict_last: true, ..Rules::default() };
+        let (last, normal) = (Evict::Last, Evict::Normal);
+        let words = |step_bytes| Access { step_bytes, reread: true, written: true, ..access(4, 32) };
+        let blocks = |step_bytes| Access { run: 4096, align: 4096, ..words(step_bytes) };
+        assert_eq!([footprint(&words(5 << 20), Prefetch::None), footprint(&blocks(5 << 20), Prefetch::B256)], [40 << 20, 5 << 20]);
+        // To the last byte of the 6 MiB.
+        let evict = |a: Access| choose(&a, &r).evict;
+        assert_eq!([evict(words(5 << 20)), evict(words((768 << 10) + 1)), evict(words(768 << 10))], [normal, normal, last]);
+        let all = |step: &[Access]| plan(step, &r).into_iter().map(|h| h.evict).collect::<Vec<_>>();
+        assert_eq!(all(&[words(512 << 10), words(256 << 10)]), [last, last]);
+        assert_eq!(all(&[words(512 << 10), words(256 << 10), words(4)]), [normal, last, last]);
+        // The words are the fewest bytes, and take the most room: 5.5 MiB, beside which there is none for either of the others.
+        assert_eq!(all(&[words(704 << 10), blocks(1 << 20), blocks(2 << 20)]), [normal, last, last]);
+        // Whatever the runs, what is kept fits.
+        for run in [1, 4, 31, 132, 528, 4096] {
+            for align in [1, 4, 32, 132, 256] {
+                let step: Vec<Access> = (0..9).map(|i| Access { run, align, ..words(20_000 << i) }).collect();
+                let kept: u64 = plan(&step, &r).iter().zip(&step).filter(|(h, _)| h.evict == last).map(|(h, a)| footprint(a, h.prefetch)).sum();
+                assert!(kept > 0 && kept <= 6 << 20, "{run} bytes at multiples of {align}: {kept}");
+            }
+        }
+        // No bytes take no room, and more than there can be is the most.
+        assert_eq!(footprint(&Access { run: 0, ..words(1 << 20) }, Prefetch::B256), 0);
+        assert_eq!([Prefetch::None, Prefetch::B256].map(|p| footprint(&words(u64::MAX), p)), [u64::MAX; 2]);
+        assert_eq!(footprint(&blocks(u64::MAX), Prefetch::B256), u64::MAX);
+        // All of an address space in one run from any byte, and a step that reads as much: the product is more than twice as many
+        // bits hold. One that wraps would leave a few bytes of it, which L2 would then be asked to keep.
+        let everything = Access { reread: true, ..access(u64::MAX, 1) };
+        assert_eq!(Prefetch::ALL.map(|p| footprint(&everything, p)), [u64::MAX; 4]);
+        assert_eq!(choose(&everything, &r), Hint { prefetch: Prefetch::B256, evict: normal });
+        // What is kept counts at the block size that it is fetched in. Runs of 256 bytes from any sector take 480 in blocks of
+        // 256: two tensors of 2 MiB are 4 MiB by the sector, and 7.5 MiB as they are fetched.
+        let wide = Rules { max_extra: 1.0, ..r };
+        let runs = Access { run: 256, ..words(2 << 20) };
+        assert_eq!(choose(&runs, &wide), Hint { prefetch: Prefetch::B256, evict: last });
+        assert_eq!([Prefetch::None, Prefetch::B256].map(|p| footprint(&runs, p)), [2 << 20, 15 << 18]);
+        assert_eq!(plan(&[runs; 2], &wide), [Hint { prefetch: Prefetch::B256, evict: last }, Hint { prefetch: Prefetch::B256, evict: normal }]);
+    }
+
     /// ADR-013 §8's blueprint, now a header of the kernels.
     fn blueprint() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda/kernels/spk_l2hint.cuh")
@@ -567,8 +633,21 @@ mod tests {
         ("spk_ld_block8", BLOCK, Width::B64, Order::Free),
         ("spk_ld_block16", BLOCK, Width::B128, Order::Free),
         ("spk_ld_block16_early", BLOCK, Width::B128, Order::Kept),
-        ("spk_ld_keep16", Hint { prefetch: Prefetch::B256, evict: Evict::Last }, Width::B128, Order::Free),
+        ("spk_ld_keep16", KEEP, Width::B128, Order::Free),
     ];
+
+    const KEEP: Hint = Hint { prefetch: Prefetch::B256, evict: Evict::Last };
+
+    /// The helpers of the header that are another one under a name of their own: the name, the helper that it calls, and the
+    /// load that this is with the policy the name stands for.
+    const ALIASES: [(&str, &str, Hint, Width, Order); 1] = [("spk_ld_keep16_ordered", "spk_ld_stream16_early", KEEP, Width::B128, Order::Kept)];
+
+    /// The helper of the header that loads `w` with `hint` in order `o`, one with a statement of its own before another's name
+    /// for it.
+    fn helper(hint: Hint, w: Width, o: Order) -> Option<&'static str> {
+        let own = HELPERS.iter().find(|x| (x.1, x.2, x.3) == (hint, w, o)).map(|x| x.0);
+        own.or_else(|| ALIASES.iter().find(|x| (x.2, x.3, x.4) == (hint, w, o)).map(|x| x.0))
+    }
 
     #[test]
     fn the_blueprint_header_carries_the_generated_strings() {
@@ -584,6 +663,19 @@ mod tests {
         }
         let statements = h.matches("asm(\"").count() + h.matches("asm volatile(\"").count();
         assert_eq!(statements, HELPERS.len() + 2, "a load or a policy that the generator did not make");
+        // A helper without a statement hands its arguments to one that has the same load. Up to 128 bits the eviction is in the
+        // policy and not in the text, so the two may differ in it, and in nothing else.
+        for (name, calls, hint, w, o) in ALIASES {
+            let at = h.find(&format!(" {name}(")).unwrap_or_else(|| panic!("{name} missing"));
+            let body = &h[at..at + h[at..].find('\n').unwrap()];
+            assert!(body.ends_with(&format!("{{ return {calls}(ptr, policy); }}")), "{name}: {body}");
+            let (_, called, cw, co) = HELPERS.into_iter().find(|x| x.0 == calls).unwrap_or_else(|| panic!("{name} calls {calls}"));
+            assert_eq!((load_ptx(hint, w, o), w, o), (load_ptx(called, cw, co), cw, co), "{name}");
+            assert!(takes_policy(hint, w) && takes_policy(called, cw), "{name} takes a policy, and {calls} has a use for it");
+        }
+        // No other function of the header loads anything.
+        let helpers = h.matches("\n__device__ __forceinline__ ").count();
+        assert_eq!(helpers, HELPERS.len() + ALIASES.len() + 2, "a helper that this list does not have");
         // Every hint the decode step needs has a helper.
         for a in &DECODE_K2 {
             let c = choose(a, &Rules::default());
@@ -596,18 +688,19 @@ mod tests {
     #[test]
     fn every_access_has_a_helper_that_the_compiler_leaves_where_it_has_to_be() {
         let helpers = |r: &Rules| {
-            let with = |(a, h): (&Access, Hint)| HELPERS.iter().find(|x| (x.1, x.2, x.3) == (h, Width::B128, a.order())).map(|x| x.0);
+            let with = |(a, h): (&Access, Hint)| helper(h, Width::B128, a.order());
             DECODE_K2.iter().zip(plan(&DECODE_K2, r)).map(with).collect::<Vec<_>>()
         };
         let (stream, block, gather) = (Some("spk_ld_stream16"), Some("spk_ld_block16"), Some("spk_ld_gather16"));
         let (state, activations) = (Some("spk_ld_stream16_early"), Some("spk_ld_block16_early"));
         let want = [stream, stream, stream, stream, stream, block, gather, state, state, block, activations];
         assert_eq!(helpers(&Rules::default()), want);
-        // `spk_ld_keep16` has the hint that activations get if evict-last is allowed. But it is a load for weights, so there is
-        // none for them: a second one of the same address, behind the wait, is what was read in front of it.
+        // `spk_ld_keep16` has the hint that activations get if evict-last is allowed. But it is a load for weights: a second one
+        // of the same address, behind the wait, is what was read in front of it. Theirs is the one that stays there.
         let mut keep = want;
-        keep[10] = None;
+        keep[10] = Some("spk_ld_keep16_ordered");
         assert_eq!(helpers(&Rules { evict_last: true, ..Rules::default() }), keep);
+        assert_eq!(helper(KEEP, Width::B128, Order::Free), Some("spk_ld_keep16"));
         // What K09 and K11 write, and what every kernel does.
         let written: Vec<&str> = DECODE_K2.iter().filter(|a| a.written).map(|a| a.name.split(" (").next().unwrap()).collect();
         assert_eq!(written, ["DSA KV rows", "DSA index keys", "GDP recurrent state", "activations"]);
@@ -618,10 +711,21 @@ mod tests {
         std::env::var_os("SPARKPLUG_CUDA_BIN").map(PathBuf::from)
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sparkplug-l2hint-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// A directory for the files of a test. It goes when the test ends, and also when that fails.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let d = std::env::temp_dir().join(format!("sparkplug-l2hint-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            Scratch(d)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
     }
 
     /// A uniform register loaded with a policy constant (`0x120` evict-first, `0x140` evict-last
@@ -685,8 +789,8 @@ mod tests {
             );
             kernels.push((name, h, w, o));
         }
-        let dir = scratch("ptx");
-        let (src, cubin) = (dir.join("forms.ptx"), dir.join("forms.cubin"));
+        let dir = Scratch::new("ptx");
+        let (src, cubin) = (dir.0.join("forms.ptx"), dir.0.join("forms.cubin"));
         std::fs::write(&src, ptx).unwrap();
         let out = Command::new(bin.join("ptxas")).args(["-arch=sm_121a", "-o"]).arg(&cubin).arg(&src).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -702,7 +806,6 @@ mod tests {
                 assert_eq!(policy_in(body, word), takes_policy(h, w) && h.evict == e, "{name}");
             }
         }
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The header compiles for sm_121a, each helper keeps its hint in SASS, and those that are [`Order::Kept`] stay on their side
@@ -713,11 +816,13 @@ mod tests {
             eprintln!("skipped: SPARKPLUG_CUDA_BIN is not set, so spk_l2hint.cuh was not compiled");
             return;
         };
-        let dir = scratch("cuh");
-        let (src, cubin) = (dir.join("use.cu"), dir.join("use.cubin"));
+        let dir = Scratch::new("cuh");
+        let (src, cubin) = (dir.0.join("use.cu"), dir.0.join("use.cubin"));
         // Two kernels per helper: one load, and the same address in front of a wait and behind it.
         let mut cu = format!("#include \"{}\"\n", blueprint().canonicalize().unwrap().display());
-        for (name, h, w, _) in HELPERS {
+        // The other names too: each is the load that its name stands for, with the policy of that name.
+        let loads: Vec<_> = HELPERS.into_iter().chain(ALIASES.map(|(name, _, h, w, o)| (name, h, w, o))).collect();
+        for &(name, h, w, _) in &loads {
             let policy = match (takes_policy(h, w), h.evict) {
                 (false, _) => "",
                 (true, Evict::Last) => ", spk_l2_policy_evict_last()",
@@ -732,7 +837,7 @@ mod tests {
         let out = Command::new(bin.join("nvcc")).args(["-arch=sm_121a", "-cubin", "-O3", "-o"]).arg(&cubin).arg(&src).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = sass(&bin, &cubin);
-        for (name, h, w, o) in HELPERS {
+        for (name, h, w, o) in loads {
             let body =
                 |kernel: &str| text.split("Function : ").find(|f| f.starts_with(&format!("{kernel}_{name}\n"))).unwrap_or_else(|| panic!("{kernel}_{name}"));
             let load = format!(" {} ", ldg_name(h, w, o));
@@ -746,6 +851,5 @@ mod tests {
                 assert_eq!(policy_in(body, word), takes_policy(h, w) && h.evict == e, "{name}\n{body}");
             }
         }
-        std::fs::remove_dir_all(dir).ok();
     }
 }

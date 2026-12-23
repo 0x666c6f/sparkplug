@@ -19,6 +19,7 @@
 //! dense MLPs and both heads keep the formats of ADR-004 and enter the simulation as one fixed
 //! term. Sensitivities and route statistics are assumptions until an engine measures them; the
 //! allocator does not depend on where they come from.
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt;
@@ -103,7 +104,7 @@ fn hull(choices: &[Choice]) -> Vec<usize> {
             let (a, b) = (choices[kept[kept.len() - 2]], choices[kept[kept.len() - 1]]);
             // `b` lies above the chord from `a` to `c` when the step into it removes less per cost than the step
             // out of it. A point on the chord stays, also when rounding puts it a hair above: it is a finer step.
-            let (into, out_of) = ((a.damage - b.damage) * (c.cost - b.cost), (b.damage - c.damage) * (b.cost - a.cost));
+            let (into, out_of) = ((a.damage - b.damage) / (b.cost - a.cost), (b.damage - c.damage) / (c.cost - b.cost));
             if into < out_of - 1e-12 * (into.abs() + out_of.abs()) {
                 kept.pop();
             } else {
@@ -141,6 +142,8 @@ impl PartialOrd for Step {
 }
 
 /// Picks one choice per unit so that the costs sum to at most `budget` and the damage is small.
+/// "At most" up to a rounding error, one part in 10⁹: sums of the same costs in another order differ,
+/// and a budget stated as such a sum must be reachable.
 ///
 /// Every unit starts at its cheapest choice. The steps along the lower convex hulls are then taken
 /// in the order of damage removed per cost; a step that does not fit ends its unit. A last pass
@@ -148,6 +151,11 @@ impl PartialOrd for Step {
 /// most what the first step that did not fit would have removed, and `bound` tells how far from the
 /// optimum it can be at all. Ties go to the lower unit index.
 pub fn allocate(units: &[Vec<Choice>], budget: f64) -> Result<Allocation, Exl3Error> {
+    allocate_within(units, budget, 1e-9 * budget.abs())
+}
+
+/// [`allocate`] for costs that may sum to `slack` more than the budget.
+fn allocate_within(units: &[Vec<Choice>], budget: f64, slack: f64) -> Result<Allocation, Exl3Error> {
     if !budget.is_finite() {
         return Err(Exl3Error::Budget(format!("the budget is {budget}")));
     }
@@ -164,8 +172,7 @@ pub fn allocate(units: &[Vec<Choice>], budget: f64) -> Result<Allocation, Exl3Er
     let mut picks: Vec<usize> = hulls.iter().map(|h| h[0]).collect();
     let mut cost: f64 = units.iter().zip(&picks).map(|(choices, &p)| choices[p].cost).sum();
     let mut damage: f64 = units.iter().zip(&picks).map(|(choices, &p)| choices[p].damage).sum();
-    // Sums of the same costs in another order differ by rounding; a budget stated as such a sum must be reachable.
-    let limit = budget + 1e-9 * budget.abs().max(1.0);
+    let limit = budget + slack;
     if cost > limit {
         return Err(Exl3Error::Budget(format!("the cheapest assignment costs {cost}, the budget is {budget}")));
     }
@@ -193,7 +200,8 @@ pub fn allocate(units: &[Vec<Choice>], budget: f64) -> Result<Allocation, Exl3Er
             bound = Some(damage - step.gain * (budget - cost).max(0.0));
         }
     }
-    let bound = bound.unwrap_or(damage);
+    // Choices without any damage leave a sum of zero, or what rounding makes of it.
+    let bound = bound.unwrap_or(damage).max(0.0);
 
     // Choices off the hull can use what the hull steps left of the budget.
     loop {
@@ -242,11 +250,16 @@ fn trellis_rel_mse(half_bits: u32) -> Result<f64, Exl3Error> {
         .ok_or_else(|| Exl3Error::Spec(format!("no measured SQNR for {half_bits} half-bits")))
 }
 
+/// Bytes of the record of a routed expert with `W1` at `w1` and `W2` at `w2` half-bits.
+fn trellis_record_bytes(w1: u32, w2: u32) -> Result<u64, Exl3Error> {
+    Ok(TrellisExpert::split_record_size(EXPERT, &TrellisSpec::recipe(w1)?, &TrellisSpec::recipe(w2)?))
+}
+
 impl RateOption {
     /// A trellis record with `W1` at `w1` and `W2` at `w2` half-bits, at the SQNR of [`TRELLIS_SQNR_DB`].
     /// The two matrices have the same number of weights, so the error of the record is the mean of theirs.
     pub fn trellis(w1: u32, w2: u32) -> Result<Self, Exl3Error> {
-        let record_bytes = TrellisExpert::split_record_size(EXPERT, &TrellisSpec::recipe(w1)?, &TrellisSpec::recipe(w2)?);
+        let record_bytes = trellis_record_bytes(w1, w2)?;
         let rel_mse = (trellis_rel_mse(w1)? + trellis_rel_mse(w2)?) / 2.0;
         let name = if w1 == w2 {
             format!("trellis {:.1}", w1 as f64 / 2.0)
@@ -273,7 +286,7 @@ impl RateOption {
 
     /// Bits per weight of the bit streams alone, for a trellis record.
     pub fn stream_bits(&self) -> Option<f64> {
-        self.half_bits.map(|(w1, w2)| (w1 + w2) as f64 / 4.0)
+        self.half_bits.map(|(w1, w2)| (w1 as f64 + w2 as f64) / 4.0)
     }
 
     pub fn sqnr_db(&self) -> f64 {
@@ -380,19 +393,35 @@ impl RouteModel {
     /// `(e + 1)^(−exponent)`, capped at 1, the pool holding [`CONTEXT_POOL`] experts on average; a
     /// member of the pool is streamed by a step as the occupancy model of SPEC.md §4.2 says. An
     /// assumption until an engine records routes.
+    ///
+    /// With an exponent of about 119 or more, or one that is not a number, some experts have no
+    /// positive probability: a [`RecipeProblem`] refuses such a model.
     pub fn zipf(exponent: f64) -> Self {
-        let weight: Vec<f64> = (0..EXPERTS).map(|e| ((e + 1) as f64).powf(-exponent)).collect();
+        let mut weight: Vec<f64> = (0..EXPERTS).map(|e| ((e + 1) as f64).powf(-exponent)).collect();
+        // From the most popular expert to the least: with a negative exponent that is from the last to the first.
+        if exponent < 0.0 {
+            weight.reverse();
+        }
         // Water-filling: the `capped` most popular experts are always in the pool, the rest share what is left.
-        let mut capped = 0;
-        let scale = loop {
-            let scale = (CONTEXT_POOL - capped as f64) / weight[capped..].iter().sum::<f64>();
-            if scale * weight[capped] <= 1.0 {
-                break scale;
+        let share = |capped: usize| {
+            let rest = weight[capped..].iter().sum::<f64>();
+            if rest > 0.0 {
+                (CONTEXT_POOL - capped as f64) / rest
+            } else {
+                0.0
             }
-            capped += 1;
         };
+        let (mut capped, mut scale) = (0, share(0));
+        while scale * weight[capped] > 1.0 {
+            capped += 1;
+            scale = share(capped);
+        }
         let hit = RECORDS_PER_STEP / MOE_BLOCKS.len() as f64 / CONTEXT_POOL;
-        RouteModel { step_probability: weight.iter().enumerate().map(|(e, &w)| if e < capped { hit } else { scale * w * hit }).collect() }
+        let mut step_probability: Vec<f64> = weight.iter().enumerate().map(|(e, &w)| if e < capped { hit } else { scale * w * hit }).collect();
+        if exponent < 0.0 {
+            step_probability.reverse();
+        }
+        RouteModel { step_probability }
     }
 
     /// Distinct routed experts of one MoE block a step streams.
@@ -456,8 +485,17 @@ impl RecipeProblem {
         if self.ladder.is_empty() || self.ladder.len() > u8::MAX as usize {
             return Err(Exl3Error::Budget(format!("a ladder of {} options", self.ladder.len())));
         }
-        if self.ladder.iter().any(|o| o.record_bytes == 0 || !(o.rel_mse.is_finite() && o.rel_mse >= 0.0)) {
-            return Err(Exl3Error::Budget("an option has no bytes or an error that is not a finite non-negative number".into()));
+        // Up to 2^53 bytes in all: FP64 adds up the records of an artifact without an error then.
+        if self.ladder.iter().any(|o| o.record_bytes == 0 || o.record_bytes > (1 << 53) / EXPERT_COUNT) {
+            return Err(Exl3Error::Budget("an option has no bytes or more than an artifact can hold".into()));
+        }
+        // The rates of an option are what a tensor is written from ([`Recipe::block_specs`]) and its bytes what the budget
+        // pays: an option with the bytes of other rates is a recipe solved for one artifact and stored as another.
+        if let Some(o) = self.ladder.iter().find(|o| o.half_bits.is_some_and(|(w1, w2)| trellis_record_bytes(w1, w2) != Ok(o.record_bytes))) {
+            return Err(Exl3Error::Budget(format!("{}: a record of {} bytes is not the record of its rates, {:?}", o.name, o.record_bytes, o.half_bits)));
+        }
+        if self.ladder.iter().any(|o| !(o.rel_mse.is_finite() && o.rel_mse >= 0.0)) {
+            return Err(Exl3Error::Budget("an option has an error that is not a finite non-negative number".into()));
         }
         let p = &self.routes.step_probability;
         if p.len() != EXPERTS || p.iter().any(|&v| !(v > 0.0 && v <= 1.0)) {
@@ -488,7 +526,7 @@ impl RecipeProblem {
     /// The recipe with the least damage that streams at most `expert_mb_budget` MB of routed
     /// experts per step: the budget of the step model, the one tok/s follows.
     pub fn solve(&self, expert_mb_budget: f64) -> Result<Solved, Exl3Error> {
-        self.solve_with(expert_mb_budget, |step_probability, record_bytes| step_probability * record_bytes as f64 / 1e6)
+        self.solve_with(expert_mb_budget, 1e-9 * expert_mb_budget.abs(), |step_probability, record_bytes| step_probability * record_bytes as f64 / 1e6)
     }
 
     /// The recipe with the least damage whose artifact holds at most `artifact_bytes_budget` bytes:
@@ -500,12 +538,18 @@ impl RecipeProblem {
         if artifact_bytes_budget < rest {
             return Err(Exl3Error::Budget(format!("the artifact holds {rest} bytes before its routed experts, the budget is {artifact_bytes_budget}")));
         }
-        self.solve_with((artifact_bytes_budget - rest) as f64, |_, record_bytes| record_bytes as f64)
+        // Memory is a hard limit, and sums of whole bytes are exact: no slack.
+        self.solve_with((artifact_bytes_budget - rest) as f64, 0.0, |_, record_bytes| record_bytes as f64)
     }
 
-    /// `cost(step probability, record bytes)` is what one routed expert stored in a record of that size adds to the budgeted quantity.
-    fn solve_with(&self, budget: f64, cost: impl Fn(f64, u64) -> f64) -> Result<Solved, Exl3Error> {
+    /// `cost(step probability, record bytes)` is what one routed expert stored in a record of that size adds to the budgeted
+    /// quantity, whose sum may exceed the budget by `slack`.
+    fn solve_with(&self, budget: f64, slack: f64, cost: impl Fn(f64, u64) -> f64) -> Result<Solved, Exl3Error> {
         self.check()?;
+        let total = self.total_damage_weight();
+        if !(total.is_finite() && total > 0.0) {
+            return Err(Exl3Error::Budget(format!("the errors of all routed experts together weigh {total}, not a finite positive number")));
+        }
         let units = self.units();
         let choices: Vec<Vec<Choice>> = units
             .iter()
@@ -518,13 +562,12 @@ impl RecipeProblem {
                 self.ladder.iter().map(option).collect()
             })
             .collect();
-        let allocation = allocate(&choices, budget)?;
+        let allocation = allocate_within(&choices, budget, slack)?;
         let mut option = vec![vec![0u8; EXPERTS]; MOE_BLOCKS.len()];
         for (&(b, first, count), &pick) in units.iter().zip(&allocation.picks) {
             option[b][first..first + count].fill(pick as u8);
         }
         let recipe = Recipe { ladder: self.ladder.clone(), option };
-        let total = self.total_damage_weight();
         Ok(Solved {
             expert_mb: recipe.expert_mb(&self.routes),
             artifact_bytes: recipe.artifact_bytes(),
@@ -553,6 +596,23 @@ impl Recipe {
         Recipe { ladder: vec![option], option: vec![vec![0u8; EXPERTS]; MOE_BLOCKS.len()] }
     }
 
+    /// Whether every routed expert of every MoE block has a rate: [`MOE_BLOCKS`] rows of [`EXPERTS`] entries of the ladder.
+    /// The fields are public. With a recipe that fails here the other methods panic, or count the experts it has.
+    pub fn check(&self) -> Result<(), Exl3Error> {
+        if self.option.len() != MOE_BLOCKS.len() {
+            return Err(Exl3Error::Budget(format!("a recipe for {} MoE blocks of {}", self.option.len(), MOE_BLOCKS.len())));
+        }
+        for (b, block) in self.option.iter().enumerate() {
+            if block.len() != EXPERTS {
+                return Err(Exl3Error::Budget(format!("MoE block {b} has rates for {} routed experts of {EXPERTS}", block.len())));
+            }
+            if let Some(e) = block.iter().position(|&o| o as usize >= self.ladder.len()) {
+                return Err(Exl3Error::Budget(format!("MoE block {b}, routed expert {e}: option {} of a ladder of {}", block[e], self.ladder.len())));
+            }
+        }
+        Ok(())
+    }
+
     fn record_bytes(&self, b: usize, e: usize) -> u64 {
         self.ladder[self.option[b][e] as usize].record_bytes
     }
@@ -577,10 +637,11 @@ impl Recipe {
         self.expert_mb(routes) * 8e6 / (routes.records_per_block() * MOE_BLOCKS.len() as f64 * EXPERT_WEIGHTS as f64)
     }
 
-    /// Bytes of the artifact: `w25-int4-mxfp8` with its routed experts replaced.
+    /// Bytes of the artifact: `w25-int4-mxfp8` with its routed experts replaced. Saturates at `u64::MAX`, as
+    /// [`artifact_bytes`] does.
     pub fn artifact_bytes(&self) -> u64 {
-        let experts: u64 = (0..MOE_BLOCKS.len()).map(|b| (0..EXPERTS).map(|e| self.record_bytes(b, e)).sum::<u64>()).sum();
-        artifact_bytes(0) + experts
+        let records = (0..MOE_BLOCKS.len()).flat_map(|b| (0..EXPERTS).map(move |e| self.record_bytes(b, e)));
+        records.fold(artifact_bytes(0), u64::saturating_add)
     }
 
     /// Routed experts of MoE block `b` stored as each entry of the ladder.
@@ -592,15 +653,18 @@ impl Recipe {
 
     /// The codes of `W1` and `W2` of every routed expert of MoE block `b` at `l_bits` state bits: what the directory
     /// of its tensor holds ([`crate::tensor::Directory`]). A block with an expert in W25 or MXFP4 has none, because a
-    /// tensor has one format.
+    /// tensor has one format. Neither has a recipe that fails [`Self::check`], or a block the model does not have: the
+    /// tensor would be one of the experts the recipe happens to hold.
     pub fn block_specs(&self, b: usize, l_bits: u32, codebook: Codebook) -> Result<Vec<(TrellisSpec, TrellisSpec)>, Exl3Error> {
+        self.check()?;
+        let block = self.option.get(b).ok_or_else(|| Exl3Error::Budget(format!("MoE block {b} of {}", MOE_BLOCKS.len())))?;
         let spec = |half_bits: u32| TrellisSpec::new(l_bits, half_bits, SEQ, codebook);
         let of_expert = |&o: &u8| {
             let option = &self.ladder[o as usize];
             let (w1, w2) = option.half_bits.ok_or_else(|| Exl3Error::Spec(format!("{} is not a trellis record", option.name)))?;
             Ok((spec(w1)?, spec(w2)?))
         };
-        self.option[b].iter().map(of_expert).collect()
+        block.iter().map(of_expert).collect()
     }
 
     /// The projection of this recipe at `gb_per_s`.
@@ -671,15 +735,23 @@ pub struct StepSample {
 /// probability, independently of the others, and the records of the drawn experts are added up.
 /// The mean converges to [`Recipe::expert_mb`]; the spread is what the mean hides. Reproducible
 /// from `seed`.
+///
+/// Panics without a step to draw, with a recipe that fails [`Recipe::check`], and with routes that are not a probability
+/// for each of the [`EXPERTS`] routed experts: a step of three experts, or of experts drawn with a probability that is not
+/// a number, which is never, has a mean too.
 pub fn sample_steps(recipe: &Recipe, routes: &RouteModel, steps: usize, seed: u64) -> StepSample {
-    assert!(steps > 0);
+    assert!(steps > 0, "no step to draw");
+    recipe.check().expect("a recipe has a rate for every routed expert");
+    let p = &routes.step_probability;
+    assert!(p.len() == EXPERTS && p.iter().all(|v| (0.0..=1.0).contains(v)), "the routes are not a probability for each of the {EXPERTS} routed experts");
     let mut mb: Vec<f64> = (0..steps as u64)
+        .into_par_iter()
         .map(|step| {
             let mut bytes = 0u64;
             for b in 0..MOE_BLOCKS.len() {
                 for (e, &probability) in routes.step_probability.iter().enumerate() {
                     if (uniform_at(seed, b as u32, step * EXPERTS as u64 + e as u64) as f64) < probability {
-                        bytes += recipe.record_bytes(b, e);
+                        bytes = bytes.saturating_add(recipe.record_bytes(b, e));
                     }
                 }
             }
@@ -726,7 +798,7 @@ mod tests {
         let mut picks = vec![0usize; units.len()];
         loop {
             let (cost, damage) = units.iter().zip(&picks).fold((0.0, 0.0), |acc, (c, &p)| (acc.0 + c[p].cost, acc.1 + c[p].damage));
-            if cost <= budget + 1e-9 * budget.abs().max(1.0) {
+            if cost <= budget + 1e-9 * budget.abs() {
                 best = best.min(damage);
             }
             let mut u = 0;
@@ -744,26 +816,30 @@ mod tests {
         }
     }
 
+    /// Five units of four choices: random costs, damages that fall with the cost but are not convex.
+    fn random_units(seed: u64) -> Vec<Vec<Choice>> {
+        let draw = |i: u64| uniform_at(seed, 9, i) as f64;
+        (0..5u64)
+            .map(|u| {
+                let weight = 0.5 + 2.0 * draw(u * 100);
+                let mut cost = 0.0;
+                let mut damage = 3.0 + 4.0 * draw(u * 100 + 1);
+                (0..4u64)
+                    .map(|j| {
+                        cost += 0.2 + draw(u * 100 + 10 + j);
+                        damage *= 0.3 + 0.6 * draw(u * 100 + 20 + j);
+                        Choice { cost: weight * cost, damage: weight * damage }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     #[test]
     fn the_allocation_is_within_one_step_of_the_optimum() {
         let mut worst_gap = 0f64;
         for seed in 0..60u64 {
-            let draw = |i: u64| uniform_at(seed, 9, i) as f64;
-            // Five units of four choices: random costs, damages that fall with the cost but are not convex.
-            let units: Vec<Vec<Choice>> = (0..5u64)
-                .map(|u| {
-                    let weight = 0.5 + 2.0 * draw(u * 100);
-                    let mut cost = 0.0;
-                    let mut damage = 3.0 + 4.0 * draw(u * 100 + 1);
-                    (0..4u64)
-                        .map(|j| {
-                            cost += 0.2 + draw(u * 100 + 10 + j);
-                            damage *= 0.3 + 0.6 * draw(u * 100 + 20 + j);
-                            Choice { cost: weight * cost, damage: weight * damage }
-                        })
-                        .collect()
-                })
-                .collect();
+            let units = random_units(seed);
             let cheapest: f64 = units.iter().map(|c| c[0].cost).sum();
             let dearest: f64 = units.iter().map(|c| c[3].cost).sum();
             for fraction in [0.0, 0.2, 0.5, 0.8, 1.0, 1.5] {
@@ -808,6 +884,37 @@ mod tests {
         assert!(got.picks[0] < got.picks[4]);
     }
 
+    /// A power of two changes no digit of a number, so it changes no decision. A budget below 1 used to have the slack of
+    /// one of 1, and the hull multiplied costs with damages, which overflows long before the numbers do.
+    #[test]
+    fn an_allocation_does_not_depend_on_the_units_of_cost_and_damage() {
+        for seed in 0..30 {
+            let units = random_units(seed);
+            let budget: f64 = units.iter().map(|c| c[0].cost + 0.4 * (c[3].cost - c[0].cost)).sum();
+            let want = allocate(&units, budget).unwrap();
+            for (cost, damage) in [(-900, 0), (-600, -600), (-40, 40), (40, -40), (600, 600), (0, 900)].map(|(c, d)| (2f64.powi(c), 2f64.powi(d))) {
+                let scaled: Vec<Vec<Choice>> =
+                    units.iter().map(|u| u.iter().map(|c| Choice { cost: c.cost * cost, damage: c.damage * damage }).collect()).collect();
+                let got = allocate(&scaled, budget * cost).unwrap();
+                let back = Allocation { cost: got.cost / cost, damage: got.damage / damage, bound: got.bound / damage, ..got };
+                assert_eq!(back, want, "seed {seed}, costs in units of {cost:e}, damages in units of {damage:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_budgets_are_budgets_and_rounding_is_forgiven() {
+        let c = |cost: f64, damage: f64| Choice { cost, damage };
+        let got = allocate(&[vec![c(1e-10, 1.0), c(5e-10, 0.0)]], 2e-10).unwrap();
+        assert_eq!((got.picks, got.cost), (vec![0], 1e-10), "the better choice costs two and a half times the budget");
+        let free = [vec![c(0.0, 1.0), c(1e-300, 0.0)]];
+        assert_eq!(allocate(&free, 0.0).unwrap().picks, [0]);
+        assert!(matches!(allocate(&free, -1e-10), Err(Exl3Error::Budget(_))), "nothing costs less than nothing");
+        // The sum of the same costs in the other order is 0.6000000000000001.
+        let tenths = [0.1, 0.2, 0.3].map(|cost| vec![c(cost, 1.0)]);
+        assert!(0.1 + 0.2 + 0.3 > 0.3 + 0.2 + 0.1 && allocate(&tenths, 0.3 + 0.2 + 0.1).is_ok());
+    }
+
     #[test]
     fn invalid_problems_are_refused() {
         let c = |cost: f64, damage: f64| Choice { cost, damage };
@@ -829,6 +936,83 @@ mod tests {
         assert!(problem.solve(1_000.0).is_ok());
         problem.sensitivity = Sensitivity::PerBlock([0.0; BLOCKS]);
         assert!(matches!(problem.solve(1_000.0), Err(Exl3Error::Budget(_))));
+    }
+
+    /// Either sum is a part of every figure of the answer: they were NaN, and the answer `Ok`.
+    #[test]
+    fn errors_that_weigh_nothing_or_infinitely_much_are_refused() {
+        let problem = RecipeProblem::new(hybrid_ladder(7, 16).unwrap());
+        for usage_exponent in [1e4, f64::MAX] {
+            let vanishing = RecipeProblem { usage_exponent, ..problem.clone() };
+            assert!(matches!(vanishing.solve(1_013.4), Err(Exl3Error::Budget(_))), "a usage exponent of {usage_exponent}");
+        }
+        let weigh = |weight: f64| RecipeProblem { sensitivity: Sensitivity::PerBlock([weight; BLOCKS]), ..problem.clone() }.solve(1_013.4);
+        assert!(matches!(weigh(1e307), Err(Exl3Error::Budget(_))) && matches!(weigh(f64::MAX), Err(Exl3Error::Budget(_))));
+        // A weight far from both ends is only a unit.
+        let (small, one, large) = (weigh(2f64.powi(-900)).unwrap(), weigh(1.0).unwrap(), weigh(2f64.powi(900)).unwrap());
+        assert!(small == one && large == one);
+    }
+
+    #[test]
+    fn a_record_larger_than_an_artifact_can_hold_is_refused() {
+        let largest = (1u64 << 53) / EXPERT_COUNT;
+        for (record_bytes, valid) in [(0, false), (1, true), (largest, true), (largest + 1, false), (u64::MAX, false)] {
+            let problem = RecipeProblem::new(vec![RateOption { record_bytes, ..RateOption::w25() }]);
+            assert_eq!(problem.solve(1e18).map(|s| s.artifact_bytes).ok(), valid.then(|| artifact_bytes(record_bytes)), "{record_bytes} bytes");
+            assert_eq!(problem.solve_artifact(u64::MAX).is_ok(), valid, "{record_bytes} bytes");
+        }
+    }
+
+    /// The solver counted the bytes of an option and the tensor was written from its rates: with a record of 2.5 bits
+    /// entered as one of 100 bytes, an artifact "of 6.43 GB" had tensors of 35.46 GB, and `solve_artifact` returned `Ok`.
+    #[test]
+    fn an_option_with_the_bytes_of_other_rates_is_refused() {
+        let ladder = hybrid_ladder(7, 10).unwrap();
+        let budget = artifact_bytes(ladder[3].record_bytes);
+        let solved = RecipeProblem::new(ladder.clone()).solve_artifact(budget).unwrap();
+        // What the directories of the solved recipe hold is what it was solved for.
+        let stored: u64 = (0..MOE_BLOCKS.len())
+            .map(|b| {
+                solved.recipe.block_specs(b, 16, Codebook::Inst3).unwrap().iter().map(|(w1, w2)| TrellisExpert::split_record_size(EXPERT, w1, w2)).sum::<u64>()
+            })
+            .sum();
+        assert_eq!((solved.artifact_bytes, artifact_bytes(0) + stored), (budget, budget));
+        type Mutation = fn(&mut RateOption);
+        let mutations: [Mutation; 5] = [
+            |o| o.record_bytes = 100,
+            |o| o.record_bytes += 128,
+            |o| o.half_bits = Some((4, 4)),
+            |o| o.half_bits = Some((5, 17)),
+            |o| o.half_bits = Some((0, u32::MAX)),
+        ];
+        for (i, mutate) in mutations.into_iter().enumerate() {
+            let mut bad = ladder.clone();
+            mutate(&mut bad[3]);
+            let problem = RecipeProblem::new(bad);
+            for solved in [problem.solve_artifact(budget), problem.solve(expert_mb_at(8.0))] {
+                let solved = solved.map(|s| s.artifact_bytes);
+                assert!(matches!(&solved, Err(Exl3Error::Budget(m)) if m.starts_with("trellis 2.5: a record of")), "mutation {i}: {solved:?}");
+            }
+        }
+        // The two rates of a record cost the same in either order, and rates without a measured SQNR are rates.
+        let mut other = ladder.clone();
+        other[0].half_bits = Some((4, 3));
+        other[3] = RateOption { half_bits: Some((9, 2)), record_bytes: trellis_record_bytes(9, 2).unwrap(), ..other[3].clone() };
+        assert!(RecipeProblem::new(other).solve_artifact(budget).is_ok());
+    }
+
+    /// With an option that has no error the bound is zero, and rounding left it a hair below: its logarithm is a NaN.
+    #[test]
+    fn a_ladder_with_a_lossless_option_has_a_bound() {
+        let mut ladder = hybrid_ladder(7, 10).unwrap();
+        ladder.last_mut().unwrap().rel_mse = 0.0;
+        for i in 1..200 {
+            let problem = RecipeProblem { sensitivity: Sensitivity::EarlyBlocks { gain: 0.37 * i as f64, power: 1.0 }, ..RecipeProblem::new(ladder.clone()) };
+            let solved = problem.solve(2_000.0).unwrap();
+            assert_eq!((solved.weighted_sqnr_db, solved.bound_sqnr_db), (f64::INFINITY, f64::INFINITY), "enough bytes for no error at all");
+            let solved = problem.solve(1_100.0).unwrap();
+            assert!(solved.weighted_sqnr_db.is_finite() && solved.bound_sqnr_db >= solved.weighted_sqnr_db, "and a number with fewer");
+        }
     }
 
     #[test]
@@ -868,6 +1052,36 @@ mod tests {
             assert!(measured.sqnr_db() < table.sqnr_db() + 0.3 && measured.sqnr_db() > table.sqnr_db() - 1.6, "{}: {} dB", measured.name, measured.sqnr_db());
         }
         assert!(ladder.windows(2).all(|w| w[1].rel_mse < w[0].rel_mse));
+        // A matrix of zeros comes back as it was at every rate, so the cheapest will do.
+        let ladder = measured_ladder(&[0.0; 32 * 128], rows, cols, 10, 7, 10).unwrap();
+        assert!(ladder.iter().all(|o| o.rel_mse == 0.0));
+        let solved = RecipeProblem::new(ladder).solve(2_000.0).unwrap();
+        assert_eq!((solved.recipe.option, solved.weighted_sqnr_db), (vec![vec![0; EXPERTS]; MOE_BLOCKS.len()], f64::INFINITY));
+    }
+
+    /// From an exponent of 165 on, the search for the experts that are always in the pool ran past the last expert. With a
+    /// negative exponent it capped the least popular ones: at −20 a step streamed the most popular one 3.7 times as often as
+    /// it streams a member of the pool.
+    #[test]
+    fn a_zipf_model_is_valid_or_refused_at_every_exponent() {
+        let solve = |routes: RouteModel| RecipeProblem { routes, ..RecipeProblem::new(hybrid_ladder(7, 10).unwrap()) }.solve(1_000.0);
+        for exponent in [0.0, 0.3, 1.0, 2.5, 20.0, 110.0] {
+            for sign in [1.0, -1.0] {
+                let mut p = RouteModel::zipf(sign * exponent).step_probability;
+                if sign < 0.0 {
+                    p.reverse();
+                }
+                close(p.iter().sum(), 22.18, 1e-9, "records of a block");
+                assert!(p.windows(2).all(|w| w[0] >= w[1]) && p[EXPERTS - 1] > 0.0, "exponent {}", sign * exponent);
+                assert!(p[0] <= 22.18 / CONTEXT_POOL + 1e-12, "exponent {}: {} is more than the hits of a member of the pool", sign * exponent, p[0]);
+                assert!(solve(RouteModel { step_probability: p }).is_ok());
+            }
+        }
+        for exponent in [170.0, 1e3, f64::MAX, f64::INFINITY, f64::NAN, -170.0, -1e3, f64::MIN, f64::NEG_INFINITY] {
+            let routes = RouteModel::zipf(exponent);
+            assert_eq!(routes.step_probability.len(), EXPERTS);
+            assert!(matches!(solve(routes), Err(Exl3Error::Budget(_))), "exponent {exponent}");
+        }
     }
 
     #[test]
@@ -1064,6 +1278,28 @@ mod tests {
         assert!(problem.solve_artifact(artifact_bytes(RateOption::trellis(3, 3).unwrap().record_bytes)).is_err(), "less than the floor of the ladder");
     }
 
+    /// The slack for rounding, one part in 10⁹, is 23 bytes of an artifact: a recipe could be that much larger than the
+    /// memory it was solved for.
+    #[test]
+    fn an_artifact_is_never_larger_than_its_budget() {
+        let two_bits = artifact_bytes(RateOption::trellis(4, 4).unwrap().record_bytes);
+        let one_rate = RecipeProblem::new(hybrid_ladder(8, 8).unwrap());
+        assert_eq!(one_rate.solve_artifact(two_bits).unwrap().artifact_bytes, two_bits);
+        for missing in [1, 20, 1_000_000] {
+            assert!(matches!(one_rate.solve_artifact(two_bits - missing), Err(Exl3Error::Budget(_))), "{missing} bytes too few");
+        }
+        let routes = RouteModel::zipf(0.9);
+        for (granularity, step) in [(Granularity::Block, EXPERTS as u64 * 196_608), (Granularity::Expert, 196_608)] {
+            let problem = RecipeProblem { granularity, routes: routes.clone(), ..RecipeProblem::new(hybrid_ladder(7, 16).unwrap()) };
+            for budget in [two_bits - 1, two_bits, two_bits + 1, two_bits + step - 1, two_bits + 1_234_567_891] {
+                let bytes = problem.solve_artifact(budget).unwrap().artifact_bytes;
+                assert!(bytes <= budget && budget - bytes < step, "{granularity:?}: {bytes} bytes of {budget}");
+            }
+            let everything = problem.solve_artifact(u64::MAX).unwrap();
+            assert_eq!(everything.artifact_bytes, artifact_bytes(RateOption::trellis(8, 8).unwrap().record_bytes));
+        }
+    }
+
     #[test]
     fn expert_units_fill_the_budget_and_follow_the_usage_exponent() {
         let mut problem = RecipeProblem::new(hybrid_ladder(7, 16).unwrap());
@@ -1096,6 +1332,106 @@ mod tests {
         assert!(insured.expert_mb <= budget + 1e-6);
     }
 
+    /// A block of 100 rates became the directory of a tensor of 100 records, and an option the ladder does not have a
+    /// panic. A solved recipe has neither, but the fields of a recipe are public.
+    #[test]
+    fn a_recipe_that_leaves_an_expert_without_a_rate_is_refused() {
+        let good = Recipe::uniform(RateOption::trellis(4, 4).unwrap());
+        assert_eq!(good.check(), Ok(()));
+        assert_eq!(good.block_specs(27, 16, Codebook::Inst3).unwrap().len(), EXPERTS);
+        let solved = RecipeProblem { granularity: Granularity::Expert, ..RecipeProblem::new(hybrid_ladder(7, 16).unwrap()) }.solve(expert_mb_at(7.3)).unwrap();
+        assert_eq!(solved.recipe.check(), Ok(()));
+        type Mutation = (&'static str, fn(&mut Recipe));
+        let mutations: [Mutation; 8] = [
+            ("a recipe for 27 MoE blocks of 28", |r| drop(r.option.pop())),
+            ("a recipe for 29 MoE blocks of 28", |r| r.option.push(vec![0; EXPERTS])),
+            ("a recipe for 0 MoE blocks of 28", |r| r.option.clear()),
+            ("MoE block 3 has rates for 100 routed experts of 512", |r| r.option[3].truncate(100)),
+            ("MoE block 27 has rates for 513 routed experts of 512", |r| r.option[27].push(0)),
+            ("MoE block 0 has rates for 0 routed experts of 512", |r| r.option[0].clear()),
+            ("MoE block 5, routed expert 7: option 1 of a ladder of 1", |r| r.option[5][7] = 1),
+            ("MoE block 0, routed expert 0: option 0 of a ladder of 0", |r| r.ladder.clear()),
+        ];
+        for (what, mutate) in mutations {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert_eq!(bad.check(), Err(Exl3Error::Budget(what.into())));
+            // Whichever block is asked for: the recipe is not one.
+            for b in [0, 3, 27] {
+                assert_eq!(bad.block_specs(b, 16, Codebook::Inst3), Err(Exl3Error::Budget(what.into())), "block {b}");
+            }
+        }
+        for b in [28, 29, usize::MAX] {
+            assert_eq!(good.block_specs(b, 16, Codebook::Inst3), Err(Exl3Error::Budget(format!("MoE block {b} of 28"))));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MoE block 9 has rates for 511 routed experts of 512")]
+    fn steps_are_not_drawn_from_a_recipe_with_an_expert_too_few() {
+        let mut recipe = Recipe::uniform(RateOption::w25());
+        recipe.option[9].pop();
+        sample_steps(&recipe, &RouteModel::uniform(), 10, 1);
+    }
+
+    /// Three experts were a step of 148.6 MB where the model streams 1,098.9, and routes that are not numbers one of 0 MB.
+    #[test]
+    fn steps_are_not_drawn_from_routes_that_are_no_probabilities() {
+        let recipe = Recipe::uniform(RateOption::w25());
+        let uniform = RouteModel::uniform().step_probability;
+        let with = |at: usize, value: f64| {
+            let mut p = uniform.clone();
+            p[at] = value;
+            p
+        };
+        let bad = [vec![1.0; 3], vec![], [&uniform[..], &[0.5]].concat(), with(0, f64::NAN), with(511, 1.5), with(200, -0.1), with(7, f64::INFINITY)];
+        for step_probability in bad {
+            let routes = RouteModel { step_probability };
+            let drawn = std::panic::catch_unwind(|| sample_steps(&recipe, &routes, 10, 1));
+            let message = drawn.expect_err("no sample").downcast::<String>().expect("a message");
+            assert_eq!(
+                *message,
+                "the routes are not a probability for each of the 512 routed experts",
+                "{} routes, {:?}",
+                routes.step_probability.len(),
+                routes.step_probability.first()
+            );
+        }
+        // An expert that no step routes, and one that every step does, are routes.
+        let sample = sample_steps(&recipe, &RouteModel { step_probability: with(3, 0.0) }, 50, 1);
+        assert!(sample.mean_mb > 1_000.0 && sample.mean_mb < 1_200.0, "{sample:?}");
+        let sure = sample_steps(&recipe, &RouteModel { step_probability: vec![1.0; EXPERTS] }, 3, 1);
+        assert_eq!(sure.max_mb, ROUTED_EXPERTS as f64 * W25_RECORD_BYTES as f64 / 1e6);
+        assert_eq!((sure.mean_mb, sure.p50_mb, sure.p95_mb), (sure.max_mb, sure.max_mb, sure.max_mb));
+    }
+
+    /// `budget::artifact_bytes` saturates and the same sum over a recipe wrapped around: a panic in a debug build, in any
+    /// other an artifact of 14,336 records of 2^60 bytes that "has" 6.4 GB. The bytes of a step did the same.
+    #[test]
+    fn the_bytes_of_a_recipe_are_never_fewer_than_it_has() {
+        let of = |record_bytes: u64| Recipe::uniform(RateOption { record_bytes, ..RateOption::w25() });
+        let largest = (u64::MAX - artifact_bytes(0)) / ROUTED_EXPERTS;
+        for record_bytes in [0, 1, W25_RECORD_BYTES, 1 << 50, largest, largest + 1, 1 << 60, u64::MAX / 4, u64::MAX] {
+            assert_eq!(of(record_bytes).artifact_bytes(), artifact_bytes(record_bytes), "records of {record_bytes} bytes");
+        }
+        assert!(of(largest).artifact_bytes() < u64::MAX && of(largest + 1).artifact_bytes() == u64::MAX);
+        // Every expert in every step: the last one that a u64 counts, and one more.
+        let all = RouteModel { step_probability: vec![1.0; EXPERTS] };
+        let largest = u64::MAX / ROUTED_EXPERTS;
+        assert_eq!(sample_steps(&of(largest), &all, 2, 1).max_mb, (largest * ROUTED_EXPERTS) as f64 / 1e6);
+        assert_eq!(sample_steps(&of(largest + 1), &all, 2, 1).max_mb, u64::MAX as f64 / 1e6);
+        assert_eq!(sample_steps(&of(u64::MAX / 4), &RouteModel::uniform(), 4, 1).p50_mb, u64::MAX as f64 / 1e6);
+        // The rates of an option are two u32, and their sum need not be one.
+        let rates = |half_bits| RateOption { half_bits, ..RateOption::w25() }.stream_bits();
+        assert_eq!((rates(Some((3, 4))), rates(Some((u32::MAX, u32::MAX))), rates(None)), (Some(1.75), Some(2_147_483_647.5), None));
+    }
+
+    #[test]
+    #[should_panic(expected = "no step to draw")]
+    fn a_sample_of_no_steps_is_refused() {
+        sample_steps(&Recipe::uniform(RateOption::w25()), &RouteModel::uniform(), 0, 1);
+    }
+
     #[test]
     fn sampled_steps_converge_to_the_expected_bytes() {
         let problem = RecipeProblem::new(hybrid_ladder(7, 16).unwrap());
@@ -1108,6 +1444,8 @@ mod tests {
             assert!(sample.p50_mb < sample.p95_mb && sample.p95_mb <= sample.max_mb);
             assert!(sample.p95_mb > 1.03 * expected && sample.p95_mb < 1.12 * expected, "p95 {} against a mean of {expected}", sample.p95_mb);
             assert_eq!(sample, sample_steps(&solved.recipe, &routes, 300, 7), "reproducible from the seed");
+            let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            assert_eq!(sample, one.install(|| sample_steps(&solved.recipe, &routes, 300, 7)), "on any number of threads");
         }
     }
 }

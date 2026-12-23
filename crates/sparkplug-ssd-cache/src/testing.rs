@@ -159,10 +159,10 @@ fn take_chunk(cache: &SsdPrefixCache) -> Option<Chunk> {
     }
 }
 
-fn begin(cache: &SsdPrefixCache, parent: Key) -> Option<SpillTxn> {
+fn begin(cache: &SsdPrefixCache, parent: Key, bytes: u64) -> Option<SpillTxn> {
     let started = Instant::now();
     loop {
-        if let Some(t) = cache.begin(parent) {
+        if let Some(t) = cache.begin_sized(parent, bytes) {
             return Some(t);
         }
         if !cache.writes_enabled() {
@@ -195,7 +195,7 @@ pub fn spill(cache: &SsdPrefixCache, tokens: &[u32], restore_points: &[u64]) -> 
         }
         let first = done.min(n);
         // If all of its strips are there, the transaction hangs the GDP checkpoint on the node itself.
-        let Some(mut txn) = begin(cache, above(first)) else { break };
+        let Some(mut txn) = begin(cache, above(first), layout.path_bytes((first * stride) as u64, p)) else { break };
         let Some(mut chunk) = take_chunk(cache) else { break };
         for (i, key) in keys[..n].iter().chain(&end).enumerate().skip(first) {
             if !chunk.fits(Kind::Kv) {

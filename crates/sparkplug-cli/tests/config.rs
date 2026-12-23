@@ -177,6 +177,36 @@ fn the_servers_of_bench_run_with_the_flags_its_report_lists() {
     assert!(!dir.path().join("own.selfcheck.json").exists(), "a server of the bench recorded known answers");
 }
 
+/// The flags in it are in use by then. The next start wants them again.
+#[test]
+fn nothing_is_written_over_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[serve]\nport = 0\n[run]\nmax_tokens = 2\n[bench]\nmax_context = 512\n";
+    let file = write(dir.path(), text);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let artifact = s(&fixture().artifact);
+    let cases = [
+        (&["run", artifact, "-p", "hello"][..], "--trace-out"),
+        (&["bench", artifact, "--suite", "decode"], "--trace-out"),
+        (&["bench", artifact, "--suite", "decode"], "--report"),
+        (&["serve", artifact], "--trace-out"),
+    ];
+    for (command, flag) in cases {
+        for (named, written) in [(&file, &file), (&file, &link)] {
+            let mut c = bin();
+            c.env("SPARKPLUG_CONFIG", named).args(command).args([flag, s(written)]);
+            // One that serves never ends by itself.
+            let (exit, said) = Server::try_start(c).err().unwrap_or_else(|| panic!("{command:?} serves, and has written over its flags"));
+            let says = format!("sparkplug: {flag} {}: this is also --config, and would overwrite it", s(written));
+            assert_eq!((exit, said.as_str()), (Some(2), says.as_str()), "{command:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{command:?}");
+        }
+    }
+    let o = run(&["doctor", artifact, "--config", s(&file), "--trace-out", s(&link)]);
+    assert!(code(&o) == 2 && stdout(&o).contains("link: this is also --config, and would overwrite it"), "exit {}: {}", code(&o), stdout(&o));
+}
+
 #[test]
 fn a_file_that_is_not_a_configuration_exits_2() {
     let dir = tempfile::tempdir().unwrap();

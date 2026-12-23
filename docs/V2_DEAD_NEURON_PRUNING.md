@@ -88,8 +88,12 @@ routed expert. Hidden unit `j` is row `j` of `up_proj` (and of `gate_proj`) and 
 - A unit is **dead** when every stored weight of its `down_proj` column is exactly zero (§2.2). It is
   **live** otherwise. This is the only criterion that makes pruning lossless: whatever the unit's
   activation, as long as it is finite, its contribution to every output is `±0`.
-- A unit is **epsilon-dead** when no weight of its column exceeds ε in magnitude. For ε > 0 this is a
-  lossy criterion: such a pack is not flagged lossless and `repack` refuses it without `--allow-lossy`.
+- **In a gated expert, a unit with an Inf or NaN in its `up_proj` or `gate_proj` row stays**, whatever its
+  column: nothing clamps its activation (§4.5). `analyze` goes by the column alone and counts such a unit.
+- A unit is **epsilon-dead** when no weight of its column exceeds ε in magnitude. ε is finite and not
+  negative. A column with an Inf or NaN is never epsilon-dead, and ε = 0 is the exact criterion. For ε > 0
+  this is a lossy criterion: such a pack is not flagged lossless and `repack` refuses it without
+  `--allow-lossy`.
 - **Companion rows.** A zero `up_proj` or `gate_proj` row is counted (`analyze --companions`) and never
   used as a criterion. The count answers one question: whether dead units cost compute today. A dead
   unit with a non-zero row is evaluated by every kernel that visits the expert.
@@ -99,11 +103,13 @@ routed expert. Hidden unit `j` is row `j` of `up_proj` (and of `gate_proj`) and 
 | Kind | A stored weight is exactly zero when | It is non-finite when |
 |---|---|---|
 | raw FP16 / BF16 / F32 | its magnitude bits are zero (`+0` or `−0`) | its exponent is all ones |
-| `MXFP4` | its E2M1 nibble is `0x0` or `0x8` and its group scale is not `0xFF` | its group scale is `0xFF` (NaN) |
+| `MXFP4` | its E2M1 nibble is `0x0` or `0x8` and its group scale is not `0xFF` | its group scale is `0xFF` (NaN), or the product of the two is beyond FP32 (2^126 × 4 and 2^127 × 2 are) |
 | `W25Q2` | its group's FP16 scale is `±0`: no codebook entry is zero | its group scale is Inf or NaN |
 | `INT4G32_T16` | its code equals its group's zero point and the group scale is finite | its group scale is Inf or NaN |
 
-A column that holds a non-finite weight is never zero and is never dropped (§4.5).
+A column that holds a non-finite weight is never zero and is never dropped (§4.5). For `MXFP4` that is a matter of
+the code and the scale together: under the scale 2^125 every code is a number of FP32, under 2^126 the codes for 4
+and 6 are Inf, and under 2^127 those for 2 and more.
 
 ### 2.3 Granules
 
@@ -335,9 +341,9 @@ turns the `+0` it is fed into a NaN; dropping the column would silently remove t
 
 ### 4.4 masked ≡ reference, when the mask is lossless
 
-A mask is **lossless** for a record when every unit it drops has an exactly-zero `down_proj` column, and,
-where the unit granule is 64, units are dropped only as whole blocks whose 64 stored columns are all
-zero (`repack::check_lossless`).
+A mask is **lossless** for a record when every unit it drops has an exactly-zero `down_proj` column and,
+in a gated expert, no Inf or NaN in its rows, and, where the unit granule is 64, units are dropped only as
+whole blocks whose 64 stored columns are all zero (`repack::check_lossless`).
 
 The two evaluators then differ only in the terms of the dropped units. In the reference a term is
 `(±0) · t` with `t` the transformed activation; in the masked evaluator it is `(±0) · (±0)`. If `t` is
@@ -354,13 +360,15 @@ lossless unless all 64 columns are zero. No stored W25 weight is zero by its cod
 | Accumulators start at `+0`; surviving terms keep their relative order | Z3 and the lemma | From a `−0` start, a sum of `−0` terms is `−0` and deleting a `+0` term among them flips its sign. The values stay equal. |
 | Round to nearest | Z3 | Rounding toward −∞ makes `x + (−x) = −0`. |
 | Activations of dropped units are finite | Z4 | `0 · Inf = NaN` in the dense record and no NaN in the pruned one. |
+| No Inf or NaN in the rows of a dropped gated unit | its activation is not finite for any input | The repacker keeps the unit; `check_lossless` refuses a mask that drops it. |
 | Dropped weights are finite | Z4 | The repacker refuses (§4.3). |
 | W25 units go as whole zero blocks | §4.4 | `check_lossless` refuses; the mask is lossy. |
 
 - **The routed experts need no condition on their input.** The clamped ReLU² is finite for every input
-  bit pattern, NaN and Inf included (`tests/parity.rs` runs all classes of them). A SwiGLU expert can
-  overflow: for an input that drives a dead unit's activation to Inf, the *dense* record outputs NaN and
-  the pruned one does not. The pruned expert is then still exactly the masked one.
+  bit pattern, NaN and Inf included (`tests/parity.rs` runs all classes of them), and for every row. A
+  SwiGLU expert can overflow, also with finite rows: for an input that drives a dead unit's activation to
+  Inf, the *dense* record outputs NaN and the pruned one does not. The pruned expert is then still exactly
+  the masked one.
 - **`Iterator::sum`.** The engine's CPU reference K06 sums with Rust's `Iterator::sum`, which starts at
   `−0.0`. Against it the canonical order gives equal values and differs at most in the sign of a dot
   product that is exactly zero; `tests/conformance.rs` pins both statements and finds no such case on
@@ -379,6 +387,7 @@ lossless unless all 64 columns are zero. No stored W25 weight is zero by its cod
 
 | When | Check |
 |---|---|
+| `repack --masks-from`, before the first expert is read | the mask pack has every layer that is repacked, with as many experts and units as the source. |
 | `repack`, every expert | `check_lossless` against the dense record. One failure is an error, or with `--allow-lossy` clears the pack's `LOSSLESS` flag. |
 | `repack`, every expert | `check_droppable`, with or without records. |
 | `repack`, `verify --source`, `prove` | sampled experts evaluated on random inputs: pruned against masked, pruned against reference, and slot sums of several routed experts. A pack flagged lossless must be bit-exact in all three; any pack must be bit-exact in the first. |
@@ -654,7 +663,8 @@ every checksum recomputed:
 
 **Writing.** `PackWriter` streams records as they arrive, then writes the index region and the footer,
 syncs, and writes the header last. `PackFile` writes under a temporary name and renames after a final
-sync: a pack exists under its name only once it is complete and durable. It takes the place of an earlier
+sync: a pack exists under its name only once it is complete and durable. The temporary file is always a
+new one, never what a link leads to or what another pack is written to. A pack takes the place of an earlier
 pack or of an empty file. Anything else under that name is refused, before the first expert is read and
 again before the rename. The bytes are a function of the source and the options alone: no timestamp, and
 the same bytes for any number of threads.
@@ -815,16 +825,24 @@ error.
 | `analyze <source> [--per-layer N] [--epsilon E] [--companions] [--target KIND,…] [--layers ID,…] [--threads N] [--json FILE]` | the census of §2.4 and the projections of §6 |
 | `repack <source> -o <pack> [--masks-only] [--granularity unit\|aligned] [--min-gain B] [--census] [--epsilon E] [--masks-from PACK] [--allow-lossy] [--align-record B] [--verify N]` | writes a prune pack, then evaluates `N` experts per layer against the source (2 by default) |
 | `verify <pack> [--source PATH] [--per-layer N] [--inputs N] [--routes N] [--index-only]` | §5.8, and with a source the parity check of §4.6 |
-| `prove <source> [--per-layer N] [--granularity …] [--min-gain B]` | prunes sampled experts in memory and checks parity; writes nothing |
+| `prove <source> [--per-layer N] [--inputs N] [--routes N] [--granularity …] [--min-gain B]` | prunes sampled experts in memory and checks parity; writes nothing |
 | `inspect <pack> [--expert LAYER:EXPERT]` | header, layers, and one expert's entry, mask words and index table |
 | `project (--saved-mb MB \| --routed-share PERCENT \| --mean-active K) [--step-mb MB]` | the tables of §6.4 for a number of bytes, or for fewer routes a row |
 | `calibrate <trace> [--target-k K] [--max-kl NATS] [--setting MIN_K:CUM_MASS] [--unpruned-blocks ID,…] [--pack PACK] [--json FILE]` | the router thresholds of §11 for a trace of routes, beside the engine's default |
-| `fixture <dir> [--kind K] [--layers N] [--experts N] [--hidden N] [--gated] [--mtp] [--dead SHARE] [--routes FILE]` | a synthetic SafeTensors checkpoint with planted dead units, and a synthetic trace of routes |
+| `fixture <dir> [--kind K] [--layers N] [--experts N] [--hidden N] [--d-in N] [--d-out N] [--gated] [--mtp] [--dead SHARE] [--routes FILE]` | a synthetic SafeTensors checkpoint with planted dead units, and a synthetic trace of routes |
 | `selftest [--reference-shape]` | 40 synthetic cases: every payload kind, gated and not, both granularities, with and without records, through analyze, repack and verify |
 
-Every command takes `--help`; the options that only size a run (`--threads`, `--seed`, `--layers`) are
-left out of this table. `repack -o`, `analyze --json` and `calibrate --json` refuse a file that the
-command reads, whatever name leads to it (exit status 1).
+Every command takes `--help`; the options that only size a run (`--threads`, `--seed`, `--layers ID,…`)
+are in this table for `analyze` alone. `repack -o`, `analyze --json` and `calibrate --json` refuse a file
+that the command reads, whatever name leads to it (exit status 1). `fixture` writes over no shard that is
+there already. A kind of `--target` that cannot hold a layer's experts, such as `w25` for gated ones, is not
+priced for it.
+
+A run that would do less than it was asked for is an error too (exit status 1): an id in `--layers` that
+the source does not have, a parity check with `--inputs 0`, `analyze --per-layer 0`. (For `verify` and
+`prove`, `--per-layer 0` is every expert.) So is a number that means nothing: an `--epsilon` below 0 or not
+finite, `--dead` outside 0 to 1, `--routed-share` outside 0 to 100, a `--step-mb` that is not finite and
+above 0.
 
 ### 8.2 Sources
 
@@ -837,9 +855,40 @@ command reads, whatever name leads to it (exit status 1).
 `layers.<s>` prefixes are mapped to block indices through `hybrid_layer_pattern` of `params.json`;
 `mtp_layers.0` follows the last block (40 for the reference model).
 
+A prefix that is not a plain `layers.<s>`, such as `model.layers.<n>.mlp`, belongs to the stack of blocks that its
+name has before the first number, and that number counts: block 10 comes after block 2, whatever the order of the
+texts. Each such stack follows the last block of the one before it, in the order of their names, and the stacks
+whose name begins with `mtp` come last. A prefix without a number is a stack of its own.
+
+A `params.json` that is there has to be readable: if it is no JSON, or its pattern no string, the
+checkpoint is refused. Without the file, or without a pattern in it, layers go by the number in their name.
+
 A source never yields two layers with one id. Two prefixes that map to one block, a sublayer number the
 pattern does not reach that falls on another layer's id, and two `MOE_EXPERTS` tensors of one layer are
-refused with the two names, not guessed at.
+refused with the two names, not guessed at. So is an expert that is there under two spellings of its number.
+
+A directory that holds its weights twice, in shards whose names begin with `consolidated` and in shards whose names
+begin with `model`, is read from the consolidated ones alone, as the converter reads it. The line that describes
+the source says how many `model*.safetensors` were left aside. They are files of the checkpoint all the same: no
+command writes over them.
+
+A SafeTensors header is refused if a name is in it twice, be it a tensor or one of its fields, since a JSON reader
+keeps the last of the two without a word; if two tensors overlap; and if it is longer than 256 MiB, which is the
+converter's limit. A shard or an artifact that ends before its header is too short; one that cannot be read is an
+I/O error.
+
+What a reader cannot take for one of the records above it leaves out, layer by layer. The line that
+describes the source names the first such layer with the reason, and counts the others:
+
+- a SafeTensors layer whose experts have another dtype or a tensor that the record has no place for (a gate
+  beside packed weights, a bias, a zero point), differ in kind or shape, or are not numbered from 0 without a
+  gap. It keeps its id, so the other layers have the same ones with it and without;
+- a `.splug` tensor of another format, or one whose size, stride, plane offsets or `aux` (the sign mask) are
+  not those of its record.
+
+A source with no layer left is an error. Before it trusts a table of a `.splug`, the reader checks the CRC of
+the header, the footer and `index_blake3` ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §9, rules 1 and 2). It does
+not hash the payload.
 
 ### 8.3 On the reference checkpoint
 
@@ -859,17 +908,20 @@ The full census, without `--per-layer`, reads the `w2` tensors of all 14,848 exp
 it nor a full repack has been run on the reference checkpoint. Both belong in a window with no timed run
 on the machine, as ADR-012 asks of its E-M1.
 
+A repack scans each record once. On one thread, 16 experts of the reference shape take 181 ms as BF16 and
+50 ms as `MXFP4`, and 18 ms for the masks alone of the BF16 ones (from the message of commit fbe29f3).
+
 ## 9. Evidence
 
-`cargo test -p sparkplug-prune`: 107 unit tests and five integration suites, 153 tests in all.
+`cargo test -p sparkplug-prune`: 143 unit tests and five integration suites, 192 tests in all.
 
 | Suite | Tests | What it pins |
 |---|---:|---|
-| `tests/conformance.rs` | 12 | The crate against the engine and the format crate, which it uses only here. Numerics bit for bit over all 65,536 FP16 and BF16 patterns; the header and footer field offsets against `sparkplug_format`; W25 and MXFP4 records against `sparkplug_core`'s decoders; INT4 tiles against the format crate's quantizer; the reference evaluator against a transcription of K06; both readers against artifacts and checkpoints the format crate writes; an artifact with planted dead units repacked and proved end to end. The routes that stay (§11.1) against the K05 reference, bit for bit, also at thresholds that are the share before a route to the last bit; the default thresholds, and which are `lossy`, against the engine's. |
+| `tests/conformance.rs` | 13 | The crate against the engine and the format crate, which it uses only here. Numerics bit for bit over all 65,536 FP16 and BF16 patterns; the header and footer field offsets against `sparkplug_format`; W25 and MXFP4 records against `sparkplug_core`'s decoders; INT4 tiles against the format crate's quantizer; the reference evaluator against a transcription of K06; both readers against artifacts and checkpoints the format crate writes; the artifact reader against the format crate's on damaged ones: a flipped bit in the header, the footer or the index is refused by both, and an expert tensor that a faulty converter wrote is left out; an artifact with planted dead units repacked and proved end to end. The routes that stay (§11.1) against the K05 reference, bit for bit, also at thresholds that are the share before a route to the last bit; the default thresholds, and which are `lossy`, against the engine's. |
 | `tests/parity.rs` | 13 | §4 as tests: every kind, shape, granularity and policy; every mask against the masked reference; the W25 whole-block rule; epsilon masks; every class of input bit pattern through the clamped activation; the SwiGLU overflow case; non-finite weights; routed slot sums; the two records of §3.3 at the reference shape; the byte counts of §3.3 and §7, as layouts and as policy decisions; packs of an 8-layer model of every kind; the routes of calibrated thresholds over its compact records, with the bytes that they read counted by hand. |
 | `tests/mask_codec.rs` | 9 | §5 as bytes: a second reader written from this document reads every live row and stored column of a pack; alignment under a mapping; determinism and relocation; damage, crafted fields and random resealed damage (below); a description that trusts no flag; the 17,592,320 B of §5.1. |
-| `tests/cli.rs` | 8 | The binary: a checkpoint through every command, masks travelling between packs, exit codes, and the labelled projections of §6 reproducing 110.95 and 132.69 tok/s; a trace calibrated and its setting scored again, traces that are refused, and the figures of §11.3. |
-| `tests/outputs.rs` | 4 | What may be at the place of an output: no command writes over a file that it reads, be it named by a detour, a symlink or a hard link; a pack takes the place of an earlier pack or of an empty file and of nothing else; a refusal comes before the first expert is read and leaves the directory as it was, byte for byte. |
+| `tests/cli.rs` | 9 | The binary: a checkpoint through every command, masks travelling between packs, exit codes, runs over less than was asked for, and the labelled projections of §6 reproducing 110.95 and 132.69 tok/s; a trace calibrated and its setting scored again, traces that are refused, and the figures of §11.3; a standard output that cannot be written is an error with exit status 1 and no panic, the file of `--json` or `-o` is there all the same, and a reader that has left is no error. |
+| `tests/outputs.rs` | 5 | What may be at the place of an output: no command writes over a file that it reads, be it named by a detour, a symlink or a hard link; a pack takes the place of an earlier pack or of an empty file and of nothing else; a fixture takes the place of no shard, and its own trace (`--routes`) not that of the shard it has just written; a refusal comes before the first expert is read and leaves the directory as it was, byte for byte. |
 
 - **Damage.** Every one of the 262,144 single-bit flips of an 8-page masks-only pack is rejected, as are
   random flips and truncations of packs with records, and 21 packs tampered with and resealed with all
@@ -879,19 +931,27 @@ on the machine, as ADR-012 asks of its E-M1.
   a mask word, an index entry or a record byte are resealed, then read in full whether they verify or
   not: no reader panics, 53% of them parse, and the 12% that verify decode and evaluate every expert.
   Crafted cases hold the two source readers to the same rule: an expert count whose bytes wrap 64 bits,
-  a sublayer number of 2^32 − 1 in a tensor name, two layers under one id.
+  a sublayer number of 2^32 − 1 in a tensor name, two layers under one id. The unit tests of the SafeTensors
+  reader add a header with a name in it twice, tensors that overlap, and a header length above the limit in a file
+  that has no bytes on the disk.
 - **Mutation checks.** Three deliberate bugs were planted and removed: an accumulator starting at `−0.0`,
   a pruned evaluator scattering to the wrong column, and a nibble-parity error in the MXFP4 column move.
   Each failed the suite. The third escaped one end-to-end test whose planted sets had an even number of
   units; that test now plants odd-sized sets. Of 29 bugs planted in §11, from the order of an FP32 sum to
   a wrong exit status, one got past the tests at first: a median for the 99th percentile. The replay is
   now held to that definition too. The unit tests also compare the search with all 60,000 pairs of
-  thresholds on each of 12 traces.
+  thresholds on each of 12 traces. Of 50 bugs planted in the scans, the repacker, the readers and the pack
+  writer when they were last changed (fbe29f3), the tests catch every one.
 - **Defects found on the way.** Four by reading the readers as an adversary would: a rounding of
   `records_end` that wrapped, a layer entry with more live units than units, an expert count times a
   record stride that wrapped, a sublayer number that wrapped a layer id. One by the random damage:
-  `inspect` counted an expert flagged both dense and empty twice and subtracted past zero. Each fix was
-  reverted once to watch its test fail.
+  `inspect` counted an expert flagged both dense and empty twice and subtracted past zero. One more since: a
+  unit of a gated expert with an Inf or NaN in a row was dropped, and the pack was flagged lossless (§4.5).
+  Each fix was reverted once to watch its test fail. And one in 12f5abd: an `MXFP4` weight whose code and scale
+  give Inf in FP32 did not count as non-finite, only the NaN scale did, so the check before a drop let its column
+  go (§2.2). In the same commit: layers with names beyond `layers.<n>` got their ids in the order of the texts, a
+  release in two layouts was read as one with twice the experts, and `verify --source` refused a pack whose
+  `source_crc32c` is 0, which means that it is not known (§5.4).
 - **The reference checkpoint.** §2.4 reproduces an independent tool on the same expert ids; §4.6 is the
   bit-exact proof on 116 of its experts.
 

@@ -160,4 +160,12 @@ mod tests {
             assert_eq!(s.finalize(), sha256(&v), "{n}");
         }
     }
+
+    /// Of 0 to 256 bytes, each with a digest that goes into one more: Python's `hashlib` has the same.
+    #[test]
+    fn a_text_of_any_length_has_the_digest_that_others_compute() {
+        let v: Vec<u8> = (0..=255).collect();
+        let digests: Vec<u8> = (0..=256).flat_map(|n| sha256(&v[..n])).collect();
+        assert_eq!(hex(&sha256(&digests)), "35970715cb0d62a006d72921e886dd4ea67151affe64b55164397fe5bb5c1730");
+    }
 }

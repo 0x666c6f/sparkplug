@@ -101,18 +101,32 @@ pub fn this_build() -> Result<String, SsdCacheError> {
 /// A state pool with an SSD prefix cache behind it.
 pub struct SsdStatePool<P> {
     inner: P,
-    /// `None` on an architecture without GDP state: every call passes through.
+    /// `None` on an architecture whose slots the SSD prefix cache cannot resume ([`no_use`]): every
+    /// call passes through.
     ssd: Option<Ssd>,
+}
+
+/// Why the SSD prefix cache cannot resume slots of this geometry; `None` if it can. A restore writes
+/// its checkpoint into the ring entry after the slot's current one, so a ring of one entry has no
+/// place for it: that is a dense model that keeps its windowed layers' K and V in a ring.
+fn no_use(g: &StateGeometry) -> Option<&'static str> {
+    if g.recurrent_bytes == 0 {
+        Some("this architecture has no GDP state")
+    } else if g.ring_entries < 2 {
+        Some("the state ring of this architecture has one entry, and a restore needs a second")
+    } else {
+        None
+    }
 }
 
 impl<P: StatePool> SsdStatePool<P> {
     /// Opens the namespace `ns` of the SSD prefix cache directory `dir` behind `inner`. An
-    /// architecture without GDP state has no use for one: the directory is not touched, and there
-    /// is no report.
+    /// architecture whose slots it cannot resume ([`no_use`]) has no use for one: the directory is
+    /// not touched, and there is no report.
     #[cfg(unix)]
     pub fn open(inner: P, dir: &Path, ns: &Namespace, cfg: SsdCacheConfig) -> Result<(Self, Option<OpenReport>), SsdCacheError> {
-        if inner.geometry().recurrent_bytes == 0 {
-            tracing::warn!("SSD prefix cache: not used, this architecture has no GDP state");
+        if let Some(why) = no_use(inner.geometry()) {
+            tracing::warn!("SSD prefix cache: not used, {why}");
             return Ok((SsdStatePool { inner, ssd: None }, None));
         }
         let (cache, report) = SsdPrefixCache::open(dir, ns, cfg.clone())?;
@@ -120,16 +134,19 @@ impl<P: StatePool> SsdStatePool<P> {
     }
 
     /// Puts an open SSD prefix cache behind `inner`. Of `cfg`, only what concerns the pool is read:
-    /// `min_gain`, `idle_delay`, `staging_bytes` and `write_rate`.
+    /// `min_gain`, `idle_delay`, `staging_bytes` and `write_rate`. Behind an architecture whose slots
+    /// it cannot resume ([`no_use`]) the pool passes through, with a warning, and `cache` is closed
+    /// again: whoever opened it for such slots is not refused the start for it.
     pub fn new(inner: P, cache: SsdPrefixCache, cfg: &SsdCacheConfig) -> Result<Self, SsdCacheError> {
         let g = *inner.geometry();
+        if let Some(why) = no_use(&g) {
+            tracing::warn!("SSD prefix cache: not used, {why}");
+            return Ok(SsdStatePool { inner, ssd: None });
+        }
         let strip_bytes = g.kv_layers as u64 * g.checkpoint_grid as u64 * (g.kv_row_bytes as u64 + g.index_key_bytes as u64);
         let layout = Layout { stride: g.checkpoint_grid, strip_bytes, checkpoint_bytes: g.recurrent_bytes };
         if layout != cache.layout() {
             return Err(SsdCacheError::Config(format!("the namespace is for slots of another geometry: {:?}, not {layout:?}", cache.layout())));
-        }
-        if g.ring_entries < 2 {
-            return Err(SsdCacheError::Config("a restore needs a second entry in the GDP state ring".into()));
         }
         let slots = vec![SlotNote::default(); inner.stats().slots as usize];
         let counters = Counters { write_rate: cfg.write_rate.into(), ..Default::default() };
@@ -771,7 +788,7 @@ impl Ssd {
             if sent.is_empty() {
                 continue;
             }
-            if sent.iter().any(|r| r.committed() == Some(false)) {
+            if sent.iter().any(Receipt::refused) {
                 self.lost(slot as SlotId);
             } else if sent.iter().all(|r| r.committed() == Some(true)) {
                 self.saved(slot as SlotId);
@@ -1037,7 +1054,7 @@ enum Progress {
     WriterIsBehind,
     /// The writer has everything.
     Done,
-    /// The writer could not take a transaction.
+    /// The writer could not take a transaction, or has given one up.
     Lost,
 }
 
@@ -1088,11 +1105,15 @@ impl Spill {
             }
         }
         let Some(&(at, state)) = self.points.front() else { return Ok(Progress::Done) };
+        // The writer has given this one up, or one that it hangs from.
+        if self.txn.as_ref().is_some_and(SpillTxn::refused) || self.sent.iter().any(Receipt::refused) {
+            return Ok(Progress::Lost);
+        }
         if self.txn.is_none() {
             // Below the last KV strip that is there. If they all are, the GDP checkpoint hangs on its
             // own node, and one off the grid brings the strip that leads to it.
             self.next = self.written.min(at - at % grid);
-            self.txn = cache.begin(self.node(self.next));
+            self.txn = cache.begin_sized(self.node(self.next), cache.layout().path_bytes(self.next, at));
             if self.txn.is_none() {
                 return Ok(Progress::WriterIsBehind);
             }

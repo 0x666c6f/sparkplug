@@ -11,6 +11,10 @@ All notable changes to this project are documented in this file. The format is b
 - Structured output: `response_format` (`text.format` of `/v1/responses`) with `json_object` and `json_schema`, and tools
   with `strict: true`, for the chat formats of Mistral, Qwen4 and Muse-Glimmer. The answer conforms to the schema, or the
   request is refused with the keyword that cannot be enforced.
+- Structured output takes more of what Pydantic and Zod write: a `oneOf` whose branches differ in a tag or in the names of
+  their members, tuples (`prefixItems`), records (`propertyNames` with a list of names), and `not` with `{}` or `true`.
+  `discriminator` is an annotation, so a schema that has one can be strict
+  ([docs/V2_GRAMMAR_CONSTRAINED.md](docs/V2_GRAMMAR_CONSTRAINED.md) §4).
 - `ignore_eos` for measurements, on the three endpoints that generate.
 - `usage.completion_tokens_details` says how many tokens of a `prediction` the answer had, and how many not.
 - A `prediction` is drafted from the first token of the answer on. Its drafts have a `source` of their own in the
@@ -42,7 +46,9 @@ All notable changes to this project are documented in this file. The format is b
   less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
 - [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md) lists what was measured, each number with its commit and the load of the
-  machine. `tools/prod_bench/ledger.py` makes a row from a report.
+  machine. `tools/prod_bench/ledger.py` makes a row from a report. Its rows of 2026-12-23 hold 6562d82 against baffcc4:
+  with 16 streams of a prompt each, 367.09 and 430.33 tok/s decode, 17.2 % more; with 8 streams no difference
+  `[MEASURED]`. The machine was busy, and which step program the 16 streams ran was not verified.
 - `tools/step_sim` tells how long a decode step takes, from the bytes it reads and the kernels it launches.
 - `prod-bench load` sends requests at random times, so many a second, and looks for the highest rate that keeps a limit
   for the first token and one for the time between tokens.
@@ -60,6 +66,43 @@ All notable changes to this project are documented in this file. The format is b
   on. `auto` finds the fast ones of a machine that has slower ones too and gives the engine thread a cluster of its own:
   15-19 on a GB10, and 5-9 to all other threads. It is off by default, and what it is worth has not been measured on a
   GPU yet ([docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) §4).
+- Artifacts with a 3-tap EAGLE-3 drafter (`sparkplug convert --eagle3`) run its fusion, in the CUDA graphs and on the
+  reference backend. It used to be left out with a warning, and the drafter went on from the last layer alone. It has not
+  been checked or measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.4).
+- `sparkplug export-taps` writes what a 3-tap EAGLE-3 drafter is trained on: the hidden states after three layers of the
+  model, and what the model predicts, in SPK3TAPS shards. The engine reads the sequences, with the engine flags of
+  `run`, and the capture reads what its launches leave: the same code on the reference backend and on a device. It has
+  not run on a GPU yet ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
+- `tools/eagle3_hass_train` makes a set of prompts, collects a running server's answers to them, and trains a 3-tap
+  EAGLE-3 drafter on them, for `sparkplug convert --eagle3`. Its drafts are those of the engine, and `--resume` goes on
+  with a run that broke off. It is not ready for a model of full size: nothing loads the tensors of the model for it yet.
+- `sparkplug-eagle3` replays exported texts with a drafter and counts the drafts that the model would have accepted, at a
+  fixed K and at the one that the engine picks (`examples/replay.rs`).
+- `sparkplug-dashboard` says what keeps the server from being faster, and what requests waited for before their first
+  token: on its page, and at `GET /v1/telemetry/bottlenecks`.
+- `sparkplug-tp` goes on alone when the second machine or the link is lost in the middle of an answer: from the last state
+  that both machines had, and with the same tokens. The messages of a step have a checksum and a digest of what both must
+  have computed alike, so a damaged message and a machine that is out of step end the same way. This has been tested on a
+  CPU and on mock adapters only ([ADR-009](docs/ADRs/ADR-009-tp2-connectx7-gpu-rdma.md)).
+- `sparkplug-exl3` has a tensor for experts with a bit rate each, `TRELLIS_T16`. No kernel reads it yet
+  ([ADR-010](docs/ADRs/ADR-010-exl3-trellis-quantization.md)).
+- The certified LM head of `sparkplug-shortlist` can bound the weight of all rows left out together (`with_joint_radius`)
+  and begin with a probe of 16 rows (`TwoStageHead::with_probe`). On made-up contexts fewer steps need the full head then,
+  and a step rescores fewer rows.
+- `sparkplug-shortlist` refuses tiers of a `TieredScreen` that have more rows together than can be counted, or that
+  reach beyond any head, with a `Shape` error. `ByteModel::full` and `Geometry::weights` have a value for sides whose
+  product is beyond a count, and a hidden vector of zeros has a `cos_top` of 0. `Basis::calibrate` says that it returns
+  fewer directions than the rank it is asked for where the samples span fewer.
+- `sparkplug-dualstream` says what is wrong with the form of a step program before it looks for races, when each launch
+  runs and which lane waits (`schedule`), and which launch wrote what another one reads (`sources`).
+- `sparkplug-otlp` can send header fields of the caller's, such as a key for the collector (`ExporterConfig::headers`).
+  No command sets them yet.
+- `paired_eval.py --resume` goes on with a run that was cut off, and asks only what has no answer yet
+  ([docs/EVAL_HARNESS.md](docs/EVAL_HARNESS.md)).
+- An alert for requests that end badly, `SparkplugRequestsFailed`, and a panel with the reasons in the Grafana dashboard.
+- The Python clients take `keep_alive`, the number of connections kept for the next requests, and `deadline`, the seconds
+  a whole request may take, repeats and streaming included. Both are off by default. New with them: `DeadlineExceeded`,
+  `close()`, and `with` for both clients ([docs/SDK.md](docs/SDK.md)).
 
 ### Changed
 
@@ -69,6 +112,16 @@ All notable changes to this project are documented in this file. The format is b
 - `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
   `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
 - `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.
+- `--k-policy auto` also goes by how sure the draft head is of each draft, and not only by how often a request's drafts
+  were right so far ([ADR-003](docs/ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)). The tokens are the same. What
+  it gains has not been measured yet.
+- One step program takes up to 16 requests and 32 rows, where 8 and 24 were the most, so 16 requests no longer need two of
+  them for a token each. `--step-batch` is 16 by default, not 8. What it gains has not been measured on a GPU yet.
+- Prompts that are ready at the same time are read in one prefill pass, up to `--max-prefill-rows` together, or
+  `--interleaved-prefill-rows` while others decode. Each of them used to take a pass of its own, as it still does with
+  the programs of Qwen4 and Muse-Glimmer.
+- `--head-audit` is 128 by default, not 0: every 128th step that the screen of the LM head decides is checked against the
+  full head, and finished from it where the two disagree. `--head-audit 0` turns this off.
 - A request with `logprobs`, `logit_bias`, a penalty, a temperature above 1 or a small `min_p` no longer makes the other
   requests wait for a step of its own: they share its step when that is faster. Every request gets the same tokens as
   before.
@@ -92,10 +145,36 @@ All notable changes to this project are documented in this file. The format is b
   gathers from the KV cache, as the weight matrices, the experts and the screen of the LM head did before. Building with
   `SPARKPLUG_NVCC_FLAGS=-DSPK_L2_HINTS=0` leaves all of these hints out. What the new ones are worth has not been
   measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.6).
+- A prompt that is not in the prefix cache is read in about 20% less time: 5,960 tokens in 1.35 s instead of 1.68, 8,139
+  in 1.84 s instead of 2.30, on a DGX Spark. The gates on these times, 1.703 and 2.325 s, were missed when other work
+  kept the CPU busy; now a prompt takes a fifth less than they allow. The tokens and their log-probabilities are the
+  same bit for bit ([M2_NOTES](docs/M2_NOTES.md) §1).
 - A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
   all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
   code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in
   `numeric_faults_total`.
+- With the dual stream, which `--no-dual-stream` turns off, a step runs experts on the second stream only where a check
+  finds that the two streams touch different memory. The CUDA shim refuses a fork or a join out of order. Neither has run
+  on a GPU yet.
+- `sparkplug convert` refuses a checkpoint whose SafeTensors headers do not describe its files, with exit code 7 and the
+  name of the file: tensors that share bytes, bytes that belong to none, a name that is there twice, a tensor in two
+  shards. A directory with two sets of shards was converted before.
+- An artifact that has a metadata section twice, or payload sections that overlap, is refused when it is opened. A section
+  of a kind that this version does not know may start at any byte.
+- `sparkplug bench` looks at its files and flags before the first suite. A run that fails later keeps what it has
+  measured: `incomplete` in the report says why it ended, and its verdict is never `pass`.
+- `sparkplug bench` holds each engine that it opens against the memory that is available, before it takes any, and
+  leaves a twentieth of the machine free. A run over several K or suites that has no memory for its next engine ends
+  there with exit code 5, keeps what it has measured, and names the `--k` that measure the rest in a process of
+  their own ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
+- The systemd unit gives the server less: no capability, no home directories, no other user's processes, no core dumps, and
+  only three directories of its own to write to. An artifact in a home directory and an SSD prefix cache on another drive
+  need a drop-in ([docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) §4).
+- Libraries that do the same in less time on the CPU: `sparkplug-exl3` encodes three to five times as fast,
+  `sparkplug-mxfp4s2` packs and checks experts in a tenth of the time, `sparkplug-prune repack` takes about half as long,
+  and the verifier of `sparkplug-spec` takes less for long lists of candidates.
+- The documents in `docs/` have been held against the code. Dated decisions keep their text and have notes on what has
+  changed since.
 
 ### Fixed
 
@@ -135,6 +214,102 @@ All notable changes to this project are documented in this file. The format is b
   server wrote an answer that nobody read.
 - A second thread that reads a `Stream` of the Python client at the same time gets a `RuntimeError`, as a second task
   does. The two had got parts of each other's pieces.
+- `close()` of a `Stream` of the Python client over https harms nothing else in the program when another thread is reading.
+  It had closed the socket under that thread, which could then write to a file or a connection that the program had opened
+  since.
+- A schema with very many alternatives no longer holds up the other requests. What a step asks of the grammar took up to
+  27 ms with one that keeps 4,913 alternatives open, and takes 0.4 ms now `[MEASURED-CPU]`.
+- A schema can no longer cost the server far more than its length. One with a long constant behind 20,000 references took
+  39 s to compile, another one 25 s and 11 GB. Such schemas are refused as too complex within 0.2 s `[MEASURED-CPU]`.
+- `--max-body-bytes` bounds what request bodies take in memory on their way in. A body in small pieces took up to 91 times
+  its size, and nothing bounded all of them together. Now they share room for four of the largest, and one that finds none
+  waits until others have been read.
+- A damaged record of the SSD prefix cache (`--ssd-cache`) costs a request only what hangs from it: the request goes on
+  from an earlier restore point, where it used to compute its whole prompt again. A read that fails is tried once more.
+  `sparkplug_ssd_prefix_cache_shortened_reads_total` and `sparkplug_ssd_prefix_cache_read_errors_total` count both.
+- Traces (`--otlp-endpoint`) are no longer lost when many requests end at once, when the collector answers more slowly
+  than they come, or when it is busy while the server stops. Those that cannot be delivered are counted, and the log says
+  how many.
+- A graph capture that breaks off is ended, and what follows runs on the main stream. It had left the device in the middle
+  of the capture.
+- `--trace-out` empties none of the files that a command reads. `run` and `serve` emptied the artifact if the flag named
+  it, and `run` the prompt. Every command refuses such a call with exit code 2.
+- `run`, `convert`, `doctor` and `serve --self-check-record` end with exit code 6 if what they print cannot be written, as
+  on a full disk. `run` had ended with 0.
+- `--router-cum-mass` has to be above 0 and at most 1, and `--router-min-k` at least 1. NaN cut the routes of every row to
+  the fewest allowed, 0 for both left none, and the output was still called lossless.
+- A variable of a flag that is on or off, such as `SPARKPLUG_NO_TELEMETRY`, only overrides the configuration file when it
+  is 0. It had counted as the flag, and so excluded others, such as `--otlp-endpoint`.
+- `sparkplug bench --suite cold-start` starts its servers with every flag that its report lists, also `--ram-tier`,
+  `--ssd-cache` and `--k-policy auto`, and without the shell's variables that `serve` reads.
+- A model that fails to load gives back the device memory it had taken.
+- `sparkplug convert --eagle3` refuses a drafter with values that are not finite, or that its format has no value for. It
+  had taken them, and written some as NaN. A drafter with a row of zeros is no longer refused.
+- A reader refuses an artifact whose header promises less alignment than this version's, whose index region is longer
+  than 1 GiB, whose footer has anything in its reserved bytes, or in which two tensors have one name, or names that
+  are together longer than the string table. `sparkplug convert` refuses numbers of `params.json` and `config.json` that
+  no model has, a `tekken.json` with a token in it twice, a second conversion into the same temporary file, and, where
+  it verifies, the sources of another model ([docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) §8.2, §9).
+- `sparkplug doctor --bundle` tells steps apart by the window of their program, as `/metrics` does. It had called a step
+  slow, or a stall several, only because the requests of the program had different numbers of drafts. A clock that was
+  set, or a machine that slept, no longer makes up a hang or hides one.
+- Diagnostic bundles leave out more secrets and more of what requests say: values in debug output of several lines, in
+  JSON that is cut off, in URLs, and under more names. Bundles that are finished in the same millisecond no longer replace
+  each other.
+- `sparkplug-live` counts fast streams, late steps and shared prefill passes as they are, and goes on after a page of
+  `/metrics` that it cannot read. It no longer warns of slow steps because of a long context, of a stall after one or two
+  steps, of a stuck engine after a pause of the whole process, or of a wrong head screen before it has a first page.
+- The page of `sparkplug-dashboard` copes with a bad connection. A stream that broke right after its start was asked for
+  every second, a question without an answer was never asked again, and a broken frame took the place of the last good one.
+  On a slow line, events no longer wait behind newer frames.
+- `sparkplug-prune` writes over none of the files that it reads: `repack model.splug -o model.splug` had replaced the
+  model with the pack. It called a pack lossless that left out a unit of a gated expert with an Inf or NaN in its weights,
+  and keeps such units now. Checkpoints and artifacts that it had misread are refused.
+- The verifier of `sparkplug-spec` never emits a token that the model rules out, at any temperature, and counts every
+  entry of a token that a drafter declares twice. The steps of the engine did not reach these cases.
+- `sparkplug-mxfp4s2` refuses descriptors and records of format 22 that contradict themselves, and says where. Sizes that
+  do not fit 64 bits had wrapped.
+- `sparkplug-tp`: timeouts without end no longer panic, a wait for a message that nobody can send is refused, and a machine
+  that was started again may connect again.
+- `sparkplug-tp-bench` refuses an option that its run would not use, with exit code 2 and the name of the option: its
+  rows had been those of another run than the one asked for. The line of the pins names each rank that the run knows,
+  under its own number. A rank that gives up, or that ends before it has dialed, no longer keeps the other one waiting
+  ([docs/V2_RDMA_TRANSPORT.md](docs/V2_RDMA_TRANSPORT.md) §4.2).
+- The alert `SparkplugStreamsStall` fires with Prometheus 3 too, and `SparkplugBacklog` no longer within a minute of a
+  start. `sparkplug-wait-ready` asks this machine, whatever proxy is set. The soak ends its servers when it is stopped.
+- In `prod-bench`, a request that the server gave up, or whose answer breaks off, has failed. It had counted as an answer,
+  and a gate could pass on it. A run that the server, the disk or a closed pipe ends early keeps what it has measured, and
+  flags that would measure nothing are usage errors.
+- The tools of `tools/sparkplug-eval` give up a request that has no event for `--request-timeout`, also if the server
+  keeps the connection alive with comments. A malformed reply costs its own question and not the whole run, and a gate
+  that has nothing to judge no longer passes.
+- `tools/step_sim --json` writes the costs of the kernels that `--build` names. It had written those of the newest for all
+  of them. Steps that no program takes, and factors that make no sense, are refused.
+- The checks of `tools/kernel_lab`, `tools/p4_p5_proto` and `tools/ci`, and those of the scripts that go through a
+  checkpoint or the compiled kernels, fail where they could not look. Several had passed without having checked anything.
+- `sparkplug-prune` takes an MXFP4 weight for non-finite also where its code and its scale give an infinity in FP32, and
+  never drops the column of one. It numbers layers by the number in their name, so that block 10 comes after block 2,
+  and reads a release that has its weights in two layouts from the consolidated shards alone. A SafeTensors header with
+  a name in it twice, with tensors that overlap, or of more than 256 MiB is refused. A standard output that cannot be
+  written is an error with exit code 1, and the file of `--json` is there all the same.
+- A damaged block in the manifest of the SSD prefix cache (`--ssd-cache`) costs the transactions in it and what hangs
+  from them, and no longer every transaction behind it. A write that finds no room where the store had seen some, under
+  a quota or because another program was faster, costs its transaction and not the saving
+  ([ADR-008](docs/ADRs/ADR-008-ssd-prefix-cache.md)).
+- `tools/kernel_lab/plan.py --check` knows the steps that audit the head, finds prefill passes of any length and start,
+  leaves out a last step that the trace cut off, and goes on after an export that it cannot read. An export that is
+  still being written is refused ([docs/KERNEL_LAB.md](docs/KERNEL_LAB.md) §1.3).
+- `tools/p4_p5_proto/patches/p4-compact.patch` applies to the crate as it is. It gives no entry to the routes of an
+  expert that is not there, and `k_expert_batch_w1` takes 74 registers with it, 72 without.
+- `paired_eval.py` compares Muse-Glimmer and Qwen4 under a constraint too. Their files still said that the server holds
+  only NemoChonk's chat format to a schema, so the axis was skipped for them.
+- The memory plan of `serve`, `run`, `bench` and `doctor` has the scratch memory of `--expert-ring` as the engine
+  allocates it. It had planned 622 MiB more for the real model, the scratch without the ring, and could refuse a start
+  that fits.
+- `bench --suite decode` reports `mean_active_k`, the routes that a row takes in an expert layer: from the engine's
+  counters, or between two readings of a server's `/metrics`. It had always been `null`.
+- `sparkplug doctor --backend shadow` fails with a `--residency` that `serve` refuses for it (`device`, `pinned`,
+  `hybrid`, `pageable`). It had said nothing of it, and a `serve` with the CUDA backend then ended with exit code 2.
 
 ## [0.1.0] - 2026-12-22
 
@@ -187,19 +362,23 @@ Libraries and prototypes that `sparkplug serve` does not offer yet:
 
 ### Measured
 
-`[MEASURED]` on one calm NVIDIA DGX Spark (GB10, `sm_121a`) with stock `NemoChonk-Nano-95B-A7B`, CUDA 13.0.88, commit
-`6562d82`. Throughput is the total over all streams.
+`[MEASURED]` on one calm NVIDIA DGX Spark (GB10, `sm_121a`) with `NemoChonk-Nano-95B-A7B` in the quantized recipe
+`w25-int4-mxfp8`, CUDA 13.0.88, commit `6562d82`. Throughput is the total over all streams.
 
 | Workload | Configuration | Throughput | ITL p50 |
 |---|---|---:|---:|
 | Decode, 1 stream | K = 2 | 118.02 tok/s | 17.96 ms |
 | Decode, 1 stream | K = 4 | 118.45 tok/s | |
 | Decode, 1 stream | K = 7 | 98.10 tok/s | |
-| Decode, 4 streams | K = 1, T = 0 | 258.7 tok/s | 25.97 ms |
+| Decode, 4 streams | K = 1, T = 0 | 258.6 tok/s | 25.97 ms |
 | Decode, 8 streams | K = 1, T = 0 | 362.5 tok/s | 37.18 ms |
 | Decode, 8 streams | 24 rows, `--mtp-full-batch 8` | 347.8 tok/s | |
-| Decode, 16 streams | distinct prompts, K = 1, T = 0 | 366.5 tok/s | 74.37 ms |
+| Decode, 16 streams | distinct prompts, K = 1, T = 0 | 366.1 tok/s | 74.37 ms |
 | `prod-bench`, 8 streams | one prompt shared by all streams | 505 tok/s | |
+
+The decode rows for 4, 8 and 16 streams are medians of three runs, which took turns with runs of commit `816f28d`. For
+16 streams that is 366.14 tok/s (362.12 to 366.77), `fin16.s` in [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md). A second
+series there, `end16.s`, took turns with `eb5799b` and has a median of 366.04.
 
 On the same commit:
 

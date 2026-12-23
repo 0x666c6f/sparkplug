@@ -365,7 +365,8 @@ impl LookupIndex {
 
     /// Takes back the most recent pushes, leaving `len` tokens: the sequence returns to a prefix
     /// (an answer asked for again, an edited turn). At most `capacity − largest order` tokens can be
-    /// taken back, and not past [`LookupIndex::floor`]; beyond that, clear and push again.
+    /// taken back, and none whose n-grams begin before [`LookupIndex::floor`], as they can where tokens were
+    /// taken back before; beyond that, clear and push again.
     pub fn truncate(&mut self, len: u64) -> Result<(), SpecError> {
         if len > self.len {
             return Err(SpecError::Config("truncation to a length beyond the sequence"));
@@ -373,8 +374,9 @@ impl LookupIndex {
         if len == self.len {
             return Ok(());
         }
+        // A push is undone in the bucket of its n-grams, which the ring has to hold as they were.
         let largest = self.orders[self.n_orders - 1] as u64;
-        if self.len - len > self.cap - largest || len < self.floor {
+        if self.len - len > self.cap - largest || (self.floor > 0 && len + 1 < self.floor + largest) {
             return Err(SpecError::Capacity("truncation deeper than the ring can undo"));
         }
         // Last in, first out: each undone push hands its chain heads back to the link it took.
@@ -970,6 +972,46 @@ mod tests {
         assert!(ix.truncate(seq.len() as u64 + 1).is_err());
         assert!(ix.truncate(seq.len() as u64 - 125).is_err(), "deeper than the ring can undo");
         assert!(ix.truncate(ix.floor().saturating_sub(1)).is_err() || ix.floor() == 0);
+    }
+
+    /// Tokens that were taken back have overwritten those a ring length before them, and the ones to be taken back
+    /// next can have been indexed with these. Undone by what stands there now, they would leave chains behind that
+    /// lead back to where they start.
+    #[test]
+    fn tokens_are_taken_back_again_while_the_ring_knows_how_they_were_indexed() {
+        let cfg = LookupConfig { capacity: 32, max_chain: 1_000, max_match: 24, ..Default::default() };
+        let (mut ix, mut fresh) = (LookupIndex::new(cfg).unwrap(), LookupIndex::new(cfg).unwrap());
+        let mut rng = SplitMix64(10);
+        let mut seq: Vec<TokenId> = vec![];
+        let (mut again, mut refused) = (0, 0);
+        for round in 0..3_000 {
+            for _ in 0..rng.below(if round % 4 == 0 { 40 } else { 6 }) {
+                seq.push(rng.below(3) as TokenId);
+                ix.push(seq[seq.len() - 1]);
+            }
+            let (kept, before) = (seq.len().saturating_sub(rng.below(30) as usize), ix.floor() as usize);
+            match ix.truncate(kept as u64) {
+                Ok(()) => seq.truncate(kept),
+                Err(_) => refused += 1,
+            }
+            // The ring was not full, and still held less than all there was.
+            again += usize::from(before > 0 && seq.len() < before + 32);
+            // The same answers as an index that saw what the ring holds, and nothing else.
+            fresh.clear();
+            fresh.extend(&seq[ix.floor() as usize..]);
+            let followed = |ix: &mut LookupIndex| {
+                let mut out = [LookupCandidate { token: 0, len: 0, count: 0, source: 0, conf: 0.0 }; 3];
+                let n = ix.candidates(&mut out);
+                (out[..n].iter().map(|c| (c.token, c.len, c.count, c.source - ix.floor())).collect::<Vec<_>>(), ix.followed_by(1, 2))
+            };
+            assert_eq!(followed(&mut ix), followed(&mut fresh), "round {round}, {} tokens from {}", seq.len(), ix.floor());
+        }
+        assert!(again > 500 && refused > 100 && refused < 1_500, "{again}, {refused}");
+        // One token less than the largest order has to stand in front of what is taken back.
+        ix.clear();
+        ix.extend(&[7; 50]);
+        assert!(ix.truncate(30).is_ok() && (ix.floor(), ix.len()) == (18, 30));
+        assert!(ix.truncate(20).is_err() && ix.truncate(21).is_ok());
     }
 
     #[test]

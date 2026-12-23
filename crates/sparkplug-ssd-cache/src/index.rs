@@ -87,10 +87,24 @@ impl Node {
         self.ckpt.filter(|c| !c.quarantined).map(|c| c.rec)
     }
 
+    /// What tells this node from any other that has or had its key: the number of its KV strip. The root, which never
+    /// goes, has none.
+    fn number(&self) -> u64 {
+        self.kv.map_or(0, |r| r.seq)
+    }
+
     /// Whether nothing needs this node: neither what hangs from it nor a GDP checkpoint nor a pin.
     fn leads_nowhere(&self) -> bool {
         self.is_leaf() && self.ckpt.is_none() && self.pins == 0
     }
+}
+
+/// A claim on a node, which is not evicted as long as there is one. Damage takes it all the same, and another node may
+/// come in its place before the claim is given up: it is a claim on the one that was there.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pin {
+    pub key: Key,
+    number: u64,
 }
 
 /// A record that left the index: what a `Del` names and what is punched afterwards.
@@ -148,6 +162,14 @@ impl Index {
     /// A node a lookup may use. Its GDP checkpoint is another question: [`Node::restore_point`].
     pub fn usable(&self, key: &Key) -> Option<&Node> {
         self.nodes.get(key).filter(|n| !n.quarantined)
+    }
+
+    /// Whether the record of `kind` under `key` is this very one.
+    pub fn holds(&self, kind: Kind, key: &Key, rec: &Rec) -> bool {
+        self.nodes.get(key).is_some_and(|n| match kind {
+            Kind::Kv => n.kv == Some(*rec),
+            Kind::Checkpoint => n.ckpt.is_some_and(|c| c.rec == *rec),
+        })
     }
 
     pub fn strips(&self) -> u64 {
@@ -245,26 +267,23 @@ impl Index {
         true
     }
 
-    pub fn pin(&mut self, key: &Key) -> bool {
-        match self.nodes.get_mut(key) {
-            Some(n) if !n.quarantined => {
-                n.pins += 1;
-                true
-            }
-            _ => false,
-        }
+    /// Pins the node `key`, if there is one and nothing is wrong with it.
+    pub fn pin(&mut self, key: &Key) -> Option<Pin> {
+        let n = self.nodes.get_mut(key).filter(|n| !n.quarantined)?;
+        n.pins += 1;
+        Some(Pin { key: *key, number: n.number() })
     }
 
-    /// Releases one pin. Returns whether the node is now a leaf with no GDP checkpoint and no pin:
+    /// Gives up a claim. Returns whether the node is now a leaf with no GDP checkpoint and no pin:
     /// one the writer has to prune.
-    pub fn unpin(&mut self, key: &Key) -> bool {
-        let root = self.root;
-        match self.nodes.get_mut(key) {
-            Some(n) => {
+    pub fn unpin(&mut self, pin: Pin) -> bool {
+        match self.nodes.get_mut(&pin.key) {
+            Some(n) if n.number() == pin.number => {
+                debug_assert!(n.pins > 0, "a claim is given up once");
                 n.pins = n.pins.saturating_sub(1);
-                *key != root && n.leads_nowhere()
+                pin.key != self.root && n.leads_nowhere()
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -371,11 +390,23 @@ impl Index {
     /// it; the replay cannot know. Every strip the writer did prune has a `Del` of its own, and
     /// [`Index::prune_unanchored`] removes what leads nowhere once every frame is replayed.
     pub fn remove_exact(&mut self, kind: Kind, key: &Key, loc: &Loc, out: &mut Vec<Removed>) -> bool {
+        self.remove_if(kind, key, |rec| rec.loc == *loc, out)
+    }
+
+    /// Removes the record that is in the way of a replayed `Put` with the number `seq`, if it is an older one.
+    ///
+    /// The writer names nothing twice: it has deleted the older one before, and the `Del` was in a part of the
+    /// manifest that is lost. What hung below a KV strip had to go with it.
+    pub fn supersede(&mut self, kind: Kind, key: &Key, seq: u64, out: &mut Vec<Removed>) -> bool {
+        self.remove_if(kind, key, |rec| rec.seq < seq, out)
+    }
+
+    /// Removes a record if it is `the_one`, a KV strip with all that hangs below it, and nothing above it.
+    fn remove_if(&mut self, kind: Kind, key: &Key, the_one: impl Fn(Rec) -> bool, out: &mut Vec<Removed>) -> bool {
         let Some(n) = self.nodes.get(key) else { return false };
         match kind {
-            Kind::Checkpoint if n.ckpt.is_some_and(|c| c.rec.loc == *loc) => self.take_ckpt(key, out),
-            Kind::Kv if n.kv.is_some_and(|r| r.loc == *loc) => self.cut(key, out).is_some(),
-            _ => false,
+            Kind::Checkpoint => n.ckpt.is_some_and(|c| the_one(c.rec)) && self.take_ckpt(key, out),
+            Kind::Kv => n.kv.is_some_and(the_one) && self.cut(key, out).is_some(),
         }
     }
 
@@ -389,6 +420,11 @@ impl Index {
 
     /// Both tree invariants and every counter, from scratch (tests, and a debug check after a replay).
     pub fn check(&self) -> Result<(), String> {
+        self.check_but(&[])
+    }
+
+    /// As [`Index::check`], but the nodes `waiting` may lead nowhere: the writer knows, and has still to prune them.
+    pub fn check_but(&self, waiting: &[Key]) -> Result<(), String> {
         let (mut bytes, mut strips, mut ckpts) = (0u64, 0u64, 0u64);
         let mut positions: HashMap<u64, u32> = HashMap::new();
         for (k, n) in &self.nodes {
@@ -412,7 +448,7 @@ impl Index {
                 let rec = n.kv.ok_or_else(|| format!("{k:?} has no KV strip"))?;
                 bytes += rec.loc.stored_bytes;
                 strips += 1;
-                if n.leads_nowhere() {
+                if n.leads_nowhere() && !waiting.contains(k) {
                     return Err(format!("leaf {k:?} at {} has no GDP checkpoint: not checkpoint-terminated", n.position));
                 }
             }
@@ -597,29 +633,75 @@ mod tests {
         assert!(ix.touch(&key(3), t));
         assert_eq!(ix.lru_victim(), Some(key(5)));
         assert!(!ix.touch(&key(4), t + 1), "no checkpoint there");
-        assert!(ix.pin(&key(5)));
+        let five = ix.pin(&key(5)).unwrap();
         assert_eq!(ix.lru_victim(), Some(key(3)), "a pinned checkpoint is not a victim");
-        assert!(ix.pin(&key(3)));
+        let three = ix.pin(&key(3)).unwrap();
         assert_eq!(ix.lru_victim(), None);
-        ix.unpin(&key(5));
+        assert!(!ix.unpin(five), "it still has its checkpoint");
         assert_eq!(ix.lru_victim(), Some(key(5)));
+        ix.unpin(three);
         ix.check().unwrap();
     }
 
     #[test]
     fn a_pinned_node_without_a_checkpoint_survives_until_it_is_unpinned() {
         let mut ix = tree();
-        assert!(ix.pin(&key(3)));
+        let pin = ix.pin(&key(3)).unwrap();
         let mut out = vec![];
         // Its checkpoint cannot be chosen, but a forced removal of the checkpoint record leaves the node.
         assert!(ix.take_ckpt(&key(3), &mut out));
         ix.prune_from(key(3), &mut out);
         assert!(ix.get(&key(3)).is_some(), "pinned: a transaction is about to hang records below it");
         ix.check().unwrap();
-        ix.unpin(&key(3));
+        assert!(ix.unpin(pin), "nothing leads through it any more");
         ix.prune_from(key(3), &mut out);
         assert!(ix.get(&key(3)).is_none());
         ix.check().unwrap();
+    }
+
+    /// Damage takes a node whoever holds it, and another one can come in its place while they do.
+    #[test]
+    fn a_claim_is_on_the_node_that_was_there_and_not_on_its_name() {
+        let mut ix = tree();
+        let before = ix.pin(&key(5)).unwrap();
+        ix.remove_subtree(&key(4), &mut vec![]);
+        ix.insert_kv(key(4), key(2), 192, rec(20, 10)).unwrap();
+        ix.insert_kv(key(5), key(4), 256, rec(21, 10)).unwrap();
+        let tick = ix.next_tick();
+        ix.set_ckpt(key(5), rec(22, 100), tick).unwrap();
+        let after = ix.pin(&key(5)).unwrap();
+        assert_ne!(before, after);
+        assert!(!ix.unpin(before));
+        assert_eq!(ix.get(&key(5)).unwrap().pins, 1, "it was another one's");
+        ix.unpin(after);
+        assert_eq!(ix.get(&key(5)).unwrap().pins, 0);
+        // The root has no record to be known by, and never goes.
+        let root = ix.pin(&key(0)).unwrap();
+        assert!(!ix.unpin(root));
+        ix.check().unwrap();
+    }
+
+    /// Two records under one name: the manifest has lost the deletion of the first.
+    #[test]
+    fn a_later_record_takes_the_place_of_an_older_one_and_of_what_hung_from_it() {
+        let mut ix = tree();
+        let mut out = vec![];
+        // Neither the same record again nor one from before is in anybody's way.
+        for seq in [1, 4] {
+            assert!(!ix.supersede(Kind::Kv, &key(4), seq, &mut out));
+        }
+        assert!(!ix.supersede(Kind::Checkpoint, &key(4), 99, &mut out), "it has none");
+        assert!(!ix.supersede(Kind::Kv, &key(9), 99, &mut out) && !ix.supersede(Kind::Kv, &key(0), 99, &mut out));
+        assert!(out.is_empty());
+        assert!(ix.supersede(Kind::Kv, &key(4), 5, &mut out));
+        assert_eq!(out.iter().map(|r| (r.kind, r.key)).collect::<Vec<_>>(), [(Kind::Kv, key(4)), (Kind::Checkpoint, key(5)), (Kind::Kv, key(5))]);
+        assert!([1, 2, 3].iter().all(|k| ix.get(&key(*k)).is_some()), "what leads there stays, and its neighbour does");
+        ix.check().unwrap();
+        ix.insert_kv(key(4), key(2), 192, rec(20, 10)).unwrap();
+        // A GDP checkpoint goes alone.
+        out.clear();
+        assert!(ix.supersede(Kind::Checkpoint, &key(3), 99, &mut out));
+        assert_eq!((out.len(), ix.get(&key(3)).is_some_and(|n| n.ckpt.is_none())), (1, true));
     }
 
     #[test]
@@ -721,7 +803,7 @@ mod tests {
         assert!(!ix.quarantine(Kind::Kv, &key(4), &rec(4, 10)), "once is enough");
         assert!(ix.usable(&key(4)).is_none());
         assert!(ix.get(&key(4)).is_some());
-        assert!(!ix.pin(&key(4)));
+        assert!(ix.pin(&key(4)).is_none());
         assert!(ix.usable(&key(5)).is_some(), "the walk never gets here, but the flag is per node");
         // Its neighbour below the same node is as good as ever.
         assert!(ix.usable(&key(3)).is_some_and(|n| n.restore_point() == Some(rec(6, 100))));
@@ -737,8 +819,8 @@ mod tests {
         assert!(!ix.quarantine(Kind::Checkpoint, &key(4), &rec(8, 100)), "once is enough");
         let node = ix.usable(&key(4)).expect("a lookup gets past it");
         assert!(node.ckpt.is_some() && node.restore_point().is_none());
-        assert!(ix.pin(&key(4)), "a transaction can still hang something from it");
-        ix.unpin(&key(4));
+        let pin = ix.pin(&key(4)).expect("a transaction can still hang something from it");
+        ix.unpin(pin);
         ix.check().unwrap();
         // The quarantine goes with the record: the next one is another.
         let mut out = vec![];

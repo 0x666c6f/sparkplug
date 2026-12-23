@@ -10,7 +10,8 @@ use sparkplug_core::Health;
 
 use crate::{guard, AppState};
 
-/// How a chat request ended, as the client saw it (`requests_total{outcome}`).
+/// How a request to generate ended, as the client saw it (`requests_total{outcome}`): one of `/v1/chat/completions`,
+/// `/v1/completions` or `/v1/responses`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// EOS or a stop string.
@@ -199,7 +200,7 @@ pub fn render(s: &AppState) -> String {
     p.series(
         "requests_total",
         "counter",
-        "Chat requests by how they ended.",
+        "Requests to generate (chat completions, completions, responses) by how they ended.",
         &Outcome::ALL.map(|o| (format!("{{outcome=\"{}\"}}", o.name()), m.outcome(o).to_string())),
     );
     p.counter("streams_stalled_total", "Streams broken off because the client did not read them.", m.streams_stalled());

@@ -7,7 +7,8 @@
 //! if need be closes it, through [`Conn`].
 //!
 //! Nor does hyper mind a client that stops in the middle of a request, which would keep its connection
-//! for ever, and with it a server that wants to stop: [`Io`] does.
+//! for ever, and with it a server that wants to stop: [`Io`] does. And where hyper would close a connection
+//! under a client that is still sending, [`Io`] hears it out, so that it gets to read its answer.
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::{Shutdown, SocketAddr};
@@ -41,6 +42,9 @@ const UNSENT_BYTES: u32 = 128 << 10;
 /// gives it for its end.
 const LAST_CHANCE: Duration = Duration::from_secs(1);
 
+/// How long, in all, a client may go on sending what nobody reads any more.
+const LINGER: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 struct Shared {
     tcp: TcpStream,
@@ -48,6 +52,10 @@ struct Shared {
     arriving: AtomicBool,
     /// Whether the client took too long with that.
     late: AtomicBool,
+    /// Whether the server is at an answer, and needs nothing more of the request for it.
+    answering: AtomicBool,
+    /// Whether the last request has a body that nobody has read to its end.
+    unread: AtomicBool,
     aborted: AtomicBool,
     /// hyper, while it waits for room to write.
     writer: Mutex<Option<Waker>>,
@@ -61,6 +69,8 @@ impl Shared {
             tcp,
             arriving: AtomicBool::new(false),
             late: AtomicBool::new(false),
+            answering: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             writer: Mutex::new(None),
             timed_out: Mutex::new(false),
@@ -82,16 +92,36 @@ impl Shared {
 pub(crate) struct Conn(Arc<Shared>);
 
 impl Conn {
-    /// The rest of the request is waited for. Of one whose beginning came along with the request before it,
-    /// [`Io`] cannot tell.
-    pub fn arriving(&self) {
-        self.0.arriving.store(true, Ordering::SeqCst);
+    /// A request has come: `all` of it, or what is before its body. The client may not be silent for longer than
+    /// [`ServerConfig::client_timeout`] until the rest has [`arrived`](Conn::arrived), or nobody
+    /// [waits](Conn::waive) for it. ([`Io`] cannot tell of a request whose beginning came along with the one
+    /// before it.)
+    pub fn begun(&self, all: bool) {
+        self.0.unread.store(!all, Ordering::SeqCst);
+        self.0.arriving.store(!all, Ordering::SeqCst);
+        self.0.answering.store(all, Ordering::SeqCst);
     }
 
-    /// Nothing more of the request is expected: all of it has arrived, or it is answered without the rest.
-    /// Until then the client may not be silent for longer than [`ServerConfig::client_timeout`].
+    /// All of the request is there.
     pub fn arrived(&self) {
+        self.begun(true);
+    }
+
+    /// The answer does not need what may be missing of the request.
+    pub fn waive(&self) {
         self.0.arriving.store(false, Ordering::SeqCst);
+        self.0.answering.store(true, Ordering::SeqCst);
+    }
+
+    /// The request has its answer, which hyper gets after this. If nobody has read the body, hyper finds that out
+    /// first: it skips what is there of it, and if that is not all, the answer says that the connection ends with
+    /// it. Otherwise hyper would only end it.
+    pub async fn answered(&self) {
+        if self.0.unread.load(Ordering::SeqCst) {
+            self.waive();
+            tokio::task::yield_now().await;
+        }
+        self.0.answering.store(false, Ordering::SeqCst);
     }
 
     /// Whether the client was silent for too long, and the request is not going to be complete.
@@ -161,7 +191,8 @@ impl Listener for Accept {
         let (tcp, addr) = Listener::accept(&mut self.listener).await;
         configure_socket(&tcp, &self.cfg, &self.counters);
         let conn = Conn(Arc::new(Shared::new(tcp)));
-        (Io { conn, patience: self.cfg.client_timeout, closing: self.closing.clone(), moved: Instant::now(), alarm: None }, addr)
+        let (patience, closing) = (self.cfg.client_timeout, self.closing.clone());
+        (Io { conn, patience, closing, moved: Instant::now(), alarm: None, lingers: None }, addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -214,6 +245,8 @@ pub(crate) struct Io {
     moved: Instant,
     /// Goes off at the [`Io::deadline`].
     alarm: Option<Pin<Box<Sleep>>>,
+    /// Since when only the client may have something left to say.
+    lingers: Option<Instant>,
 }
 
 impl Io {
@@ -233,14 +266,16 @@ impl Io {
     }
 
     /// By when the client must have sent something more. One that is not in the middle of a request need
-    /// not send anything.
+    /// not send anything, nor one that waits for an answer.
     fn deadline(&self) -> Option<Instant> {
-        if !self.conn.0.arriving.load(Ordering::SeqCst) {
+        let shared = &self.conn.0;
+        if !shared.arriving.load(Ordering::SeqCst) || shared.answering.load(Ordering::SeqCst) {
             return None;
         }
         let patient = self.patience.and_then(|patience| self.moved.checked_add(patience));
         let closing = self.closing.get().map(|&since| since + LAST_CHANCE);
-        patient.into_iter().chain(closing).min()
+        let lingers = self.lingers.map(|since| since + LINGER);
+        patient.into_iter().chain(closing).chain(lingers).min()
     }
 
     /// There is nothing to read: an error if the client is late with it.
@@ -320,8 +355,29 @@ impl AsyncWrite for Io {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(SockRef::from(self.tcp()).shutdown(Shutdown::Write))
+    /// Says that nothing more comes. The connection is closed after this, and what the client sends to a closed
+    /// one breaks it: a client that sends all of its request before it looks for an answer would never see the
+    /// one that says why nobody reads that (RFC 9112 §9.6). So the rest is taken, and forgotten, until the client
+    /// has closed its end or has had its time. One that has had it already is not waited for again.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.lingers.is_none() {
+            SockRef::from(self.tcp()).shutdown(Shutdown::Write)?;
+            let shared = &self.conn.0;
+            let more = shared.unread.load(Ordering::SeqCst) || shared.arriving.load(Ordering::SeqCst);
+            if !more || self.conn.late() {
+                return Poll::Ready(Ok(()));
+            }
+            self.lingers = Some(Instant::now());
+            self.conn.begun(false);
+        }
+        let mut forgotten = [0; 8 << 10];
+        loop {
+            let mut buf = ReadBuf::new(&mut forgotten);
+            let more = ready!(self.as_mut().poll_read(cx, &mut buf)).is_ok() && !buf.filled().is_empty();
+            if !more || self.deadline().is_some_and(|by| by <= Instant::now()) {
+                return Poll::Ready(Ok(()));
+            }
+        }
     }
 }
 
@@ -331,6 +387,107 @@ mod tests {
 
     /// Far more than anything here takes; what is not over by then is stuck.
     const STUCK: Duration = Duration::from_secs(60);
+
+    /// A client, and the server's end of its connection.
+    async fn connected(client_timeout: Option<Duration>) -> (TcpStream, Io) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = ServerConfig { client_timeout, ..Default::default() };
+        let mut accept = Accept { listener, cfg, counters: Arc::default(), closing: Arc::default() };
+        let (client, (io, _)) = tokio::join!(TcpStream::connect(addr), Listener::accept(&mut accept));
+        (client.unwrap(), io)
+    }
+
+    /// The course of a connection: when it is the client that keeps the server waiting.
+    #[tokio::test]
+    async fn only_a_client_that_owes_the_rest_of_a_request_has_a_limit() {
+        let (_client, mut io) = connected(Some(STUCK)).await;
+        let conn = io.conn.clone();
+        assert!(io.deadline().is_none(), "it need not ask for anything");
+        io.heard(b"\r\n");
+        assert!(io.deadline().is_none(), "an empty line is no request");
+        io.heard(b"POST / HT");
+        assert!(io.deadline().is_some(), "half a head");
+        conn.begun(false);
+        assert!(io.deadline().is_some(), "a head without its body");
+        io.heard(b"{}");
+        conn.arrived();
+        assert!(io.deadline().is_none(), "all of it is there");
+        io.heard(b"GET / HT");
+        assert!(io.deadline().is_none(), "half of the next one, which has to wait for the answer to this one");
+        conn.answered().await;
+        assert!(io.deadline().is_some(), "and now it is its turn");
+        conn.begun(true);
+        assert!(io.deadline().is_none(), "one without a body");
+        conn.answered().await;
+        assert!(io.deadline().is_none(), "and with its answer");
+        conn.begun(false);
+        conn.waive();
+        assert!(io.deadline().is_none(), "nobody wants its body");
+        io.heard(b"{}");
+        assert!(io.deadline().is_none(), "which comes all the same");
+        conn.answered().await;
+        assert!(io.deadline().is_none(), "and nothing is missing");
+        io.heard(b"GET / HT");
+        assert!(io.deadline().is_some(), "half of one more");
+    }
+
+    /// Whoever has been answered in the middle of a request finds that out when it has sent the rest: the connection is
+    /// not closed under it. Any other client is not waited for.
+    #[tokio::test]
+    async fn a_client_can_finish_what_it_says_before_its_connection_is_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (what, owes) in [("nothing", false), ("a head", true), ("a body", true)] {
+            let (mut client, mut io) = connected(Some(STUCK)).await;
+            match what {
+                "nothing" => io.conn.begun(true),
+                "a head" => io.heard(b"GET / HT"),
+                _ => io.conn.begun(false),
+            }
+            io.conn.answered().await;
+            io.write_all(b"the answer").await.unwrap();
+            let closing = tokio::spawn(async move { io.shutdown().await });
+            if owes {
+                // More than the kernel takes on both sides together.
+                let rest = vec![b'x'; 16 << 20];
+                let sent = tokio::time::timeout(STUCK, client.write_all(&rest)).await.expect("nobody takes it");
+                sent.unwrap_or_else(|e| panic!("the rest of {what}: {e}"));
+                assert!(!closing.is_finished(), "the rest of {what}: the client is still there");
+            }
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            assert_eq!(answer, "the answer", "the rest of {what}");
+            // Only one that owes nothing may stay.
+            let _stays = (!owes).then_some(client);
+            tokio::time::timeout(STUCK / 2, closing).await.expect("it is still waited for").unwrap().unwrap();
+        }
+    }
+
+    /// But not for ever: neither for one that says nothing more, nor for one that never comes to an end, and only for a
+    /// moment once the server closes.
+    #[tokio::test]
+    async fn a_client_that_does_not_finish_is_not_waited_for() {
+        use tokio::io::AsyncWriteExt;
+        const SILENT: Duration = Duration::from_millis(300);
+        for (patience, closes, limit) in [(Some(SILENT), false, SILENT), (None, true, LAST_CHANCE), (Some(STUCK), true, LAST_CHANCE)] {
+            let (_client, mut io) = connected(patience).await;
+            io.conn.begun(false);
+            io.conn.answered().await;
+            let since = Instant::now();
+            if closes {
+                io.closing.set(since).unwrap();
+            }
+            tokio::time::timeout(STUCK / 2, io.shutdown()).await.expect("it is still waited for").unwrap();
+            assert!(since.elapsed() >= limit, "{patience:?}, the server closes: {closes}: {:?}", since.elapsed());
+        }
+        for patience in [None, Some(STUCK)] {
+            let (_client, mut io) = connected(patience).await;
+            io.conn.begun(false);
+            let since = Instant::now();
+            (io.lingers, io.moved) = (Some(since), since + LINGER - SILENT);
+            assert_eq!(io.deadline(), Some(since + LINGER), "it has sent something just now, and its time is over: {patience:?}");
+        }
+    }
 
     #[tokio::test]
     async fn an_accepted_socket_has_the_options_of_the_configuration() {

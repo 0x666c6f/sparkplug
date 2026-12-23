@@ -1,6 +1,6 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-23. The kernels, their budget and the plan of a step are those of `main` at `02575bf`;
+Status: as built. Date: 2026-12-23. The kernels, their budget and the plan of a step are those of `main` at `359a852`;
 the times were measured on earlier builds, most of them on `6562d82`, and name them.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
@@ -93,6 +93,26 @@ of trials too. It then says how well they fit:
 - `NO: other template arguments`: a trial's kernels, of other shapes. That and everything else ends with exit
   status 1.
 
+What `--check` takes for a step, and what it leaves out:
+
+- **The head's mode is part of a step's shape**, read from the kernels up to the sampler: the screen, the whole head,
+  or both. By default every 128th screened step computes the whole head as well (`--head-audit`), and such a step is
+  planned as an audited one.
+- **The last step is left out if the trace ended in it**: it lacks `k_head_order`, or it is the start of a plan and
+  nothing more, as when the trace ended in the drafter. If a fork ran then, either lane has only its first kernels. A
+  trace can also end between the samplers of two entries, and what is left looks like a whole step of fewer streams
+  but for template arguments: the last step is left out too if it fits a plan less closely than the others do and
+  is the start of one as closely as they fit. The same start in a step that is not the last is not as planned.
+- **Prefill passes** are found among the kernels that no graph launched, whatever their number of rows and wherever
+  they start: a pass shows its start only in how many of its first groups of 256 rows need no scan of the indexer,
+  and each such number is tried. They are listed and counted. The exit status rests on the steps alone.
+- **Several exports** are each compared. One that cannot be read is named on stderr and keeps no other back; the
+  exit status is 2 then.
+
+An export that cannot be read is refused, with exit status 2. That includes one with a `-wal` or a `-journal` beside
+it, which says that its writer has not finished (a journal whose first byte is 0 is over), and one in which a
+kernel's graph node id is no whole number. The tools open an export read-only and leave nothing beside it.
+
 ### 1.4 `anatomy.py`: the time of a step by lane and kernel
 
 ```sh
@@ -108,9 +128,10 @@ nsys profile --trace=cuda --cuda-graph-trace=node -o run …
 nsys export --type=sqlite -o run.sqlite run.nsys-rep
 ```
 
-One without the step boundary kernel, `k_head_order`, is refused: it has no steps. Kernels of a lane overlap,
-because the next one starts early, reads weights and then waits. So the tool gives each moment to the lane's
-oldest running kernel. Its `ms` add up to the time the lane was busy; the durations nsys reports add up to more.
+One without the step boundary kernel, `k_head_order`, is refused: it has no steps. So is one that `plan.py --check`
+cannot read (§1.3); the exit status is 2. Lanes and calls come from the plan, so a step that audits the head has
+them as any other planned step does. Kernels of a lane overlap, because the next one starts early, reads weights and
+then waits. So the tool gives each moment to the lane's oldest running kernel. Its `ms` add up to the time the lane was busy; the durations nsys reports add up to more.
 
 ### 1.5 `k06_order.py`: the order of an expert's sums
 
@@ -145,6 +166,12 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
 - `test_plan.py` and `test_anatomy.py` make small exports with invented times (`fake_export.py`). They also read
   real ones, fifteen in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
   those tests are skipped.
+- `test_exports.py` damages such exports. Each has to be refused with its reason: a number, a name or a column that is
+  not there, an end before its start, the graphs of two processes, a file that is no export. `plan.py --check` and
+  `anatomy.py` then end with exit status 2. A step that lost its boundary kernel stays in, unless it is the last one.
+- `test_fake_export.py` holds `fake_export.py` to the plan it is given, since the tests of `plan.py` and `anatomy.py`
+  rest on it. `test_lab.py` tests what the tools share: kernel names, tables, the folders of `KLAB_EXPORTS` and the
+  wait for a quiet machine.
 
 The stand-ins, `RECORDER` and `RUNNER`, are C++ inside the tests, since they must link with the launchers and
 the kernels. What a machine lacks is skipped, and the last line then says `OK (skipped=N)`. A `budget.json` that is
@@ -238,12 +265,16 @@ once they are rounded to FP16.
 **The kernel that landed does.** Its source, run on the CPU over whole experts that one, eight and nine routes
 pick, gives every route the line kernel's values bit for bit `[MEASURED-CPU: test_k06_order.py]`. The model takes
 an element of an MMA to be the same wherever its row and its column sit, which NVIDIA does not document. On the
-GB10 it holds: `tests/experts.rs` compares the two kernels there for 1 to 24 rows `[MEASURED: M2_NOTES.md §13]`.
+GB10 it holds: `tests/experts.rs` compared the two kernels there for 1 to 24 rows `[MEASURED: M2_NOTES.md §13]`. Since
+c533a09 the test goes to 32.
 
 ### 3.3 What R4 and R6 saved
 
 Since d97241c a batch of four streams or more makes one draft a stream, so eight streams run 16 rows a step, not
-24. `plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time between
+24. That is the rule of `--k-policy fixed`; `auto`, the default of `serve`, prices the drafts, and comes to the same for
+text of average acceptance ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
+
+`plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time between
 3a718e6 and bbb05c4; the last column is what the step lost in time, in nsys, one run each `[MEASURED: MEASURED.md, R4]`:
 
 | Step | Rows | Needed, MB | Line kernel read, MB | Batch kernel reads, MB | `step_sim` | Measured |
@@ -266,8 +297,8 @@ Since d97241c a batch of four streams or more makes one draft a stream, so eight
 
 ### 3.4 Launches and bytes of a step
 
-`plan.py`, for the steps the engine runs by default, one with a window of eight rows, and the largest one.
-Launches are what the source does; bytes and times are `[ESTIMATE]`s:
+`plan.py`, for the steps the engine runs by default, one with a window of eight rows, and the largest one that was
+timed. Launches are what the source does; bytes and times are `[ESTIMATE]`s:
 
 | Streams × rows | Launches | Weights, MB | As loaded, MB | State, MB | At 225 GB/s | Measured step |
 |---|---:|---:|---:|---:|---:|---:|
@@ -361,16 +392,15 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 
 | Kernel | Stores | Loads | Runs in |
 |---|---:|---:|---|
-| `k_expert_gemm`, W2 and W1 | 188, 76 | 172, 44 | prefill |
+| `k_expert_gemm`, W1 and W2 | 72, 52 | 40, 36 | prefill |
 | `k_expert_ring` | 112 | 80 | prefill with `--expert-ring`, which is off by default |
-| `k_linear_gemm`, the worst of three | 32 | 24 | prefill |
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
 
 K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 4 and 8 bytes. The index scan no longer spills (6562d82),
 nor does the head screen at 2 to 4 rows (0423966), and the shapes of K13 and K03 that spilled the most are gone
-(7a314ff, 5b6fe71). The head screen's few bytes were the price of 6687771, which keeps a line of parameters in
-registers and was faster all the same: three rows 1,194 → 1,098 µs. K13 uses 240 registers a thread for 17–24 rows
-and 255 for 25–32.
+(7a314ff, 5b6fe71), as are the spills of `k_linear_gemm` and most of W2's in prefill (#121). The head screen's
+few bytes were the price of 6687771, which keeps a line of parameters in registers and was faster all the same: three
+rows 1,194 → 1,098 µs. K13 uses 240 registers a thread for 17–24 rows and 255 for 25–32, K10's `k_gdp_prep_scan` 225.
 
 ### 3.7 Steps of 16 streams and of 32 rows
 
@@ -401,5 +431,5 @@ These are capacity checks. Throughput at 16 streams remains unmeasured here.
 ## 4. What is still open
 
 - **Experts per step.** They were counted for three rows of one text and for 9 to 16 rows of several (§3.4). Still a
-  fit are the five to eight rows of one text that a window of K = 4 to 7 has, and 24 rows.
+  fit are the five to eight rows of one text that a window of K = 4 to 7 has, and steps of more than 16 rows.
 - **A budget is not a time.** Registers and spills show that a kernel changed, not what the change costs.

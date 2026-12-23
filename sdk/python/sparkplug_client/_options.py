@@ -13,7 +13,7 @@ from ._tools import Tool, tool_for_chat, tool_for_response
 
 Messages = Union[str, Sequence[Mapping[str, Any]]]
 Text = Union[str, Sequence[str], Sequence[int], Sequence[Sequence[int]], Prompt]
-ToolChoice = Union[Literal["auto", "none", "required"], Callable[..., Any], Mapping[str, Any]]
+ToolChoice = Union[Literal["auto", "none", "required", "any"], Callable[..., Any], Mapping[str, Any]]
 
 
 class SamplingOptions(TypedDict, total=False):

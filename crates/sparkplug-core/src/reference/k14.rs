@@ -5,9 +5,13 @@
 //! a row of which `min_p` keeps more than `SPK_SV_KEEP_MAX` tokens (or than `cap`, when it draws
 //! from the logits and `cap != 0`) takes the greedy token and sets `CTL_SCREEN_OVERFLOW`, and the
 //! engine samples that step on the host.
+//!
+//! A row without a number has no candidates, and the head has raised `CTL_NUMERIC_FAULT` over it. Its token is then
+//! what stands first in its list, from whatever step, as on a device. The engine drops it together with the request, and
+//! the entries beside this one go on.
 use super::common::{invalid, read_ctl, write_ctl};
 use super::Mem;
-use crate::backend::{SpkSampleArgs, CTL_SCREEN_OVERFLOW, SPK_SV_KEEP_MAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
+use crate::backend::{SpkSampleArgs, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, SPK_SV_KEEP_MAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
 use crate::error::BackendError;
 use crate::sampler::{sample_bounded, verify_commit, SCREEN_MIN_P};
 use crate::tree::{verify_commit_tree, SpkTreeWindow};
@@ -35,7 +39,10 @@ pub(super) fn sample_verify_rows(m: &mut Mem, a: &SpkSampleArgs, tree: Option<&S
         let mut out = vec![];
         for r in 0..rows {
             let cands: Vec<(u32, f32)> = if a.cand_ids != 0 {
-                let n = ctl.cand_count[r] as usize;
+                let n = match ctl.cand_count[r] as usize {
+                    0 if ctl.flags_out & CTL_NUMERIC_FAULT != 0 => 1,
+                    n => n,
+                };
                 let ids = m.u32s(a.cand_ids + (r * a.cap as usize * 4) as u64, n)?;
                 let lg = m.f32s(a.cand_logits + (r * a.cap as usize * 4) as u64, n)?;
                 ids.into_iter().zip(lg).collect()

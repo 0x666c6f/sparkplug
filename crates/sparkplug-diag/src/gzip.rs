@@ -250,6 +250,24 @@ mod tests {
         }
     }
 
+    /// Each bit of the checksum and of the length behind it counts, and so does each byte that is missing.
+    #[test]
+    fn a_wrong_sum_at_the_end_is_seen() {
+        let good = packed(b"abc");
+        let read = |gz: &[u8]| {
+            let mut r = Reader::new(gz)?;
+            r.fill(&mut [0; 3])?;
+            r.end()
+        };
+        read(&good).unwrap();
+        for bit in 0..64 {
+            let mut bad = good.clone();
+            bad[good.len() - 8 + bit / 8] ^= 1 << (bit % 8);
+            assert!(matches!(read(&bad), Err(ReadError::Damaged(m)) if m == "its checksum is wrong"), "bit {bit}");
+            assert!(matches!(read(&good[..good.len() - 8 + bit / 8]), Err(ReadError::Damaged(m)) if m == "it ends too early"), "bit {bit}");
+        }
+    }
+
     /// Lengths that a stream may have by the letter of the standard, and that this writer never makes.
     #[test]
     fn a_second_way_to_write_the_same_is_refused() {

@@ -1034,6 +1034,25 @@ async fn a38_keep_alive_comments_flow_while_the_request_waits_for_its_first_toke
     assert_eq!(assemble(&chunks_of(&events)).content, "Hi");
 }
 
+/// An interval of nothing, or one that the clock does not reach, is none: the stream goes without comments.
+#[tokio::test]
+async fn a38_a_server_that_sends_no_keep_alive_streams_all_the_same() {
+    for keep_alive in [Duration::ZERO, Duration::MAX] {
+        let rig = scripted(ServerConfig { keep_alive, ..server_config() });
+        rig.source.manual();
+        let app = rig.app.clone();
+        let response = tokio::spawn(async move { call(&app, chat(&body(r#""stream": true"#))).await });
+        let feed = rig.source.feed(0).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        feed.send(started(5)).await.unwrap();
+        feed.send(tokens(&rig.ids(&["Hi", "</s>"]))).await.unwrap();
+        feed.send(ended(FinishReason::Stop)).await.unwrap();
+        let events = sse_events(&response.await.unwrap().2);
+        assert!(events.iter().all(|e| !matches!(e, SseEvent::Comment(_))) && events.last() == Some(&SseEvent::Done), "{keep_alive:?}: {events:?}");
+        assert_eq!(assemble(&chunks_of(&events)).content, "Hi", "{keep_alive:?}");
+    }
+}
+
 #[tokio::test]
 async fn a39_an_error_after_the_stream_began_is_an_error_event_without_done() {
     let rig = scripted(server_config());

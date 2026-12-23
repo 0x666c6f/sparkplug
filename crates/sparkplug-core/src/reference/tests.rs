@@ -4,6 +4,8 @@ use crate::geometry::{kv_row_bytes, GdpGeom, GroupsLayout};
 use crate::numerics::{f32_to_bf16_bytes, f32_to_f16_bytes};
 use crate::weights::TensorFormat;
 
+mod nan;
+
 fn buf(b: &mut ReferenceBackend, bytes: u64) -> Dev {
     b.alloc(bytes, MemClass::Scratch).unwrap().dev
 }
@@ -693,6 +695,144 @@ fn k08_refuses_a_tensor_of_format_22_that_is_not_laid_out_as_one() {
     }
 }
 
+/// What is wrong with a record, or with the shape of its tensor, ends the call with an error. Each of these panicked:
+/// a word of W1 without bit 56 in rows of 29 blocks (a shift of 64 bits), a row whose last columns have no scale, a
+/// record of no bytes (a division), a shape whose record 64 bits do not count.
+#[test]
+fn k08_refuses_a_damaged_record_and_a_shape_that_has_none() {
+    let mut b = ReferenceBackend::new();
+    let g = crate::layouts::ExpertGeom { n_mid: 32, k_lat: 928 };
+    let at = g.mxfp4_s2_offsets();
+    // One expert with every row far, of exponents 127 and codes 0: a good record of nothing but zeros as weights.
+    let mut record = vec![0u8; at.record as usize];
+    record[at.words as usize..at.bases as usize].chunks_exact_mut(8).for_each(|w| w[7] = 1);
+    record[at.bases as usize..at.deltas as usize].fill(255);
+    let dev = buf(&mut b, at.record);
+    b.write(dev, &record).unwrap();
+    let experts = SpkWeight {
+        dev,
+        bytes: at.record,
+        format: TensorFormat::Mxfp4S2 as u32,
+        n: 32,
+        k: 928,
+        group: 32,
+        stride_bytes: at.record,
+        sub_offsets: g.mxfp4_sub_offsets().0,
+        aux: at.words,
+        ..Default::default()
+    };
+    let lay = GroupsLayout::new(1, 1, 1);
+    let groups = buf(&mut b, lay.bytes());
+    let m = b.mem_mut();
+    m.put_i32(groups, &[1]).unwrap();
+    m.put_i32(groups + lay.expert_off(), &[0]).unwrap();
+    m.put_i32(groups + lay.count_off(), &[1]).unwrap();
+    m.put_i32(groups + lay.token_off(), &[0]).unwrap();
+    m.put_i32(groups + lay.slot_off(), &[0]).unwrap();
+    m.put_f32(groups + lay.weight_off(), &[1.0]).unwrap();
+    let (x, y) = (buf(&mut b, 928 * 2), buf(&mut b, 928 * 4));
+    let a = SpkExpertArgs { experts, a: x, groups, y, rows: 1, top_k: 1, flags: 1, clamp: 16.0, ..Default::default() };
+    b.launch(&KernelCall::Mxfp4Moe(&a)).unwrap();
+    assert!(b.mem().f32s(y, 928).unwrap().iter().all(|&v| v == 0.0));
+
+    // Bit 56 of the word of row 5 is lost.
+    b.write(dev + at.words + 8 * 5 + 7, &[0]).unwrap();
+    let e = b.launch(&KernelCall::Mxfp4Moe(&a)).unwrap_err().to_string();
+    assert!(e.contains("damaged MXFP4_S2 record: row 5 of W1 is said to be packed, and a word has 24 blocks at most, not 29"), "{e}");
+    b.write(dev + at.words + 8 * 5 + 7, &[1]).unwrap();
+    b.write(dev + at.bases + 900, &[3]).unwrap();
+    let e = b.launch(&KernelCall::Mxfp4Moe(&a)).unwrap_err().to_string();
+    assert!(e.contains("damaged MXFP4_S2 record: row 900 of W2 is said to be packed, and the deltas are those of 128 blocks, not 1"), "{e}");
+
+    b.write(dev + at.bases + 900, &[255]).unwrap();
+
+    // Shapes that have no record. Each is a call of its own: the one before it ended with an error.
+    let mxfp4 = SpkWeight { format: TensorFormat::Mxfp4 as u32, aux: 0, ..experts };
+    let size = |n: usize, k: usize| crate::layouts::ExpertGeom { n_mid: n, k_lat: k }.mxfp4_sub_offsets().1;
+    let cases = [
+        (SpkWeight { n: 1, k: 1, stride_bytes: 0, ..mxfp4 }, "no whole blocks of 32 columns"),
+        (SpkWeight { n: 32, k: 33, stride_bytes: size(32, 33), bytes: size(32, 33), ..mxfp4 }, "no whole blocks of 32 columns"),
+        (SpkWeight { n: 1, k: 3, stride_bytes: size(1, 3), bytes: size(1, 3), ..mxfp4 }, "no whole blocks of 32 columns"),
+        (SpkWeight { n: 0, k: 928, ..experts }, "no whole blocks of 32 columns"),
+        (SpkWeight { n: 0xFFFF_FFE0, k: 0xFFFF_FFE0, ..mxfp4 }, "is no geometry of an MXFP4_S2 record"),
+        (SpkWeight { n: 0xFFFF_FFE0, k: 0xFFFF_FFE0, ..experts }, "is no geometry of an MXFP4_S2 record"),
+        // W25 has a record of no bytes for a shape of less than a group.
+        (SpkWeight { n: 1, k: 1, stride_bytes: 0, format: TensorFormat::W25Q2 as u32, ..mxfp4 }, "record size does not match"),
+        // More experts than a Groups record has slots for.
+        (SpkWeight { bytes: at.record << 27, ..experts }, "more slots than a Groups record has"),
+    ];
+    for (experts, why) in cases {
+        let a = SpkExpertArgs { experts, ..a };
+        let call = if experts.format == TensorFormat::W25Q2 as u32 { KernelCall::W25Decode(&a) } else { KernelCall::Mxfp4Moe(&a) };
+        let e = b.launch(&call).unwrap_err().to_string();
+        assert!(e.contains(why), "{experts:?}: {e}");
+    }
+}
+
+/// A tensor shorter than its shape says, or of a size that no memory has: an error, where the decoders stopped the
+/// process (`INT4 tensor too short`, an index past the Q2 planes, `capacity overflow`).
+#[test]
+fn a_tensor_shorter_than_its_shape_is_an_error() {
+    let mut b = ReferenceBackend::new();
+    let dev = buf(&mut b, 4096);
+    for (format, stride) in [(TensorFormat::Int4G32T16, crate::layouts::int4_stride(32)), (TensorFormat::Mxfp8T16, crate::layouts::mxfp8_stride(32))] {
+        let good = SpkWeight { dev, bytes: 2 * stride, format: format as u32, n: 32, k: 32, stride_bytes: stride, ..Default::default() };
+        assert!(super::common::Matrix::load(b.mem(), &good).is_ok(), "{format:?}");
+        for bytes in [2 * stride - 1, stride, 0] {
+            let e = super::common::Matrix::load(b.mem(), &SpkWeight { bytes, ..good }).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("weight shorter than its shape"), "{format:?} of {bytes} bytes: {e}");
+        }
+    }
+    let bf16 = SpkWeight { dev, bytes: 4096, format: TensorFormat::RawBf16 as u32, n: 0xC000_0000, k: 0xC000_0000, ..Default::default() };
+    let e = super::common::Matrix::load(b.mem(), &bf16).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("BF16 weight shorter than its shape"), "{e}");
+}
+
+/// A size that no region has is refused as any other, before there is a buffer for it (`capacity overflow`).
+#[test]
+fn a_read_of_more_bytes_than_any_region_has_is_an_error() {
+    let mut b = ReferenceBackend::new();
+    let dev = buf(&mut b, 4096);
+    let bf16 = SpkWeight { dev, bytes: 4096, format: TensorFormat::RawBf16 as u32, n: 16, k: 16, ..Default::default() };
+    for bytes in [1 << 63, u64::MAX, 1 << 45] {
+        let e = super::common::Matrix::load(b.mem(), &SpkWeight { bytes, ..bf16 }).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("leaves region"), "{bytes}: {e}");
+        assert!(b.mem().read(dev, bytes as usize).unwrap_err().to_string().contains("leaves region"));
+    }
+    assert_eq!(b.mem().read(dev, 4096).unwrap().len(), 4096);
+}
+
+/// K13's screen: the Q2 planes of a head [16, 64] have 256 and 64 bytes, and with fewer the decoder read past them.
+#[test]
+fn k13_refuses_a_screen_shorter_than_the_head() {
+    let mut b = ReferenceBackend::new();
+    let x = bf16_buf(&mut b, &[1.0 / 64.0; 64]);
+    let (q2_codes, q2_params) = q2_constant_rows(&mut b, &[0.0; 16]);
+    let head = bf16_weight(&mut b, 16, 64, &[0.0; 16 * 64]);
+    let (cand_ids, cand_logits) = (buf(&mut b, 8 * 4), buf(&mut b, 8 * 4));
+    let ctl = ctl_buf(&mut b, &SpkStepCtl::default());
+    let a = SpkHeadArgs {
+        head,
+        q2_codes,
+        q2_params,
+        x,
+        cand_ids,
+        cand_logits,
+        ctl,
+        margin: 2.5,
+        ops: SPK_HEAD_SCREEN | SPK_HEAD_RESCORE,
+        rows: 1,
+        cap: 4,
+        ..Default::default()
+    };
+    for (codes, params) in [(256, 0), (256, 63), (0, 64), (255, 64)] {
+        let short = SpkHeadArgs { q2_codes: SpkWeight { bytes: codes, ..q2_codes }, q2_params: SpkWeight { bytes: params, ..q2_params }, ..a };
+        let e = b.launch(&KernelCall::HeadScreen(&short)).unwrap_err().to_string();
+        assert!(e.contains("Q2 screen: the tensors are shorter than the head's shape"), "{codes}, {params}: {e}");
+    }
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+}
+
 /// Only K07 has a ring for the hidden activations; K06 and K08 write a slot of `h` for every route.
 #[test]
 fn k06_and_k08_refuse_a_call_whose_h_has_too_few_slots() {
@@ -875,16 +1015,16 @@ fn k13_draft_head_writes_its_draft_into_the_window() {
 }
 
 /// A Q2 screen whose approximate row `r` is the constant `offsets[r]` (codes 0, so every weight
-/// is its row's offset): V = 16, d = 64.
-fn q2_constant_rows(b: &mut ReferenceBackend, offsets: &[f32; 16]) -> (SpkWeight, SpkWeight) {
-    let codes = buf(b, 64 * 4);
+/// is its row's offset): V = `offsets.len()`, a multiple of 16, and d = 64.
+fn q2_constant_rows(b: &mut ReferenceBackend, offsets: &[f32]) -> (SpkWeight, SpkWeight) {
+    let codes = buf(b, offsets.len() as u64 * 16);
     let mut params = vec![];
     for &o in offsets {
         params.extend(f32_to_f16_bytes(&[0.0, o]));
     }
     let p = buf(b, params.len() as u64);
     b.write(p, &params).unwrap();
-    (SpkWeight { dev: codes, bytes: 256, ..Default::default() }, SpkWeight { dev: p, bytes: params.len() as u64, ..Default::default() })
+    (SpkWeight { dev: codes, bytes: offsets.len() as u64 * 16, ..Default::default() }, SpkWeight { dev: p, bytes: params.len() as u64, ..Default::default() })
 }
 
 #[test]

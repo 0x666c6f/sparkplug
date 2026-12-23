@@ -710,6 +710,8 @@ impl World {
         self.count("sampler_steps_total{site=\"host\"}", all * 0.07);
         self.count("constraint_masks_total", all * 0.12);
         self.count("constraint_mask_seconds_total", all * 0.12 * 38e-6);
+        // One in forty of the tokens of a fixed form was not allowed at first.
+        self.count("constraint_redrawn_total", all * 0.12 * 0.025);
         self.count("trace_export_spans_total{result=\"accepted\"}", all);
         self.count("trace_export_spans_total{result=\"rejected\"}", 0.0);
         self.count("trace_export_spans_total{result=\"dropped\"}", 0.0);
@@ -1148,7 +1150,7 @@ impl World {
             add("attention", &all, "MXFP8_T16", 4, 70_000_000);
             add("norms", &all, "RAW_F32", 2, 156_250);
         } else {
-            // As in the index of the stock artifact.
+            // As in the index of the NemoChonk-Nano artifact of recipe `w25-int4-mxfp8`.
             let gdp: Vec<u32> = (0..40).filter(|b| !DSA.contains(b)).collect();
             add("experts", &MOE, "W25Q2", 1, 905_969_664);
             add("drafter_experts", &[40], "MXFP4", 1, 1_711_276_032);

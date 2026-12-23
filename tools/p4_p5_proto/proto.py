@@ -83,15 +83,22 @@ TESTS = {
 }
 # What p4_order has to know about k07_ring.cu: option → its values, and the text that says so. One of them must be there.
 COUNT = "  __syncthreads();\n  if (threadIdx.x == 0) atomicAdd(count, 1u);"
+LEFT = "    if (atomicAdd(&p.st->left, 1u) + 1u == gridDim.x) {\n      __threadfence();\n"
 PROTOCOL = {
     "announce": {"all": "{\n  __threadfence();\n" + COUNT, "zero": "{\n  if (threadIdx.x == 0) __threadfence();\n" + COUNT, "none": "{\n" + COUNT},
     "await": {"1": "  } while (!there);\n  __threadfence();\n}", "0": "  } while (!there);\n}"},
-    "exit": {"1": "  if (tid == 0) {\n    __threadfence();\n    if (atomicAdd(&p.st->left, 1u)", "0": "  if (tid == 0) {\n    if (atomicAdd(&p.st->left, 1u)"},
+    "exit": {"1": "  if (tid == 0) {\n    __threadfence();\n" + LEFT, "0": "  if (tid == 0) {\n" + LEFT},
     "w1": {"1": "await(&p.st->free[place], kItems2 * lap, seen);\n          item_write<1>"},
     "w2": {"1": "await(&p.st->full[place], kItems1 * (lap + 1u), seen);\n          item_sums<2>"},
     "marks": {"1": "if (lap == 0) await(&p.st->marked, kMarks, seen);\n          await"},
     "early": {"0": "ch = first ? j : j - kLag;", "1": "ch = first ? j : j + 1u - kLag;"},
 }
+# And what it takes for granted: each count goes up through `announce`, right behind the work it stands for.
+COUNTED = [
+    "= kAbsent;\n      announce(&p.st->marked);",
+    "item_write<1>(tot, smem, p, c, r, h);\n          announce(&p.st->full[place]);",
+    "item_write<2>(tot, smem, p, c, r - kItems1, h);\n          announce(&p.st->free[place]);",
+]
 # Kernels with a bug put in, each of which its test must see: (what is wrong, test, file, old, new)
 MUTANTS = [
     ("line kernel, W1: a far row is read as a packed one", "s2_kernels", "k08_s2.cu", "if (hi & kFar) {\n            const uint8_t* const o", "if (false) {\n            const uint8_t* const o"),
@@ -342,6 +349,9 @@ def order(text, quick):
         if len(there) > 1 or (not there and len(values) > 1):
             raise SystemExit(f"k07_ring.cu: `{option}` is in no form p4_order knows. Change PROTOCOL, and the model if it has to")
         said.append(f"{option}={there[0] if there else 0}")
+    for t in COUNTED:
+        if t not in text:
+            raise SystemExit(f"k07_ring.cu: there is no `{' '.join(t.split())}`, which p4_order takes for granted. Change COUNTED, and the model if it has to")
     return execute(BUILD / "bin/p4_order", *quick, *said)
 
 
@@ -399,12 +409,17 @@ def test(names, quick):
     return 1 if failed else 0
 
 
+# The signals a test brings on itself: a fault of its own, or the limit of execute() on blocks that never stop. Any
+# other is somebody's: `kill` and `timeout` send SIGTERM, a terminal SIGHUP, SIGINT and SIGQUIT, the kernel SIGKILL.
+CRASHES = frozenset({signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGABRT, signal.SIGTRAP, signal.SIGSYS, signal.SIGXCPU})
+
+
 def verdict(out, code):
     """Whether a test saw the bug, and its words for it. A test that could not run, or that somebody killed, saw nothing."""
     if code == 0:
         return "SURVIVED", out.strip()[-200:]
     said = [line for line in out.splitlines() if "FAILED" in line or line.startswith("emulator:")]
-    saw = code in (1, 70) or (code < 0 and code != -signal.SIGKILL)  # a CHECK, the emulator, or a crash
+    saw = code in (1, 70) or -code in CRASHES  # a CHECK, the emulator, or a crash
     return ("caught" if saw and said else "NOT RUN"), said[0] if said else ended(code)
 
 

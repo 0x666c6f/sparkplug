@@ -78,6 +78,8 @@ extern "C" SpkStatus spk_k_embed_gather(SpkRt* rt, const SpkEmbedGatherArgs* a) 
   p.step = a->id_step;
   p.entry_rows = er;
   SPK_REQUIRE(rt, p.stride % 4u == 0, "K01: ids_stride %u is not a multiple of 4", p.stride);
+  SPK_REQUIRE(rt, p.d % 8u != 0 || (((uintptr_t)p.table | (uintptr_t)p.streams | (uintptr_t)p.plain) & 15u) == 0,
+              "K01: the table, the streams and plain must be 16-byte aligned");
   spk_launch(rt, k_embed_gather, grid, 256, 0, p);
   return spk_launched(rt, "K01 embed_gather");
 }

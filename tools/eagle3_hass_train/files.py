@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import secrets
@@ -25,9 +26,22 @@ def atomic_write(path: Union[str, Path]) -> Iterator[BinaryIO]:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, target)
+        _sync_directory(target.parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _sync_directory(path: Path) -> None:
+    """Puts the names in a directory on the disk. Before that a power cut can take a rename back."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:  # which a file system says that syncs no directories
+            raise
+    finally:
+        os.close(fd)
 
 
 def read_jsonl(path: Union[str, Path]) -> Iterator[Tuple[int, Any]]:

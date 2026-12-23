@@ -1,16 +1,12 @@
 //! `RAW_*` (§6.1): row-major, native element type, no padding between rows.
-use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16, round_bf16};
+use sparkplug_core::numerics::{f32_to_bf16, round_bf16};
 
 use crate::FormatError;
 
 /// The first value of little-endian floats — BF16 if `width` is 2, F32 if 4 — that is NaN or
 /// infinite, and its index.
 pub fn first_non_finite(bytes: &[u8], width: usize) -> Option<(usize, f32)> {
-    const BLOCK: usize = 1 << 16;
-    bytes.chunks(BLOCK).enumerate().find_map(|(b, chunk)| {
-        let v = if width == 2 { bf16_slice_to_f32(chunk) } else { f32_slice(chunk) };
-        super::first_non_finite(&v).map(|i| (b * BLOCK / width + i, v[i]))
-    })
+    crate::finite::first_of(bytes, width)
 }
 
 /// Encodes `values` as BF16 (`RAW_BF16` tensors computed by the converter), and says how far from

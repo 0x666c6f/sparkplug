@@ -1,4 +1,9 @@
 //! `sparkplug convert` (API_AND_CLI.md §5, WEIGHT_FORMAT.md §8).
+use std::ffi::CString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 use sparkplug_core::ids::RecipeId;
 use sparkplug_eagle3::{FcFormat, GraftError, GraftOptions};
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
@@ -37,6 +42,9 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     if a.eagle3.is_some() {
         return graft(&a);
     }
+    if a.json && !a.dry_run {
+        return Err(Fail::usage("--json is for --inspect, --dry-run and --eagle3: a conversion says in words what it wrote"));
+    }
     let ckpt = a
         .from_safetensors
         .clone()
@@ -50,6 +58,9 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         name => RecipeId::from_name(name)
             .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, packed-int4, fp8, nvfp4 or int4-fp8)")))?,
     };
+    if a.w25.is_some() && recipe == RecipeId::MXFP4 {
+        return Err(Fail::usage("--w25 holds the experts of recipe w25-int4-mxfp8: mxfp4 takes those of the checkpoint"));
+    }
     let mut o = ConvertOptions::new(&ckpt, &out);
     o.drafter = a.drafter.clone();
     o.w25 = a.w25.clone();
@@ -67,6 +78,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         return Ok(OK);
     }
     o.verify = !a.no_verify;
+    clean_up_when_interrupted(&out);
     let r = publish(stage(&o)?, o.verify)?;
     let mut out = format!("wrote {} ({} bytes, {} tensors, {} lossless)\n", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
     out += &format!("payload_blake3 {}\n", sparkplug_format::checksum::hex(&r.payload_blake3));
@@ -75,6 +87,47 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     }
     print(out)?;
     Ok(OK)
+}
+
+/// Where `output` is until it has verified: the name that `sparkplug_format::convert::staged` gives it.
+fn temporary(output: &Path) -> PathBuf {
+    let mut name = output.as_os_str().to_owned();
+    name.push(format!(".tmp.{}", std::process::id()));
+    name.into()
+}
+
+/// A signal that ends the process ends it at once, and [`Staged`] does not get to delete its file: that is as large as the
+/// artifact, and has a name that no later conversion uses. So Ctrl-C and its like delete it first. A signal that whoever
+/// started this has it ignore, as `nohup` does, stays ignored.
+fn clean_up_when_interrupted(output: &Path) {
+    static TEMPORARY: OnceLock<CString> = OnceLock::new();
+    extern "C" fn clean_up(signal: libc::c_int) {
+        if let Some(path) = TEMPORARY.get() {
+            // SAFETY: the path never changes, and a signal handler may call `unlink`.
+            unsafe { libc::unlink(path.as_ptr()) };
+        }
+        // SAFETY: a signal handler may call both. The signal does what it always does by now, which is to end the process here,
+        // but for the first one of a container: that one leaves by itself.
+        unsafe {
+            libc::raise(signal);
+            libc::_exit(128 + signal)
+        }
+    }
+    let Ok(path) = CString::new(temporary(output).into_os_string().into_vec()) else { return };
+    if TEMPORARY.set(path).is_err() {
+        return;
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: plain data, for which zeros are a value, that outlives the calls; the handler takes what `sa_flags` say it does.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut action) == 0 && action.sa_sigaction == libc::SIG_DFL {
+                action.sa_sigaction = clean_up as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
 }
 
 /// The artifact verifies under a temporary name and only then takes the output's, so a failure of
@@ -106,6 +159,7 @@ fn graft(a: &ConvertArgs) -> Result<u8> {
         print(if a.json { format!("{:#}\n", plan.to_json()) } else { plan.render() })?;
         return Ok(OK);
     }
+    clean_up_when_interrupted(&out);
     let r = sparkplug_eagle3::graft(&o).map_err(graft_failure)?;
     if a.json {
         print(format_args!("{:#}\n", r.to_json()))?;
@@ -156,6 +210,15 @@ mod tests {
     use super::*;
     use sparkplug_format::{fixture, verify};
     use std::os::unix::fs::FileExt;
+
+    /// A handler of signals cannot ask for it, and the crate that makes the file does not say it.
+    #[test]
+    fn the_file_that_an_interrupted_conversion_deletes_is_the_one_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("new.splug");
+        let (staged, _) = sparkplug_format::convert::staged::Staged::create(&output, false).unwrap();
+        assert_eq!(temporary(&output), staged.path());
+    }
 
     /// A conversion that does not verify exits with 8 and changes nothing: not the artifact it was
     /// to replace (`--force`), and no temporary file is left.

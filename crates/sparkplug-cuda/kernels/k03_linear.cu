@@ -29,14 +29,14 @@
  * take to arrive. A decode window of 2 … 4 rows (the sampled token and its drafts) over such a
  * matrix takes `k_linear_u4_rows`, which gives every row the bits it has alone.
  *
- * Prefill (M > 8) is a blocked GEMM on the BF16 tensor core, `k_linear_gemm`: a block owns 24 tiles
- * (one per warp) × 96 activation rows. The activations of a 256-column window sit in shared memory
+ * Prefill (M > 8) is a blocked GEMM on the BF16 tensor core, `k_linear_gemm`: a block owns 16 tiles
+ * (one per warp) × 144 activation rows. The activations of a 256-column window sit in shared memory
  * as B fragments, the BF16 words as stored; a warp turns each weight line into an A fragment of
- * exact operands — INT4 codes less their zero point through a [zero point][byte] table, E4M3 codes
- * through a byte table, raw BF16 as it is — and runs it against the block's 12 batches of 8 rows,
- * so a weight line read once feeds 12 MMAs and an activation line 24 tiles. The accumulators stay in
+ * exact operands — INT4 codes less their zero point by one addition to a pair of BF16, E4M3 codes
+ * through a byte table, raw BF16 as it is — and runs it against the block's 18 batches of 8 rows,
+ * so a weight line read once feeds 18 MMAs and an activation line 16 tiles. The accumulators stay in
  * registers for the whole of K; what the block reads again and again (its activation slab, its
- * tile group) is kept in L2 by the grid order (M1_NOTES.md §5.4).
+ * tile group) is kept in L2 by the grid order (M1_NOTES.md §5.7).
  */
 #include "k03_linear.cuh"
 
@@ -594,17 +594,18 @@ __global__ void __launch_bounds__(256) k_linear_decode_bf16(LinP p) {
 
 /* ---- prefill: M > 8, the blocked GEMM ------------------------------------------------------------- */
 
-constexpr uint32_t kGemmNB = 12;                       /* batches of 8 activation rows per block */
-constexpr uint32_t kGemmW = 24;                        /* warps, and tiles, per block; a multiple of 4 */
+constexpr uint32_t kGemmNB = 18;                       /* batches of 8 activation rows per block */
+constexpr uint32_t kGemmW = 16;                        /* warps, and tiles, per block; a multiple of 4 */
 constexpr uint32_t kGemmKW = 256;                      /* activation window, columns; a multiple of 64 */
 constexpr uint32_t kGemmRows = kGemmNB * 8u;           /* activation rows per block */
 constexpr uint32_t kGemmCols = kGemmW * 16u;           /* output rows per block: whole 64-column lines of Y */
 constexpr uint32_t kGemmSteps = kGemmKW / 16u;         /* k-steps per window */
-constexpr uint32_t kGemmLut = 4096;                    /* words of operand tables */
+constexpr uint32_t kGemmLut = 512;                     /* words of operand tables */
 constexpr uint32_t kGemmScr = 64;                      /* words of scale / zero-point scratch per warp */
 constexpr uint32_t kGemmStage = kGemmRows * kGemmKW * 2u;                       /* bytes of staged activations */
 constexpr uint32_t kGemmRedRows = kGemmStage / (kGemmCols * 4u) / 8u * 8u;      /* activation rows per epilogue round */
-constexpr uint32_t kGemmSlabBytes = 12u << 20;         /* activations a slab of the grid reads: half of L2 */
+constexpr uint32_t kGemmSlabBytes = 6u << 20;          /* activations a slab of the grid reads: a quarter of L2 */
+static_assert(kGemmRows % kGemmRedRows == 0, "the last round of the epilogue ends with the block's rows");
 
 /* D(16×8, f32) = A(16×16, bf16) · B(16×8, bf16) [+ D]; the fragment maps of `mma_m16n8k16`. */
 __device__ __forceinline__ void mma_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -621,23 +622,26 @@ __device__ __forceinline__ void mma_bf16_acc(float c[4], const uint32_t a[4], ui
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-/* The GEMM's operand tables, BF16. INT4: [zero point][byte] → both codes of the byte less the zero
- * point, small integers and so exact. MXFP8: [0, 256) one E4M3 code in the low half, [256, 512) the
- * same in the high half. */
+/* The operand tables of MXFP8, BF16: [0, 256) one E4M3 code in the low half, [256, 512) the same in
+ * the high half. */
 template <int FMT>
 __device__ __forceinline__ void gemm_lut(uint32_t* lut, uint32_t tid, uint32_t nthreads) {
-  if (FMT == W_INT4) {
-    for (uint32_t i = tid; i < 4096u; i += nthreads) {
-      const int z = (int)(i >> 8), lo = (int)(i & 15u) - z, hi = (int)((i >> 4) & 15u) - z;
-      lut[i] = (__float_as_uint((float)lo) >> 16) | (__float_as_uint((float)hi) & 0xFFFF0000u);
-    }
-  } else if (FMT == W_MXFP8) {
+  if (FMT == W_MXFP8) {
     for (uint32_t i = tid; i < 256u; i += nthreads) {
       const uint32_t b = f32_to_bf16(e4m3_value(i));
       lut[i] = b;
       lut[256u + i] = b << 16;
     }
   }
+}
+
+/* INT4 needs no table: the low nibbles of bytes 0 and 2 of `two` as a pair of BF16, less a zero
+ * point. 0x4300 | c is 128 + c, and `minus` holds −(128 + zero point) twice: the sums are small
+ * integers and so exact. */
+__device__ __forceinline__ uint32_t codes_less_zero(uint32_t two, uint32_t minus) {
+  uint32_t r;
+  asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"((two & 0x000F000Fu) | 0x43004300u), "r"(minus));
+  return r;
 }
 
 /* A warp's walk along its tile: the lines of the next 32-column group are requested while the
@@ -658,7 +662,7 @@ struct GemmTile<W_INT4> {
     nsc = lane < G * 8u ? __ldg(tw + G * 64u) : 0u;
     nzp = lane < G * 2u ? __ldg(tw + G * 72u) : 0u;
   }
-  __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, const uint32_t* lut, uint32_t* scr, uint32_t a0[4], uint32_t a1[4], float& sl, float& sh) {
+  __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, const uint32_t*, uint32_t* scr, uint32_t a0[4], uint32_t a1[4], float& sl, float& sh) {
     const uint32_t r_lo = lane >> 2;
     if ((g & 3u) == 0u) {
       scr[lane] = nsc;
@@ -676,19 +680,21 @@ struct GemmTile<W_INT4> {
       n1 = __ldg(tw + (2u * g + 3u) * 32u);
     }
     const uint32_t* zw = scr + 32u + (g & 15u) * 2u;
-    const uint32_t* ll = lut + ((zw[0] >> (4u * r_lo)) & 15u) * 256u;
-    const uint32_t* lh = lut + ((zw[1] >> (4u * r_lo)) & 15u) * 256u;
+    const uint32_t zl = 0xC300C300u | (((zw[0] >> (4u * r_lo)) & 15u) * 0x10001u);
+    const uint32_t zh = 0xC300C300u | (((zw[1] >> (4u * r_lo)) & 15u) * 0x10001u);
     const uint16_t* sc = (const uint16_t*)scr + (g & 3u) * 16u + r_lo;
     sl = bf16_to_f32(sc[0]);
     sh = bf16_to_f32(sc[8]);
-    a0[0] = ll[w0 & 255u];
-    a0[1] = lh[(w0 >> 8) & 255u];
-    a0[2] = ll[(w0 >> 16) & 255u];
-    a0[3] = lh[w0 >> 24];
-    a1[0] = ll[w1 & 255u];
-    a1[1] = lh[(w1 >> 8) & 255u];
-    a1[2] = ll[(w1 >> 16) & 255u];
-    a1[3] = lh[w1 >> 24];
+    /* A byte's two codes go to bytes 0 and 2: the low one as stored, the high one shifted down. */
+    const uint32_t v0 = w0 >> 4, v1 = w1 >> 4;
+    a0[0] = codes_less_zero(__byte_perm(w0, v0, 0x0400), zl);
+    a0[1] = codes_less_zero(__byte_perm(w0, v0, 0x0501), zh);
+    a0[2] = codes_less_zero(__byte_perm(w0, v0, 0x0602), zl);
+    a0[3] = codes_less_zero(__byte_perm(w0, v0, 0x0703), zh);
+    a1[0] = codes_less_zero(__byte_perm(w1, v1, 0x0400), zl);
+    a1[1] = codes_less_zero(__byte_perm(w1, v1, 0x0501), zh);
+    a1[2] = codes_less_zero(__byte_perm(w1, v1, 0x0602), zl);
+    a1[3] = codes_less_zero(__byte_perm(w1, v1, 0x0703), zh);
   }
 };
 
@@ -768,6 +774,92 @@ struct GemmTile<W_BF16> {
   }
 };
 
+/* Group g of a tile against one batch: two MMAs chained through one temporary, whose FP32 sums the
+ * group's scales take into the batch's accumulators; raw BF16 accumulates in place. */
+template <int FMT>
+__device__ __forceinline__ void gemm_batch(float tot[4], const uint32_t a0[4], const uint32_t a1[4], float sl, float sh, const unsigned long long* xb) {
+  unsigned long long q = xb[0];
+  if (FMT == W_BF16) {
+    mma_bf16_acc(tot, a0, (uint32_t)q, (uint32_t)(q >> 32));
+    q = xb[32];
+    mma_bf16_acc(tot, a1, (uint32_t)q, (uint32_t)(q >> 32));
+  } else {
+    float c[4];
+    mma_bf16(c, a0, (uint32_t)q, (uint32_t)(q >> 32));
+    q = xb[32];
+    mma_bf16_acc(c, a1, (uint32_t)q, (uint32_t)(q >> 32));
+    tot[0] = fmaf(sl, c[0], tot[0]);
+    tot[1] = fmaf(sl, c[1], tot[1]);
+    tot[2] = fmaf(sh, c[2], tot[2]);
+    tot[3] = fmaf(sh, c[3], tot[3]);
+  }
+}
+
+/* What the launch decides for the epilogue: whether the warps write Y straight from their registers,
+ * and the constants of the clamped ReLU² for that. */
+struct GemmOut {
+  ClampP clamp;
+  uint32_t direct;
+};
+
+/* A batch's 8 rows of a tile's 16 outputs from the lanes' registers through the epilogue into Y. The
+ * lane holds columns r_lo and r_lo + 8 of rows 2tq and 2tq + 1. Lanes 4 apart trade a row, lanes 8
+ * apart a pair of columns, and then each lane has four neighbouring outputs of one row: 8 bytes, and
+ * a row of the tile is one 32-byte sector of Y. FP32 outputs make do with the first trade: two pairs
+ * a lane. */
+template <uint32_t EPI>
+__device__ __forceinline__ void gemm_put(const LinP& p, const ClampP& clamp, const float t[4], uint32_t row, uint32_t n, uint32_t lane) {
+  const uint32_t r_lo = lane >> 2;
+  const bool odd = r_lo & 1u, up = r_lo & 2u;
+  row += 2u * (lane & 3u) + (odd ? 1u : 0u);
+  const bool live = row < p.m;
+  const uint64_t at = (uint64_t)row * p.n + n;
+  if (EPI == SPK_EPI_F32 || EPI == SPK_EPI_ADD_BF16) {
+    const float s0 = __shfl_xor_sync(0xFFFFFFFFu, odd ? t[0] : t[1], 4), s1 = __shfl_xor_sync(0xFFFFFFFFu, odd ? t[2] : t[3], 4);
+    /* Columns r_lo & 6 and the next, and the same two of the upper half. */
+    const float2 lo = odd ? make_float2(s0, t[1]) : make_float2(t[0], s0), hi = odd ? make_float2(s1, t[3]) : make_float2(t[2], s1);
+    if (EPI == SPK_EPI_F32) {
+      if (!live) return;
+      float2* const y = (float2*)((float*)p.y + at + (r_lo & 6u));
+      y[0] = lo;
+      y[4] = hi;
+      return;
+    }
+    const float g0 = __shfl_xor_sync(0xFFFFFFFFu, up ? lo.x : hi.x, 8), g1 = __shfl_xor_sync(0xFFFFFFFFu, up ? lo.y : hi.y, 8);
+    if (!live) return;
+    const uint64_t to = at + (r_lo & 4u) + (up ? 8u : 0u);
+    const uint2 ad = *(const uint2*)(p.add + to);
+    *(uint2*)((uint16_t*)p.y + to) = make_uint2(pack_bf16(__fadd_rn(up ? g0 : lo.x, bf16_to_f32((uint16_t)ad.x)), __fadd_rn(up ? g1 : lo.y, bf16_to_f32((uint16_t)(ad.x >> 16)))),
+                                                pack_bf16(__fadd_rn(up ? hi.x : g0, bf16_to_f32((uint16_t)ad.y)), __fadd_rn(up ? hi.y : g1, bf16_to_f32((uint16_t)(ad.y >> 16)))));
+    return;
+  }
+  /* The other outputs take two bytes, so the lanes trade finished ones: a word has both rows of a column. */
+  uint32_t w0, w1;
+  if (EPI == SPK_EPI_HALF) {
+    w0 = pack_f16(t[0], t[1]);
+    w1 = pack_f16(t[2], t[3]);
+  } else if (EPI == SPK_EPI_CLAMPED_RELU2_BF16) {
+    w0 = clamped_relu2_pair(t[0], t[1], clamp);
+    w1 = clamped_relu2_pair(t[2], t[3], clamp);
+  } else {
+    w0 = pack_bf16(t[0], t[1]);
+    w1 = pack_bf16(t[2], t[3]);
+  }
+  const uint32_t s0 = __shfl_xor_sync(0xFFFFFFFFu, w0, 4), s1 = __shfl_xor_sync(0xFFFFFFFFu, w1, 4);
+  const uint32_t lo = odd ? __byte_perm(w0, s0, 0x3276) : __byte_perm(w0, s0, 0x5410), hi = odd ? __byte_perm(w1, s1, 0x3276) : __byte_perm(w1, s1, 0x5410);
+  const uint32_t got = __shfl_xor_sync(0xFFFFFFFFu, up ? lo : hi, 8);
+  if (live) *(uint2*)((uint16_t*)p.y + at + (r_lo & 4u) + (up ? 8u : 0u)) = up ? make_uint2(got, hi) : make_uint2(lo, got);
+}
+
+template <uint32_t EPI>
+__device__ __forceinline__ void gemm_put_all(const LinP& p, const ClampP& clamp, const float tot[kGemmNB][4], uint32_t nb_live, uint32_t m0, uint32_t n, uint32_t lane) {
+#pragma unroll
+  for (uint32_t b = 0; b < kGemmNB; b++) {
+    if (b >= nb_live) break;
+    gemm_put<EPI>(p, clamp, tot[b], m0 + b * 8u, n, lane);
+  }
+}
+
 /* 64 outputs of one activation row, two per lane, from the block's reduced values through the
  * epilogue into a whole line of Y. WHT64_HALF is the rotation `H(sign ⊙ v) / 8` of
  * numerics::wht64_rotate as six butterfly stages across the warp. */
@@ -818,19 +910,23 @@ __device__ __forceinline__ void gemm_store(const LinP& p, const float* v, uint32
  * neighbours, and a slab's activations (≤ kGemmSlabBytes) stay in L2 while every tile group passes
  * over them, so the weights come from DRAM once per slab and everything else from L2.
  *
- * Per window of kGemmKW columns the block stages its 96 rows: a warp reads a row's 64 columns as
+ * A block is as many rows as the accumulators of 16 warps leave registers for: every row more shares
+ * the block's weights, their operands and the activations' way through shared memory.
+ *
+ * Per window of kGemmKW columns the block stages its 144 rows: a warp reads a row's 64 columns as
  * one line and stores each lane's BF16 pair where the B fragment of (batch, k-step) wants it —
  * lane (row, t) of a k-step holds columns 2t, 2t+1 and 8+2t, 9+2t as one 64-bit word. Then every
  * warp walks its tile across the window: per 32-column group two A fragments, and per batch two
  * MMAs chained through one temporary whose FP32 sums — exact integers times BF16, or E4M3 times
  * BF16 — are scaled into the batch's accumulators, as K03 does.
  *
- * The epilogue reuses the staging area as red[activation row][output row], kGemmRedRows rows a
- * round, and writes whole 64-output lines.
+ * The epilogue goes from the registers into Y, a warp its own tile (gemm_put). The rotation needs 64
+ * outputs of a row at once, and Y may be aligned to a pair only: then the staging area is reused as
+ * red[activation row][output row], kGemmRedRows rows a round, and whole 64-output lines are written.
  *
  * Shared memory, in 4-byte words: lut[kGemmLut] | scr[W·kGemmScr] | xs (BF16 fragments, then red). */
 template <int FMT>
-__global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
+__global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p, GemmOut out) {
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r_lo = lane >> 2, tq = lane & 3u;
@@ -851,7 +947,7 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
   gemm_lut<FMT>(lut, tid, kGemmW * 32u);
   float tot[kGemmNB][4];
 #pragma unroll
-  for (int b = 0; b < (int)kGemmNB; b++) tot[b][0] = tot[b][1] = tot[b][2] = tot[b][3] = 0.0f;
+  for (uint32_t b = 0; b < kGemmNB; b++) tot[b][0] = tot[b][1] = tot[b][2] = tot[b][3] = 0.0f;
 
   for (uint32_t k0 = 0; k0 < p.k; k0 += kGemmKW) {
     const uint32_t kw = min(kGemmKW, p.k - k0);
@@ -862,7 +958,7 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
       uint32_t* dst = xs + ((r >> 3) * kGemmSteps * 32u + (lane >> 3) * 32u + (r & 7u) * 4u + (lane & 3u)) * 2u + ((lane >> 2) & 1u);
       uint32_t v[kGemmKW / 64u];
 #pragma unroll
-      for (int c = 0; c < (int)(kGemmKW / 64u); c++) v[c] = (in && c * 64u + 2u * lane < kw) ? __ldg(xr + c * 32) : 0u;
+      for (int c = 0; c < (int)(kGemmKW / 64u); c++) v[c] = (in && c * 64u + 2u * lane < kw) ? xr[c * 32] : 0u;
 #pragma unroll
       for (int c = 0; c < (int)(kGemmKW / 64u); c++) dst[c * 256] = v[c];
     }
@@ -873,37 +969,41 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
         float sl, sh;
         wt.group(k0 / 32u + gl, G, lane, lut, scr, a0, a1, sl, sh);
         const unsigned long long* xb = xs64 + (2u * gl) * 32u + lane;
+        if (nb_live == kGemmNB) { /* a full block, which is nearly every one: no test between the MMAs */
 #pragma unroll
-        for (int b = 0; b < (int)kGemmNB; b++) {
-          if ((uint32_t)b >= nb_live) break;
-          unsigned long long q = xb[b * (int)(kGemmSteps * 32u)];
-          if (FMT == W_BF16) {
-            mma_bf16_acc(tot[b], a0, (uint32_t)q, (uint32_t)(q >> 32));
-            q = xb[b * (int)(kGemmSteps * 32u) + 32];
-            mma_bf16_acc(tot[b], a1, (uint32_t)q, (uint32_t)(q >> 32));
-          } else {
-            float c[4];
-            mma_bf16(c, a0, (uint32_t)q, (uint32_t)(q >> 32));
-            q = xb[b * (int)(kGemmSteps * 32u) + 32];
-            mma_bf16_acc(c, a1, (uint32_t)q, (uint32_t)(q >> 32));
-            tot[b][0] = fmaf(sl, c[0], tot[b][0]);
-            tot[b][1] = fmaf(sl, c[1], tot[b][1]);
-            tot[b][2] = fmaf(sh, c[2], tot[b][2]);
-            tot[b][3] = fmaf(sh, c[3], tot[b][3]);
+          for (uint32_t b = 0; b < kGemmNB; b++) gemm_batch<FMT>(tot[b], a0, a1, sl, sh, xb + b * kGemmSteps * 32u);
+        } else {
+#pragma unroll
+          for (uint32_t b = 0; b < kGemmNB; b++) {
+            if (b >= nb_live) break;
+            gemm_batch<FMT>(tot[b], a0, a1, sl, sh, xb + b * kGemmSteps * 32u);
           }
         }
       }
     }
-    __syncthreads();
+    /* The next window, or the epilogue's sums, take the place of this one. */
+    if (!out.direct || k0 + kGemmKW < p.k) __syncthreads();
   }
 
+  if (out.direct) {
+    if (!live) return;
+    switch (p.epilogue) {
+      case SPK_EPI_NONE: gemm_put_all<SPK_EPI_NONE>(p, out.clamp, tot, nb_live, m0, tile * 16u, lane); break;
+      case SPK_EPI_CLAMPED_RELU2_BF16: gemm_put_all<SPK_EPI_CLAMPED_RELU2_BF16>(p, out.clamp, tot, nb_live, m0, tile * 16u, lane); break;
+      case SPK_EPI_ADD_BF16: gemm_put_all<SPK_EPI_ADD_BF16>(p, out.clamp, tot, nb_live, m0, tile * 16u, lane); break;
+      case SPK_EPI_HALF: gemm_put_all<SPK_EPI_HALF>(p, out.clamp, tot, nb_live, m0, tile * 16u, lane); break;
+      default: gemm_put_all<SPK_EPI_F32>(p, out.clamp, tot, nb_live, m0, tile * 16u, lane); break;
+    }
+    return;
+  }
   /* The lane holds tile rows r_lo, r_lo + 8 and, per batch, activation rows 2tq, 2tq + 1. Warp w
    * then writes column chunk w % (W/4) of rows w / (W/4) + 4i. */
   for (uint32_t rd = 0; rd * kGemmRedRows < nb_live * 8u; rd++) {
+    if (rd) __syncthreads();
 #pragma unroll
-    for (int b = 0; b < (int)kGemmNB; b++) {
-      if ((uint32_t)b * 8u >= rd * kGemmRedRows && (uint32_t)b * 8u < (rd + 1u) * kGemmRedRows) {
-        float* dst = red + ((uint32_t)b * 8u - rd * kGemmRedRows + 2u * tq) * kGemmCols + warp * 16u + r_lo;
+    for (uint32_t b = 0; b < kGemmNB; b++) {
+      if (b * 8u >= rd * kGemmRedRows && b * 8u < (rd + 1u) * kGemmRedRows) {
+        float* dst = red + (b * 8u - rd * kGemmRedRows + 2u * tq) * kGemmCols + warp * 16u + r_lo;
         dst[0] = tot[b][0];
         dst[kGemmCols] = tot[b][1];
         dst[8] = tot[b][2];
@@ -914,7 +1014,6 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
     const uint32_t ch = warp % (kGemmW / 4u);
     for (uint32_t rr = warp / (kGemmW / 4u); rr < kGemmRedRows; rr += 4u)
       gemm_store(p, red + rr * kGemmCols + ch * 64u, m0 + rd * kGemmRedRows + rr, blockIdx.y * kGemmCols + ch * 64u + 2u * lane, lane);
-    __syncthreads();
   }
 }
 
@@ -1031,7 +1130,11 @@ SpkStatus launch_tiles(SpkRt* rt, LinP p, uint32_t ksplit_hint, bool commit, boo
   const uint32_t fit = kGemmSlabBytes / (2u * p.k) / kGemmRows;
   p.slab = min(blocks, max(fit, 1u));
   const dim3 grid(p.slab, (tiles + kGemmW - 1u) / kGemmW, (blocks + p.slab - 1u) / p.slab);
-  spk_launch(rt, k_linear_gemm<FMT>, grid, kGemmW * 32u, kGemmSmem, p);
+  /* Straight from the registers when four outputs, and their addends, can move as 8 bytes. */
+  GemmOut out;
+  const bool clamps = out.clamp.set(p.clamp);
+  out.direct = p.epilogue != SPK_EPI_WHT64_HALF && (p.epilogue != SPK_EPI_CLAMPED_RELU2_BF16 || clamps) && (((uintptr_t)p.y | (uintptr_t)p.add) & 7u) == 0;
+  spk_launch(rt, k_linear_gemm<FMT>, grid, kGemmW * 32u, kGemmSmem, p, out);
   return spk_launched(rt, "K04 linear_prefill");
 }
 
@@ -1047,6 +1150,13 @@ SpkStatus launch_bf16(SpkRt* rt, LinP p, bool commit) {
     spk_launch(rt, k_linear_decode_bf16, (p.n + 63u) / 64u, 256, 0, q);
     SPK_TRY(spk_launched(rt, "K03 linear_decode_bf16"));
   }
+  return SPK_OK;
+}
+
+/* The kernels that walk tiles read codes by 8 bytes, and activations, addends and outputs by pairs. */
+SpkStatus tiles_aligned(SpkRt* rt, const LinP& p, const char* what) {
+  SPK_REQUIRE(rt, (((uintptr_t)p.w | p.stride) & 7u) == 0 && (((uintptr_t)p.x | (uintptr_t)p.add) & 3u) == 0 &&
+              ((uintptr_t)p.y & (p.epilogue == SPK_EPI_F32 ? 7u : 3u)) == 0, "%s: a tile must be 8-byte aligned, every other buffer to a pair of its elements", what);
   return SPK_OK;
 }
 
@@ -1067,16 +1177,19 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
   switch (w.format) {
     case SPK_FMT_INT4G32_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 296u, "%s: malformed INT4G32_T16 [%u, %u]", what, w.n, w.k);
+      SPK_TRY(tiles_aligned(rt, p, what));
       if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_INT4>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_MXFP8_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 528u, "%s: malformed MXFP8_T16 [%u, %u]", what, w.n, w.k);
+      SPK_TRY(tiles_aligned(rt, p, what));
       if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
       /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */
       if (!commit && !steps && a->rows > 8u && w.n % 16u == 0 && w.k % 32u == 0) {
         p.stride = 32ull * w.k;
+        SPK_TRY(tiles_aligned(rt, p, what));
         return launch_tiles<W_BF16>(rt, p, a->ksplit, commit, steps);
       }
       return launch_bf16(rt, p, commit);

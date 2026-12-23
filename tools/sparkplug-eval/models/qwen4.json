@@ -29,7 +29,7 @@
     "k": "the release has a draft layer, but sparkplug opens the model without it",
     "streams": true,
     "cache": true,
-    "constraint": "sparkplug holds only NemoChonk's chat format to a schema"
+    "constraint": true
   },
   "notes": [
     "sparkplug has no device kernels for it yet (G-QW3): `sparkplug serve` runs it on the reference backend, which is for tests, and `int4-fp8` not at all. So nothing here has met the model.",

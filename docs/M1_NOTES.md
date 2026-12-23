@@ -39,10 +39,10 @@ type-checks without nvcc).
 | K01 | `k01_embed.cu` | `k_embed_gather` | one block per row |
 | K02 | `k02_resid_norm.cu` | `k_resid_norm` | residual write and up to two RMSNorm reads in one launch; a thread owns whole words, so a warp reads and writes whole lines |
 | K03 | `k03_linear.cu` | `k_linear_u4`, `k_linear_decode<FMT>`, `k_linear_decode_bf16` | single-row INT4 through the 4-bit integer tensor core (§5.3); MXFP8, wide-K INT4 and M > 1 through FP16 `mma.m16n8k16` |
-| K04 | `k03_linear.cu` | `k_linear_gemm<FMT>` | blocked GEMM on the BF16 tensor core: a block owns 24 tiles × 96 activation rows, stages a 256-column window of activations as B fragments, builds exact A fragments through a table (INT4, MXFP8) or takes them as stored (BF16); the WHT64 epilogue as butterfly stages across a warp |
+| K04 | `k03_linear.cu` | `k_linear_gemm<FMT>` | blocked GEMM on the BF16 tensor core: a block owns 24 tiles × 96 activation rows, stages a 256-column window of activations as B fragments, builds exact A fragments through a table (INT4, MXFP8) or takes them as stored (BF16); the WHT64 epilogue as butterfly stages across a warp. Since #121 16 tiles × 144 rows, and INT4 without a table ([CUDA_KERNELS.md](CUDA_KERNELS.md) K04) |
 | K05 | `k05_router.cu` | `k_router_gate`, `k_router_select`, `k_router_fill` | gate logits, exact top-k with pruning and softmax, `Groups` record |
 | K06–K08 | `k06_experts.cu` | `k_expert<FMT, STAGE, NB>`, `k_expert_line<STAGE>`, `k_expert_gemm<STAGE, TPW, KW, NBUF>`, `k_expert_reduce` | persistent blocks pull (expert, route chunk, rows) items; W1, W2, then slot reduction with the latent norm. W25 with one token reads whole code lines and takes the group sums from the diagonal of the tensor core's result (§5.2.6); a W25 window is a blocked GEMM per expert, staged by `cp.async` (W1 one tile per warp × 96 routes, W2 two tiles per warp × 48 routes so that an item covers all 768 rows and reads a route's `h` once) |
-| K09, K10 | `k09_gdp.cu` (since 411c82a `k10_prefill.cu`, with the decode step in `k09_decode.cu`) | `k_gdp_prep`, `k_gdp_scan`; a window: `k_gdp_gates`, `k_gdp_prep_rows`, `k_gdp_scan_rows<TPR>`, `k_gdp_norm` | decode: eight warps per (head, token, role) in prep, a strided state mapping in the scan (§5.2.7). A window: the gates as one launch over (8 tokens × 8 gates) blocks, prep one warp per item, the scan as four row parts per head reading records through an 8-stage `cp.async` ring, the gated norm as its own launch. Every operation runs in decode's order, so K10 equals repeated K09 bit for bit (`tests/gdp.rs`, 70 rows) |
+| K09, K10 | `k09_gdp.cu` (since 411c82a `k10_prefill.cu`, with the decode step in `k09_decode.cu`) | `k_gdp_prep`, `k_gdp_scan`; a window: `k_gdp_gates`, `k_gdp_prep_rows`, `k_gdp_scan_rows<TPR>`, `k_gdp_norm`; since #121 `k_gdp_prep_scan` for the middle two | decode: eight warps per (head, token, role) in prep, a strided state mapping in the scan (§5.2.7). A window: the gates as one launch over (8 tokens × 8 gates) blocks, prep one warp per item, the scan as four row parts per head reading records through an 8-stage `cp.async` ring, the gated norm as its own launch. Every operation runs in decode's order, so K10 equals repeated K09 bit for bit (`tests/gdp.rs`, 70 rows) |
 | K11 | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan<R>`, `k_dsa_select` | append: E4M3 KV row and indexer key (a window's projection four rows per block, each dot in `k_dsa_dots`'s order); top-k: scores from key records copied line by line into shared memory, four query rows per copy in a window, in groups of 256 rows, then an exact four-pass radix select |
 | K12 | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` | position-major: a block copies 32 selected KV rows into shared memory as whole lines and scores them for all heads; a running softmax per block, merged in block order when a row is split over blocks (§5.2.5). `k_smqa_tc` (head_dim a multiple of 32, the model's case) computes QKᵀ and PV on the BF16 tensor core, P as a BF16 high and low part; `k_smqa` is the scalar kernel for other head sizes |
 | K13 | `k13_head.cu` | K03's kernels, `k_head_post` | full INT4 head through `k_linear_u4`, then the finiteness check on many blocks and the argmax on request; the Q2 screen is M2 |
@@ -387,7 +387,9 @@ ncu cannot read the counters here (`ERR_NVGPUCTRPERM`), so what follows is from 
 3. **Prep is at the DRAM bound.** A window's prep writes 405 MB of records and reads 220 MB of `u` per
    layer in 2.75 ms. Run in chunks whose records fit L2 (measured on prompts of 90 and 186 tokens) it
    would cost 0.36 µs per row instead of 0.47: at most 20 ms, against the launches it adds. What would
-   remove the traffic is computing records inside the scan.
+   remove the traffic is computing records inside the scan. (That is what `k_gdp_prep_scan` does since
+   #121: it takes a bit more than a quarter of the time of the two kernels before it,
+   [CUDA_KERNELS.md](CUDA_KERNELS.md) K10.)
 4. **Tried and dropped**: K04 with a `cp.async` double buffer of 128-column windows (625 → 677 ms, also
    with three buffers) and with `cp.async` single-buffered staging (626–646 ms); K12 with register
    pipelining (94 → 101 ms); the K11 scan with eight rows over 512 positions on one block per SM (50.6
@@ -400,7 +402,8 @@ ncu cannot read the counters here (`ERR_NVGPUCTRPERM`), so what follows is from 
 
 1. **File and kernel counts.** CUDA_KERNELS.md plans 14 `.cu` files and 30 `__global__` kernels; there
    are 10 files (K03/K04, K06–K08, K09/K10 and K11/K12 share one each, plus `stream.cu`) and 30
-   kernels, several of them templates. The launcher count is 14 as specified.
+   kernels, several of them templates. The launcher count is 14 as specified. (2026-12-23: 21 files, 61
+   kernels and 16 launchers, listed in [CUDA_KERNELS.md](CUDA_KERNELS.md) §2.)
 2. **ABI** (version still 1; every size, offset and constant asserted at build time and compared at run
    time): a 16th runtime function, `spk_rt_stream_read`; `SpkGdpDecodeArgs.records` (f32 scratch,
    67,968 B per row at model geometry), `SpkDsaIndexArgs.{scores, scores_stride, scores_rows}` and
@@ -475,7 +478,8 @@ Estimates are from the profile of §3 and the rules of §5.2; none is a promise.
    (M2) for the rest.
 3. **Prefill margin** (5–11 ms on both gates): the GDP records through the scan instead of DRAM
    (§5.7.3, up to the 88 ms of prep), the expert stages overlapped (§5.7.2, 418 ms against a floor of
-   about 240), K04 at 35 T MAC/s of the 61 the tensor core gives.
+   about 240), K04 at 35 T MAC/s of the 61 the tensor core gives. Done since #121 but for the
+   overlap, and the margin is about 20 % ([M2_NOTES.md](M2_NOTES.md) §1).
 4. K09 negative tests on the device, NVTX ranges, device-side stochastic sampling (17 ms per step and
    in the TTFT with `run`'s defaults, §3), the Q2 screen (M2). All but the NVTX ranges are done since
    (§6, items 7, 8 and 10).

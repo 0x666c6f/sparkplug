@@ -132,7 +132,9 @@ Every chat request that reaches the engine leaves **one** event of target `spark
 `stream`, then either `finish_reason`, `prompt_tokens`, `cached_tokens`, `completion_tokens`,
 `reasoning_tokens`, `tool_calls`, `tool_calls_invalid_json`, `queue_wait_ms`, `ttft_ms`, `total_ms`
 (INFO), or `outcome` (`rejected`, `failed`, `cancelled`), `code` and `completion_tokens` (WARN; a client
-disconnect is INFO). A request refused by validation (400) gets its answer and no event.
+disconnect is INFO). A request refused by validation (400) gets its answer and no event. (2026-12-23: the endpoints
+of §2.4 leave the same event. It also has `choices`; `cut` where the server ended an answer itself, `stop_string` or
+`tool_call`; and `trace_id` if the caller sent a `traceparent`. `failed` and `cancelled` come with `total_ms` too.)
 
 `/metrics` carried every series of §6.8 except the seven the CPU build had nothing to report for, and has those since
 (§4); `tests/http.rs` asserts each present series is declared once with HELP and TYPE, the labels of the

@@ -8,11 +8,13 @@ use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, Buf, BufSlice, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkDeviceInfo, StreamRead};
 use sparkplug_core::error::BackendError;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, WeightStore, LAYER_GLOBAL};
-use sparkplug_core::RecipeId;
+use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, TensorFormat, TensorRole, WeightStore, LAYER_GLOBAL};
+use sparkplug_core::{ArchId, RecipeId};
 use sparkplug_format::checksum::{blake3, crc32c};
 use sparkplug_format::convert::inventory::{tensors, Dims, Planned};
 use sparkplug_format::fixture::{self, muse, wide, Unsealed};
+use sparkplug_format::header::{FileFooter, FileHeader};
+use sparkplug_format::image::{desc, ImageBuilder};
 use sparkplug_format::reader::{MlockPolicy, OpenOptions};
 use sparkplug_format::tables::{SectionEntry, SectionKind};
 use sparkplug_format::toktab::{IdLayout, Special, TokTab};
@@ -328,6 +330,119 @@ fn sections_that_overlap_are_refused_on_open() {
         verify(&write(dir.path(), &empty(offset)), None).unwrap_or_else(|e| panic!("at an end of the other: {e}"));
     }
     assert_eq!(refused(dir.path(), &empty(last.offset + (2 << 20))), format!("section {n} (EXPERTS) overlaps section {experts} (EXPERTS)"));
+}
+
+// ---------------------------------------------------------------- what the header and the tables promise
+
+/// The checks of a tensor's place and stride are against the header's own constants. A file that promised one
+/// byte passed with a tensor on any, and the first kernel that loaded a whole tile line from it faulted.
+#[test]
+fn a_file_that_promises_less_alignment_than_this_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = std::fs::read(tiny(dir.path())).unwrap();
+    let promise = |mut b: Vec<u8>, at: usize, value: u32| {
+        b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        reseal(&mut b);
+        b
+    };
+    let fields = [("align_tile", 112, 128), ("align_tensor", 116, 4096), ("align_section", 120, 2 << 20)];
+    for (name, at, least) in fields {
+        for value in [0, 1, least / 2, least - 1, least + 1, least + least / 2, u32::MAX] {
+            assert_eq!(refused(dir.path(), &promise(good.clone(), at, value)), format!("{name} is {value}, not a power of two from {least} up"));
+        }
+    }
+    // More than that is a writer's to promise, and to keep.
+    let mut b = ImageBuilder::new(ArchId::TINY_FIXTURE, RecipeId::MXFP4);
+    let s = b.section(SectionKind::Trunk, 0, 0).unwrap();
+    b.tensor(s, desc("blk.0.mixer_norm", TensorRole::ResidMixerNorm as u16, 0, TensorFormat::RawBf16 as u16, &[4096], 8192), vec![0; 8192]).unwrap();
+    let image = b.build().unwrap();
+    for (at, kept, broken) in [(116, 8192, 1 << 20), (120, 2 << 20, 4 << 20)] {
+        MemStore::from_bytes(&promise(image.clone(), at, kept)).unwrap();
+        assert!(MemStore::from_bytes(&promise(image.clone(), at, broken)).is_err(), "{broken} at {at}");
+    }
+}
+
+/// A file with holes is as long as it says and takes no room. Its index was read into memory, all of it, before
+/// the digest could say that nobody wrote it.
+#[test]
+fn an_index_longer_than_any_is_refused_before_it_is_read() {
+    let parse = |payload_offset: u64| {
+        let header = FileHeader {
+            version_major: 1,
+            file_bytes: payload_offset + 4096,
+            payload_offset,
+            footer_offset: payload_offset,
+            align_tile: 128,
+            align_tensor: 4096,
+            align_section: 2 << 20,
+            checksum_kind: 3,
+            ..Default::default()
+        };
+        let h = header.encode();
+        let crc = u32::from_le_bytes(h[252..].try_into().unwrap());
+        let f = FileFooter { file_bytes: header.file_bytes, header_crc32c: crc, payload_blake3: [0; 32] }.encode();
+        Artifact::parse(header.file_bytes, &mut |off, n| match off {
+            0 => Ok(h.to_vec()),
+            4096 => Err(FormatError::Io(format!("would read {n} bytes"))),
+            _ => Ok(f.to_vec()),
+        })
+        .map(|_| ())
+    };
+    let longest = 1 << 30;
+    assert_eq!(parse(longest), Err(FormatError::Io(format!("would read {} bytes", longest - 4096))));
+    for payload in [longest + (2 << 20), 1 << 40, 1 << 62] {
+        let says = format!("an index region of {} bytes, and at most {longest} are read", payload - 4096);
+        assert_eq!(parse(payload), Err(FormatError::Invalid(says)));
+    }
+}
+
+/// A name is a tensor's stable identifier (§3.3), and whoever looks one up takes the first. The roles of the two
+/// may differ, or be of a later version, of which one layer may have several.
+#[test]
+fn two_tensors_with_one_name_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = Unsealed::read(&tiny(dir.path())).unwrap();
+    let (a, b) = (2, good.tensors.len() - 1);
+    for role in [None, Some(0x0099)] {
+        let mut u = good.clone();
+        u.tensors[b].name = u.tensors[a].name.clone();
+        if let Some(role) = role {
+            (u.tensors[a].role, u.tensors[b].role) = (role, role);
+            (u.tensors[a].layer, u.tensors[b].layer) = (0, 0);
+        }
+        assert_eq!(refused(dir.path(), &u.seal()), format!("tensors {a} and {b} have one name, {}", good.tensors[a].name));
+    }
+}
+
+/// Each name has its own place in the string table. Where descriptors may share one, each of them takes 128 bytes
+/// of the file and up to 64 KB of memory. Here every name is the end of the first, and no two are equal.
+#[test]
+fn names_that_share_their_bytes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = std::fs::read(tiny(dir.path())).unwrap();
+    let h = FileHeader::decode(&b).unwrap();
+    let (table, strings, last) = (h.tensor_table_offset as usize, h.string_table_offset as usize, h.string_table_bytes as usize - 1);
+    b[strings..strings + last].fill(b'a');
+    b[strings + last] = 0;
+    for i in 0..h.tensor_count as usize {
+        b[table + 128 * i..][..4].copy_from_slice(&(i as u32).to_le_bytes());
+        b[table + 128 * i + 4..][..2].copy_from_slice(&((last - i) as u16).to_le_bytes());
+    }
+    reseal(&mut b);
+    assert_eq!(refused(dir.path(), &b), "the names of the tensors are longer than the string table");
+}
+
+/// The end of the footer is zero (§3.4), and neither a checksum nor the check of the padding covered it.
+#[test]
+fn a_footer_with_more_in_it_than_this_version_knows_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = std::fs::read(tiny(dir.path())).unwrap();
+    let footer = FileHeader::decode(&good).unwrap().footer_offset as usize;
+    for at in [56, 63] {
+        let mut b = good.clone();
+        b[footer + at] = 1;
+        assert_eq!(refused(dir.path(), &b), "non-zero reserved footer bytes");
+    }
 }
 
 // ---------------------------------------------------------------- a load that fails
@@ -731,8 +846,7 @@ fn a_token_table_with_offsets_that_overflow_is_refused() {
 
 // ---------------------------------------------------------------- dimensions
 
-/// The parameters of each family with a list here, small enough to plan a thousand times: name, recipe, rows
-/// of the draft head. Qwen4 MoE's has its own arithmetic (`convert/qwen4`).
+/// The parameters of each family, small enough to plan a thousand times: name, recipe, rows of the draft head.
 fn families() -> Vec<(&'static str, Value, RecipeId, Option<u64>)> {
     let tiny: Value = serde_json::from_str(&fixture::params_json()).unwrap();
     let dense = json!({
@@ -745,6 +859,8 @@ fn families() -> Vec<(&'static str, Value, RecipeId, Option<u64>)> {
         ("dense", dense, RecipeId::INT4, None),
         ("muse", wide::muse(), RecipeId::INT4, None),
         ("muse with a drafter", wide::muse_with_drafter(), RecipeId::PACKED_INT4, None),
+        ("qwen4", wide::qwen4(), RecipeId::FP8, Some(256)),
+        ("qwen4 in INT4", wide::qwen4(), RecipeId::INT4_FP8, Some(256)),
     ]
 }
 
@@ -799,6 +915,9 @@ fn a_dimension_that_the_tensor_table_cannot_hold_is_an_error() {
         let sides: &[&str] = match which {
             "dense" | "muse" => &["/dim", "/hidden_dim", "/vocab_size"],
             "muse with a drafter" => &["/hidden_dim", "/vocab_size", "/drafter/hidden_dim", "/drafter/selector/rank"],
+            "qwen4" | "qwen4 in INT4" => {
+                &["/dim", "/vocab_size", "/residual/rank", "/delta_net/conv", "/ngram/embed_dim", "/ngram/table_rows", "/moe/experts", "/moe/hidden"]
+            }
             _ => &["/dim", "/hidden_dim", "/vocab_size", "/dsa/head_dim", "/moe/num_experts", "/moe/expert_hidden_dim", "/moe/expert_latent_dim"],
         };
         for at in sides {
@@ -832,12 +951,9 @@ fn a_list_of_another_module_is_refused_when_a_tensor_of_it_overflows() {
     for recipe in [RecipeId::FP8, RecipeId::NVFP4, RecipeId::INT4_FP8] {
         plan(&params, recipe, Some(256)).unwrap();
         // A side that loses its upper half, and sizes that 64 bits do not hold.
-        let large = [(1 << 32) + 256, 1 << 50, 1 << 62];
-        let any = ["/vocab_size", "/residual/rank", "/delta_net/conv", "/ngram/conv", "/moe/shared_hidden", "/moe/experts"];
-        // The other module adds nothing to these.
-        let alone = ["/vocab_size", "/delta_net/conv", "/ngram/conv"];
-        let cases = any.iter().flat_map(|at| large.map(|value| (at, value))).chain(alone.iter().flat_map(|at| [1 << 63, u64::MAX].map(|value| (at, value))));
-        for (at, value) in cases {
+        let large = [(1 << 32) + 256, 1 << 50, 1 << 62, 1 << 63, u64::MAX];
+        let sides = ["/vocab_size", "/residual/rank", "/delta_net/conv", "/ngram/conv", "/moe/shared_hidden", "/moe/experts"];
+        for (at, value) in sides.iter().flat_map(|at| large.map(|value| (at, value))) {
             match plan(&with(&params, &[(at, value)]), recipe, Some(256)) {
                 Err(FormatError::Inventory(_)) => {}
                 other => panic!("{}, {at} = {value}: {:?}", recipe.name(), other.map(|p| p.len())),
@@ -855,8 +971,8 @@ fn numbers(v: &Value, at: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Any two numbers of the parameters, as large as they get or 0: there is an error, or a list whose sizes
-/// are those of its shapes and fit into a file. These tests run with overflow checks, so that a product that
+/// Any two numbers of the parameters, as large as they get or 0: there is an error, or a list without an empty
+/// tensor whose sizes are those of its shapes and fit into a file. These tests run with overflow checks, so that a product that
 /// nobody looks at panics here.
 #[test]
 fn no_dimensions_make_a_plan_that_overflows() {
@@ -881,7 +997,7 @@ fn no_dimensions_make_a_plan_that_overflows() {
                             // No format has less than a quarter of a byte for an element, nor more than eight.
                             let elements: u128 = t.shape.iter().map(|&n| n as u128).product();
                             assert!(
-                                (elements / 4..=8 * elements + 65536 * t.shape[0] as u128).contains(&(t.bytes as u128)),
+                                elements > 0 && (elements / 4..=8 * elements + 65536 * t.shape[0] as u128).contains(&(t.bytes as u128)),
                                 "{which}, {a} = {x}, {b} = {y}: {t:?}"
                             );
                         }

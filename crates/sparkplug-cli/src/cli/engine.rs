@@ -184,7 +184,7 @@ pub struct EngineArgs {
     #[arg(long, env = "SPARKPLUG_NO_TELEMETRY", value_parser = boolean())]
     pub no_telemetry: bool,
     /// JSONL flight recorder: one JSON object per span and per request (ADR-007).
-    #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl")]
+    #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl", conflicts_with = "no_telemetry")]
     pub trace_out: Option<PathBuf>,
     /// Keep what the slots lose in this much RAM, taken at start-up; 0 is off. 1GiB holds 180,000
     /// tokens of KV rows.

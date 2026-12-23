@@ -165,7 +165,8 @@ start-up when the artifact has the screen tensors and `EngineConfig.head.screen`
 - **Audit.** With `head.audit_every = N`, every N-th screened step runs `HeadMode::Audit`: K13
   `FULL | SCREEN | RESCORE` in one launch. The host samples the full logits of the emitted rows and
   compares with what K14 emitted (`Runner::audit_disagrees`). A disagreement is counted, and the step is
-  finished from the full logits it already has (§4 item 7).
+  finished from the full logits it already has (§4 item 7). (Since 487c11b N is 128 by default; before, no step
+  was audited unless one asked for it.)
 - Telemetry: `head_steps_total{mode}`, `head_rescore_candidates_total`,
   `head_screen_fallback_total{reason="overflow"|"audit"}`, `head_audits_total`,
   `head_audit_disagreements_total`.
@@ -289,7 +290,8 @@ marked **decision wanted** change what a user or the CUDA work sees.
 
    The drafter always proposes as many drafts as the next step can verify. ARCHITECTURE §9.3 speaks of
    a draft "cut when its probability falls under the threshold"; no threshold is specified anywhere,
-   the study knows none, and none is implemented.
+   the study knows none, and none is implemented. (Since ba361fc `--k-policy auto` weighs the probability of
+   each draft when it picks K. There is still no threshold.)
 4. **Order of a step.** ARCHITECTURE §9.1 had K14 sample and verify, then the drafter. As built the
    drafter's pass over the window runs between K14 SAMPLE and K14 VERIFY, because K11 addresses its
    rows from `ctl->position` and verification moves it. The documented order needs K11 to read

@@ -11,9 +11,9 @@ use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM
 use crate::rates::SECOND;
 use crate::schema::{Dist, Phase, Request, SlotUse};
 
-/// Open rows in a frame.
+/// Open rows in a frame, and rows that the engine is asked about in one second.
 const SHOWN: usize = 64;
-/// Open rows at all. Of more, those that wait are not listed before it is their turn.
+/// Open rows at all. Of more, those that wait are not listed before it is their turn: then there is a place for each slot besides.
 const OPEN: usize = 4096;
 /// Finished requests that are kept, and how many of them may be refused ones: a client that tries again and again must not push out
 /// everything else.
@@ -189,7 +189,12 @@ impl Sizes {
 
 pub(crate) struct Table {
     sizes: Sizes,
-    open: Vec<Row>,
+    /// By their numbers, and so in the order in which they came.
+    open: VecDeque<Row>,
+    /// Some that wait or run may have no row: there was no place for it, or nobody saw it come.
+    partial: bool,
+    /// The last one that [`Table::reconcile`] has asked about, until it is through.
+    asked: Option<u64>,
     recent: VecDeque<Request>,
     /// For the next call of [`Table::done`].
     done: Vec<Request>,
@@ -209,7 +214,9 @@ impl Table {
     pub fn new(sizes: Sizes, slots: usize) -> Table {
         Table {
             sizes,
-            open: Vec::with_capacity(SHOWN),
+            open: VecDeque::with_capacity(SHOWN),
+            partial: false,
+            asked: None,
             recent: VecDeque::with_capacity(RECENT),
             done: Vec::new(),
             slots: vec![Slot::default(); slots],
@@ -297,6 +304,7 @@ impl Table {
     /// Spans are missing before those that come next.
     pub fn lost(&mut self) {
         self.open.iter_mut().for_each(|r| r.unsure = true);
+        (self.partial, self.asked) = (true, None);
     }
 
     fn step(&mut self, i: usize, e: &Event, s: &Step) -> u32 {
@@ -334,35 +342,51 @@ impl Table {
         }
     }
 
+    /// Where the row of a request is, or where it would be.
+    fn place(&self, id: u64) -> Result<usize, usize> {
+        self.open.binary_search_by_key(&id, |r| r.id)
+    }
+
     /// The row of the request that `e` is about. One that nobody knows gets a row, unless it is known to be over.
     fn row(&mut self, e: &Event) -> Option<usize> {
-        if let Some(i) = self.open.iter().position(|r| r.id == e.request) {
-            return Some(i);
-        }
-        if self.open.len() == OPEN || self.recent.iter().any(|r| r.id == e.request) {
+        let at = match self.place(e.request) {
+            Ok(i) => return Some(i),
+            Err(at) => at,
+        };
+        if self.recent.iter().any(|r| r.id == e.request) {
             return None;
         }
-        self.open.push(Row::new(e.request, e.start));
-        Some(self.open.len() - 1)
+        let waits = matches!(e.what, What::Submitted { .. });
+        if self.open.len() >= OPEN + if waits { 0 } else { self.slots.len() } {
+            return None;
+        }
+        self.open.insert(at, Row::new(e.request, e.start));
+        Some(at)
     }
 
     fn finish(&mut self, e: &Event, finish: &'static str, [tokens, cached]: [u32; 2], kv_bytes: u64) {
-        let Some(i) = self.open.iter().position(|r| r.id == e.request) else {
-            // Closed already, by the engine's log: its own last word is better, also for those who have heard of the end.
-            if let Some(r) = self.recent.iter_mut().find(|r| r.id == e.request) {
-                self.missed += tokens as i64 - r.output_tokens as i64;
-                (r.output_tokens, r.cached_tokens, r.kv_bytes, r.finish) = (tokens, cached, kv_bytes, Some(finish.into()));
-                (r.submitted_unix_ms, r.age_ms, r.mode) = (self.sizes.unix_ms(e.start), (e.end - e.start) / 1000, e.mode.name().into());
-                let done = r.clone();
-                self.tell(done);
+        let i = match self.place(e.request) {
+            Ok(i) => i,
+            Err(at) => {
+                // Closed already, by the engine's log: its own last word is better, also for those who have heard of the end.
+                if let Some(r) = self.recent.iter_mut().find(|r| r.id == e.request) {
+                    self.missed += tokens as i64 - r.output_tokens as i64;
+                    (r.output_tokens, r.cached_tokens, r.kv_bytes, r.finish) = (tokens, cached, kv_bytes, Some(finish.into()));
+                    (r.submitted_unix_ms, r.age_ms, r.mode) = (self.sizes.unix_ms(e.start), (e.end - e.start) / 1000, e.mode.name().into());
+                    let done = r.clone();
+                    self.tell(done);
+                    return;
+                }
+                // Nobody has seen anything else of it: not whether it ran, nor when.
+                self.open.insert(at, Row { phase: Phase::Done, ..Row::new(e.request, e.start) });
+                at
             }
-            return;
         };
         let r = &mut self.open[i];
         if tokens > r.output {
             r.last = r.last.max(e.end); // nobody saw the last ones: they came until its end
         }
-        (r.output, r.cached, r.submitted, r.came) = (tokens, cached, e.start, true);
+        (r.output, r.cached, r.submitted, r.came, r.mode) = (tokens, cached, e.start, true, e.mode);
         if let Some(positions) = kv_bytes.checked_div(self.sizes.kv_per_position) {
             r.positions = u32::try_from(positions).unwrap_or(u32::MAX);
         }
@@ -372,7 +396,7 @@ impl Table {
     /// Row `i` is over since `at`; `None` if nobody knows how it ended.
     fn close(&mut self, i: usize, at: u64, finish: Option<&'static str>) {
         self.p95(i);
-        let row = self.open.remove(i);
+        let Some(row) = self.open.remove(i) else { return };
         self.missed += row.output as i64 - row.counted as i64;
         if let Some(first) = row.first.filter(|&first| row.output > 1 && row.last > first) {
             let us = micros((row.last - first) / (row.output as u64 - 1));
@@ -409,38 +433,52 @@ impl Table {
         self.done.push(done);
     }
 
-    /// Closes rows that the engine does not know as waiting or active any more. `running` is its count of both, taken after the
-    /// spans were read; `ending` asks its log how a request ended: `None` while it runs, `Some(None)` if the log does not go back
-    /// that far.
-    pub fn reconcile(&mut self, now: u64, running: usize, lost: bool, ending: &dyn Fn(u64) -> Option<Option<&'static str>>) {
+    /// Closes rows that the engine does not know as waiting or active any more. `active` and `queued` are its counts, taken after the
+    /// spans were read; `ending` asks it how a request ended: `None` while it waits or runs, `Some(None)` if it does not wait and the
+    /// log does not go back that far.
+    pub fn reconcile(&mut self, now: u64, [active, queued]: [u32; 2], lost: bool, ending: &dyn Fn(u64) -> Option<Option<&'static str>>) {
         // A request that has just ended may still have a span on its way.
         let quiet = |r: &Row| lost || r.seen + SECOND < now;
         let mut forgotten = vec![];
-        let (mut i, mut asked) = (0, 0);
-        while self.open.len() > running && i < self.open.len() && asked < SHOWN {
+        // On from where the last call stopped, so that everyone in a long queue has a turn. Where some are missing, the number of rows
+        // may be right though others are left over.
+        let (mut i, mut asked) = (self.open.partition_point(|r| Some(r.id) <= self.asked), 0);
+        while i < self.open.len() && asked < SHOWN && (self.partial || self.open.len() > (active + queued) as usize) {
             let r = &self.open[i];
-            let answer = if quiet(r) { ending(r.id) } else { None };
-            asked += quiet(r) as usize;
-            match answer {
-                Some(Some(finish)) => {
-                    self.close(i, self.open[i].seen, Some(finish));
-                    continue;
+            let (id, seen, waits) = (r.id, r.seen, r.phase == Phase::Queued);
+            if quiet(r) {
+                (self.asked, asked) = (Some(id), asked + 1);
+                match ending(id) {
+                    Some(Some(finish)) => {
+                        self.close(i, seen, Some(finish));
+                        continue;
+                    }
+                    Some(None) => forgotten.push((seen, id, waits)),
+                    None => {}
                 }
-                Some(None) => forgotten.push((r.seen, r.id)),
-                None => {}
             }
             i += 1;
         }
-        // The log has forgotten requests that run for long as well. Those without a sign of life for the longest are over.
+        // Through with all of them, or with nobody left to look for.
+        let through = asked < SHOWN;
+        self.asked = self.asked.filter(|_| !through);
+        // The log has forgotten requests that run for long as well: of those that do not wait, as many as are active. The others are
+        // over, and those are the ones without a sign of life for the longest. A row more than the engine counts is no reason alone:
+        // it leaves out whoever has left the queue, before their last span.
+        let mut running = self.counts()[0] as usize + forgotten.iter().filter(|(.., waits)| *waits).count();
         forgotten.sort_unstable();
-        for (seen, id) in forgotten {
-            if self.open.len() <= running {
+        for (seen, id, _) in forgotten {
+            if running <= active as usize {
                 break;
             }
-            if let Some(i) = self.open.iter().position(|r| r.id == id) {
+            if let Ok(i) = self.place(id) {
                 self.close(i, seen, None);
+                running -= 1;
             }
         }
+        // Fewer than the engine has are not all. As many may still be the wrong ones after a loss, until all were asked about.
+        let [runs, waits] = self.counts();
+        self.partial = runs < active || waits < queued || self.partial && !through;
     }
 
     fn p95(&mut self, i: usize) {
@@ -521,8 +559,10 @@ impl Table {
 
     /// One request: as [`Table::open`] shows it, or as it ended.
     pub fn find(&self, id: u64, now: u64, known: u64, repeats: bool) -> Option<Request> {
-        let open = self.open.iter().find(|r| r.id == id).map(|r| self.show(r, now, known, repeats));
-        open.or_else(|| self.recent.iter().find(|r| r.id == id).cloned())
+        match self.place(id) {
+            Ok(i) => Some(self.show(&self.open[i], now, known, repeats)),
+            Err(_) => self.recent.iter().find(|r| r.id == id).cloned(),
+        }
     }
 
     #[cfg(test)]
@@ -554,6 +594,11 @@ impl Table {
 
     pub fn rows(&self) -> usize {
         self.open.len()
+    }
+
+    /// Whether there may be requests without a row.
+    pub fn partial(&self) -> bool {
+        self.partial
     }
 
     /// Whether some request that runs could only be waiting for the engine. One whose answer has gone on for `events` steps may be
@@ -616,7 +661,10 @@ fn expire(waits: &mut VecDeque<Wait>, now: u64) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+    use crate::testing::Dice;
 
     const EPOCH: u64 = 1_797_926_400_000_000;
     const MS: u64 = 1_000;
@@ -641,6 +689,11 @@ mod tests {
         t.apply(&event(id, slot, [at + 5, at + 7], What::Restored { cached: 40, prompt: 100, cache }));
         t.apply(&event(id, slot, [at + 7, at + 20], What::Prefilled { reached: 100, rows: 60 }));
         t.apply(&event(id, slot, [at + 20, at + 30], What::First { positions: 100 }));
+    }
+
+    /// It comes at `at` ms, and waits.
+    fn wait(t: &mut Table, id: u64, at: u64) {
+        t.apply(&event(id, 0, [at, at], What::Submitted { prompt: 100, max_new: 500, k: 2, flags: STREAM }));
     }
 
     fn row(t: &Table, id: u64, now: u64) -> Request {
@@ -712,11 +765,11 @@ mod tests {
         t.apply(&event(3, 1, [20, 30], What::First { positions: 100 }));
         t.apply(&event(3, 1, [30, 40], step(100, 2)));
         let over = |id: u64| (id == 3).then_some(Some("length"));
-        t.reconcile(900 * MS, 0, false, &over);
+        t.reconcile(900 * MS, [0, 0], false, &over);
         assert_eq!(t.rows(), 1, "its last span may still be on its way");
-        t.reconcile(1_100 * MS, 1, false, &over);
+        t.reconcile(1_100 * MS, [1, 0], false, &over);
         assert_eq!(t.rows(), 1, "the engine counts one that runs");
-        t.reconcile(1_100 * MS, 0, false, &over);
+        t.reconcile(1_100 * MS, [0, 0], false, &over);
         let r = row(&t, 3, 2_000);
         assert_eq!((t.rows(), r.finish.as_deref(), r.output_tokens, r.age_ms), (0, Some("length"), 3, 40));
         // Its own last word comes later after all, and knows better.
@@ -752,10 +805,10 @@ mod tests {
             2 => None,
             _ => Some(None),
         };
-        t.reconcile(901 * MS, 2, true, &log);
+        t.reconcile(901 * MS, [2, 0], true, &log);
         assert_eq!(t.open(901 * MS, 901 * MS, |_| false).iter().map(|r| r.id).collect::<Vec<_>>(), [2, 4]);
         assert_eq!(t.recent().map(|r| (r.id, r.finish.as_deref())).collect::<Vec<_>>(), [(3, None), (1, Some("cancelled"))]);
-        t.reconcile(901 * MS, 2, true, &|_| panic!("the numbers agree: nobody is asked"));
+        t.reconcile(901 * MS, [2, 0], true, &|_| panic!("the numbers agree: nobody is asked"));
     }
 
     #[test]
@@ -861,7 +914,7 @@ mod tests {
             t.missed()
         };
         let last = |t: &mut Table| _ = t.apply(&event(1, 0, [0, 611], What::Finished { finish: "length", tokens: 54, cached: 40, kv_bytes: 1530 }));
-        let log = |t: &mut Table| t.reconcile(700 * MS, 0, true, &|_| Some(Some("length")));
+        let log = |t: &mut Table| t.reconcile(700 * MS, [0, 0], true, &|_| Some(Some("length")));
         assert_eq!([lossy(&last), lossy(&log)], [50, 50]);
         assert_eq!(lossy(&|t| (log(t), last(t)).0), 50, "the last span comes after all, and says the same");
     }
@@ -972,7 +1025,7 @@ mod tests {
         begin(&mut t, 1, 0, 0);
         assert!(t.apply(&event(1, 0, [30, 40], step(100, 3))).is_some());
         t.lost();
-        t.reconcile(50 * MS, 0, true, &|_| Some(Some("length")));
+        t.reconcile(50 * MS, [0, 0], true, &|_| Some(Some("length")));
         assert_eq!((t.rows(), row(&t, 1, 50).output_tokens), (0, 4));
         let mut seen = 1 + 3;
         for (position, tokens) in [(103, 2), (105, 3)] {
@@ -989,7 +1042,7 @@ mod tests {
     fn the_last_word_of_a_request_says_when_it_came() {
         let mut t = table();
         t.apply(&event(3, 1, [500, 510], step(100, 2)));
-        t.reconcile(2_000 * MS, 0, true, &|_| Some(Some("length")));
+        t.reconcile(2_000 * MS, [0, 0], true, &|_| Some(Some("length")));
         t.apply(&Event { mode: Mode::Lossy, ..event(3, 1, [100, 520], What::Finished { finish: "stop", tokens: 4, cached: 0, kv_bytes: 1030 }) });
         let r = row(&t, 3, 2_000);
         assert_eq!((r.submitted_unix_ms, r.age_ms, r.mode.as_str()), (EPOCH / 1000 + 100, 420, "lossy"));
@@ -1001,7 +1054,7 @@ mod tests {
     fn an_end_that_turns_out_otherwise_is_told_again() {
         let mut t = table();
         begin(&mut t, 1, 0, 0);
-        t.reconcile(50 * MS, 0, true, &|_| Some(Some("length")));
+        t.reconcile(50 * MS, [0, 0], true, &|_| Some(Some("length")));
         let told = |t: &mut Table| t.done().map(|r| (r.id, r.output_tokens, r.finish)).collect::<Vec<_>>();
         assert_eq!(told(&mut t), [(1, 1, Some("length".into()))]);
         t.apply(&event(1, 0, [50, 60], step(100, 3)));
@@ -1014,9 +1067,302 @@ mod tests {
     #[test]
     fn no_more_than_64_rows_are_shown_and_4096_are_kept() {
         let mut t = table();
-        for id in 0..5_000 {
-            t.apply(&event(id, 0, [0, 0], What::Submitted { prompt: 9, max_new: 5, k: 0, flags: 0 }));
-        }
+        (0..5_000).for_each(|id| wait(&mut t, id, 0));
         assert_eq!((t.rows(), t.open(SECOND, SECOND, |_| false).len()), (OPEN, SHOWN));
+    }
+
+    /// The numbers of the rows that are shown, in their order.
+    fn shown(t: &Table) -> Vec<u64> {
+        t.open(0, 0, |_| false).iter().map(|r| r.id).collect()
+    }
+
+    /// More wait than there are rows, and for every one that ends another one comes. Each has a row while it runs, ahead of those that
+    /// wait, and an end.
+    #[test]
+    fn a_request_that_runs_has_a_row_however_many_wait() {
+        let mut t = table();
+        (0..5_000).for_each(|id| wait(&mut t, id, id));
+        for id in 0..6_000 {
+            let at = 5_000 + id * 50;
+            t.apply(&event(id, 1, [id, at], What::Admitted { prompt: 100 }));
+            t.apply(&event(id, 1, [at, at + 30], What::First { positions: 100 }));
+            assert_eq!(t.open(0, 0, |_| false).first().map(|r| (r.id, r.state)), Some((id, Phase::Decoding)));
+            t.apply(&event(id, 1, [id, at + 40], What::Finished { finish: "length", tokens: 1, cached: 0, kv_bytes: 1_000 }));
+            assert_eq!(t.recent().next().map(|r| (r.id, r.finish.as_deref())), Some((id, Some("length"))));
+            wait(&mut t, 5_000 + id, at + 45);
+            assert!(t.rows() <= OPEN);
+        }
+        assert_eq!(t.missed(), 0);
+    }
+
+    /// After a loss a request may turn up while others wait already that came after it.
+    #[test]
+    fn the_oldest_comes_first_whenever_it_was_first_seen() {
+        let mut t = table();
+        (100..200).for_each(|id| wait(&mut t, id, id));
+        t.apply(&event(7, 2, [300, 310], step(400, 1)));
+        assert_eq!(shown(&t)[..3], [7, 100, 101]);
+    }
+
+    /// Clients leave while many others wait, and their last spans are lost. The engine is not asked about all of them at once, but
+    /// everyone has a turn, and then another one.
+    #[test]
+    fn a_request_that_is_over_is_found_behind_a_long_queue() {
+        let mut t = table();
+        (0..500).for_each(|id| wait(&mut t, id, id));
+        for (seconds, over) in [(10..18, 400), (18..26, 0), (26..34, 10), (34..42, 499)] {
+            let left = t.rows() as u32 - 1;
+            for second in seconds {
+                let asked = Cell::new(0);
+                let log = |id: u64| {
+                    asked.set(asked.get() + 1);
+                    (id == over).then_some(Some("cancelled"))
+                };
+                t.reconcile(second * SECOND, [0, left], false, &log);
+                assert!(asked.get() <= SHOWN, "{} questions in one second", asked.get());
+            }
+            assert_eq!((t.rows() as u32, t.recent().next().map(|r| r.id)), (left, Some(over)));
+        }
+    }
+
+    /// With a few requests nobody has to wait for a turn: whoever is over is found the next time.
+    #[test]
+    fn among_a_few_requests_every_end_is_found_at_once() {
+        let mut t = table();
+        (0..4).for_each(|id| begin(&mut t, id, id as u32, 0));
+        for (second, over) in [(2, 2), (3, 0), (4, 3), (5, 1)] {
+            let left = t.rows() as u32 - 1;
+            t.reconcile(second * SECOND, [left, 0], false, &|id| (id == over).then_some(Some("stop")));
+            assert_eq!((t.rows() as u32, t.recent().next().map(|r| r.id)), (left, Some(over)));
+        }
+    }
+
+    /// After a loss there are as many rows as requests, and still one that is over stands for one that nobody saw come.
+    #[test]
+    fn one_that_is_over_does_not_stand_for_one_that_is_missing() {
+        let mut t = table();
+        let log = |id: u64| (id == 1).then_some(Some("stop"));
+        begin(&mut t, 1, 0, 0);
+        wait(&mut t, 2, 100);
+        t.reconcile(150, [1, 1], false, &|_| panic!("the numbers agree: nobody is asked"));
+        assert!(!t.partial());
+        // 1 has ended, 2 runs, 3 has come and waits.
+        t.lost();
+        t.apply(&event(2, 1, [900, 910], step(130, 1)));
+        t.reconcile(950, [1, 1], true, &log);
+        assert_eq!((shown(&t), t.recent().map(|r| r.id).collect::<Vec<_>>(), t.partial()), (vec![2], vec![1], true));
+        t.apply(&event(2, 1, [100, 990], What::Finished { finish: "stop", tokens: 9, cached: 0, kv_bytes: 1_080 }));
+        begin(&mut t, 3, 1, 1_000);
+        t.reconcile(2_000, [1, 0], false, &log);
+        assert_eq!((shown(&t), t.partial()), (vec![3], false));
+        // One that comes while the engine is asked is no loss, but nobody has a row for it yet.
+        t.reconcile(3_000, [1, 1], false, &log);
+        assert!(t.partial());
+        wait(&mut t, 4, 2_999);
+        t.reconcile(4_000, [1, 1], false, &log);
+        assert_eq!((shown(&t), t.partial()), (vec![3, 4], false));
+    }
+
+    /// Whoever leaves the queue is not counted any more, but its last span comes only when the engine gets to it. Until then no other
+    /// one is taken for over, though its client has not read for long and the log has forgotten it.
+    #[test]
+    fn one_that_has_left_the_queue_ends_no_other() {
+        let mut t = table();
+        begin(&mut t, 1, 0, 0);
+        wait(&mut t, 2, 100);
+        t.reconcile(5 * SECOND, [1, 0], false, &|id| (id == 1).then_some(None));
+        assert_eq!((shown(&t), t.recent().count()), (vec![1, 2], 0));
+        t.apply(&event(2, 0, [100, 6_000], What::Finished { finish: "cancelled", tokens: 0, cached: 0, kv_bytes: 0 }));
+        t.apply(&event(1, 0, [6_000, 6_020], step(100, 1)));
+        assert_eq!((row(&t, 1, 6_020).state, t.counts()), (Phase::Decoding, [1, 0]));
+        // One that nobody waits for, that the log does not know and that has no place among the active ones either is over.
+        wait(&mut t, 3, 6_100);
+        t.apply(&event(1, 0, [6_200, 6_220], step(101, 1)));
+        t.reconcile(6_300 * MS, [1, 0], true, &|_| Some(None));
+        assert_eq!((shown(&t), t.recent().map(|r| (r.id, r.finish.as_deref())).next()), (vec![1], Some((3, None))));
+    }
+
+    /// An engine with a queue, as far as the table sees it: what it records, counts and remembers.
+    struct Server {
+        now: u64,
+        dice: Dice,
+        ids: u64,
+        /// With the time they came, and whether their client has left since.
+        queue: VecDeque<(u64, u64, bool)>,
+        /// Its number, when it came, its slot, its position and the tokens that it still gets.
+        active: Vec<(u64, u64, u32, u32, u32)>,
+        /// What is no end is there as well, as in the engine's.
+        log: VecDeque<(u64, Option<&'static str>)>,
+        remembers: usize,
+        spans: Vec<Event>,
+        /// The tokens of each request that is over.
+        ended: BTreeMap<u64, u32>,
+    }
+
+    impl Server {
+        const PROMPT: u32 = 100;
+
+        fn new(seed: u64, remembers: usize) -> Server {
+            let (queue, active, log) = (VecDeque::new(), vec![], VecDeque::new());
+            Server { now: 0, dice: Dice(seed), ids: 0, queue, active, log, remembers, spans: vec![], ended: BTreeMap::new() }
+        }
+
+        fn note(&mut self, id: u64, end: Option<&'static str>) {
+            self.log.push_back((id, end));
+            self.log.drain(..self.log.len().saturating_sub(self.remembers));
+        }
+
+        fn span(&mut self, request: u64, slot: u32, start: u64, what: What) {
+            self.spans.push(Event { request, slot, mode: Mode::Speculative, start, end: self.now, what });
+        }
+
+        fn end(&mut self, (id, came, slot): (u64, u64, u32), finish: &'static str, position: Option<u32>) {
+            let tokens = position.map_or(0, |p| p + 1 - Self::PROMPT);
+            self.span(id, slot, came, What::Finished { finish, tokens, cached: 0, kv_bytes: position.map_or(0, |p| p as u64 * 10) });
+            self.note(id, Some(finish));
+            self.ended.insert(id, tokens);
+        }
+
+        /// 20 ms: some come and some leave, a free slot gets the next one, and those with a slot get up to three tokens.
+        fn round(&mut self, comes: bool) {
+            self.now += 20 * MS;
+            for _ in 0..if comes { self.dice.roll(3) } else { 0 } {
+                let id = self.ids;
+                self.ids += 1;
+                self.span(id, 0, self.now, What::Submitted { prompt: Self::PROMPT, max_new: 99, k: 2, flags: 0 });
+                if self.queue.len() == 150 {
+                    self.span(id, 0, self.now, What::Finished { finish: "rejected", tokens: 0, cached: 0, kv_bytes: 0 });
+                    self.ended.insert(id, 0);
+                    continue;
+                }
+                self.note(id, None);
+                self.queue.push_back((id, self.now, false));
+            }
+            // Whoever has left ends when the engine gets to it, which may be long after.
+            if self.dice.roll(3) == 0 && !self.queue.is_empty() {
+                let i = self.dice.roll(self.queue.len() as u64) as usize;
+                self.queue[i].2 = true;
+            }
+            if self.dice.roll(60) == 0 {
+                let (gone, stay): (Vec<_>, _) = self.queue.drain(..).partition(|q| q.2);
+                self.queue = stay.into();
+                gone.into_iter().for_each(|(id, came, _)| self.end((id, came, 0), "cancelled", None));
+            }
+            for slot in 0..4 {
+                if self.dice.roll(4) > 0 || self.active.iter().any(|a| a.2 == slot) {
+                    continue;
+                }
+                let Some((id, came, left)) = self.queue.pop_front() else { break };
+                if left {
+                    self.end((id, came, 0), "cancelled", None);
+                    continue;
+                }
+                self.span(id, slot, came, What::Admitted { prompt: Self::PROMPT });
+                self.span(id, slot, self.now, What::First { positions: Self::PROMPT });
+                (0..4).for_each(|_| self.note(id, None));
+                // One in eight has a long answer.
+                let long = [30, 3_000][(self.dice.roll(8) == 0) as usize];
+                self.active.push((id, came, slot, Self::PROMPT, 1 + self.dice.roll(long) as u32));
+            }
+            let mut i = 0;
+            while i < self.active.len() {
+                let (id, came, slot, position, left) = self.active[i];
+                let emitted = (1 + self.dice.roll(3) as u32).min(left);
+                let start = self.now - 18 * MS;
+                self.span(id, slot, start, step(position, emitted));
+                (self.active[i].3, self.active[i].4) = (position + emitted, left - emitted);
+                if left > emitted {
+                    i += 1;
+                    continue;
+                }
+                self.active.remove(i);
+                self.end((id, came, slot), "length", Some(position + emitted));
+            }
+        }
+
+        fn counts(&self) -> [u32; 2] {
+            [self.active.len() as u32, self.queue.iter().filter(|q| !q.2).count() as u32]
+        }
+
+        fn ending(&self, id: u64) -> Option<Option<&'static str>> {
+            match self.log.iter().rfind(|(of, _)| *of == id) {
+                None => (!self.queue.iter().any(|q| q.0 == id)).then_some(None),
+                Some((_, end)) => end.map(Some),
+            }
+        }
+    }
+
+    /// The reader falls behind now and then, and then everything up to some moment is lost: beginnings, steps and ends. No row stays
+    /// that the engine does not have, none goes that it has, and no token counts twice.
+    #[test]
+    fn after_any_loss_the_table_finds_back_to_what_the_engine_has() {
+        let mut losses = 0;
+        // The engine's log forgets nobody, or most of those that wait and those with long answers.
+        for (seed, remembers) in (1..=30).flat_map(|seed| [(seed, usize::MAX), (seed, 400)]) {
+            let (mut t, mut s) = (table(), Server::new(seed * 0x9E37_79B9, remembers));
+            let mut dice = Dice(seed);
+            let (mut told, mut tokens) = (BTreeMap::new(), 0i64);
+            let (mut lost, mut open) = (false, 0);
+            for second in 1..=60 {
+                (0..50).for_each(|_| s.round(second < 40));
+                let mut spans = std::mem::take(&mut s.spans);
+                // The last twenty seconds are without a loss.
+                if second < 40 && dice.roll(6) == 0 {
+                    spans.drain(..dice.roll(spans.len() as u64 + 1) as usize);
+                    t.lost();
+                    (lost, losses) = (true, losses + 1);
+                }
+                for e in &spans {
+                    t.apply(e);
+                    tokens += match e.what {
+                        What::First { .. } => 1,
+                        What::Step(s) => s.emitted as i64,
+                        _ => 0,
+                    };
+                }
+                t.reconcile(s.now, s.counts(), std::mem::take(&mut lost), &|id| s.ending(id));
+                for r in t.done() {
+                    assert!(s.ended.contains_key(&r.id), "request {} goes on, seed {seed}, second {second}", r.id);
+                    told.insert(r.id, r);
+                }
+                let has = |id: u64| s.active.iter().any(|a| a.0 == id) || s.queue.iter().any(|q| q.0 == id);
+                open = t.open.iter().filter(|r| !has(r.id)).count();
+                // The engine does not count those that have left the queue and are still on their way out.
+                let left = s.queue.iter().filter(|q| q.2).count() as u32;
+                let ([active, queued], [runs, waits]) = (s.counts(), t.counts());
+                let all = runs == active && (queued..=queued + left).contains(&waits);
+                assert!(t.partial() || all, "{runs} and {waits}, not {active} and {queued}: seed {seed}, second {second}");
+            }
+            assert_eq!((open, t.partial()), (0, false), "seed {seed}: rows of requests that are over");
+            // What the rows say, those that are open included, is what was counted.
+            let rows = told.values().map(|r| r.output_tokens as i64).sum::<i64>() + t.open.iter().map(|r| r.output as i64).sum::<i64>();
+            let unseen: i64 = t.open.iter().map(|r| r.output as i64 - r.counted as i64).sum();
+            assert_eq!(tokens + t.missed() + unseen, rows, "seed {seed}");
+            assert!(told.len() > 100 && told.values().all(|r| r.output_tokens <= s.ended[&r.id]), "seed {seed}: {}", told.len());
+        }
+        assert!(losses > 100, "{losses} losses");
+    }
+
+    /// Everything else was overwritten before anybody read it. When it ran is not known, but how it ended and how long it took is.
+    #[test]
+    fn a_request_of_which_only_the_end_was_seen_has_ended_all_the_same() {
+        let mut t = table();
+        t.apply(&event(5, 2, [100, 900], What::Finished { finish: "stop", tokens: 40, cached: 64, kv_bytes: 1_390 }));
+        let r = t.request(5, SECOND).expect("the request in the table");
+        assert_eq!((r.state, r.finish.as_deref(), r.output_tokens, r.cached_tokens, r.kv_bytes), (Phase::Done, Some("stop"), 40, 64, 1_390));
+        assert_eq!((r.mode.as_str(), r.submitted_unix_ms, r.age_ms), ("speculative", EPOCH / 1000 + 100, 800));
+        assert_eq!((r.queue_ms, r.decode_ms, r.ttft_ms, r.slot), (0.0, 0.0, None, None));
+        assert_eq!((t.rows(), t.missed(), t.done().collect::<Vec<_>>()), (0, 40, vec![r]));
+    }
+
+    /// Whether a request had drafts is known once it has had one. If those steps were lost, its last span still says so.
+    #[test]
+    fn the_last_span_says_how_the_request_ran() {
+        let mut t = table();
+        let plain = |what, at| Event { mode: Mode::LosslessK0, ..event(1, 0, at, what) };
+        t.apply(&plain(What::Submitted { prompt: 100, max_new: 500, k: 2, flags: 0 }, [0, 0]));
+        t.apply(&plain(What::First { positions: 100 }, [20, 30]));
+        t.apply(&event(1, 0, [0, 900], What::Finished { finish: "stop", tokens: 40, cached: 0, kv_bytes: 1_390 }));
+        assert_eq!(row(&t, 1, 900).mode, "speculative");
     }
 }

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use clap::Args;
 use sparkplug_eagle3::LogitDtype;
 
+use super::EngineArgs;
+
 #[derive(Debug, Args)]
 pub struct ExportTapsArgs {
     /// Hybrid teacher artifact.
@@ -13,7 +15,7 @@ pub struct ExportTapsArgs {
     /// One object per line with token_ids, tokens, prompt or text. Text uses raw tokenization with BOS.
     #[arg(long, value_name = "FILE.jsonl")]
     pub input: PathBuf,
-    /// Directory for numbered SPK3TAPS shards. Existing files are never replaced.
+    /// Directory for numbered SPK3TAPS shards, made if it is not there. One that holds a shard is refused.
     #[arg(long, value_name = "DIR")]
     pub output: PathBuf,
     /// Teacher predictions per token, capped at vocabulary size.
@@ -33,6 +35,9 @@ pub struct ExportTapsArgs {
     /// Stop after this many nonblank records.
     #[arg(long)]
     pub max_sequences: Option<NonZeroUsize>,
+    /// The engine that reads the sequences: its taps are those of `serve` with the same flags.
+    #[command(flatten)]
+    pub engine: EngineArgs,
 }
 
 fn layers(s: &str) -> Result<[u16; 3], String> {

@@ -303,8 +303,22 @@ So `main` had 110 kernels: 11 spill, and 2 more keep an array on the stack. The 
 ptxas 13.5 gives 101 of the 110 the same registers and spills, and spills more in 3.
 
 Later commits added `eagle3.cu`, `k07_ring.cu` and `k08_s2.cu`, and shapes for steps of 32 rows. Today's kernels are in
-`tools/kernel_lab/budget.json`, to which `tools/kernel_lab/report.py --check` holds the build: 129 at 02575bf. 9 spill:
+`tools/kernel_lab/budget.json`, to which `tools/kernel_lab/report.py --check` holds the build: 129 at 359a852. 9 spill:
 `k_head_screen` no longer does, and `k_expert_ring` is new. The same 2 keep an array on the stack.
+
+**The prefill kernels since #121.** K04, K07 and K10 were rewritten in part ([CUDA_KERNELS.md](CUDA_KERNELS.md)):
+
+| Kernel | At 02575bf | At #121 |
+|---|---|---|
+| `k_linear_gemm<0>`, `<1>`, `<2>` | 80 of 80, spill 8 / 8, 24 / 24, 32 / 24 | 512 threads a block: 128, 128 and 126 of 128, **no spill** |
+| `k_expert_gemm<2, 2, 256, 1>` | 80 of 80, spill 188 / 172, stack 48; 36 local accesses in the loop of 192 MMAs | 80 of 80, spill 52 / 36, stack 24; 10 in the loop |
+| `k_expert_gemm<1, 1, 256, 1>` | 80 of 80, spill 76 / 44, stack 40 | 80 of 80, spill 72 / 40, stack 40 |
+| `k_gdp_scan_rows` | `<0>` 124 and `<16>` 123 of 128 | one kernel, 123 of 128; only for other geometries |
+| `k_gdp_prep_scan` | – | 225 of 255, no spill, one block of 256 threads an SM |
+| `k_gdp_norm` | 39 of 255 | 58 of 255 |
+
+It is 129 kernels still. 6 spill, and the same 2 keep an array on the stack. `k_linear_gemm` now belongs in §3: a value more
+a thread and it spills.
 
 M2_NOTES.md §14 (9563432) said that an SM offers its blocks 2,048 threads. The device reports 1,536 (M0_NOTES.md §4.2), and
 `fit/SM` is computed with that.

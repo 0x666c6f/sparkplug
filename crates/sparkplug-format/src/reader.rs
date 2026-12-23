@@ -14,7 +14,7 @@ use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, Tenso
 use sparkplug_core::{ArchId, BlockIdx, RecipeId, WeightError};
 
 use crate::checksum::{blake3, crc32c};
-use crate::header::{FileFooter, FileHeader, CHECKSUM_CRC32C, FOOTER_BYTES, HEADER_BYTES};
+use crate::header::{FileFooter, FileHeader, ALIGN_SECTION, ALIGN_TENSOR, ALIGN_TILE, CHECKSUM_CRC32C, FOOTER_BYTES, HEADER_BYTES, MAX_INDEX_BYTES};
 use crate::tables::{decode_tensor, SectionEntry, SectionKind, SECTION_HOT};
 use crate::FormatError;
 
@@ -114,9 +114,15 @@ impl Artifact {
         if header.file_bytes != file_len {
             return Err(FormatError::Truncated(format!("header says {} bytes, file has {file_len}", header.file_bytes)));
         }
-        let pow2 = |x: u32| x != 0 && x.is_power_of_two();
-        if !(pow2(header.align_tile) && pow2(header.align_tensor) && pow2(header.align_section)) {
-            return invalid("alignment constants are not powers of two");
+        // Kernels load whole tile lines and a device maps whole pages (§2): a file may promise more than this
+        // version's constants, but the checks against its promises are worth nothing if it promises less.
+        let promises = [
+            ("align_tile", header.align_tile, ALIGN_TILE),
+            ("align_tensor", header.align_tensor, ALIGN_TENSOR),
+            ("align_section", header.align_section, ALIGN_SECTION),
+        ];
+        if let Some((name, align, least)) = promises.into_iter().find(|&(_, align, least)| !align.is_power_of_two() || u64::from(align) < least) {
+            return invalid(format!("{name} is {align}, not a power of two from {least} up"));
         }
         let (at, asec) = (header.align_tensor as u64, header.align_section as u64);
         if header.footer_offset % at != 0 || end_of(header.footer_offset, FOOTER_BYTES as u64, "footer")? > file_len {
@@ -128,6 +134,9 @@ impl Artifact {
         }
         if header.payload_offset % asec != 0 || header.payload_offset < 4096 || header.payload_offset > header.footer_offset {
             return invalid("payload offset");
+        }
+        if header.payload_offset - 4096 > MAX_INDEX_BYTES {
+            return invalid(format!("an index region of {} bytes, and at most {MAX_INDEX_BYTES} are read", header.payload_offset - 4096));
         }
         Ok((header, footer))
     }
@@ -155,8 +164,13 @@ impl Artifact {
         let strings = region(header.string_table_offset, header.string_table_bytes, "string table")?;
         let tt = region(header.tensor_table_offset, header.tensor_count as u64 * 128, "tensor table")?;
         let mut tensors = Vec::with_capacity(header.tensor_count as usize);
+        // Descriptors that share the bytes of a name would each get a copy of up to 64 KB for their 128 bytes.
+        let mut room = strings.len();
         for b in tt.chunks(128) {
-            tensors.push(decode_tensor(b, strings)?);
+            let t = decode_tensor(b, strings)?;
+            room =
+                room.checked_sub(t.name.len() + 1).ok_or_else(|| FormatError::Invalid("the names of the tensors are longer than the string table".into()))?;
+            tensors.push(t);
         }
         for (i, s) in sections.iter().enumerate() {
             let meta = s.kind().is_some_and(|k| k.is_meta());
@@ -188,6 +202,7 @@ impl Artifact {
         check_distinct(&sections)?;
         // Rules 3–6, per tensor.
         let mut idx = HashMap::new();
+        let mut names = HashMap::new();
         let mut prev_end = 0u64;
         for (i, t) in tensors.iter().enumerate() {
             let n = &t.name;
@@ -233,6 +248,10 @@ impl Artifact {
             // Only one of the two would be served. A role of a later version may have several.
             if let (Some(first), Some(role)) = (idx.insert((t.role, t.layer), i), t.role()) {
                 return invalid(format!("{n}: a second {role:?} in layer {}, after {}", t.layer, tensors[first].name));
+            }
+            // By name as well, whatever the role: `by_name` would find the first of them only.
+            if let Some(first) = names.insert(n.as_str(), i) {
+                return invalid(format!("tensors {first} and {i} have one name, {n}"));
             }
         }
         Ok(Artifact { header, footer, sections, tensors, index: idx })

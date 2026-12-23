@@ -56,6 +56,18 @@ async fn with_a_key_the_page_loads_and_the_data_needs_it() {
     }
 }
 
+/// `sparkplug-server` does not start with one, but others may use these routes too.
+#[tokio::test]
+async fn an_empty_key_lets_nobody_in() {
+    let app = app(Some(""));
+    for uri in DATA.into_iter().chain([STREAM]) {
+        assert_eq!(status(&app, uri, &[]).await, 401, "{uri}");
+        for given in ["Bearer ", "bearer ", "Bearer", "", " ", "Bearer  ", "Bearer s3cret"] {
+            assert_eq!(status(&app, uri, &[("authorization", given)]).await, 401, "{uri} with {given:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn without_a_key_a_request_names_an_address_or_this_machine() {
     let app = app(None);
@@ -111,9 +123,12 @@ async fn every_answer_says_what_a_browser_may_do_with_it() {
     for uri in PAGE.into_iter().chain(DATA).chain(["/dashboard/", "/readyz"]) {
         answers.push((uri, get(&app, uri).await));
     }
+    answers.push((STREAM, ask(&app, "HEAD", STREAM, &[]).await));
     for (what, (_, got, _)) in answers {
         assert_eq!(got["content-security-policy"], policy, "{what}");
         assert_eq!((&got["x-content-type-options"], &got["referrer-policy"]), (&"nosniff".parse().unwrap(), &"no-referrer".parse().unwrap()), "{what}");
+        // Without it one page of another website holds six of the eight places for viewers: as many connections as Firefox opens.
+        assert_eq!(got["cross-origin-resource-policy"], "same-origin", "{what}");
     }
 }
 

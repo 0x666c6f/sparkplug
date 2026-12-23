@@ -627,8 +627,13 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertRegex(out, r"(?m)^K06 +24 +\d+ +\d+ .* yes$")
         self.assertNotIn("K08", out)
-        self.assertIn("R4's sums are the line kernel's for every number of rows.", out)
         self.assertIn("a group is the 64 columns with one scale, 32 in MXFP4", out)
+
+    def test_what_it_says_of_the_rows(self):
+        """After a look at 24 rows it said that the sums are the same `for every number of rows`."""
+        for args, says in ((["--rows", 24], "for 24 rows"), (["--rows", 1], "for one row"), ([], "for every number of rows")):
+            status, out = self.run_main(*args, "--samples", 1)
+            self.assertEqual((status, out.splitlines()[-1]), (0, f"R4's sums are the line kernel's {says}."))
 
     def test_says_so_if_r4_differs(self):
         real = order.batch_kernel

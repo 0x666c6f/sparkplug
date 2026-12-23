@@ -529,6 +529,69 @@ mod mock_adapters {
         }
     }
 
+    /// A rank that is dropped after its last `put` has sent what it put, as over TCP: the peer finds every
+    /// message behind the goodbye. The drop took the proxy's thread before it had seen the doorbells, and the
+    /// queue pair from under the writes that the adapter had not carried out yet.
+    #[test]
+    fn a_plain_drop_delivers_what_was_put() {
+        // SAFETY: no arguments, and it changes nothing.
+        let here = usize::try_from(unsafe { libc::sched_getcpu() }).ok();
+        // Last, a proxy that shares its CPU with the thread that puts and drops, which then stays there as
+        // well: a doorbell rings, and the drop comes before the proxy has run. Where pinning is not allowed
+        // the proxy runs where it likes, as in the case before.
+        let cases = [
+            (POSTINGS[0], Delivery::Immediate),
+            (POSTINGS[0], Delivery::Thread),
+            (POSTINGS[1], Delivery::Immediate),
+            (POSTINGS[1], Delivery::Thread),
+            (Posting::Proxy { cpu: here }, Delivery::Immediate),
+        ];
+        let mut lost = Vec::new();
+        for (posting, delivery) in cases {
+            if let Posting::Proxy { cpu: Some(cpu) } = posting {
+                let _ = sparkplug_tp::tcp::pin_current_thread(cpu);
+            }
+            let net = Net::new(Delivery::Immediate);
+            let [a, b] = pair(&net, &[9_216; 8], delivery, |o| o.posting = posting);
+            (0..8).for_each(|m| a.put(1, m, 1, &values(9_216, m as u32)).unwrap());
+            drop(a);
+            let start = Instant::now();
+            while !matches!(b.get(0, 0, 2, &mut [0.0], Duration::ZERO), Err(TpError::Unavailable(why)) if why.contains("has closed its end")) {
+                assert!(start.elapsed() < WAIT, "{posting:?} {delivery:?}: the goodbye of the rank that was dropped did not arrive");
+                std::thread::yield_now();
+            }
+            let missing: Vec<usize> = (0..8).filter(|&m| get(&b, m, 1, 9_216) != Ok(bits(&values(9_216, m as u32)))).collect();
+            if !missing.is_empty() {
+                lost.push(format!("{posting:?}, {delivery:?}: mailboxes {missing:?}"));
+            }
+            b.close(WAIT).unwrap();
+            net.check().unwrap();
+        }
+        assert!(lost.is_empty(), "`put` returned Ok for each, and behind the goodbye of the rank they were not there: {lost:#?}");
+    }
+
+    /// A close that may not wait, of a rank whose last message the adapter has completed: with direct posting
+    /// nobody had asked the adapter yet. The close asked, was told, and then looked at its clock alone.
+    #[test]
+    fn a_close_without_time_counts_what_the_adapter_has_completed() {
+        let net = Net::new(Delivery::Immediate);
+        let [a, b] = pair(&net, &[4], Delivery::Immediate, |_| ());
+        std::thread::scope(|scope| {
+            // The peer says goodbye, keeps its window and waits for this rank.
+            let other = scope.spawn(|| b.close(WAIT));
+            let start = Instant::now();
+            while !matches!(a.get(1, 0, 1, &mut [0.0], Duration::ZERO), Err(TpError::Unavailable(_))) {
+                assert!(start.elapsed() < WAIT, "the goodbye of the peer did not arrive");
+                std::thread::yield_now();
+            }
+            // It lands inside the post, and its completion lies with the adapter.
+            a.put(1, 0, 1, &[3.0; 4]).unwrap();
+            assert_eq!(a.close(Duration::ZERO), Ok(()));
+            other.join().unwrap().unwrap();
+        });
+        net.check().unwrap();
+    }
+
     /// The peer has read all it wants and says goodbye while a message to it has not left yet. It keeps
     /// its window until this rank is done, so the goodbye is no reason to give the message up.
     #[test]

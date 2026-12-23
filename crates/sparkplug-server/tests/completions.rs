@@ -137,6 +137,9 @@ async fn several_prompts_have_n_answers_each() {
     // It is one request, whatever is in it.
     let m = rig.metrics().await;
     assert!(m.contains("sparkplug_requests_total{outcome=\"stop\"} 1\n"), "{m}");
+    // And the series that counts it here does not say that it counts chat requests.
+    let help = m.lines().find(|line| line.starts_with("# HELP sparkplug_requests_total ")).unwrap();
+    assert!(help.contains("completions, responses") && !help.contains("Chat requests"), "{help}");
 }
 
 #[tokio::test]

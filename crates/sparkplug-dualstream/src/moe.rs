@@ -253,7 +253,9 @@ impl Dims {
     pub fn distinct_experts(&self) -> f64 {
         let (a, b) = self.occupancy;
         let routes = self.rows as f64 * self.top_k as f64;
-        (a * (1.0 - (-b * self.rows as f64 / a).exp())).min(routes).min(self.experts as f64)
+        // Rows that hardly share an expert have an `a` far above `b · rows`. The exponential is then 1 but for its last bits, and
+        // `exp_m1` has the difference to 1 that a subtraction loses.
+        (-a * (-b * self.rows as f64 / a).exp_m1()).min(routes).min(self.experts as f64)
     }
 
     /// The experts' bytes of one block.
@@ -261,9 +263,22 @@ impl Dims {
         (self.distinct_experts() * self.bytes.expert_record as f64).round() as u64
     }
 
-    /// K09's bytes: its small weights, and the recurrent state read once an entry and written per row.
+    /// K09's bytes: its small weights, and the recurrent state read once an entry and written per row. At most `u64::MAX`, for
+    /// dimensions that [`Dims::check`] has not seen.
     pub fn gdp_scan_bytes(&self) -> u64 {
-        self.bytes.gdp_small + (self.rows as u64 + self.entries as u64) * self.gdp.recurrent_bytes()
+        // As `GdpGeom::recurrent_bytes`, which would overflow.
+        let state = [self.gdp.value_dim, self.gdp.key_dim, 4].into_iter().fold(self.gdp.heads as u64, |n, by| n.saturating_mul(by as u64));
+        self.bytes.gdp_small.saturating_add((self.rows as u64 + self.entries as u64).saturating_mul(state))
+    }
+
+    /// The positions whose keys K11 scores for an entry, and the positions that K12 attends to for a row. A row that sees no
+    /// more than `idx_topk` positions takes them all, and none of them is scored.
+    fn positions(&self) -> (u32, u32) {
+        if self.context > self.idx_topk {
+            (self.context, self.idx_topk)
+        } else {
+            (0, self.context)
+        }
     }
 }
 
@@ -471,9 +486,10 @@ fn mixer(p: &mut Program, d: &Dims, b: &Bufs, m: Mixer) {
             p.launch(ORIGIN, timed(Node::new("dsa.qkv_proj", "K03").reads(p.all(b.xa)).writes(p.all(b.qkv)), d.bytes.dsa_qkv));
             p.launch(ORIGIN, timed(append, d.bytes.dsa_wk));
             p.launch(ORIGIN, timed(Node::new("dsa.indexer.wq_b", "K03").reads(p.all(b.x_ln)).writes(p.all(b.q_idx)), d.bytes.dsa_wq_b));
+            let (scored, attended) = d.positions();
             // Each entry has keys of its own to scan.
-            p.launch(ORIGIN, timed(topk, d.entries as u64 * d.context as u64 * index_key_bytes(d.idx_dim) as u64));
-            p.launch(ORIGIN, timed(attend, d.rows as u64 * d.idx_topk as u64 * kv_row_bytes(d.head_dim) as u64));
+            p.launch(ORIGIN, timed(topk, d.entries as u64 * scored as u64 * index_key_bytes(d.idx_dim) as u64));
+            p.launch(ORIGIN, timed(attend, d.rows as u64 * attended as u64 * kv_row_bytes(d.head_dim) as u64));
             p.launch(ORIGIN, timed(Node::new("dsa.o_proj", "K03").reads(p.all(b.attn)).writes(p.all(b.upd)), d.bytes.dsa_o));
         }
     }
@@ -541,7 +557,8 @@ pub fn try_blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Result<Bl
 }
 
 /// The blocks, and the K02 that reads the streams behind them for the head: what hybrid.rs launches from the embedding to
-/// the head, of a trunk in which every block has experts.
+/// the head, of a trunk in which every block has experts. The first K02 is that of any other block here. In hybrid.rs it has
+/// no update to add yet, so it neither reads `upd` nor writes `streams`.
 pub fn trunk(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Result<Blocks, BadDims> {
     d.check(mixers)?;
     Ok(emit(d, mixers, split, true))
@@ -811,6 +828,10 @@ mod tests {
         let adds = ("moe.shared.w2 + lat_up", "shared_h, lat_up", "upd");
         let reads = ("readout", "streams, upd", "streams, fin");
         assert_eq!(differs(&nano(1, 3), Split::EPILOGUE), [adds, reads].map(|(n, r, w)| (n.to_string(), r.to_string(), w.to_string())));
+        // Under L4 a fused launch reads what either of its two found there before it, once, and nothing that the first of them
+        // leaves the second.
+        let fused = [("router gate ‖ latent_down", "xb", "router_logits, lat_a"), ("experts reduce + latent_up", "moe_y", "moe_y, lat_out, lat_up")];
+        assert_eq!(differs(&nano(1, 3), Split { l4: true, ..Split::DUAL }), fused.map(|(n, r, w)| (n.to_string(), r.to_string(), w.to_string())));
         // From nine rows on the gate of K05 clears the counters that the selection adds to.
         assert_eq!(differs(&nano(1, 8), Split::DUAL), []);
         let gate = differs(&nano(9, 1), Split::DUAL).into_iter().find(|row| row.0 == "router gate");
@@ -1047,6 +1068,50 @@ mod tests {
         }
     }
 
+    /// Each row has 8.46 experts of its own when there is no end to how many there can be. An `a` of 1e17 gave three rows 22 of
+    /// them, and one from 1e18 on none.
+    #[test]
+    fn rows_that_share_no_expert_bring_their_own() {
+        for a in [1e3, 1e6, 1e12, 1e15, 1e16, 1e17, 1e18, 1e100, f64::MAX] {
+            let d = Dims { occupancy: (a, 8.46), ..Dims::nemochonk_nano(3) };
+            assert_eq!(d.check(&BOTH), Ok(()));
+            let (distinct, own) = (d.distinct_experts(), 3.0 * 8.46);
+            // The next term of the exponential.
+            assert!(distinct <= own + 1e-12 && own - distinct <= own * own / a + 1e-12, "{a}: {distinct}");
+            assert!(d.expert_bytes().abs_diff((distinct * 1_769_472.0) as u64) <= 1);
+        }
+    }
+
+    /// The bytes of dimensions that [`Dims::check`] refuses can be asked for all the same.
+    #[test]
+    fn bytes_that_are_more_than_a_number_holds_are_its_largest() {
+        let d = Dims::nemochonk_nano(3);
+        assert_eq!(d.gdp_scan_bytes(), d.bytes.gdp_small + 4 * d.gdp.recurrent_bytes());
+        let most = u32::MAX;
+        let gdp = GdpGeom { heads: most, key_dim: most, value_dim: most, householder: most };
+        let bytes = Bytes { gdp_small: u64::MAX, expert_record: u64::MAX, ..d.bytes };
+        let largest = Dims { rows: most, entries: most, top_k: most, experts: most, gdp, bytes, ..d };
+        assert!(largest.check(&BOTH).is_err());
+        assert_eq!((largest.gdp_scan_bytes(), largest.expert_bytes()), (u64::MAX, u64::MAX));
+        assert_eq!(Dims { gdp, ..d }.gdp_scan_bytes(), u64::MAX);
+        let none = Dims { rows: 0, entries: 0, ..d };
+        assert_eq!((none.gdp_scan_bytes(), none.expert_bytes()), (d.bytes.gdp_small, 0));
+    }
+
+    /// A row that sees no more positions than the indexer picks takes them all (K11, `k_dsa_select`). There are no keys to score
+    /// then, and K12 leaves out what is not there. It was said to read 2,048 rows of KV of a context of one.
+    #[test]
+    fn a_context_no_longer_than_the_selection_is_attended_to_whole() {
+        for (context, scored, attended) in [(1, 0, 1), (300, 0, 300), (2047, 0, 2047), (2048, 0, 2048), (2049, 2049, 2048), (5633, 5633, 2048)] {
+            let b = blocks(&Dims { context, ..nano(2, 3) }, &[Mixer::Dsa], None);
+            let launch = |name: &str| b.program.nodes.iter().find(|n| n.name == name).unwrap();
+            assert_eq!(launch("dsa top-k").bytes, 2 * scored * 132, "{context} positions");
+            assert_eq!(launch("dsa attend").bytes, 6 * attended * 528, "{context} positions");
+            // No row is said to read more of its entry's than there is.
+            assert!(launch("dsa attend").bytes <= 3 * b.program.resources[b.bufs.kv].bytes);
+        }
+    }
+
     /// What more entries cost: K09 reads a state for each, and K11 scans the keys of each.
     #[test]
     fn a_batch_reads_the_state_of_every_entry() {
@@ -1102,6 +1167,10 @@ mod tests {
             // The side waits for the K02 in front of the fork, and is never alone.
             assert!(near(dual.lanes[1].wait_us, LAUNCH_US + GB10.edge_us) && dual.lanes[1].alone_us == 0.0);
         }
+        // Eight entries of two rows: the experts of sixteen rows keep the side busy long after the mixer is done, and the origin
+        // waits for them at the join (the 294 µs of schedule.rs).
+        let batch = schedule(&blocks(&nano(8, 2), &[Mixer::Gdp], Some(Split::DUAL)).program, &GB10).unwrap();
+        assert!(near(batch.lanes[ORIGIN].wait_us, 294.103) && near(batch.us, 894.336), "{batch:?}");
         // The 28 blocks of a step.
         let mixers: Vec<Mixer> = (0..28).map(|i| if i % 7 < 5 { Mixer::Gdp } else { Mixer::Dsa }).collect();
         let us = [Split::EPILOGUE, Split::DUAL].map(|split| schedule(&blocks(&d, &mixers, Some(split)).program, &GB10).unwrap().us);

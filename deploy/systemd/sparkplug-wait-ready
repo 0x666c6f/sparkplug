@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# ExecStartPost of sparkplug.service: waits until `sparkplug serve` answers 200 on /healthz, so that the
-# unit turns active only when the server is ready (serve has no sd_notify).
+# ExecStartPost of sparkplug.service: waits until `sparkplug serve` answers 200 on /healthz and says that
+# it is ready, so that the unit turns active only when the server is (serve has no sd_notify).
 #
 # Usage: sparkplug-wait-ready [SECONDS]   (default 290; the unit's TimeoutStartSec bounds it as well)
 # Reads SPARKPLUG_HOST and SPARKPLUG_PORT from the unit's environment, and the server's process id from
 # MAINPID, which systemd sets. Exits 0 when ready; 1 when the server has exited or reports `failed`, or
-# when the time is up; 2 when it is called with something else than a number of seconds. /healthz needs no
-# API key.
+# when the time is up; 2 when SECONDS, SPARKPLUG_PORT or MAINPID is not a number that it can use. /healthz
+# needs no API key.
 set -euo pipefail
 
 fail() {
@@ -28,6 +28,12 @@ now() {
 limit=$((10#${1:-290}))
 host=${SPARKPLUG_HOST:-127.0.0.1}
 port=${SPARKPLUG_PORT:-8000}
+pid=${MAINPID:-}
+# With port 0 the system chooses one, and nobody says here which: better no start than one that waits in vain.
+if [[ ! $port =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+    fail 2 "SPARKPLUG_PORT is a port from 1 to 65535, not '$port'"
+fi
+[[ $pid =~ ^([1-9][0-9]*)?$ ]] || fail 2 "MAINPID is the number of a process, not '$pid'"
 case "$host" in
     0.0.0.0) host=127.0.0.1 ;;
     :: | '[::]') host='[::1]' ;;
@@ -38,20 +44,33 @@ url="http://$host:$port/healthz"
 
 command -v curl >/dev/null || fail 1 "curl is not installed"
 
+# What the server says with its 200. The status alone is not enough: for curl 8.5 headers that stop where the
+# connection ends are a whole answer with that status, and whoever else listens on the port may have a 200 as well.
+ready='"status"[[:space:]]*:[[:space:]]*"ready"'
+
+# A server that is gone will not get ready, and systemd restarts it only once this script ends.
+still_there() {
+    [[ -z $pid ]] || kill -0 "$pid" 2>/dev/null || fail 1 "the server (pid $pid) exited before it was ready"
+}
+
 start=$(now)
 while :; do
-    # A server that is gone will not get ready, and systemd restarts it only once this script ends.
-    if [[ -n ${MAINPID:-} ]] && ! kill -0 "$MAINPID" 2>/dev/null; then
-        fail 1 "the server (pid $MAINPID) exited before it was ready"
-    fi
+    still_there
     # The body, then the status code on a line of its own. This machine is asked and nobody else: no .curlrc (-q has
-    # to come first) and no proxy, which the unit may have for other things.
-    reply=$(curl -q --silent --noproxy '*' --max-time 2 --write-out '\n%{http_code}' "$url" 2>/dev/null) || reply=''
+    # to come first) and no proxy, which the unit may have for other things. The address is taken as it stands, and an
+    # answer that is far too long for /healthz is none.
+    reply=$(curl -q --silent --globoff --noproxy '*' --max-time 2 --max-filesize 65536 --write-out '\n%{http_code}' "$url" 2>/dev/null) || reply=''
     code=${reply##*$'\n'}
     waited=$(($(now) - start))
     if [[ $code == 200 ]]; then
-        echo "sparkplug-wait-ready: ready after $waited s ($url)"
-        exit 0
+        if [[ ${reply%$'\n'*} =~ $ready ]]; then
+            # At the first look that may be another server, whose port this one has not found taken yet: it ends then.
+            [[ -z $pid ]] || ((waited > 0)) || sleep 1
+            still_there
+            echo "sparkplug-wait-ready: ready after $waited s ($url)"
+            exit 0
+        fi
+        code='200 without the word of a server that is ready'
     fi
     if [[ $reply == *'"failed"'* ]]; then
         fail 1 "the server failed to start: ${reply%%$'\n'*}"

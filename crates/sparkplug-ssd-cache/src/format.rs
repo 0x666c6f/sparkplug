@@ -19,6 +19,8 @@ pub const MANIFEST_MAGIC: [u8; 8] = *b"SPKMAN\r\n";
 pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"SPKT");
 const FRAME_HEADER_BYTES: usize = 32;
 const FRAME_TRAILER_BYTES: usize = 8;
+/// A manifest frame without operations: none is shorter.
+pub(crate) const EMPTY_FRAME_BYTES: usize = FRAME_HEADER_BYTES + FRAME_TRAILER_BYTES;
 /// A frame larger than this is not one of ours (bounds what a corrupt length can make us read).
 pub const MAX_FRAME_BODY: usize = 64 << 20;
 
@@ -95,6 +97,16 @@ impl Layout {
 
     pub fn max_stored_bytes(&self) -> u64 {
         self.stored_bytes(Kind::Kv).max(self.stored_bytes(Kind::Checkpoint))
+    }
+
+    /// What the KV strips of a path take from the node at `from` to the one at `to`.
+    pub fn strips_bytes(&self, from: u64, to: u64) -> u64 {
+        to.saturating_sub(from).div_ceil(self.stride as u64).saturating_mul(self.stored_bytes(Kind::Kv))
+    }
+
+    /// What a restore point at `to` takes with the KV strips that lead to it from the node at `from`.
+    pub fn path_bytes(&self, from: u64, to: u64) -> u64 {
+        self.strips_bytes(from, to).saturating_add(self.stored_bytes(Kind::Checkpoint))
     }
 }
 
@@ -249,6 +261,11 @@ pub struct ManifestHeader {
 }
 
 impl ManifestHeader {
+    /// The transaction number of the first frame that is appended to the snapshot.
+    pub fn after_snapshot(&self) -> u64 {
+        self.first_txn + self.snapshot_frames as u64
+    }
+
     pub fn encode(&self) -> [u8; MANIFEST_HEADER_BYTES] {
         let mut b = [0u8; MANIFEST_HEADER_BYTES];
         b[0..8].copy_from_slice(&MANIFEST_MAGIC);
@@ -307,9 +324,9 @@ pub enum Op {
 const OP_PUT: u8 = 1;
 const OP_DEL: u8 = 2;
 const OP_TOUCH: u8 = 3;
-const PUT_BYTES: usize = 120;
-const DEL_BYTES: usize = 56;
-const TOUCH_BYTES: usize = 48;
+pub(crate) const PUT_BYTES: usize = 120;
+pub(crate) const DEL_BYTES: usize = 56;
+pub(crate) const TOUCH_BYTES: usize = 48;
 
 impl Op {
     pub fn encoded_len(&self) -> usize {

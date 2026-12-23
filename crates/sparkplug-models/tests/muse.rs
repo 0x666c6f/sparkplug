@@ -519,9 +519,9 @@ fn a_rotation_where_there_should_be_none_is_refused() {
     assert!(e.contains("row of zeros"), "{e}");
 }
 
-/// From a chat request to a text, by what the artifact holds and nothing else: a stock-shaped
-/// checkpoint with its `tokenizer.json` is converted, verified and mapped; the request is rendered
-/// in the model's format with the artifact's tokenizer; the engine answers, stops at the model's end
+/// From a chat request to a text, by what the artifact holds and nothing else: a checkpoint in the
+/// shape of the release, with its `tokenizer.json`, is converted, verified and mapped; the request is
+/// rendered in the model's format with the artifact's tokenizer; the engine answers, stops at the model's end
 /// of turn, and the tokens are text again. The next turn resumes from the first.
 #[test]
 fn a_chat_request_is_answered_in_text_and_ends_with_the_turn() {

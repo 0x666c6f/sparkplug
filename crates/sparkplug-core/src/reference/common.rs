@@ -1,4 +1,6 @@
 //! Helpers shared by the reference kernels.
+use std::cmp::Ordering;
+
 use crate::backend::{Dev, SpkStepCtl, SpkWeight, SPK_ROWS_COMMIT};
 use crate::error::BackendError;
 use crate::layouts::{self, packed_int4, GroupMatrix};
@@ -21,11 +23,20 @@ impl Matrix {
     pub fn load(m: &Mem, w: &SpkWeight) -> Result<Matrix, BackendError> {
         let (n, k) = (w.n as usize, w.k as usize);
         let bytes = m.read(w.dev, w.bytes as usize)?;
+        // The shape and the size are a descriptor's: the tiles of the shape have to be there. A tile has fewer than
+        // 2^39 bytes and a tensor fewer than 2^28 tiles, so the product is one of 64 bits.
+        let tiles = |stride: u64, what: &str| {
+            if (bytes.len() as u64) < (n / 16) as u64 * stride {
+                invalid(format!("{what} weight shorter than its shape"))
+            } else {
+                Ok(())
+            }
+        };
         match TensorFormat::from_u16(w.format as u16) {
-            Some(TensorFormat::Int4G32T16) => Ok(Matrix::Group(layouts::int4_decode(&bytes, n, k))),
-            Some(TensorFormat::Mxfp8T16) => Ok(Matrix::Group(layouts::mxfp8_decode(&bytes, n, k))),
+            Some(TensorFormat::Int4G32T16) => tiles(layouts::int4_stride(k as u64), "INT4").map(|()| Matrix::Group(layouts::int4_decode(&bytes, n, k))),
+            Some(TensorFormat::Mxfp8T16) => tiles(layouts::mxfp8_stride(k as u64), "MXFP8").map(|()| Matrix::Group(layouts::mxfp8_decode(&bytes, n, k))),
             Some(TensorFormat::RawBf16) => {
-                if bytes.len() < n * k * 2 {
+                if (bytes.len() as u128) < n as u128 * k as u128 * 2 {
                     return invalid("BF16 weight shorter than its shape");
                 }
                 Ok(Matrix::Dense { n, k, w: layouts::bf16_decode(&bytes[..n * k * 2]) })
@@ -124,6 +135,13 @@ pub fn dot_lanes64(a: &[f32], b: &[f32]) -> f32 {
     v[0]
 }
 
+/// The order of a sort with the largest number first and every NaN last, after −∞ too. `partial_cmp` has no place for a
+/// NaN, and to take it for the equal of every number is no order: 1 would equal it and it 2, but 1 is not 2. A sort by
+/// that leaves numbers in the wrong places, or panics.
+pub fn larger_first(a: f32, b: f32) -> Ordering {
+    b.partial_cmp(&a).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
 /// `x · rsqrt(mean(x²) + eps) · w`.
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
@@ -182,5 +200,33 @@ pub fn selected_rows(m: &Mem, rows: u32, row_sel: u32, ctl: Dev) -> Result<Vec<u
         Ok(vec![c.commit_row as usize])
     } else {
         Ok((0..rows as usize).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compared as their places in a list are, all pairs of it: that is an order, whatever the values.
+    #[test]
+    fn larger_first_puts_every_nan_behind_minus_infinity() {
+        let places = [
+            vec![f32::INFINITY],
+            vec![f32::MAX],
+            vec![1.0],
+            vec![f32::from_bits(1)],
+            vec![0.0, -0.0],
+            vec![-f32::from_bits(1)],
+            vec![-1.0],
+            vec![f32::MIN],
+            vec![f32::NEG_INFINITY],
+            [0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0xFFFF_FFFF].map(f32::from_bits).to_vec(),
+        ];
+        let all: Vec<(usize, f32)> = places.iter().enumerate().flat_map(|(at, v)| v.iter().map(move |&x| (at, x))).collect();
+        for (i, a) in &all {
+            for (j, b) in &all {
+                assert_eq!(larger_first(*a, *b), i.cmp(j), "{a:?} ({:#x}) and {b:?} ({:#x})", a.to_bits(), b.to_bits());
+            }
+        }
     }
 }

@@ -110,14 +110,32 @@ class Launches(unittest.TestCase):
                     self.assertEqual(plan.drafts_made(fake_export.play(Step(Shape(*shape), build))), shape[2], shape)
 
     def test_recorded_prefill(self):
+        """In these passes each of the 32 mixers still had a launch for its records and one for the recurrence."""
         for rows, mtp, start, launches in [(4960, True, 0, 865), (4961, False, 0, 858), (33, False, 4961, 626), (5294, True, 0, 881), (5953, True, 0, 929), (7253, True, 0, 1009)]:
-            self.assertEqual(len(Prefill(rows, mtp, start).launches), launches, rows)
+            self.assertEqual(len(Prefill(rows, mtp, start).launches) + 32, launches, rows)
 
     def test_calls_do_not_depend_on_the_streams(self):
         """A step program is one list of calls, however many slots it serves; only their launches grow."""
         for build in TODAY, B809F2A, K11_BY_ENTRY:
             calls = {tuple((c.lane, c.block, c.what) for c in Step(Shape(n, 2, 2), build).calls) for n in range(1, 9)}
             self.assertEqual(len(calls), 1)
+
+    def test_an_audited_step(self):
+        """device.rs splits a call with the whole head by entry, and the screen in the call goes with it. The plan had one
+        screen for all entries, behind all the whole heads."""
+        entry = "k_linear_u4_rows<2>", "k_head_post", "k_head_screen<2>", "k_head_collect", "k_head_order", "k_rescore_u4"
+        for build in TODAY, HEADS_BY_ENTRY:
+            steps = [Step(Shape(8, 1, 1, head), build) for head in ("audit", "full", "screen")]
+            audited, whole, screen = (next(c for c in step.calls if c.block == "head") for step in steps)
+            self.assertEqual([x.kernel for x in audited.launches], [*entry] * 8)
+            self.assertEqual((audited.once, audited.read), (whole.once + screen.once, 8 * (whole.once + screen.once)))
+            self.assertEqual(*([c for c in step.calls if c.block != "head"] for step in steps[::2]))
+
+    def test_only_who_samples_looks_at_the_logits(self):
+        """Without the screen K14 makes a pre-pass over them. The plan had one in front of its verification too."""
+        for drafts, what in (2, "sample"), (-1, "sample + verify"):
+            step = Step(Shape(2, 2, drafts, "full"))
+            self.assertEqual([c.what for c in step.calls for x in c.launches if x.kernel == "k_pick_parts"], [what] * 2)
 
     def test_side_lane(self):
         step = Step(Shape(8, 2, 2))
@@ -337,6 +355,32 @@ class AgainstAnExport(unittest.TestCase):
         for step in "1 x 8 rows, 7 drafts", "1 x 6 rows, 5 drafts", "1 x 8 rows, no drafts", "4 x 6 rows, no drafter", "3 x 8 rows, 2 drafts":
             self.assertRegex(out, rf"(?m)^{step} +1 ")
 
+    def test_a_run_with_audited_steps(self):
+        """By default every 128th step computes the whole head as well (--head-audit), so a run of that many was not as
+        planned. A whole head in the drafter, as builds without its screen have one, does not make an audit."""
+        for shape, name in ((1, 2, 2), "1 x 3 rows, 2 drafts"), ((8, 1, 1), "8 x 2 rows, 1 draft"), ((1, 7, 0), "1 x 8 rows, no drafts"), ((4, 0, -1), "4 x 1 row, no drafter"):
+            for build in TODAY, replace(TODAY, draft_screen=False), replace(TODAY, heads="by entry"):
+                with self.subTest(name, build=str(build)):
+                    self.path.unlink(missing_ok=True)
+                    status, out = self.check(self.steps(shape, (*shape, "audit"), shape, build=build))
+                    self.assertEqual(status, 0, out)
+                    self.assertIn("3 steps, 3 as planned", out)
+                    self.assertRegex(out, rf"(?m)^{name} +2 ")
+                    self.assertRegex(out, rf"(?m)^{name}, audited +1 ")
+
+    def test_the_trace_cut_off_an_audited_step(self):
+        """Every entry has a boundary kernel of its own there, so the step may lack the heads of the others."""
+        kernels = self.steps((8, 1, 1), (8, 1, 1, "audit"))
+        ends = [i for i, k in enumerate(kernels) if k.name == "k_head_order"]
+        self.assertEqual(len(ends), 1 + 8)
+        for ran in ends[1] - 1, ends[1] + 1, ends[2] - 1, ends[8] + 1, ends[8] + 20:
+            with self.subTest(ran):
+                self.path.unlink(missing_ok=True)
+                status, out = self.check(kernels[:ran])
+                self.assertEqual(status, 0, out)
+                self.assertIn("1 steps, 1 as planned", out)
+                self.assertIn(f"{ran - 795} in steps cut off by the trace", out)
+
     def test_a_step_no_build_has(self):
         """It does not keep the others from being planned."""
         odd = [k._replace(name="k_new") if i == 40 else k for i, k in enumerate(self.steps((4, 2, 2)))]
@@ -404,6 +448,87 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("1 steps, 1 as planned", out)
         self.assertIn("40 in steps cut off by the trace", out)
 
+    def test_a_step_the_trace_cut_off_in_the_drafter(self):
+        """It has the boundary kernel, so it was one more step, and a run of good steps was not as planned."""
+        kernels = self.steps((1, 2, 2), (1, 2, 2))
+        step = Step(Shape(1, 2, 2))
+        side = [i for i, c in enumerate(step.call_of_each) if c.block == "draft 1" and c.forked and c.lane == "side"]
+        main = [i for i, c in enumerate(step.call_of_each) if c.block == "draft 1" and c.forked and c.lane == "main"]
+        self.assertEqual((side[-1] + 1, kernels[569 + 504].name), (main[0], "k_head_order"))
+        # What had ended: so many kernels, or in the last fork the first ones of either lane.
+        cuts = [range(n) for n in (505, 506, 510, side[0], side[-1], main[-1], 568)]
+        cuts += [[*range(side[n]), *main[:m]] for n, m in ((0, 1), (3, 2), (len(side) - 1, len(main)))]
+        for ran in cuts:
+            with self.subTest(len(ran)):
+                self.path.unlink(missing_ok=True)
+                status, out = self.check(kernels[:569] + [kernels[569 + i] for i in ran])
+                self.assertEqual(status, 0, out)
+                self.assertIn("1 steps, 1 as planned", out)
+                self.assertIn(f"{len(ran)} in steps cut off by the trace", out)
+                self.assertNotIn("NOT AS PLANNED", out)
+
+    def test_a_step_the_trace_cut_off_between_two_samplers(self):
+        """K14 runs once for each entry. After two of eight the step has the kernels of one of two streams, whose windows
+        have as many rows together, but for template arguments or blocks: it was one more step, and not as planned."""
+        for shape in (8, 1, 1), (4, 2, 0), (4, 3, 3):
+            kernels = self.steps((1, 2, 2), shape)
+            samplers = [i for i, k in enumerate(kernels) if k.name == "k_sample_verify"][2:][: shape[0]]
+            for last in samplers[:-1]:  # behind all of them it is a whole step without a drafter, for all one can see
+                with self.subTest(shape, samplers=last - samplers[0] + 1):
+                    self.path.unlink(missing_ok=True)
+                    status, out = self.check(kernels[: last + 1])
+                    self.assertEqual(status, 0, out)
+                    self.assertIn("1 steps, 1 as planned; build: today's source\n", out)
+                    self.assertNotIn("not all their grids and blocks", out)
+
+    def test_a_step_without_drafts_or_of_a_trial_that_the_trace_cut_off(self):
+        """Its drafter only stores the KV rows, so K14 verifies at another place; there may be none at all. And the last step
+        is held to no more than the others were."""
+        for drafts in 0, -1:
+            kernels = self.steps((8, 1, 1), (8, 1, drafts))
+            status, out = self.check(kernels[:-3])
+            self.assertEqual(status, 0, out)
+            self.assertIn("1 steps, 1 as planned", out)
+            self.path.unlink()
+        two = self.steps((1, 2, 2), (1, 2, 2))[:-3]
+        trial = [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in two]
+        status, out = self.check(trial)
+        self.assertEqual(status, 0, out)
+        self.assertIn("1 steps, 1 as planned", out)
+        self.path.unlink()
+        self.assertEqual(self.check(two[:569] + trial[569:])[0], 1)
+
+    def test_a_last_step_that_went_wrong_is_not_cut(self):
+        """The trace ends once: nothing runs behind what it lost."""
+        kernels = self.steps((1, 2, 2), (1, 2, 2))
+        side, main, side1, main1 = ([569 + i for i, c in enumerate(Step(Shape(1, 2, 2)).call_of_each) if (c.block, c.forked, c.lane) == (block, True, lane)] for block in ("draft 0", "draft 1") for lane in ("side", "main"))
+        for name, ran in {
+            "a kernel of the drafter is missing": [*range(569 + 520), *range(569 + 521, 1138)],
+            "the end of a side lane is, and the main one went on behind the fork": [*range(side[-1]), *range(main[0], main[-1] + 2)],
+            "it is, and one of the main lane": [*range(side1[-1]), main1[0], main1[2]],
+            "it is, and all up to the next fork's main lane": [*range(side[-1]), *main, main1[0]],
+            "the last kernel in front of a fork is, and all of its side lane": [*range(side1[0] - 1), *main1[:2]],
+            "the end of the step before the last is": [*range(560), *range(569, 1138)],
+            "the end of both is": [*range(560), *range(569, 569 + 560)],
+        }.items():
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                status, out = self.check([kernels[i] for i in ran])
+                self.assertEqual(status, 1, out)
+                self.assertIn("NOT AS PLANNED", out)
+        self.path.unlink()
+        other = [k._replace(name="k_new") if i == 569 + 530 else k for i, k in enumerate(kernels[: 569 + 540])]
+        self.assertEqual(self.check(other)[0], 1)
+
+    def test_no_step_but_one_the_trace_cut_off(self):
+        cut = self.steps((1, 2, 2))[:530]
+        status, out = self.check(cut)
+        self.assertEqual(status, 2, out)
+        self.assertIn("no whole decode step", out)
+        self.path.unlink()  # with other kernels it went wrong, cut or not: there is no other step that has them too
+        status, out = self.check([k._replace(name="k_gdp_step<16,9>") if k.name == "k_gdp_step<16,3>" else k for k in cut])
+        self.assertEqual(status, 1, out)
+
     def test_a_step_that_lost_the_boundary(self):
         """It is not cut off if others follow. It was left out, and what was left was as planned."""
         kernels = self.steps((1, 2, 2), (1, 2, 2), (1, 2, 2))
@@ -428,6 +553,18 @@ class AgainstAnExport(unittest.TestCase):
             self.assertIn(says or "others, not compared", out)
             self.assertEqual("prefill as planned" in out, says is not None)
 
+    def test_prefill_of_any_length_from_any_position(self):
+        """A pass of no more rows than a step has was among `others, not compared`, and so was one that starts so far below
+        the indexer's 2,048 positions that only its first groups of rows do without a scan."""
+        for start in 0, 1, 1536, 1750, 1792, 2047, 2048, 5000:
+            for rows in 1, 5, 20, 32, 33, 256, 300, 1024, 2100:
+                with self.subTest(start=start, rows=rows):
+                    kernels = fake_export.eager(Prefill(rows, rows % 2 == 0, start))
+                    self.assertEqual(plan.prefill_passes(kernels), ([(rows, rows % 2 == 0, len(kernels))], Counter()))
+        self.assertEqual(plan.prefill_passes(fake_export.eager(Prefill(4961, start=-256)))[0], [])  # and none before the text
+        two = fake_export.eager(Prefill(1024)) + fake_export.eager(Prefill(1024, start=1536), at=10**5, correlation=10**4)
+        self.assertEqual(plan.prefill_passes(two[:609] + two[610:])[0], [(1024, True, 609)])  # the second lacks a kernel
+
     def test_refuses_an_export_without_the_boundary(self):
         kernels = [k for k in self.steps((1, 2, 2)) if k.name != "k_head_order"]
         status, out = self.check(kernels)
@@ -440,6 +577,19 @@ class AgainstAnExport(unittest.TestCase):
         status, out = self.check(fake_export.eager(Prefill(100)), graph_nodes=False)
         self.assertEqual(status, 2)
         self.assertIn("--cuda-graph-trace=node", out)
+
+    def test_an_export_that_cannot_be_read_keeps_no_other_back(self):
+        """It ended the run. The ones after it were not compared, and nothing said so."""
+        steps = self.steps((1, 2, 2))
+        good, odd, cut, none = (self.path.with_name(f"{name}.sqlite") for name in ("good", "odd", "cut", "none"))
+        fake_export.write(good, steps)
+        fake_export.write(odd, [k for k in steps if k.name != "k_expert_reduce"])
+        cut.write_bytes(good.read_bytes()[:5000])
+        status, out = run("--check", cut, odd, none, good)
+        self.assertEqual(status, 2, out)
+        for says in f"plan: {cut}: ", f"{odd}: 1 steps, 0 as planned", f"plan: {none}: no such file", f"{good}: 1 steps, 1 as planned":
+            self.assertIn(says, out)
+        self.assertEqual([run("--check", *paths)[0] for paths in ((odd, good), (good, odd), (good, good), (good, cut))], [1, 1, 0, 2])
 
     def test_refuses_what_is_no_export(self):
         self.assertEqual(run("--check", self.path)[0], 2)

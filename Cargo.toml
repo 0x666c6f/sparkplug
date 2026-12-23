@@ -36,7 +36,6 @@ sparkplug-core = { path = "crates/sparkplug-core" }
 sparkplug-diag = { path = "crates/sparkplug-diag" }
 sparkplug-format = { path = "crates/sparkplug-format" }
 sparkplug-cuda = { path = "crates/sparkplug-cuda" }
-sparkplug-dashboard = { path = "crates/sparkplug-dashboard" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-live = { path = "crates/sparkplug-live" }
 sparkplug-server = { path = "crates/sparkplug-server" }

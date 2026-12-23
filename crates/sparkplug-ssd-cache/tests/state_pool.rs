@@ -688,9 +688,11 @@ fn a_spill_whose_path_was_evicted_before_it_got_there_is_planned_again() {
     hand_over(&mut e, &barrier);
     barrier.open();
     e.idle();
-    // Both restore points of it: the end of the prompt hangs from the grid position before it.
+    // Both restore points of it: the end of the prompt hangs from the grid position before it. If the writer gives up
+    // the first one soon enough, the other is not begun.
     let s = e.ssd();
-    assert_eq!((s.store.txns_aborted, s.store.txns_refused, s.unsaved_slots), (2, 0, 0));
+    assert!((1..=2).contains(&s.store.txns_aborted), "{}", s.store.txns_aborted);
+    assert_eq!((s.store.txns_refused, s.unsaved_slots), (0, 0));
     assert!(s.store.evicted_checkpoints > 0);
     let mut e = e.restart();
     assert_eq!(e.request(&next, &[]), 1_199);
@@ -760,6 +762,33 @@ fn a_spill_there_is_no_room_for_is_given_up_and_stays_counted() {
     assert!(monitor.has_work());
     e.idle();
     assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![960, 999, 1_088, 1_099], 0));
+}
+
+/// As long as the drive is full, all that is unsaved is tried again and again. That must not cost a copy of it each time.
+#[test]
+fn what_the_writer_has_refused_is_not_copied_any_further() {
+    // The writer sees that the drive is full when it gets the first chunk. That the budget has room for the conversation
+    // and for nothing else, not even the manifest, it sees before that.
+    let all_of_it = Engine::new().cache().layout().path_bytes(0, 8_960);
+    for (free, budget) in [(1 << 20, 64 << 20), (64 << 20, all_of_it)] {
+        let mut setup = Setup { anchor_interval: 1 << 20, ..Setup::default() };
+        setup.pool.capacity_tokens = 16_384;
+        (setup.ssd.min_free_bytes, setup.ssd.budget_bytes) = (1 << 20, budget);
+        let chunk = setup.ssd.chunk_bytes;
+        let mut e = Engine::with(setup);
+        e.fs.set_capacity(free);
+        e.request(&stream(1, 9_000), &[]);
+        e.device.read.clear();
+        while let Some(wait) = e.unit() {
+            std::thread::sleep(wait);
+            // A writer that keeps up.
+            assert!(e.cache().flush(WAIT));
+        }
+        let s = e.ssd();
+        assert_eq!((s.store.txns_refused, s.unsaved_slots, s.store.writes_disabled), (2, 1, false), "planned twice");
+        let copied: u64 = e.device.read.iter().map(|r| r.1).sum();
+        assert!(copied > 0 && copied <= 2 * 2 * chunk && all_of_it > 8 * chunk, "{copied} B in chunks of {chunk} B");
+    }
 }
 
 /// Whoever serves for weeks sees a full drive come and go. What was refused meanwhile is saved without a
@@ -950,11 +979,53 @@ fn a_store_for_slots_of_another_geometry_is_refused() {
     assert!(matches!(SsdStatePool::new(pool, cache, &setup.ssd), Err(SsdCacheError::Config(_))));
 }
 
+/// What the pool `wrap` makes of `inner` restores of `prompt`, asked twice, and whether it is the pool alone:
+/// it has no monitor and no store, and nothing to do while the engine is idle.
+fn passes_through<P: StatePool>(g: StateGeometry, wrap: impl FnOnce(HostStatePool) -> SsdStatePool<P>, device: &mut Device) -> (Vec<Position>, bool) {
+    let mut pool = wrap(HostStatePool::new(g, Setup::default().pool, device).unwrap());
+    let prompt = stream(1, 300);
+    let mut restored = vec![];
+    for _ in 0..2 {
+        let mut lease = pool.acquire(&prompt, UseAndStore, device).unwrap();
+        let at = lease.restored_to;
+        restored.push(at);
+        pool.commit(&mut lease, &prompt[at as usize..], 300);
+        pool.release(lease, Outcome::Ok);
+        assert_eq!(pool.maintain(device), None);
+    }
+    (restored, pool.monitor().is_none() && pool.cache().is_none())
+}
+
+/// A restore writes its checkpoint into the ring entry after the slot's current one. A dense model that keeps
+/// the K and V of its windowed layers in a ring has state, in a ring of one entry. Like an architecture without
+/// state it goes on without the SSD prefix cache, and is not refused the start: neither where the pool opens
+/// the directory, which it then leaves alone, nor where it is given a store that is open already.
 #[test]
-fn a_restore_needs_a_second_ring_entry() {
-    let mut setup = Setup::default();
-    setup.geometry.ring_entries = 1;
-    assert!(matches!(Engine::try_on(SimFs::new(), setup), Err(SsdCacheError::Config(_))));
+fn a_state_ring_of_one_entry_goes_on_without_the_ssd_prefix_cache() {
+    let one_entry = StateGeometry { ring_entries: 1, ..geometry() };
+    let stateless = StateGeometry { recurrent_bytes: 0, ..geometry() };
+    for g in [one_entry, stateless] {
+        let mut device = Device::new();
+        let (alone, _) =
+            passes_through(g, |inner| SsdStatePool::open(inner, Path::new("/nowhere"), &names(&geometry()), Setup::default().ssd).unwrap().0, &mut device);
+        assert_eq!(alone[0], 0, "{g:?}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let mut report = None;
+        let open = |inner| {
+            let (pool, r) = SsdStatePool::open(inner, &dir, &names(&g), Setup::default().ssd).unwrap();
+            report = Some(r.is_none());
+            pool
+        };
+        assert_eq!(passes_through(g, open, &mut device), (alone.clone(), true), "{g:?}");
+        assert!(report == Some(true) && !dir.exists(), "{g:?}");
+
+        let setup = Setup::default();
+        let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(DIR), &names(&g), setup.ssd.clone()).unwrap();
+        let given = |inner| SsdStatePool::new(inner, cache, &setup.ssd).unwrap();
+        assert_eq!(passes_through(g, given, &mut device), (alone, true), "{g:?}");
+    }
 }
 
 #[test]

@@ -774,7 +774,7 @@ impl<W: Sink> PackWriter<W> {
             self.hasher.update(&ZEROS[..n]);
             gap -= n as u64;
         }
-        self.hasher.update(data);
+        self.hasher.update_rayon(data);
         self.hashed_to = offset + data.len() as u64;
         if data.is_empty() {
             return Ok(());
@@ -1260,7 +1260,8 @@ impl<'a> PackView<'a> {
         if !h.has_records() {
             return if h.records_blake3 == blake3_of(&[]) { Ok(()) } else { Err(PruneError::Checksum("records_blake3".into())) };
         }
-        if blake3_of(slice(b, h.records_offset, h.records_end - h.records_offset, "records region")?) != h.records_blake3 {
+        let records = slice(b, h.records_offset, h.records_end - h.records_offset, "records region")?;
+        if blake3::Hasher::new().update_rayon(records).finalize().as_bytes()[..] != h.records_blake3 {
             return Err(PruneError::Checksum("records_blake3".into()));
         }
         need_zero(b, h.index_end, h.records_offset, "before the records")?;

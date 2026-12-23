@@ -255,7 +255,7 @@ _Avoid_: checkpoint (that is the upstream SafeTensors input), model file, weight
 (1) The upstream SafeTensors distribution of the model, input to the converter. (2) A GDP checkpoint — always written in full where the two could be confused.
 
 **Section**:
-A 2 MiB-aligned contiguous range of an artifact holding tensors that are loaded and advised as a unit.
+A contiguous range of an artifact with an entry in its section table. A payload section begins on a 2 MiB boundary and holds tensors that are loaded and advised as a unit; a metadata section lies in the index region before them.
 _Avoid_: segment, chunk, shard (a shard is an upstream SafeTensors file)
 
 **Tile**:
@@ -303,7 +303,7 @@ One trunk pass during decode over a window, followed by head, sampling, verifica
 _Avoid_: iteration, forward, tick
 
 **Tick**:
-One round of the engine thread: one prefill pass for one request that still has prompt to read, or for a few that have little, then a decode step for every decoding request — together they form one batch.
+One round of the engine thread: one prefill pass for one request that still has prompt to read, or for a few that have little, then a decode step for every decoding request, in one batch or in a few.
 
 **Batch**:
 The decoding slots of one tick that share a step program, B of them (at most 16), run by the step graph captured for that B. The engine picks its K, or it is fixed: K = 2 up to B = 3, K = 1 above.
@@ -332,7 +332,7 @@ The number of draft tokens a window holds (0 to 7). `--mtp-k` (default 2) is the
 _Avoid_: MTP depth (the checkpoint's `depth` field means something else), speculative length
 
 **Draft**:
-A token proposed for a future position by a drafter: the MTP drafter, or a host drafter that copies how a repeated text went on.
+A token proposed for a future position: by the MTP drafter, by a host drafter that copies how a repeated text went on, or by a constraint that leaves only one token.
 _Avoid_: speculative token, guess
 
 **Verification**:
@@ -435,7 +435,7 @@ What is kept of finished requests so that a later request sharing a token prefix
 _Avoid_: KV cache, session cache, context cache
 
 **Prefix hit**:
-A request whose prompt shares a non-empty token prefix with a slot.
+A request that resumes from a cached prefix of its prompt instead of starting cold. One that shares too few tokens to reach a restore point is a miss.
 
 **Restore point**:
 A position a prefix can be resumed from, because a GDP checkpoint of it is kept. A prefix hit resumes from the latest one not beyond the shared prefix.
@@ -492,7 +492,7 @@ The ordered list of accepted requests waiting for a free slot.
 _Avoid_: scheduler, batcher
 
 **Active request**:
-A request the engine is currently prefilling or decoding; there are up to `--max-concurrency` at once.
+A request the engine has admitted and not finished: it prefills, decodes, or waits for a prefix that another one is reading. There are up to `--max-concurrency` at once.
 
 **Reasoning**:
 Text the model emits between `[THINK]` and `[/THINK]`, returned separately from content.
@@ -534,6 +534,9 @@ _Avoid_: goal, target (targets are aspirations; gates are binding)
 
 **`[MEASURED]`**:
 A number read from a file or instrument on Spark A; always followed by its source.
+
+**`[MEASURED-CPU]`**, **`[MEASURED-COMPILE]`**:
+A measurement that needed no GPU: of a program or a test on the CPU of Spark A, or what the compiler says of a kernel (registers, spills, instructions). Neither is the time of a kernel.
 
 **`[ESTIMATE]`**:
 A projection derived from measured numbers; always followed by its derivation.

@@ -10,11 +10,12 @@ import dataclasses
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from unittest import mock
 
 import numpy as np
@@ -69,6 +70,8 @@ class TestConfig(unittest.TestCase):
             "batch_size": (0,),
             "epochs": (0,),
             "max_seq_len": (1,),
+            "long_sequences": ("", "cut", None),
+            "count_prompt_rows": (None, 1, "no"),
             "log_every": (-1,),
             "save_every": (-1,),
         }.items():
@@ -93,29 +96,39 @@ class _WithShards(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.out = self.root / "out"
-        self.stderr = ""
+        self.stdout = self.stderr = ""
 
-    def shard(self, seqs: int, folder: str = "train", length: int = 10, seed: int = 0, **others: Any) -> Path:
-        """Sequence i begins with token i."""
+    def shard(
+        self,
+        seqs: int,
+        folder: str = "train",
+        length: Union[int, Sequence[int]] = 10,
+        seed: int = 0,
+        prompts: Optional[Sequence[int]] = None,
+        name: str = "shard_0000.e3hs",
+        **others: Any,
+    ) -> Path:
+        """Sequence i begins with token i, and with a prompt of prompts[i] tokens if the shard is to say where its prompts end."""
         rng, top_k = np.random.default_rng(seed), 4
         writer = ShardWriter(**{"d_model": TINY.d_model, "top_k": top_k, "taps": TINY.taps, **others})
-        for i in range(seqs):
+        for i, length in enumerate([length] * seqs if isinstance(length, int) else length):
             writer.add_sequence(
                 np.concatenate([[i], rng.integers(0, TINY.vocab, length - 1)]),
                 rng.standard_normal((length, 3, writer.d_model)).astype(np.float32),
                 rng.integers(0, TINY.vocab, (length, top_k)),
                 -np.sort(-rng.standard_normal((length, top_k)), axis=1),
+                prompt_len=None if prompts is None else prompts[i],
             )
-        return writer.write(self.root / folder / "shard_0000.e3hs")
+        return writer.write(self.root / folder / name)
 
     def train(self, val: bool = False, out: Optional[Path] = None, call: Dict[str, Any] = {}, **settings: Any) -> Path:
         cfg = HassConfig(**{**self.SETTINGS, **settings})
         call = {"train_dir": self.root / "train", "val_dir": self.root / "val" if val else None, "output_dir": out or self.out, **call}
-        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, contextlib.redirect_stdout(io.StringIO()) as stdout:
             try:
                 return train(cfg, **call)
             finally:
-                self.stderr = err.getvalue()
+                self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
 
     def files(self) -> Dict[str, bytes]:
         return {p.name: p.read_bytes() for p in self.out.iterdir()}
@@ -176,8 +189,41 @@ class TestRefusals(_WithShards):
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 self.train()
             self.assertFalse(self.out.exists())
-        self.shard(4, length=TINY.idx_topk + 2)
-        self.train(max_seq_len=TINY.idx_topk + 1)  # which cuts them to what the rollout can take
+
+    def test_sequences_that_are_too_long_are_refused_or_cut_or_left_out_as_the_run_is_told(self) -> None:
+        """A run used to cut them to max_seq_len tokens without a word, and with them most of what the trunk wrote."""
+        long = TINY.idx_topk + 1
+        self.shard(4, length=[long, 10, 12, 9])
+        self.shard(3, folder="val", length=[long + 5, 10, 11])
+        with self.assertRaisesRegex(ValueError, f"{self.root / 'val'}: 1 of 3 sequences are longer"):
+            self.train(val=True, max_seq_len=long)
+        self.shard(6, length=[long + 1, 10, long + 3, 12, long, 9])
+        with self.assertRaisesRegex(ValueError, f"{self.root / 'train'}: 2 of 6 sequences are longer than max_seq_len={long}, the longest of {long + 3}"):
+            self.train(max_seq_len=long)
+        with self.assertRaisesRegex(ValueError, f"max_seq_len can be {long} at most, and long_sequences says"):
+            self.train()  # 1,024 tokens are more than the rollout takes
+        self.assertFalse(self.out.exists())
+
+        read: List[int] = []
+
+        def step(model: Any, hooks: Any, batch: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            read.extend(batch["mask"].sum(dim=1).tolist())
+            return hass_unroll_step(model, hooks, batch, *args, **kwargs)
+
+        with mock.patch.object(train_hass, "hass_unroll_step", side_effect=step):
+            self.train(max_seq_len=long, long_sequences="truncate", ss_end=0.0)
+        self.assertEqual(sorted(read), sorted([long, 10, long, 12, long, 9]))
+        self.assertRegex(self.stderr, rf"\[data\] .*train: 2 sequences of more than max_seq_len={long} tokens are cut to their first tokens. That takes 4 tokens, 4\.7% of what the set has")
+        read.clear()
+        with mock.patch.object(train_hass, "hass_unroll_step", side_effect=step):
+            self.train(max_seq_len=long, long_sequences="skip", out=self.root / "skipped", ss_end=0.0)
+        self.assertEqual(sorted(read), sorted([10, 12, long, 9]))
+        self.assertRegex(self.stderr, rf"2 sequences of more than max_seq_len={long} tokens are left out. That takes {2 * long + 4} tokens")
+        self.shard(4, length=[long, 10, 12, 9])
+        self.train(max_seq_len=long, out=self.root / "whole")
+        self.assertNotIn("max_seq_len", self.stderr)  # Nothing to say where nothing is left out.
+        with self.assertRaisesRegex(ValueError, "long_sequences must be one of error, truncate, skip, not 'cut'"):
+            self.train(long_sequences="cut")
 
     def test_a_validation_set_without_a_chain_is_refused_before_hours_of_training(self) -> None:
         self.shard(4)
@@ -185,6 +231,18 @@ class TestRefusals(_WithShards):
         with mock.patch.object(train_hass, "hass_unroll_step") as step, self.assertRaisesRegex(ValueError, "k_steps=8"):
             self.train(val=True, k_steps=8, step_weights=(1.0,) * 8)
         step.assert_not_called()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write everywhere")
+    def test_a_directory_that_takes_no_files_is_found_out_before_hours_of_training(self) -> None:
+        """As one that a container made, as root, for the run before."""
+        self.shard(4)
+        self.out.mkdir()
+        self.out.chmod(0o555)
+        for save_every in (1, 0):
+            with self.subTest(save_every=save_every), mock.patch.object(train_hass, "hass_unroll_step", side_effect=hass_unroll_step) as step:
+                with self.assertRaisesRegex(PermissionError, str(self.out)):
+                    self.train(save_every=save_every)
+                step.assert_not_called()
 
     def test_calls_that_make_no_sense(self) -> None:
         self.shard(4)
@@ -200,6 +258,168 @@ class TestRefusals(_WithShards):
         with self.assertRaisesRegex(ValueError, "batch_size must be at least 1"):
             self.train(batch_size=0)
         self.assertFalse(self.out.exists())
+
+
+class TestPromptRows(_WithShards):
+    """Shards of version 2 say how many tokens of each sequence the trunk was given. The engine drafts from the last row
+    of such a prompt and from every row behind it, and a run counts those chains alone."""
+
+    LENGTHS, PROMPTS = [12, 9, 14, 10, 11, 8, 13, 9], [4, 0, 9, 10, 1, 3, 6, 2]
+
+    def seen(self, **settings: Any) -> List[Dict[str, Any]]:
+        """What hass_unroll_step is given, batch by batch, in a run of one epoch."""
+        batches: List[Dict[str, Any]] = []
+
+        def step(model: Any, hooks: Any, batch: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            batches.append(batch)
+            return hass_unroll_step(model, hooks, batch, *args, **kwargs)
+
+        with mock.patch.object(train_hass, "hass_unroll_step", side_effect=step):
+            self.train(**settings)
+        return batches
+
+    def test_a_run_is_told_where_the_prompts_end_and_says_what_it_counts(self) -> None:
+        self.shard(8, length=self.LENGTHS, prompts=self.PROMPTS)
+        batches = self.seen(ss_end=0.0)
+        self.assertNotIn("[data]", self.stderr)
+        got = {int(b["tokens"][i, 0]): int(b["prompt_len"][i]) for b in batches for i in range(2)}
+        self.assertEqual(got, dict(enumerate(self.PROMPTS)))  # Sequence i begins with token i.
+        self.assertEqual(self.metadata(self.out / FINAL)["prompt_rows"], "masked")
+        masked = (self.out / FINAL).read_bytes()
+
+        self.out = self.root / "counted"
+        batches = self.seen(ss_end=0.0, count_prompt_rows=True)
+        self.assertEqual([b for b in batches if "prompt_len" in b], [])
+        self.assertNotIn("[data]", self.stderr)  # as it was told to
+        self.assertNotIn("prompt_rows", self.metadata(self.out / FINAL))
+        self.assertNotEqual((self.out / FINAL).read_bytes(), masked)
+
+    def test_shards_without_prompt_lengths_train_as_before_and_the_run_says_so(self) -> None:
+        self.shard(8, length=self.LENGTHS)
+        self.shard(3, folder="val", length=[9, 12, 10])
+        batches = self.seen(val=True, ss_end=0.0)
+        self.assertEqual([int(b["prompt_len"].sum()) for b in batches], [0] * len(batches))
+        for folder in ("train", "val"):
+            self.assertRegex(self.stderr, rf"\[data\] .*{folder}: these shards do not say where their prompts end. The rows of the prompts count")
+        self.assertNotIn("prompt_rows", self.metadata(self.out / FINAL))
+        as_before = (self.out / FINAL).read_bytes()
+        self.out = self.root / "counted"
+        self.train(val=True, ss_end=0.0, count_prompt_rows=True)
+        self.assertEqual(self.stderr, "")
+        self.assertEqual((self.out / FINAL).read_bytes(), as_before)  # The setting changes nothing for shards like these.
+
+    def test_the_loss_of_a_step_has_no_row_of_a_prompt(self) -> None:
+        """Whatever the teacher of a prompt's rows says, the step is the same. Without the prompt lengths it is not.
+
+        Their taps stay as they are: those are what every later row attends to.
+        """
+
+        def grads(prompts: Optional[List[int]], seed: int, **settings: Any) -> "torch.Tensor":
+            path = self.shard(8, length=self.LENGTHS, prompts=prompts)
+            with MmapShard(path) as shard:
+                rng, raw = np.random.default_rng(seed), bytearray(path.read_bytes())
+                for name in ("teacher_topk_ids", "teacher_topk_logits"):
+                    array = getattr(shard, name)
+                    for start, n in zip(shard.seq_offsets.tolist(), self.PROMPTS):
+                        # The rows that only chains from within the prompt are held against: all up to the last of the prompt.
+                        rows = array[start : start + n]
+                        other = rows.copy()
+                        if name == "teacher_topk_ids":
+                            other[:] = rng.integers(0, TINY.vocab, rows.shape)
+                        else:
+                            other[:] = -np.sort(-rng.standard_normal(rows.shape), axis=1)
+                        at = rows.__array_interface__["data"][0] - shard._map.__array_interface__["data"][0]
+                        raw[at : at + rows.nbytes] = other.tobytes()
+            path.write_bytes(raw)
+            got: List["torch.Tensor"] = []
+
+            def step(optimizer: Any) -> None:
+                got.append(torch.cat([weight.grad.flatten() for weight in optimizer.param_groups[0]["params"]]))
+
+            with mock.patch.object(torch.optim.AdamW, "step", autospec=True, side_effect=step):
+                self.train(batch_size=8, k_steps=3, step_weights=(1.0,) * 3, l1_weight=1.0, ss_end=0.0, out=self.root / f"out{len(list(self.root.iterdir()))}", **settings)
+            return got[0]
+
+        self.assertEqual(float((grads(self.PROMPTS, 1) - grads(self.PROMPTS, 2)).abs().max()), 0.0)
+        self.assertGreater(float((grads(None, 1) - grads(None, 2)).abs().max()), 0.0)
+        self.assertGreater(float((grads(self.PROMPTS, 1, count_prompt_rows=True) - grads(self.PROMPTS, 2, count_prompt_rows=True)).abs().max()), 0.0)
+
+    def test_a_step_is_the_same_however_it_is_cut_into_batches(self) -> None:
+        """A row counts as much as any other of its step, also when half of the rows of a batch are a prompt's."""
+        self.shard(8, length=[17, 8, 8, 12, 9, 16, 8, 10], prompts=[5, 8, 0, 11, 1, 2, 7, 4])
+        settings = dict(kl_weight=1.0, ce_weight=1.0, cos_weight=1.0, l1_weight=1.0, k_steps=8, step_weights=(1.0,) * 8, grad_clip=np.inf, log_every=1)
+        grads, losses = [], []
+
+        def step(optimizer: Any) -> None:
+            grads.append(torch.cat([weight.grad.flatten() for weight in optimizer.param_groups[0]["params"]]))
+
+        with mock.patch.object(torch.optim.AdamW, "step", autospec=True, side_effect=step):
+            for batch_size, accum in ((8, 1), (4, 2), (2, 4), (1, 8)):
+                self.train(batch_size=batch_size, grad_accum=accum, ss_end=0.0, out=self.root / f"out{batch_size}", **settings)
+                losses.append(float(re.search(r"loss=(\S+)", self.stdout).group(1)))
+        self.assertEqual(len(grads), len(losses))
+        for grad, loss in zip(grads, losses):
+            self.assertLess(float((grad - grads[0]).norm() / grads[0].norm()), 0.01)  # what BF16 makes of the gradient
+            self.assertAlmostEqual(loss, losses[0], delta=2e-3)
+
+    def test_sets_without_a_row_behind_a_prompt_are_refused_before_hours_of_training(self) -> None:
+        self.shard(4, length=[10, 9, 12, 8], prompts=[10, 9, 12, 8])  # nothing but prompts
+        with mock.patch.object(train_hass, "hass_unroll_step") as step:
+            with self.assertRaisesRegex(ValueError, f"{self.root / 'train'}: no sequence has a token behind its prompt"):
+                self.train()
+            self.shard(4, length=[10, 9, 12, 8], prompts=[10, 9, 11, 8])  # one chain, of one pass
+            self.shard(3, folder="val", length=[10, 12, 9], prompts=[9, 11, 3])  # 2, 2 and 7 rows from which the engine drafts
+            with self.assertRaisesRegex(ValueError, f"{self.root / 'val'}: no sequence has k_steps=7 tokens behind its prompt"):
+                self.train(val=True, k_steps=7, step_weights=(1.0,) * 7)
+            step.assert_not_called()
+        self.assertFalse(self.out.exists())
+        self.train(val=True, k_steps=6, step_weights=(1.0,) * 6)  # one chain of the third sequence
+        self.out = self.root / "counted"
+        self.train(val=True, k_steps=7, step_weights=(1.0,) * 7, count_prompt_rows=True)
+
+    def test_what_a_validation_measures_is_of_the_rows_that_the_trunk_wrote(self) -> None:
+        """val_alpha of a set is that of the same set without its prompt rows' chains, counted by hand."""
+        self.shard(4)
+        path = self.shard(4, folder="val", length=[12, 9, 14, 11], prompts=[4, 0, 9, 7])
+        cfg = HassConfig(**{**self.SETTINGS, "k_steps": 3, "step_weights": (1.0,) * 3})
+        final = self.train(val=True, k_steps=3, step_weights=(1.0,) * 3)
+        model = Eagle3ThreeTapDrafter(TINY)
+        hooks = FrozenTrunkHooks.random_synthetic(TINY, torch.device("cpu"), seed=cfg.seed)
+        from safetensors.torch import load_file
+
+        model.load_base_mtp_weights(load_file(final), with_fusion=True)
+        model.eval()
+        chains, hits = 0, [0, 0, 0]
+        with MmapShard(path) as shard, torch.no_grad():
+            for i, prompt in enumerate([4, 0, 9, 7]):
+                seq = shard.get_sequence(i)
+                tokens = torch.from_numpy(seq["tokens"])[None]
+                taps = torch.from_numpy(seq["taps_u16"].view(np.int16)).view(torch.bfloat16)[None]
+                with train_hass.bf16_autocast(cfg, torch.device("cpu")):
+                    drafts = [out.drafts[0] for out in draft_rollout(model, hooks, tokens, taps, 3, 0.0)]
+                for t in range(max(prompt - 1, 0), tokens.shape[1] - 3):
+                    chains += 1
+                    for j in range(3):
+                        hits[j] += int(drafts[j][t] == seq["teacher_topk_ids"][t + 1 + j, 0])
+        self.assertEqual(chains, (12 - 3 - 3) + (9 - 3) + (14 - 3 - 8) + (11 - 3 - 6))
+        self.assertEqual(json.loads(self.metadata(final)["val_alpha"]), [round(n / chains, 4) for n in hits])
+
+    def test_shards_with_and_without_prompt_lengths_are_not_mixed(self) -> None:
+        self.shard(4, prompts=[3] * 4)
+        self.shard(4, name="shard_0001.e3hs")
+        with self.assertRaisesRegex(ValueError, "Shard header mismatch in .*shard_0001.e3hs"):
+            self.train()
+
+    def test_the_command_line_has_the_setting(self) -> None:
+        self.shard(8, length=self.LENGTHS, prompts=self.PROMPTS)
+        args = ["--output-dir", str(self.out), "--arch", "tiny", "--device", "cpu", "--train-dir", str(self.root / "train")]
+        args += ["--k-steps", "2", "--batch-size", "2", "--grad-accum", "1", "--epochs", "1", "--log-every", "0"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(args), 0)
+            self.assertEqual(self.metadata(self.out / FINAL)["prompt_rows"], "masked")
+            (self.out / FINAL).unlink()
+            self.assertEqual(main(args + ["--count-prompt-rows"]), 0)
+            self.assertNotIn("prompt_rows", self.metadata(self.out / FINAL))
 
 
 class TestSchedule(_WithShards):
@@ -232,6 +452,29 @@ class TestSchedule(_WithShards):
         self.assertEqual(epochs[:2], epochs[2:4])
         self.assertEqual(len({tuple(e) for e in epochs}), 4)
 
+    def test_a_step_is_the_same_however_it_is_cut_into_batches(self) -> None:
+        """Each row counts as much as any other of its step, in a short batch as in a long one.
+
+        The head has a row for a third of the tokens, so that the rows with a part in KL and in CE are others again. All
+        four terms weigh the same here, and the shortest sequences have no row for the last pass.
+        """
+        self.shard(8, length=[17, 8, 8, 12, 9, 16, 8, 10])
+        settings = dict(kl_weight=1.0, ce_weight=1.0, cos_weight=1.0, l1_weight=1.0, k_steps=8, step_weights=(1.0,) * 8, grad_clip=np.inf, log_every=1)
+        grads, losses = [], []
+
+        def step(optimizer: Any) -> None:
+            grads.append(torch.cat([weight.grad.flatten() for weight in optimizer.param_groups[0]["params"]]))
+
+        with mock.patch.object(torch.optim.AdamW, "step", autospec=True, side_effect=step):
+            for batch_size, accum in ((8, 1), (4, 2), (2, 4), (1, 8)):
+                # Without scheduled sampling, whose draws depend on the shape of a batch.
+                self.train(batch_size=batch_size, grad_accum=accum, ss_end=0.0, **settings)
+                losses.append(float(re.search(r"loss=(\S+)", self.stdout).group(1)))
+        self.assertEqual(len(grads), len(losses))
+        for grad, loss in zip(grads, losses):
+            self.assertLess(float((grad - grads[0]).norm() / grads[0].norm()), 0.01)  # what BF16 makes of the gradient
+            self.assertAlmostEqual(loss, losses[0], delta=2e-3)
+
     def test_the_same_seed_gives_the_same_file(self) -> None:
         self.shard(6)
         files = [self.train(seed=seed, ss_start=0.5, ss_end=0.5).read_bytes() for seed in (3, 3, 4)]
@@ -253,6 +496,21 @@ class TestMetadata(_WithShards):
         for name in steps:
             # The last validation was of another drafter, which had fewer steps.
             self.assertEqual([k for k in self.metadata(self.out / name) if k.startswith("val_")], [])
+
+
+class TestLog(_WithShards):
+    def test_what_a_run_says_is_in_its_log_at_once(self) -> None:
+        """Python keeps what goes to a file until it is some kilobytes, and those are gone with a process that is killed."""
+        self.shard(4)
+        self.shard(3, folder="val")
+        log, seen = self.root / "log", []
+
+        def save(*_: Any) -> None:
+            seen.append((log.read_text().count("loss="), log.read_text().count("[val ep")))
+
+        with open(log, "w") as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(train_hass, "_save_state", save):
+            train(HassConfig(**{**self.SETTINGS, "epochs": 2, "log_every": 1, "save_every": 1}), self.root / "train", self.root / "val", self.out)
+        self.assertEqual(seen, [(1, 0), (2, 0), (3, 1), (4, 1)])
 
 
 class TestNumbersThatAreNone(_WithShards):
@@ -348,10 +606,25 @@ class TestResume(_WithShards):
         resumed = self.train(**{**self.RUN, "save_every": 0, "log_every": 1}, call={"resume": True})
         self.assertEqual(resumed.read_bytes(), whole)
 
+    def test_a_state_from_before_a_setting_goes_on_with_what_a_run_did_then(self) -> None:
+        """A run that had no word for long sequences cut them, and one that knew of no prompts counted their rows."""
+        then = {"long_sequences": "truncate", "count_prompt_rows": True}
+        whole = self.train(**self.RUN, **then, out=self.root / "whole").read_bytes()
+        self.interrupted(5, True, **then)
+        path = self.out / STATE_FILE
+        state = torch.load(path, weights_only=True)
+        self.assertEqual({name: state["run"].pop(name) for name in then}, then)
+        torch.save(state, path)
+        with self.assertRaisesRegex(ValueError, "other long_sequences, count_prompt_rows:"):
+            self.train(**self.RUN, call={"resume": True})
+        with self.assertRaisesRegex(ValueError, "other count_prompt_rows:"):
+            self.train(**self.RUN, long_sequences="truncate", call={"resume": True})
+        self.assertEqual(self.train(**self.RUN, **then, call={"resume": True}).read_bytes(), whole)
+
     def test_only_the_same_run_goes_on(self) -> None:
         self.interrupted(5, True)
         state = (self.out / STATE_FILE).read_bytes()
-        for changed in ({"lr": 1e-3}, {"seed": 1}, {"batch_size": 1}, {"step_weights": (1.0, 0.5)}):
+        for changed in ({"lr": 1e-3}, {"seed": 1}, {"batch_size": 1}, {"step_weights": (1.0, 0.5)}, {"long_sequences": "skip"}, {"count_prompt_rows": True}):
             with self.subTest(changed), self.assertRaisesRegex(ValueError, f"other {next(iter(changed))}:"):
                 self.train(**{**self.RUN, **changed}, call={"resume": True})
         self.shard(11)
@@ -387,6 +660,19 @@ class TestResume(_WithShards):
         torch.save([1, 2], path)
         with self.assertRaisesRegex(ValueError, "not the state of a run"):
             self.train(**self.RUN, call={"resume": True})
+
+    def test_a_state_with_a_damaged_weight_is_refused(self) -> None:
+        """The bytes of a bad disk are numbers like all others, and a run would go on from them."""
+        self.interrupted(5, True)
+        path = self.out / STATE_FILE
+        whole = path.read_bytes()
+        weight = torch.load(path, weights_only=True)["model"]["mtp_linear.weight"].numpy().tobytes()
+        at = whole.index(weight) + len(weight) // 2
+        path.write_bytes(whole[:at] + bytes(4) + whole[at + 4 :])
+        with self.assertRaisesRegex(ValueError, "not the state of a run: .* is damaged"):
+            self.train(**self.RUN, call={"resume": True})
+        path.write_bytes(whole)
+        self.train(**self.RUN, call={"resume": True})
 
 
 @unittest.skipUnless(safetensors, "safetensors is not installed in this environment")
@@ -516,10 +802,35 @@ class TestCommandLine(_WithShards):
         self.assertEqual(self._main(*args, "--resume"), 0)
         self.assertEqual((self.out / FINAL).read_bytes(), whole)
 
-    @unittest.skipIf(HAS_TORCH and torch.cuda.is_available(), "this machine has a GPU")
-    def test_a_run_without_its_gpu_says_so(self) -> None:
-        self.assertEqual(self._main("--device", "cuda", "--synthetic-steps", "1"), 0)
-        self.assertIn("CUDA is not available", self.stderr)
+    def test_a_run_without_its_gpu_is_refused_and_not_moved_to_the_cpu(self) -> None:
+        """It used to go on there with a line on stderr, at a speed that no run of full size survives."""
+        self.shard(8)
+        on_shards = ["--train-dir", str(self.root / "train"), "--k-steps", "2", "--batch-size", "2", "--grad-accum", "1", "--epochs", "1"]
+        with mock.patch("torch.cuda.is_available", return_value=False), mock.patch.object(train_hass, "hass_unroll_step") as step:
+            for args in (["--device", "cuda", "--synthetic-steps", "1"], ["--device", "cuda", *on_shards], ["--device", "cuda:0", "--synthetic-steps", "1"]):
+                with self.subTest(args):
+                    self.assertEqual(self._main(*args), 2)
+                    self.assertRegex(self.stderr, r"device 'cuda(:0)?' was asked for, and CUDA is not available here")
+                    self.assertIn("--device cpu", self.stderr)
+            with self.assertRaisesRegex(ValueError, "CUDA is not available"):
+                self.train(device="cuda")
+            step.assert_not_called()
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self._main("--device", "cpu", "--synthetic-steps", "1"), 0)  # The CPU is there for who names it.
+
+    def test_a_device_that_this_machine_does_not_have_is_refused(self) -> None:
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch("torch.cuda.device_count", return_value=1):
+            self.assertEqual(train_hass.device_of("cuda:0"), torch.device("cuda:0"))
+            self.assertEqual(train_hass.device_of("cuda"), torch.device("cuda"))
+            with self.assertRaisesRegex(ValueError, "this machine has 1 GPUs"):
+                train_hass.device_of("cuda:1")
+        self.assertEqual(train_hass.device_of("cpu"), torch.device("cpu"))
+        for name in ("gpu", "", "cuda:x"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "none that PyTorch knows"):
+                train_hass.device_of(name)
+        self.assertEqual(self._main("--device", "gpu", "--synthetic-steps", "1"), 2)
+        self.assertIn("none that PyTorch knows", self.stderr)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

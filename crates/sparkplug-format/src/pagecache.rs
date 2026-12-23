@@ -8,6 +8,7 @@
 //! cache (`MmapStore`). Dirty pages are first written back (the kernel starts writeback for them),
 //! so callers drop written ranges after `sync_all`. Elsewhere than Linux this is a no-op.
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +41,36 @@ pub fn drop_file(file: &File) -> bool {
     drop_range(file, 0, 0)
 }
 
+/// Bytes that [`stream`] reads at a time.
+pub(crate) const CHUNK: usize = 8 << 20;
+
+/// Gives `[off, off + len)` of `file` to `f`, at most `chunk` bytes at a time and in their order, and drops the pages.
+/// While `f` has one piece, the next is read into the other of the two `buffers`: neither the disk nor the
+/// processor waits for the other.
+pub(crate) fn stream(file: &File, (off, len): (u64, u64), chunk: usize, buffers: &mut [Vec<u8>; 2], f: &mut (dyn FnMut(&[u8]) + Send)) -> std::io::Result<()> {
+    let read = |b: &mut Vec<u8>, pos: u64| -> std::io::Result<()> {
+        b.resize((len - pos).min(chunk as u64) as usize, 0);
+        file.read_exact_at(b, off + pos)?;
+        drop_range(file, off + pos, b.len() as u64);
+        Ok(())
+    };
+    let [now, next] = buffers;
+    if len > 0 {
+        read(now, 0)?;
+    }
+    let mut pos = 0;
+    while pos < len {
+        pos += now.len() as u64;
+        if pos < len {
+            rayon::join(|| f(now), || read(next, pos)).1?;
+            std::mem::swap(now, next);
+        } else {
+            f(now);
+        }
+    }
+    Ok(())
+}
+
 /// Bytes this process has advised away since start (observability and tests).
 pub fn dropped_bytes() -> u64 {
     DROPPED_BYTES.load(Ordering::Relaxed)
@@ -54,6 +85,33 @@ pub fn drop_calls() -> u64 {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Every byte once and in its place, however the length and the size of a piece meet. A file that ends too early
+    /// is an error, and what there was before it has been given.
+    #[test]
+    fn a_range_is_streamed_whole_and_in_order() {
+        let bytes: Vec<u8> = (0..10_000u32).flat_map(|i| (i.wrapping_mul(0x9E37_79B9) >> 8).to_le_bytes()).collect();
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&bytes).unwrap();
+        let mut buffers = [Vec::new(), Vec::new()];
+        let mut run = |off: usize, len: usize, chunk: usize| {
+            let (mut got, mut longest) = (Vec::new(), 0);
+            let r = stream(&f, (off as u64, len as u64), chunk, &mut buffers, &mut |b| {
+                got.extend_from_slice(b);
+                longest = longest.max(b.len());
+            });
+            assert!(longest <= chunk);
+            (r.is_ok(), got)
+        };
+        for off in [0, 1, 4_096] {
+            for len in [0, 1, 999, 1_000, 1_001, 2_000, 3_500, 30_000] {
+                for chunk in [1_000, 1 << 20] {
+                    assert!(run(off, len, chunk) == (true, bytes[off..off + len].to_vec()), "{len} bytes from {off} by {chunk}");
+                }
+            }
+        }
+        assert!(run(39_000, 2_500, 1_000) == (false, bytes[39_000..].to_vec()));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

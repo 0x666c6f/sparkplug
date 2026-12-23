@@ -10,7 +10,8 @@
 //!   40]], "siblings": [[3, 9]]}` ([`Census::record`]).
 //! - `--counters`: two readings of the `/metrics` of a server, sparkplug's or a vLLM: what its MTP drafter
 //!   did in between.
-//! - `--routes`: a reading taken while one stream ran, each of whose windows had `--rows` rows (3).
+//! - `--routes`: a reading taken while one stream ran, each of whose windows had as many rows as the `--rows`
+//!   behind it says (3).
 //! - `--run`: the log of a vLLM server and what came of the quality run it served meanwhile, four tasks at
 //!   a time: how often the MTP drafter is right where the text copies itself ([`AtCopies`]). The log
 //!   keeps local time, `--utc-offset` hours ahead of the run's. `--tekken`: the vocabulary.
@@ -29,7 +30,7 @@ const TASKS: usize = 4;
 const MTP: [f64; 2] = [0.676, 0.596];
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let (mut census, mut runs, mut rows, mut offset, mut tekken) = (Census::default(), vec![], 3, 0.0, None);
+    let (mut census, mut routed, mut runs, mut offset, mut tekken) = (Census::default(), vec![], vec![], 0.0, None);
     let mut args = std::env::args().skip(1);
     let mut any = false;
     while let Some(flag) = args.next() {
@@ -44,17 +45,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "--counters" => census.counted(&read(value()?)?, &read(value()?)?),
-            "--routes" => census.routed(&read(value()?)?, rows),
-            "--rows" => rows = value()?.parse::<usize>().ok().filter(|r| (1..=8).contains(r)).ok_or("--rows: 1 to 8")?,
+            "--routes" => routed.push((read(value()?)?, 3)),
+            "--rows" => routed.last_mut().ok_or("--rows goes behind the --routes it is of")?.1 = value()?.parse().map_err(|e| format!("--rows: {e}"))?,
             "--run" => runs.push((read(value()?)?, Json::parse(&read(value()?)?)?)),
             "--utc-offset" => offset = value()?.parse()?,
             "--tekken" => tekken = Some(value()?),
             _ => return Err(format!("{flag}: see the head of this example").into()),
         }
     }
+    for (metrics, rows) in &routed {
+        census.routed(metrics, *rows)?;
+    }
     if census != Census::default() {
         drafts(&census);
         routes(&census);
+    } else if any && runs.is_empty() {
+        return Err("nothing was counted: these files have no record, and no counter that moved".into());
     }
     if !runs.is_empty() {
         let tekken = std::fs::read(tekken.ok_or("--run needs --tekken")?)?;

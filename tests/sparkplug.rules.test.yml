@@ -1,6 +1,10 @@
 # What the alerts do as time passes: promtool test rules tests/sparkplug.rules.test.yml
-# test_observability.py runs this where there is a promtool. Each case looks at all alerts that fire, so one that should
-# not is noticed as well.
+# test_observability.py runs this where there is a promtool, on the path or named by PROMTOOL. Each case looks at all
+# alerts that fire, so one that should not is noticed as well, and every alert fires in one of them. Beside the server
+# that makes it fire there are others that come close and must not.
+#
+# The times are those of Prometheus 3, for which a range has no sample at its beginning. An alert with `for` is seen in
+# the last minute in which it is pending and in the first in which it fires.
 rule_files:
   - ../deploy/observability/prometheus/sparkplug.rules.yml
 evaluation_interval: 1m
@@ -14,7 +18,7 @@ tests:
       - {series: 'sparkplug_telemetry_enabled{job="sparkplug",instance="a"}', values: '1x480'}
       - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="a"}', values: '0+400x480'}
       - {series: 'sparkplug_queue_depth{job="sparkplug",instance="a"}', values: '0 2 1 0x477'}
-      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="completed"}', values: '0+3x480'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="stop"}', values: '0+3x480'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="cancelled"}', values: '0+1x480'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x480'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="failed"}', values: '0x480'}
@@ -42,6 +46,9 @@ tests:
       - {series: 'sparkplug_queue_depth{job="sparkplug",instance="b"}', values: '3x20 0 3x60'}
     promql_expr_test:
       - {eval_time: 9m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 10m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugBacklog",instance="a"}', value: 1}]
       - eval_time: 11m
         expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
         exp_samples: [{labels: '{alertname="SparkplugBacklog",instance="a"}', value: 1}]
@@ -61,6 +68,10 @@ tests:
       - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="c",le="+Inf"}', values: '7x200'}
     promql_expr_test:
       - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - {eval_time: 15m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 16m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugStreamsStall",instance="a"}', value: 1}]
       - eval_time: 20m
         expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
         exp_samples: [{labels: '{alertname="SparkplugStreamsStall",instance="a"}', value: 1}]
@@ -90,3 +101,288 @@ tests:
       - eval_time: 40m
         expr: 'count_over_time((resets(sparkplug_telemetry_spans_total{instance="a"}[10m]) - resets(sparkplug_telemetry_spans_total{instance="a"}[10m] offset 1m) > 0)[40m:1m])'
         exp_samples: [{labels: '{instance="a",job="sparkplug"}', value: 2}]
+
+  # ---------------------------------------------------------------------------- is it serving
+  # b is away for four minutes, as for a restart that loads a model, and c is nobody's sparkplug.
+  - name: a server that does not answer, one that is away for a restart, and one of another job
+    interval: 15s
+    input_series:
+      - {series: 'up{job="sparkplug",instance="a"}', values: '1x20 0x60'}
+      - {series: 'up{job="sparkplug",instance="b"}', values: '1x20 0x15 1x44'}
+      - {series: 'up{job="node",instance="c"}', values: '0x81'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugDown",instance="a"}', value: 1}]
+
+  - name: an engine that fails, and one that drains
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_engine_state{job="sparkplug",instance="a",state="ready"}', values: '1x20 0x20'}
+      - {series: 'sparkplug_engine_state{job="sparkplug",instance="a",state="failed"}', values: '0x20 1x20'}
+      - {series: 'sparkplug_engine_state{job="sparkplug",instance="b",state="draining"}', values: '0x20 1x20'}
+      - {series: 'sparkplug_engine_state{job="sparkplug",instance="b",state="failed"}', values: '0x41'}
+    promql_expr_test:
+      - {eval_time: 5m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 6m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugEngineFailed",instance="a"}', value: 1}]
+
+  # A span ends with every pass and every step. On b nobody counts them, and c has nothing to do.
+  - name: an engine that makes no progress, one that does not tell, and one that is idle
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_active_requests{job="sparkplug",instance="a"}', values: '4x80'}
+      - {series: 'sparkplug_telemetry_enabled{job="sparkplug",instance="a"}', values: '1x80'}
+      - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="a"}', values: '0+400x20 8000x59'}
+      - {series: 'sparkplug_active_requests{job="sparkplug",instance="b"}', values: '4x80'}
+      - {series: 'sparkplug_telemetry_enabled{job="sparkplug",instance="b"}', values: '0x80'}
+      - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="b"}', values: '0x80'}
+      - {series: 'sparkplug_active_requests{job="sparkplug",instance="c"}', values: '0x80'}
+      - {series: 'sparkplug_telemetry_enabled{job="sparkplug",instance="c"}', values: '1x80'}
+      - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="c"}', values: '0+400x20 8000x59'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugEngineStuck",instance="a"}', value: 1}]
+
+  # ---------------------------------------------------------------------------- what clients see
+  # On b the count is what it was when the server came into view. c turns one request away, d five within a minute, and e
+  # one every three minutes: a full queue under load, after which the client comes again. Only a goes on with it.
+  - name: requests that are turned away for minutes, a count that stands still, one rejection, a burst, and one now and then
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x21 1+1x58'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="b",outcome="rejected"}', values: '7x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="b",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="c",outcome="rejected"}', values: '0x21 1x58'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="c",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="d",outcome="rejected"}', values: '0x21 1 2 3 4 5x54'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="d",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="e",outcome="rejected"}', values: '0x21 1x11 2x11 3x11 4x11 5x10'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="e",outcome="stop"}', values: '0+3x80'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - eval_time: 13m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - eval_time: 20m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+
+  # a turns requests away for six minutes and then no more: two minutes after the last one the alert is silent again.
+  - name: requests that are turned away for a while
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x21 1+1x23 24x56'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - eval_time: 12m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - {eval_time: 13m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+
+  # ---------------------------------------------------------------------------- is it still fast
+  # A day at 10 ms a step, then 12 ms. On a the shape of 4 streams has 6000 steps an hour, and the alert names it; its shape
+  # of 8 streams is 5 % slower, which is not enough. b has 600 steps an hour, too few to judge, and c has never been faster.
+  # Half an hour of slow steps makes the last hour a tenth slower, and a quarter of an hour later the alert fires. After
+  # eleven hours the slow steps are so much of the day before that it falls silent.
+  - name: steps that get slower by a fifth, by a twentieth, on a server with little to do, and on one that was always slow
+    interval: 1m
+    input_series:
+      - {series: 'sparkplug_decode_step_by_shape_seconds_count{job="sparkplug",instance="a",streams="4",k="2",source="mtp"}', values: '0+100x2340'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_sum{job="sparkplug",instance="a",streams="4",k="2",source="mtp"}', values: '0+1x1500 1501.2+1.2x839'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_count{job="sparkplug",instance="a",streams="8",k="0",source="none"}', values: '0+100x2340'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_sum{job="sparkplug",instance="a",streams="8",k="0",source="none"}', values: '0+2x1500 3002.1+2.1x839'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_count{job="sparkplug",instance="b",streams="4",k="2",source="mtp"}', values: '0+10x2340'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_sum{job="sparkplug",instance="b",streams="4",k="2",source="mtp"}', values: '0+0.1x1500 150.12+0.12x839'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_count{job="sparkplug",instance="c",streams="4",k="2",source="mtp"}', values: '0+100x2340'}
+      - {series: 'sparkplug_decode_step_by_shape_seconds_sum{job="sparkplug",instance="c",streams="4",k="2",source="mtp"}', values: '0+1.2x2340'}
+    promql_expr_test:
+      - {eval_time: 25h, expr: 'count by (alertname, instance, streams, k, source) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - {eval_time: 25h44m, expr: 'count by (alertname, instance, streams, k, source) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 25h45m
+        expr: 'count by (alertname, instance, streams, k, source) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugStepSlower",instance="a",streams="4",k="2",source="mtp"}', value: 1}]
+      - eval_time: 26h
+        expr: 'count by (alertname, instance, streams, k, source) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugStepSlower",instance="a",streams="4",k="2",source="mtp"}', value: 1}]
+      - eval_time: 36h
+        expr: 'count by (alertname, instance, streams, k, source) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugStepSlower",instance="a",streams="4",k="2",source="mtp"}', value: 1}]
+      - {eval_time: 38h, expr: 'count by (alertname, instance, streams, k, source) (ALERTS{alertstate="firing"})', exp_samples: []}
+
+  # 65 of 100 first drafts are accepted for two hours, then 10. On b it is 10 of 100 all the time, of 600 drafts an hour,
+  # and the second drafts of a, which are mostly wrong, are nobody's concern.
+  - name: drafts that are mostly wrong, on a server with many, on one with few, and at the second position
+    interval: 1m
+    input_series:
+      - {series: 'sparkplug_mtp_drafted_total{job="sparkplug",instance="a",position="0"}', values: '0+100x180'}
+      - {series: 'sparkplug_mtp_accepted_total{job="sparkplug",instance="a",position="0"}', values: '0+65x120 7810+10x59'}
+      - {series: 'sparkplug_mtp_drafted_total{job="sparkplug",instance="a",position="1"}', values: '0+100x180'}
+      - {series: 'sparkplug_mtp_accepted_total{job="sparkplug",instance="a",position="1"}', values: '0+5x180'}
+      - {series: 'sparkplug_mtp_drafted_total{job="sparkplug",instance="b",position="0"}', values: '0+10x180'}
+      - {series: 'sparkplug_mtp_accepted_total{job="sparkplug",instance="b",position="0"}', values: '0+1x180'}
+    promql_expr_test:
+      - {eval_time: 2h, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - {eval_time: 2h30m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 2h45m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugDraftsRejected",instance="a"}', value: 1}]
+
+  # Of 128 GB: 5 are 3.9 %, 7 are 5.5 %. On c they are short for three minutes.
+  - name: memory that runs out, that is nearly out, and that is short for a moment
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="a",kind="total"}', values: '128e9x80'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="a",kind="available"}', values: '60e9x20 5e9x59'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="b",kind="total"}', values: '128e9x80'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="b",kind="available"}', values: '7e9x80'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="c",kind="total"}', values: '128e9x80'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="c",kind="available"}', values: '60e9x20 5e9x11 60e9x47'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugLowMemory",instance="a"}', value: 1}]
+
+  # a takes 20 MB more each minute. b fills its slots, 900 MB in half an hour, and stops; c holds 2 GB more for half an hour.
+  - name: a server that takes more and more memory, one that fills its slots, and one that gives it back
+    interval: 1m
+    input_series:
+      - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="a",kind="anonymous"}', values: '2000000000+20000000x200'}
+      - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="b",kind="anonymous"}', values: '2000000000+30000000x30 2900000000x169'}
+      - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="c",kind="anonymous"}', values: '2000000000x60 4000000000x29 2000000000x109'}
+    promql_expr_test:
+      - {eval_time: 1h, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - {eval_time: 1h50m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 1h51m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugMemoryGrows",instance="a"}', value: 1}]
+
+  # ---------------------------------------------------------------------------- is it right
+  # The clock of a scenario begins in 1970. a has passed its last check then, b has no known answers and never passed one,
+  # and c passes one every hour.
+  - name: a server whose self-check passes no more, one that has no known answers, and one that passes it each hour
+    interval: 1m
+    input_series:
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="a"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="a"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="b"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="b"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="c"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="c"}', values: '0x59 3600x59 7200x20'}
+    promql_expr_test:
+      - {eval_time: 59m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 1h
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}]
+      - eval_time: 2h5m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}]
+      - eval_time: 2h6m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}]
+
+  # The same on the clock of a real Prometheus (start_timestamp, which promtool 3.17 knows), for which a gauge that is still
+  # 0 is a check that passed in 1970. a has known answers and has passed none: the alert fires after its five minutes, and
+  # says 56 years. No `sparkplug serve` shows that: one with known answers listens when its first check has passed
+  # (crates/sparkplug-cli/src/serve.rs, and test_observability.py holds this to it). b has no known answers, and its 0 is
+  # nobody's concern. c passed its check at the start and each hour since. d did so at the start and never again.
+  - name: a gauge that is still 0 in this century, with and without known answers, and checks that pass and pass no more
+    interval: 1m
+    start_timestamp: 1798000000
+    input_series:
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="a"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="a"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="b"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="b"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="c"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="c"}', values: '1797999990x59 1798003590x59 1798007190x20'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="d"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="d"}', values: '1797999990x140'}
+    promql_expr_test:
+      - {eval_time: 4m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 5m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}]
+      - eval_time: 5m
+        expr: 'ALERTS_FOR_STATE{alertname="SparkplugSelfCheckOverdue"} * 0 + on (instance) group_left () (time() - sparkplug_self_check_last_pass_timestamp_seconds)'
+        exp_samples: [{labels: '{alertname="SparkplugSelfCheckOverdue",instance="a",job="sparkplug",severity="warning"}', value: 1798000300}]
+      - eval_time: 2h4m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}]
+      - eval_time: 2h6m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="d"}', value: 1}]
+
+  - name: a head screen that lost a token, which is forgotten after an hour, and a count that stands still
+    interval: 1m
+    input_series:
+      - {series: 'sparkplug_head_audit_disagreements_total{job="sparkplug",instance="a"}', values: '0x10 1x79'}
+      - {series: 'sparkplug_head_audit_disagreements_total{job="sparkplug",instance="b"}', values: '3x90'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugHeadScreenWrong",instance="a"}', value: 1}]
+      - eval_time: 1h5m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugHeadScreenWrong",instance="a"}', value: 1}]
+      - {eval_time: 1h15m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+
+  # ---------------------------------------------------------------------------- does a restart cost nothing
+  # a writes no more, b has no room for what it would save, and on c what was refused is as old as the server.
+  - name: a cache on the SSD that writes no more, one without room, and one that was refused something long ago
+    interval: 1m
+    input_series:
+      - {series: 'sparkplug_ssd_prefix_cache_writes_disabled{job="sparkplug",instance="a"}', values: '0x10 1x29'}
+      - {series: 'sparkplug_ssd_prefix_cache_txns_refused_total{job="sparkplug",instance="a"}', values: '0x40'}
+      - {series: 'sparkplug_ssd_prefix_cache_writes_disabled{job="sparkplug",instance="b"}', values: '0x40'}
+      - {series: 'sparkplug_ssd_prefix_cache_txns_refused_total{job="sparkplug",instance="b"}', values: '0x10 1+1x29'}
+      - {series: 'sparkplug_ssd_prefix_cache_writes_disabled{job="sparkplug",instance="c"}', values: '0x40'}
+      - {series: 'sparkplug_ssd_prefix_cache_txns_refused_total{job="sparkplug",instance="c"}', values: '5x40'}
+    promql_expr_test:
+      - {eval_time: 15m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 16m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugSsdCacheNotSaving",instance="a"}', value: 1}, {labels: '{alertname="SparkplugSsdCacheNotSaving",instance="b"}', value: 1}]
+
+  # ---------------------------------------------------------------------------- does it tell all
+  - name: records that are lost, which is forgotten after a quarter of an hour, and a count that stands still
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_telemetry_records_dropped_total{job="sparkplug",instance="a"}', values: '0x20 3x99'}
+      - {series: 'sparkplug_telemetry_records_dropped_total{job="sparkplug",instance="b"}', values: '4x120'}
+    promql_expr_test:
+      - {eval_time: 5m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 6m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRecordsLost",instance="a"}', value: 1}]
+      - {eval_time: 25m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+
+  # The alert says what became of the spans. Those of c all arrive.
+  - name: traces that are dropped, traces that the collector rejects, and traces that arrive
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="a",result="accepted"}', values: '0+50x80'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="a",result="dropped"}', values: '0x21 5+5x58'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="b",result="accepted"}', values: '0x80'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="b",result="rejected"}', values: '0x21 1+1x58'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="c",result="accepted"}', values: '0+50x80'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="c",result="rejected"}', values: '0x80'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="c",result="dropped"}', values: '0x80'}
+    promql_expr_test:
+      - {eval_time: 5m, expr: 'count by (alertname, instance, result) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 6m
+        expr: 'count by (alertname, instance, result) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugTracesLost",instance="a",result="dropped"}', value: 1}, {labels: '{alertname="SparkplugTracesLost",instance="b",result="rejected"}', value: 1}]

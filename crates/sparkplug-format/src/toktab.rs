@@ -1,5 +1,7 @@
 //! `META_TOKTAB` (§5.3): the tokenizer pre-parsed once by the converter, from a `tekken.json` or a
 //! Hugging Face `tokenizer.json` ([`crate::tokenizer_json`]).
+use std::collections::HashMap;
+
 use base64::Engine as _;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -145,7 +147,8 @@ impl TokTab {
     }
 
     /// Parses `tekken.json`: the first `default_vocab_size − default_num_special_tokens` vocab
-    /// entries are the regular tokens (mistral_common truncates the vocabulary the same way).
+    /// entries are the regular tokens (mistral_common truncates the vocabulary the same way). Two tokens that are
+    /// the same are refused: an encoder has to take one of the two ids, and the model was trained with the other.
     pub fn from_tekken_json(json: &[u8]) -> Result<TokTab, FormatError> {
         let tk: TekkenJson = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("tekken.json: {e}")))?;
         let cfg = &tk.config;
@@ -164,6 +167,7 @@ impl TokTab {
         let mut offsets = Vec::with_capacity(n_regular as usize + 1);
         let mut bytes = Vec::new();
         offsets.push(0u32);
+        let mut ranks: HashMap<Vec<u8>, usize> = HashMap::with_capacity(n_regular as usize);
         let b64 = base64::engine::general_purpose::STANDARD;
         for (i, v) in tk.vocab.iter().take(n_regular as usize).enumerate() {
             if v.rank as usize != i {
@@ -171,7 +175,10 @@ impl TokTab {
             }
             let tb = b64.decode(&v.token_bytes).map_err(|e| FormatError::Inventory(format!("tekken.json: vocab {i}: {e}")))?;
             bytes.extend_from_slice(&tb);
-            offsets.push(bytes.len() as u32);
+            offsets.push(u32::try_from(bytes.len()).map_err(|_| FormatError::Inventory("tekken.json: 4 GB of tokens".into()))?);
+            if let Some(first) = ranks.insert(tb, i) {
+                return Err(FormatError::Inventory(format!("tekken.json: vocab entries {first} and {i} are the same token")));
+            }
         }
         let mut specials = Vec::with_capacity(tk.special_tokens.len());
         for (i, s) in tk.special_tokens.iter().enumerate() {
@@ -180,6 +187,9 @@ impl TokTab {
             }
             if s.token_str.len() > SPECIAL_TEXT_MAX {
                 return Err(FormatError::Inventory(format!("tekken.json: special token {i} longer than {SPECIAL_TEXT_MAX} bytes")));
+            }
+            if let Some(first) = tk.special_tokens[..i].iter().position(|t| t.token_str == s.token_str) {
+                return Err(FormatError::Inventory(format!("tekken.json: special tokens {first} and {i} are both {:?}", s.token_str)));
             }
             specials.push(Special { id: s.rank, is_control: s.is_control, is_text: false, text: s.token_str.clone() });
         }
@@ -308,6 +318,22 @@ mod tests {
         assert_eq!(t.token(2), b"ab");
         assert_eq!(t.specials[1].text, "<s>");
         assert_eq!(t.pattern, r"\p{L}+|\s+");
+    }
+
+    /// Neither can be told from its twin in a prompt: one id of the two would never be used, or the wrong one always.
+    #[test]
+    fn a_token_that_is_there_twice_is_refused() {
+        let refusal = |from: &str, to: &str| {
+            let json = small_json();
+            assert_eq!(json.matches(from).count(), 1, "{from}");
+            TokTab::from_tekken_json(json.replace(from, to).as_bytes()).map(|t| t.n_regular())
+        };
+        let twice = |m: &str| Err(FormatError::Inventory(format!("tekken.json: {m}")));
+        // "YWI=" is "ab" and "Yg==" is "b".
+        assert_eq!(refusal("YWI=", "Yg=="), twice("vocab entries 1 and 2 are the same token"));
+        assert_eq!(refusal("<s>", "<unk>"), twice("special tokens 0 and 1 are both \"<unk>\""));
+        // The fourth entry is none of the model's tokens.
+        assert_eq!(refusal("w6k=", "Yg=="), Ok(3));
     }
 
     #[test]

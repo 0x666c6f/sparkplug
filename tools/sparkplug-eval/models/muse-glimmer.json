@@ -27,7 +27,7 @@
     "k": true,
     "streams": true,
     "cache": true,
-    "constraint": "sparkplug holds only NemoChonk's chat format to a schema"
+    "constraint": true
   },
   "notes": [
     "sparkplug has no device kernels for it yet (G-MG3): `sparkplug serve` runs it on the reference backend, which is for tests. So nothing here has met the model.",

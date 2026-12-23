@@ -76,6 +76,9 @@ impl Running {
 /// prefill and the step of a request's first token. Of the requests, the draws of the MTP drafter depend on
 /// their place in `requests` alone: every engine meets the same drafter.
 pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> Result<BatchReport, SpecError> {
+    if e.streams == 0 {
+        return Err(SpecError::Config("a stream or more: on none no request ever runs"));
+    }
     if requests.iter().any(|r| r.prompt_tokens > r.tokens.len()) {
         return Err(SpecError::Config("a prompt no longer than its request"));
     }
@@ -236,6 +239,11 @@ mod tests {
         let tokens = [5, 6, 5, 6, 5, 6];
         let report = replay_engine(&engine, &[Request::new(&tokens, 0), Request::new(&tokens, 5)], StandIn::LIVE).unwrap();
         assert_eq!(report.emitted(), 5);
+        // An engine without a stream would wait for one for ever, whether there is a request or not.
+        for requests in [vec![], vec![Request::new(&[5, 6, 5, 6], 1)]] {
+            let none = Steps { streams: 0, ..engine.clone() };
+            assert!(crate::within_a_minute(move || replay_engine(&none, &requests, StandIn::LIVE).is_err()));
+        }
     }
 
     #[test]

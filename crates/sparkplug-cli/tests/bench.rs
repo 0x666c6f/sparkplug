@@ -319,6 +319,13 @@ fn bench_decode_speculates_by_default() {
     assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("speculative"), Some(2)));
     assert_eq!(gate(&r, "G-D1")["verdict"], "not_judged");
     assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
+    // The fixture's router has two routes a row, and the default pruning keeps six at least: both, in every step.
+    assert_eq!(r["mean_active_k"], 2.0);
+    // Without telemetry nothing is counted, and nothing is made up.
+    let silent = dir.path().join("silent.json");
+    let o = bench(&f.artifact, "decode", &["--max-tokens", "6", "--warm-passes", "1", "--no-telemetry", "--report", s(&silent)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(json(&silent)["mean_active_k"].is_null());
 }
 
 /// `--cpu-affinity` takes CPUs from the threads of the run. The report says what was asked for, and of the
@@ -689,6 +696,25 @@ fn bench_keeps_what_was_measured_before_a_suite_failed() {
     assert!(err.contains(&format!("\n--report {}: this is also --compare, and a run that ended early does not replace it\n", s(&report))), "{err}");
     let (again, err, r) = over_k(&[]);
     assert_eq!((again, r["incomplete"]["exit_code"].as_i64(), suites(&r)), (exit, Some(exit), vec!["decode-k0".to_string()]), "{err}");
+}
+
+/// What an engine takes is held against the machine before any of it is taken, in every suite that opens one here.
+#[test]
+fn bench_opens_no_engine_that_the_machine_has_no_memory_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("r.json");
+    let (artifact, beyond) = (&fixture().artifact, ["--ram-tier", "1000000GiB", "--report", s(&report)]);
+    let refused = |o: std::process::Output, at: &str| {
+        let says = format!("\nsparkplug: {at}not enough memory for an engine: 1000000.");
+        assert!(code(&o) == 5 && format!("\n{}", stderr(&o)).contains(&says), "exit {}: {}", code(&o), stderr(&o));
+        assert!(stderr(&o).contains("ram tier 1000000.00 GiB") && stderr(&o).contains(" GiB; this machine is too small for it, "), "{}", stderr(&o));
+        assert!(stdout(&o).is_empty() && !report.exists(), "{}", stdout(&o));
+    };
+    for suite in ["decode", "prefill", "exactness", "soak"] {
+        refused(bench(artifact, suite, &beyond), "");
+    }
+    refused(bench(artifact, "all", &beyond), "decode: ");
+    refused(bench(artifact, "decode", &[&beyond[..], &["--k", "0,1"]].concat()), "K = 0: ");
 }
 
 /// A full disk shows when something is written to it. It costs the run its exit code, and of the rest nothing.

@@ -3,11 +3,16 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+/// What only a graft uses, and what only a command that makes an artifact does. clap forgets what a flag `requires` once
+/// that conflicts with another one: each conflict has to be said.
+const GRAFT: [&str; 5] = ["eagle3", "base", "eagle3_fc", "eagle3_taps", "drop_base_cache"];
+const MAKE: [&str; 10] = ["output", "recipe", "shortlist", "shortlist_rows", "threads", "dry_run", "reproducible", "no_verify", "no_q2_screen", "force"];
+
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
     /// Checkpoint directory: params.json, tekken.json, consolidated-*.safetensors — or, for a
     /// dense GQA model in Hugging Face's layout, config.json, tekken.json, model-*.safetensors.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", conflicts_with_all = GRAFT)]
     pub from_safetensors: Option<PathBuf>,
     /// Checkpoint directory of Muse-Glimmer's DFlash-2 drafter, which then is a part of the artifact.
     #[arg(long, value_name = "DIR", requires = "from_safetensors")]
@@ -20,7 +25,7 @@ pub struct ConvertArgs {
     #[arg(long, value_name = "FILE.json")]
     pub shortlist: Option<PathBuf>,
     /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
-    #[arg(long, value_name = "N", requires = "dry_run")]
+    #[arg(long, value_name = "N", requires = "dry_run", conflicts_with = "shortlist")]
     pub shortlist_rows: Option<u64>,
     /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model), packed-int4 (Muse-Glimmer's INT4
     /// release, whose codes it keeps), fp8, nvfp4 or int4-fp8 (Qwen4 MoE); `auto` picks from the
@@ -47,10 +52,10 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub force: bool,
     /// Verify an existing artifact; exit 0 or 8.
-    #[arg(long, value_name = "FILE.splug", conflicts_with_all = ["inspect", "dry_run"])]
+    #[arg(long, value_name = "FILE.splug", conflicts_with_all = MAKE, conflicts_with_all = GRAFT, conflicts_with_all = ["inspect", "json"])]
     pub verify: Option<PathBuf>,
     /// Print header, sections, tensors and provenance.
-    #[arg(long, value_name = "FILE.splug", conflicts_with = "dry_run")]
+    #[arg(long, value_name = "FILE.splug", conflicts_with_all = MAKE, conflicts_with_all = GRAFT, conflicts_with_all = ["from_safetensors", "drafter", "w25"])]
     pub inspect: Option<PathBuf>,
     /// JSON output for --inspect, --dry-run and --eagle3.
     #[arg(long)]
@@ -61,7 +66,7 @@ pub struct ConvertArgs {
         long,
         value_name = "FILE.safetensors",
         requires = "base",
-        conflicts_with_all = ["from_safetensors", "w25", "shortlist", "shortlist_rows", "recipe", "no_q2_screen", "verify", "inspect"]
+        conflicts_with_all = ["from_safetensors", "drafter", "w25", "shortlist", "shortlist_rows", "recipe", "no_q2_screen", "verify", "inspect"]
     )]
     pub eagle3: Option<PathBuf>,
     /// The artifact --eagle3 is grafted onto.
@@ -76,4 +81,68 @@ pub struct ConvertArgs {
     /// Advise the kernel to drop the base's cached pages once copied (not while a server maps it).
     #[arg(long, requires = "eagle3")]
     pub drop_base_cache: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+    use clap::{ArgAction, CommandFactory, Parser};
+
+    use crate::cli::{Cli, Command};
+    use crate::fail::USAGE;
+
+    /// A flag is of use to a command, or refused with it: `--inspect` beside a conversion did the one, and not a word of the
+    /// other. The flags are clap's own, so one that is added has to find its place here.
+    #[test]
+    fn every_flag_is_of_use_or_refused() {
+        let commands = [
+            ("--inspect a.splug", "json"),
+            ("--verify a.splug --from-safetensors ck", "drafter w25"),
+            ("--from-safetensors ck -o b.splug", "drafter w25 shortlist recipe threads dry-run reproducible no-verify no-q2-screen force json"),
+            (
+                "--from-safetensors ck -o b.splug --dry-run",
+                "drafter w25 shortlist shortlist-rows recipe threads reproducible no-verify no-q2-screen force json",
+            ),
+            ("--base a.splug --eagle3 d.st -o b.splug", "eagle3-fc eagle3-taps drop-base-cache threads dry-run reproducible no-verify force json"),
+        ];
+        let cli = Cli::command();
+        for (command, uses) in commands {
+            let argv = |more: &[&str]| {
+                ["sparkplug", "convert"].iter().copied().chain(command.split(' ')).chain(more.iter().copied()).map(String::from).collect::<Vec<_>>()
+            };
+            assert!(Cli::try_parse_from(argv(&[])).is_ok(), "{command}");
+            let mut taken = vec![];
+            for flag in cli.find_subcommand("convert").unwrap().get_arguments() {
+                let long = flag.get_long().unwrap();
+                let typed = format!("--{long}");
+                if command.replace("-o ", "--output ").split(' ').any(|word| word == typed) {
+                    continue;
+                }
+                let value = match long {
+                    "threads" | "shortlist-rows" => "2",
+                    "eagle3-fc" => "int4",
+                    "eagle3-taps" => "0,1,2",
+                    _ => "x",
+                };
+                let more = if matches!(flag.get_action(), ArgAction::SetTrue) { vec![typed.as_str()] } else { vec![typed.as_str(), value] };
+                match Cli::try_parse_from(argv(&more)) {
+                    Ok(_) => taken.push(long),
+                    Err(e) => assert!(matches!(e.kind(), ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument), "{command} {more:?}: {e}"),
+                }
+            }
+            let mut uses: Vec<&str> = uses.split(' ').collect();
+            uses.sort_unstable();
+            taken.sort_unstable();
+            assert_eq!(taken, uses, "{command}");
+        }
+        let both = "--from-safetensors ck -o b.splug --dry-run --shortlist a.json --shortlist-rows 2";
+        let e = Cli::try_parse_from(["sparkplug", "convert"].into_iter().chain(both.split(' '))).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ArgumentConflict, "the plan is for the one or the other");
+        // What a conversion has to say it says in words. This is known before it looks for its checkpoint, which is not there.
+        let Command::Convert(a) = Cli::parse_from(["sparkplug", "convert", "--from-safetensors", "/nonexistent", "-o", "b.splug", "--json"]).command else {
+            panic!()
+        };
+        let f = crate::convert::run(a).unwrap_err();
+        assert!(f.code == USAGE && f.message.contains("--json"), "{f:?}");
+    }
 }

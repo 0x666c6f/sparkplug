@@ -1,7 +1,7 @@
 //! The drafter beside the engine that runs it: grafted artifacts in the real `Engine` on the reference
 //! backend, with all that the drafter reads and drafts written down as it goes by. `forward` has to draft
 //! the same to the bit, and a replay of an exported text has to take the same steps.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -42,8 +42,14 @@ impl Rig {
     /// The trunk is all zero but for the mixer norms, so with a final norm the token alone decides which one
     /// follows.
     fn new(a: Eagle3Arch) -> Rig {
+        Rig::but_for(a, |_| {})
+    }
+
+    /// With something else in the base.
+    fn but_for(a: Eagle3Arch, change: impl Fn(&mut Parts)) -> Rig {
         let mut p = Parts::of(&fixture::base_artifact(&a, ArchId::TINY_FIXTURE, 4)).unwrap();
         p.tensor("final.norm").1[..2 * a.d_model].copy_from_slice(&f32_to_bf16_bytes(&vec![1.0; a.d_model]));
+        change(&mut p);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("base.splug"), p.seal().unwrap()).unwrap();
         Rig { a, dir }
@@ -51,7 +57,12 @@ impl Rig {
 
     /// The base with a drafter that is often right: it hands on the embedding of the token it is given, which
     /// is what the trunk goes by, a few times as loud as everything else that it computes.
-    fn grafted(&self, (kind, fc): (DrafterKind, Option<FcFormat>)) -> Vec<u8> {
+    fn grafted(&self, drafter: (DrafterKind, Option<FcFormat>)) -> Vec<u8> {
+        self.grafted_but_for(drafter, |_| {})
+    }
+
+    /// With something else in the drafter's file.
+    fn grafted_but_for(&self, (kind, fc): (DrafterKind, Option<FcFormat>), change: impl Fn(&mut HashMap<String, Vec<f32>>)) -> Vec<u8> {
         let a = &self.a;
         let mut values = fixture::drafter(a, kind, 41);
         let eagle = values.get_mut("mtp_linear.weight").unwrap();
@@ -63,6 +74,7 @@ impl Rig {
             let wv = values.get_mut(&format!("{BLOCK}attention.wv.{part}")).unwrap();
             wv.iter_mut().skip(128 * row).for_each(|v| *v /= 1024.0);
         }
+        change(&mut values);
         let [base, file, out] = ["base.splug", "drafter.safetensors", "grafted.splug"].map(|name| self.dir.path().join(name));
         std::fs::write(&file, fixture::safetensors(a, kind, &values, &[])).unwrap();
         let mut o = GraftOptions::new(base, file, &out);
@@ -284,6 +296,42 @@ fn the_engine_stores_and_drafts_what_the_reference_does_to_the_bit() {
             assert!(chosen >= 15, "{drafter:?}, K = {k}: {chosen} drafts behind more rows than they attend to");
         }
     }
+}
+
+/// The router's bias has an expert chosen that the router itself gives nothing. The engine leaves such a route out, so
+/// whatever that expert would have made of the row is not in the draft: not even an infinity or a NaN.
+#[test]
+fn an_expert_without_weight_is_not_in_a_draft_whatever_its_weights_are() {
+    let a = fixture::tiny();
+    // One that is always chosen, and makes no number of any row: from 2 on its codes are infinities, for lack of a 2^128.
+    let rig = Rig::but_for(a.clone(), |base| {
+        base.tensor("mtp.moe.router_biases").1[..4].copy_from_slice(&3f32.to_le_bytes());
+        let ([.., w2_scales], _) = a.expert.mxfp4_sub_offsets();
+        base.tensor("mtp.moe.experts").1[w2_scales as usize..][..a.expert.k_lat * a.expert.n_mid / 32].fill(127 + 127);
+    });
+    // Of two rows it has all the weight in one and none in the other.
+    let artifact = rig.grafted_but_for(DRAFTERS[0], |values| {
+        let gate = values.get_mut(&format!("{BLOCK}gate.weight")).unwrap();
+        gate[..a.d_model].iter_mut().for_each(|v| *v *= 1e4);
+    });
+    let w = rig.weights(&artifact);
+    assert!(w.block.experts[0].w2.contains(&f32::INFINITY) && w.block.experts[1..].iter().all(|e| e.w2.iter().all(|v| v.is_finite())));
+    let r = rig.run(&artifact, ask(&prompt(1, 9), 60, &SamplingParams::greedy()), 3);
+    let (mut kv, mut without, mut with) = (DraftKv::default(), 0, 0);
+    // All NaNs are alike.
+    let bits = |v: &mut dyn Iterator<Item = f32>| v.map(|x| if x.is_nan() { f32::NAN } else { x }.to_bits()).collect::<Vec<u32>>();
+    for p in 0..r.text.len() - 1 {
+        let [t0, t1, fin] = &r.seen.rows[&p];
+        let taps = Taps::capture(t0, t1, fin, a.eps);
+        let drafts = draft(&w, &mut kv, &[TrunkRow { token: r.text[p + 1], fin, taps: Some(&taps) }], 3);
+        for (j, (got, (token, normed, logits))) in drafts.iter().zip(r.seen.drafts.get(&p).into_iter().flatten()).enumerate() {
+            let engine = [normed, logits].map(|v| bits(&mut v.iter().map(|&b| f32::from_bits(b))));
+            assert!((got.token, [&got.normed, &got.logits].map(|v| bits(&mut v.iter().copied()))) == (*token, engine), "draft {j} behind row {p}");
+            let numbers = got.logits.iter().all(|l| l.is_finite());
+            (without, with) = (without + usize::from(numbers), with + usize::from(!numbers));
+        }
+    }
+    assert!(without > 20 && with > 20, "{without} drafts without that expert, {with} with it");
 }
 
 /// What a census would read of the engine's drafts: by their logits and the text, the rank of every token

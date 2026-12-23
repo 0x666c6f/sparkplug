@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 use sparkplug_core::layouts::packed_int4::{decode_row, row_stride, row_sub_offsets, tile_stride, tile_sub_offsets, RUN};
 
-use super::frag;
+use super::{to_rows, to_words};
 
 /// Rows of a matrix of `k` columns, one after the other, as the release has them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -33,10 +33,6 @@ impl Rows {
         let (codes, params) = (self.k / 2, self.k / RUN * 2);
         [&self.codes[r * codes..][..codes], &self.scales[r * params..][..params], &self.offsets[r * params..][..params]]
     }
-
-    fn code(&self, r: usize, c: usize) -> u8 {
-        self.codes[r * self.k / 2 + c / 2] >> (c % 2 * 4) & 0xF
-    }
 }
 
 /// The 16-row tiles of a matrix.
@@ -46,14 +42,7 @@ pub fn pack_tiles(m: &Rows) -> Vec<u8> {
     let [_, scales, offsets, _] = tile_sub_offsets(k as u64).map(|o| o as usize);
     let mut out = vec![0u8; n / 16 * stride];
     out.par_chunks_mut(stride).enumerate().for_each(|(t, tile)| {
-        for (i, word) in tile[..scales].chunks_exact_mut(4).enumerate() {
-            let (first, lane) = (i / 32 * 16, i % 32);
-            let code = |e: usize| {
-                let (r, c) = frag(lane, e);
-                (m.code(16 * t + r, first + c) as u32) << (4 * e)
-            };
-            word.copy_from_slice(&(0..8).fold(0, |w, e| w | code(e)).to_le_bytes());
-        }
+        to_words::<1>(&m.codes[8 * k * t..][..8 * k], &mut tile[..scales]);
         for r in 0..16 {
             let [_, s, o] = m.row(16 * t + r);
             for run in 0..k / RUN {
@@ -71,13 +60,7 @@ pub fn unpack_tile(tile: &[u8], k: usize) -> Rows {
     let [_, scales, offsets, _] = tile_sub_offsets(k as u64).map(|o| o as usize);
     let params = k / RUN * 2;
     let mut m = Rows { k, codes: vec![0; 8 * k], scales: vec![0; 16 * params], offsets: vec![0; 16 * params] };
-    for (i, word) in tile[..scales].chunks_exact(4).enumerate() {
-        let (word, first, lane) = (u32::from_le_bytes(word.try_into().unwrap()), i / 32 * 16, i % 32);
-        for e in 0..8 {
-            let (r, c) = frag(lane, e);
-            m.codes[(r * k + first + c) / 2] |= ((word >> (4 * e) & 0xF) as u8) << (c % 2 * 4);
-        }
-    }
+    to_rows::<1>(&tile[..scales], &mut m.codes);
     for r in 0..16 {
         for run in 0..k / RUN {
             let (from, to) = ((16 * run + r) * 2, r * params + 2 * run);
@@ -136,7 +119,8 @@ mod tests {
     /// halves of a byte.
     fn weights(m: &Rows) -> Vec<f32> {
         let runs = m.k / RUN;
-        let of = |r: usize, c: usize| values(u16_of(&m.offsets, r * runs + c / RUN), u16_of(&m.scales, r * runs + c / RUN))[m.code(r, c) as usize];
+        let code = |r: usize, c: usize| m.codes[(r * m.k + c) / 2] >> (c % 2 * 4) & 0xF;
+        let of = |r: usize, c: usize| values(u16_of(&m.offsets, r * runs + c / RUN), u16_of(&m.scales, r * runs + c / RUN))[code(r, c) as usize];
         (0..m.n()).flat_map(|r| (0..m.k).map(move |c| of(r, c))).collect()
     }
 

@@ -1,7 +1,7 @@
 // The page: reads the server's numbers as they come, keeps the last of them, and shows one of five views.
 //
-// Everything above "The page" runs in node too (assets/test/). The numbers are those of /v1/telemetry: `null` means
-// "cannot be known here" and is shown as a dash.
+// Everything above "The page" runs in node too, and the rest with a document that assets/test/page.js makes for it. The
+// numbers are those of /v1/telemetry: `null` means "cannot be known here" and is shown as a dash.
 import {
   BYTE_AXIS, SHARES, TIMES, UNKNOWN, ColumnChart, DotChart, ExpertChart, LineChart, SpanChart, bars, bucketQuantile, bytes, bytesParts, clock, counts,
   duration, fixed, hideTip, last, mean, memoryBars, meter, ms, msParts, patch, percent, rate, segments, short, sparkline, table, tipsFor, trailing, us, when,
@@ -78,8 +78,10 @@ const retryAfter = answer => Math.min(MINUTE, 1_000 * answer.headers.get('retry-
 /** Sends requests to the server, with the key if there is one. The addresses are relative, so a proxy may put the page
  *  anywhere. A request without a signal of its own ends after `patience`, also if only a part of the answer has come: one
  *  that hangs would be the last of its kind, and holds one of the few connections that a browser opens to a server. */
-export const asker = (key, patience = MINUTE) => (path, signal = AbortSignal.timeout(patience)) => {
+export const asker = (key, patience = MINUTE) => async (path, signal = AbortSignal.timeout(patience)) => {
   const secret = key();
+  // No server has a key with other characters. A browser does not send most of them, and fails as if the server were down.
+  if (secret && !/^[ -~]+$/.test(secret)) return new Response(null, { status: 401 });
   return fetch(path, { signal, cache: 'no-store', headers: secret ? { Authorization: `Bearer ${secret}` } : {} });
 };
 
@@ -256,7 +258,7 @@ const rowOf = (frame, id) => frame.memory.rows.find(r => r.id === id);
 const COLUMNS = {
   decode_tokens_per_s: f => f.decode.tokens_per_s.now,
   prefill_tokens_per_s: f => f.prefill.tokens_per_s.now,
-  restored_tokens_per_s: (f, before) => before && (1_000 * (f.prefill.restored_total - before.prefill.restored_total)) / (f.unix_ms - before.unix_ms),
+  restored_tokens_per_s: (f, before) => before && ratio(1_000 * (f.prefill.restored_total - before.prefill.restored_total), f.unix_ms - before.unix_ms),
   decode_busy_ratio: f => f.decode.busy_ratio,
   prefill_busy_ratio: f => f.prefill.busy_ratio,
   acceptance: f => f.decode.acceptance,
@@ -308,6 +310,11 @@ export class Past {
     this.t = [];
     this.columns = Object.fromEntries(this.names.map(name => [name, []]));
     this.answered = -Infinity;
+  }
+
+  /** The same rows, for whoever wants to keep them: here there will be others. */
+  copy() {
+    return Object.assign(new Past(this.every, this.size, this.names), this.between(-Infinity, Infinity), { answered: this.answered });
   }
 
   /** Whether the server has a row by the time `t` that its last answer did not have. */
@@ -431,17 +438,25 @@ export class Endings {
     this.since = null;
   }
 
-  /** The finished requests of a snapshot. What was before the oldest ones of a full list is not known. */
-  begin(recent, started) {
-    const since = (list, most) => (list.length < most ? started : Math.min(...list.map(endOf)));
-    this.since = Math.max(since(recent, KEPT), since(recent.filter(refused), REFUSED));
-    recent.forEach(r => this.add(r));
+  /** As it is now, for whoever wants to keep that. */
+  copy() {
+    return Object.assign(new Endings(), { minutes: new Map(this.minutes), since: this.since });
+  }
+
+  /** The finished requests of a snapshot, some of which the page `had` before. What was before the oldest ones of a full list is
+   *  not known, unless the list goes back to one that the page had. */
+  begin(recent, started, had = []) {
+    const before = new Set(had.map(r => r.id));
+    const since = (list, most) => (list.length < most || list.some(r => before.has(r.id)) ? started : Math.min(...list.map(endOf)));
+    this.since = Math.max(this.since ?? started, since(recent, KEPT), since(recent.filter(refused), REFUSED));
+    recent.filter(r => !before.has(r.id)).forEach(r => this.add(r));
   }
 
   add(r) {
     if (!ending(r.finish)) return;
     const minute = Math.floor(endOf(r) / MINUTE);
-    const n = this.minutes.get(minute) ?? { answered: 0, cancelled: 0, failed: 0 };
+    // A new one each time: a copy may have the last.
+    const n = { answered: 0, cancelled: 0, failed: 0, ...this.minutes.get(minute) };
     n[ending(r.finish)]++;
     this.minutes.set(minute, n);
     for (const old of this.minutes.keys()) if (old < minute - 1_440) this.minutes.delete(old);
@@ -632,13 +647,15 @@ const MIB = 2 ** 20;
 const whole = v => `${fixed(v / GIB, 1)} GiB`;
 const perSecond = v => (known(v) ? `${rate(v)} tok/s` : UNKNOWN);
 
-/** All that the page knows. What the views read is replaced, not changed, so that Pause can keep a copy. */
+/** All that the page knows. What the views read is replaced, not changed, but for those that grow: the pasts and the endings. */
 const now = {
   snap: null, frame: null, series: {}, finished: [], anomalies: [], counted: new Counters().since(),
   seconds: new Past(1_000, 600), minutes: new Past(MINUTE, 1_440), slowest: new Past(2_000, 1_800, ['stream_p99_us', 'engine_p99_us']),
+  endings: new Endings(),
 };
+/** The same as it is at this moment, for as long as the page is paused. */
+const copyOfNow = () => ({ ...now, seconds: now.seconds.copy(), minutes: now.minutes.copy(), slowest: now.slowest.copy(), endings: now.endings.copy() });
 const counters = new Counters();
-const endings = new Endings();
 const choice = { range: '10', weights: 'component', counts: 'share', phase: 'decode', window: '60s', ending: 'all', theme: 'auto' };
 const charts = {};
 let link = null;
@@ -1132,13 +1149,17 @@ function drafts(d) {
 
 function masks(d) {
   const at = key => d.series[`sparkplug_constraint_${key}`];
-  $('s-masks-card').hidden = !(at('masks_total') > 0);
+  // Each count has its rows, and a server has the card for the ones that it reports: the tokens drawn again are counted
+  // from the start, 0 of them too, and the masks only where there were some. Where nobody counts, a 0 says nothing.
+  const [masked, redrawn] = [known(at('masks_total')), known(at('redrawn_total')) && (records(d) || at('redrawn_total') > 0)];
+  $('s-masks-card').hidden = !(redrawn || at('masks_total') > 0);
   if ($('s-masks-card').hidden) return;
   const per = d.counted.rise('sparkplug_constraint_masks_total') > 0 ? key => d.counted.rise(`sparkplug_constraint_${key}`) : at;
+  const each = ratio(per('mask_seconds_total'), per('masks_total'));
   put('s-masks', facts([
-    ['Time for a token', us(1e6 * ratio(per('mask_seconds_total'), per('masks_total')))],
-    ['Tokens with a fixed form', fixed(at('masks_total')), 'since the start'],
-    known(at('redrawn_total')) && ['Drawn again', fixed(at('redrawn_total')), 'since the start'],
+    masked && ['Time for a token', us(each && 1e6 * each)],
+    masked && ['Tokens with a fixed form', fixed(at('masks_total')), 'since the start'],
+    redrawn && ['Drawn again', fixed(at('redrawn_total')), 'since the start'],
   ]));
 }
 
@@ -1153,11 +1174,11 @@ function requests(d, fresh) {
   if (!fresh) return;
   finished(d);
   const [step, n] = { 10: [1, 10], 60: [5, 12], 1440: [60, 24] }[choice.range];
-  const { t, columns } = records(d) ? endings.columns(f.unix_ms, step, n) : { t: [], columns: {} };
+  const { t, columns } = records(d) ? d.endings.columns(f.unix_ms, step, n) : { t: [], columns: {} };
   const kinds = [{ key: 'answered', name: 'Answered', color: 'c-blue' }, { key: 'cancelled', name: 'Cancelled', color: 'c-grey' }, { key: 'failed', name: 'Refused or failed', color: 'c-red' }];
   chart('r-endings', ColumnChart, { series: kinds, format: v => fixed(v), what: 'From', newest: true, least: 3, height: 180 })
     .update({ names: t.map(from => `${clock(from, false)} to ${clock(from + step * MINUTE, false)}`), labels: t.map((from, i) => [i, clock(from, false)]).filter(([i]) => i % Math.ceil(n / 5) === 0), columns });
-  put('r-endings-note', `Requests ${step === 1 ? 'per minute' : step === 60 ? 'per hour' : `per ${step} minutes`}, by how they ended${endings.since > t[0] + step * MINUTE ? `. Known since ${when(endings.since, f.unix_ms, false)}` : ''}`);
+  put('r-endings-note', `Requests ${step === 1 ? 'per minute' : step === 60 ? 'per hour' : `per ${step} minutes`}, by how they ended${d.endings.since > t[0] + step * MINUTE ? `. Known since ${when(d.endings.since, f.unix_ms, false)}` : ''}`);
   const seen = d.anomalies.map(a => ({ attrs: { key: `${a.kind} ${a.since_unix_ms} ${a.request}` }, cells: [
     ['span', { class: 'level' }, icon(a.severity, a.severity), ` ${LEVELS[a.severity]}`], a.text, { n: when(a.since_unix_ms, f.unix_ms) },
     { n: a.ended_unix_ms === null ? 'still open' : duration((a.ended_unix_ms - a.since_unix_ms) / 1_000) }, a.request === null ? UNKNOWN : requestLink(a.request)] }));
@@ -1262,7 +1283,7 @@ function heard(name, what) {
   else if (name === 'series') series(what);
   else if (name === 'anomaly') now.anomalies = withAnomaly(now.anomalies, what);
   else if (name === 'done') {
-    if (!now.finished.some(r => r.id === what.id)) endings.add(what);
+    if (!now.finished.some(r => r.id === what.id)) now.endings.add(what);
     now.finished = withFinished(now.finished, what);
   }
   if (name === 'anomaly' || name === 'done') turn++;
@@ -1271,22 +1292,25 @@ function heard(name, what) {
 
 function hello(snap) {
   const before = now.snap?.build;
-  // Another program answers now: its page may be another one too.
-  if (before?.git_sha && before.git_sha !== snap.build.git_sha) return location.reload();
   const same = before?.started_unix_ms === snap.build.started_unix_ms;
+  // A server that was started again may be another program, with another page. Only its commit says that it is not, and it may
+  // take a moment to know that.
+  if (before && !same && !(before.git_sha && before.git_sha === snap.build.git_sha)) return location.reload();
   if (!same) {
-    for (const all of [now.seconds, now.minutes, now.slowest, counters, endings]) all.clear();
+    for (const all of [now.seconds, now.minutes, now.slowest, now.endings, counters]) all.clear();
     experts = { off: false, data: null };
     findings = { off: false, data: null };
+    // It counts its requests from 1 again.
+    detail = { id: null, data: null, missing: null };
     now.finished = [];
     now.sampled = null;
     paused = null;
   }
-  if (now.finished.length === 0) endings.begin(snap.recent, snap.build.started_unix_ms);
-  else snap.recent.filter(r => !now.finished.some(other => other.id === r.id)).forEach(r => endings.add(r));
+  now.endings.begin(snap.recent, snap.build.started_unix_ms, now.finished);
   Object.assign(now, { snap, finished: byEnd(snap.recent), anomalies: inOrder(snap.anomalies), series: {} });
-  series(snap.series);
+  // First the frame: it says of when the series are.
   frame(snap.frame);
+  series(snap.series);
   turn++;
   // After a goodbye the past does not change any more.
   if (link.state !== 'gone') history();
@@ -1300,30 +1324,40 @@ function frame(f) {
   now.frame = f;
   if (!now.seconds.add(f.unix_ms, sample(f, now.sampled))) return;
   now.sampled = f;
-  // A minute has ended.
+  // A minute has ended. A page that has just been opened knows nothing of it until it has the past.
   const minute = Math.floor(f.unix_ms / MINUTE) * MINUTE;
-  now.minutes.add(minute, now.seconds.row(minute - MINUTE, minute - 1));
+  const [from, to] = [minute - MINUTE, minute - 1];
+  if (now.seconds.between(from, to, []).t.length) now.minutes.add(minute, now.seconds.row(from, to));
   turn++;
 }
 
 function series(changed) {
   now.series = { ...now.series, ...changed };
-  const t = now.frame?.unix_ms ?? now.snap.frame.unix_ms;
+  const t = now.frame.unix_ms;
   counters.add(t, now.series);
   now.counted = counters.since();
-  now.slowest.add(t, { stream_p99_us: below(0.99, 'sse_event_gap_seconds', now.counted), engine_p99_us: now.frame?.latency.itl_us?.p99 });
+  now.slowest.add(t, { stream_p99_us: below(0.99, 'sse_event_gap_seconds', now.counted), engine_p99_us: now.frame.latency.itl_us?.p99 });
 }
 
 async function history() {
+  const { snap } = now;
+  let missed = false;
   for (const [res, all] of [['1s', now.seconds], ['1m', now.minutes]]) {
     // A page that begins again soon has the minutes of the day already, and they are the longest answer that there is.
     if (!all.lags(now.frame.unix_ms)) continue;
     const past = await get(`v1/telemetry/history?res=${res}`).then(answer => (answer.ok ? answer.json() : null)).catch(() => null);
-    if (!past) continue;
+    // Another server answers by now, and has been asked for its own.
+    if (now.snap.build.started_unix_ms !== snap.build.started_unix_ms) return;
+    if (!past) {
+      missed = true;
+      continue;
+    }
     all.fill(past);
     turn++;
     if (!paused) soon();
   }
+  // The next hello asks again, but there is none for as long as the connection stands.
+  if (missed) setTimeout(() => now.snap === snap && link.state === 'live' && history(), LONGEST);
 }
 
 /** Whether somebody looks at the page, and the server lets them. */
@@ -1372,22 +1406,26 @@ async function askExperts() {
   if (asked !== `${choice.phase} ${choice.window}`) askExperts();
 }
 
-/** Asks for the passes and steps of the request that is looked at, again and again until it has ended. */
+/** Asks for the passes and steps of the request that is looked at, again and again until it has ended, and once if the page is
+ *  paused. */
 async function askRequest() {
   const id = place.request;
-  if (id === null || place.view !== 'requests' || !watched() || detail.asking || (detail.id === id && (detail.data?.request.state === 'done' || detail.missing))) return;
+  if (id === null || place.view !== 'requests' || !watched()) return;
   if (detail.id !== id) detail = { id, data: null, missing: null };
-  detail.asking = true;
+  const mine = detail;
+  if (mine.asking || mine.missing || (mine.data && (paused || mine.data.request.state === 'done'))) return;
+  mine.asking = true;
   try {
     const answer = await get(`debug/requests/${id}`);
-    if (detail.id !== id) return;
-    if (answer.ok) detail.data = await answer.json();
-    else if (answer.status === 404) detail.missing = 'The server does not know this request any more. It keeps the last 256.';
+    // If somebody wants to see another one by now, or another server answers, nobody reads these any more.
+    if (answer.ok) mine.data = await answer.json();
+    // What the server said of it before is no longer so.
+    else if (answer.status === 404) Object.assign(mine, { data: null, missing: 'The server does not know this request any more. It keeps the last 256.' });
     soon();
   } catch {
     // As above.
   } finally {
-    detail.asking = false;
+    mine.asking = false;
   }
 }
 
@@ -1510,7 +1548,7 @@ function start() {
     if (row && !e.target.closest('a') && !String(getSelection())) row.querySelector('a').click();
   });
   $('pause').addEventListener('click', () => {
-    paused = paused ? null : now.snap && { ...now };
+    paused = paused ? null : now.snap && copyOfNow();
     banner();
     soon();
   });

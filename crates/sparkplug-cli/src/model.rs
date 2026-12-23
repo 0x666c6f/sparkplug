@@ -280,7 +280,7 @@ fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolAr
     let (arch, router, profile, max_context) = architecture(store, e)?;
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
     let step = memory::step_size(arch.as_ref(), profile, backend.caps().step_entries, backend.max_program_rows());
-    Ok(Plan { comes_with_use: backend.caps().is_reference, ..Plan::new(store, arch.as_ref(), step, e, p, max_context) })
+    Ok(Plan { comes_with_use: backend.caps().is_reference, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) })
 }
 
 /// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
@@ -399,11 +399,19 @@ fn head_config(e: &EngineArgs) -> HeadConfig {
     }
 }
 
-/// Opens the artifact into a ready engine, unless that leaves less than `reserve` bytes of the machine's
-/// memory available: then it fails before the weights are placed (`None`: nobody asks). The timeline stays
-/// open: the caller closes it with [`Loaded::ready`] once whatever it does before serving (a warm-up, the
-/// HTTP bind) is done.
-pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> Result<Loaded> {
+/// Opens the artifact into a ready engine. `fits` is asked before any of what that takes of the machine's memory is
+/// taken, and ends it if the machine does not have it. The timeline stays open: the caller closes it with
+/// [`Loaded::ready`] once whatever it does before serving (a warm-up, the HTTP bind) is done.
+pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Plan) -> Result<()>) -> Result<Loaded> {
+    open_with(path, e, p, fits, &mut |backend, _| Ok(backend))
+}
+
+/// What stands between an engine and its backend: it is given the backend with the weights placed on it, and the
+/// engine runs on what it returns.
+pub type Wrap<'a> = dyn FnMut(Box<dyn Backend>, &MmapStore) -> Result<Box<dyn Backend>> + 'a;
+
+/// [`open`] with something between the engine and its backend, which sees every launch (`export-taps`).
+pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Plan) -> Result<()>, wrap: &mut Wrap<'_>) -> Result<Loaded> {
     let origin = startup::origin();
     // First of all: every thread made from here on begins with the CPUs of this one.
     let engine_cpus = cpu_affinity::apply(&e.cpu_affinity);
@@ -413,12 +421,13 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     let (mut plan, mut ssd) = (None, None);
     let mut checked = |store: &MmapStore, backend: &dyn Backend| {
         let needed = plan_for(store, backend, e, p)?;
-        reserve.map_or(Ok(()), |reserve| memory::check(&needed, reserve))?;
+        fits(&needed)?;
         plan = Some(needed);
         ssd = wire::cache::open_ssd(e, store, backend.caps(), &router)?;
         Ok(())
     };
-    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
+    let Opened { backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
+    let mut backend = wrap(backend, &store)?;
     let plan = plan.expect("every backend is made with a look at the artifact");
     let mut st = Startup::default();
     // §7.5 budgets process start and argument parsing with the header, footer and index checks.
@@ -556,10 +565,10 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     })
 }
 
-/// [`open`], ready at once: `run` and the in-process bench suites do nothing between the engine
-/// and their first request.
+/// [`open`], ready at once: `run` does nothing between the engine and its first request, and does not ask
+/// whether the machine has the memory.
 pub fn open_ready(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
-    let mut m = open(path, e, p, None)?;
+    let mut m = open(path, e, p, &mut |_| Ok(()))?;
     m.ready(0.0);
     Ok(m)
 }

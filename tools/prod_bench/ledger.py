@@ -13,9 +13,11 @@ machine: the load in it is the client's. If one report is refused, nothing is wr
 Exit codes: 0; 1 if a report was refused, a row breaks a rule or a file cannot be read; 2 for a wrong call.
 """
 import argparse
+import contextlib
 import datetime
 import json
 import math
+import os
 import re
 import socket
 import statistics
@@ -108,6 +110,13 @@ def load_of(report, url):
     if url and not is_here(url):
         raise Refused(f"its server ran on another machine ({urlsplit(url).hostname}), so the load in it is the client's: measure from there")
     return "{:.1f} → {:.1f}".format(*ends)
+
+
+def counted(part, whole):
+    """`part of whole`, or Refused: counts are whole numbers, and no more answers were right than there were."""
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (part, whole)) or part > whole:
+        raise Refused(f"`{part}` of `{whole}` is not a count of what it asked")
+    return f"{part} of {whole}"
 
 
 def number(v, digits=1):
@@ -224,8 +233,10 @@ def long_rows(report):
 
 def gsm8k_rows(report):
     cfg, x, pair = report["config"], report["results"]["summary"], report["results"].get("paired")
-    numbers = [f"{x['correct']} of {x['n']} correct", *failures(x.get("errors")), *said("{} tok/s", x.get("agg_tok_s"))]
+    numbers = [f"{counted(x['correct'], x['n'])} correct", *failures(x.get("errors")), *said("{} tok/s", x.get("agg_tok_s"))]
     if pair:
+        if not (measured(pair["exact_two_sided_p"]) and 0 <= pair["exact_two_sided_p"] <= 1):
+            raise Refused(f"`{pair['exact_two_sided_p']}` is not a probability (`exact_two_sided_p`)")
         numbers.append(f"McNemar p = {pair['exact_two_sided_p']:.4f} against {pair['control_correct']} ({pair['control_label']})")
     method = joined("prod-bench gsm8k", f"T = {cfg['temperature']:g}", k_of(report), f"c{cfg['concurrency']}", f"max_tokens {cfg['max_tokens']}")
     yield method, ", ".join(numbers) if x["n"] else ""
@@ -233,7 +244,7 @@ def gsm8k_rows(report):
 
 def real_bench_rows(report):
     cfg, x = report["config"], report["results"]["summary"]
-    numbers = f"{x['passed']} of {x['n']} passed, {x['errors']} errors" if x["n"] else ""
+    numbers = f"{counted(x['passed'], x['n'])} passed, {counted(x['errors'], x['n']).split()[0]} errors" if x["n"] else ""
     yield joined("prod-bench real-bench", f"c{cfg['concurrency']}", f"T = {cfg['temperature']:g}"), numbers
 
 
@@ -248,11 +259,12 @@ def warm(section):
 
 
 def bench_decode(x, metric):
-    of = [p[key] for key in ("itl_us", "event_gap_us") for p in warm(x) if (p.get(key) or {}).get("p50")]
+    kinds = [[p[key] for p in warm(x) if (p.get(key) or {}).get("p50")] for key in ("itl_us", "event_gap_us")]
     per_step = [p["mean_a"] for p in warm(x) if p.get("mean_a")]
     method = joined(prompt_of(x["prompt_blake3_16"]), f"{x['max_tokens']} tokens", f"T = {x['temperature']:g}", named("K", x["k"]), f"{x['warm_passes']} warm passes")
-    # The two gaps of a pass are of the same steps: the first kind of them that the report has is enough.
-    gaps = [g["p50"] / 1000 for g in of[: len(warm(x))]]
+    # The two gaps of a pass are of the same steps: the first kind of them that the report has is enough. One kind
+    # only: the median over gaps between tokens of some passes and gaps between events of others is neither.
+    gaps = [g["p50"] / 1000 for g in next((kind for kind in kinds if kind), [])]
     numbers = said("{} tok/s incl. TTFT", metric("warm.tok_s_incl_ttft")) + said("{} decode", metric("warm.decode_tok_s"))
     numbers += said("ITL p50 {} ms", statistics.median(gaps) if gaps else None, 2) + said("TTFT {} ms", metric("warm.ttft_ms"))
     return method, numbers + said("{} tokens a step", statistics.fmean(per_step) if per_step else None, 2)
@@ -362,7 +374,8 @@ def rows_of(report, source, note=None):
     commit, load = commit_of(sha), load_of(report, url)
     day = datetime.datetime.fromtimestamp(report["started_unix"], datetime.timezone.utc).date().isoformat()
     rows = [(day, commit, load, joined(method, note), numbers, source) for method, numbers in make(report)]
-    if not rows or any(not numbers for *_, numbers, _ in rows):
+    # As `check` holds a row: words alone, such as "decode failed", are no numbers.
+    if not rows or any(not re.search(r"\d", numbers) for *_, numbers, _ in rows):
         raise Refused("it has no numbers")
     return rows
 
@@ -399,10 +412,18 @@ def add(path, rows):
         if one in lines[begin:end] or new.count(one) > 1:
             raise Refused(f"it is in the ledger already: {one}")
     lines[end:end] = new
+    # All of it or nothing. Written in place, a disk that fills or a quota leaves the ledger cut off where the write ended.
+    target = path.resolve()
+    beside = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        path.write_text("\n".join(lines), encoding="utf-8")
+        beside.write_text("\n".join(lines), encoding="utf-8")
+        os.chmod(beside, target.stat().st_mode & 0o7777)
+        os.replace(beside, target)
     except OSError as why:
         raise SystemExit(f"ledger: {path}: {why}") from None
+    finally:
+        with contextlib.suppress(OSError):
+            beside.unlink()
 
 
 def here(text):
@@ -452,6 +473,13 @@ def faults(text, known=commit_of):
             yield f"line {at}: a row outside of the table"
 
 
+def finite(text):
+    """A number of a report, or None for `NaN`, `Infinity` and what a float reads as one (`1e999`): that was not measured,
+    and null is how a report says so. Read as they are, they went into a row as `nan` and `inf`."""
+    v = float(text)
+    return v if math.isfinite(v) else None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=("add", "show", "check"))
@@ -462,7 +490,8 @@ def main(argv=None):
     if (a.what == "check") == bool(a.reports):
         ap.error("`check` takes no report" if a.reports else f"`{a.what}` needs a report")
     if a.what == "check":
-        # A shallow clone, as in CI, has the ledger and not the commits it names. That each row names one it can see.
+        # A shallow clone has the ledger and not the commits it names. That each row names one it can see. CI's job
+        # `tools` fetches the whole history (.github/workflows/ci.yml).
         shallow = git("rev-parse", "--is-shallow-repository")
         blind = {"false": None, "true": "a shallow clone"}.get(shallow, "git does not know this repository")
         found = list(faults(read(a.ledger), known=commit_name if blind else commit_of))
@@ -471,7 +500,11 @@ def main(argv=None):
     rows, refused = [], 0
     for path in a.reports:
         try:
-            rows += rows_of(json.loads(path.read_text(encoding="utf-8")), f"`{path.name}`", a.note)
+            report = json.loads(path.read_text(encoding="utf-8"), parse_constant=finite, parse_float=finite)
+            rows += rows_of(report, f"`{path.name}`", a.note)
+        except RecursionError:
+            print(f"ledger: {path}: it is nested deeper than a report is", file=sys.stderr)
+            refused += 1
         except (OSError, ValueError, Refused) as why:
             print(f"ledger: {path}: {why}", file=sys.stderr)
             refused += 1

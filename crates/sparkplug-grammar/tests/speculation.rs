@@ -3,11 +3,14 @@
 #[path = "common/bpe.rs"]
 mod bpe;
 mod common;
+#[path = "common/wide.rs"]
+mod wide;
 
 use common::*;
 use serde_json::{json, Value as Schema};
 use sparkplug_grammar::*;
 use std::sync::Arc;
+use wide::wide;
 
 /// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
 fn setting(name: &str, default: usize) -> usize {
@@ -20,7 +23,7 @@ fn seed(of: u64) -> Rng {
 
 fn grammar(rng: &mut Rng) -> (Schema, Arc<Grammar>) {
     loop {
-        let schema = document(rng);
+        let schema = if rng.one_in(6) { wide(rng) } else { document(rng) };
         let options = match rng.below(3) {
             0 => GrammarOptions::complete(),
             1 => GrammarOptions { max_depth: 5, ..GrammarOptions::canonical() },
@@ -124,6 +127,46 @@ fn a_state_is_what_its_text_makes_it_whatever_happened_before() {
     }
     println!("{rollbacks} rollbacks, {commits} commits, {forks} forks");
     assert!(rollbacks > 300 && commits > 300 && forks > 300, "{rollbacks} rollbacks, {commits} commits, {forks} forks");
+}
+
+/// A commit writes a state anew once there is much that it no longer needs. Here that is so at every byte:
+/// each comes after many items, and none of the states has made a commit before.
+#[test]
+fn a_commit_changes_nothing_wherever_it_comes() {
+    let mut rng = seed(26);
+    let mut places = 0;
+    for round in 0..120 * setting("GRAMMAR_FUZZ", 1) {
+        let mut item = if round % 2 == 0 { wide(&mut rng) } else { document(&mut rng) };
+        let definitions = item.as_object_mut().and_then(|item| item.remove("definitions")).unwrap_or(json!({}));
+        let schema = json!({"type": "array", "items": item, "definitions": definitions});
+        let Ok(grammar) = Grammar::json_schema(&schema.to_string(), &GrammarOptions::complete()) else { continue };
+        let next = |rng: &mut Rng| {
+            let doc = value(rng, &schema, &schema["items"], 6);
+            let mut text = vec![];
+            write(rng, &doc, &mut text);
+            text.push(b',');
+            text
+        };
+        let mut items = GrammarState::new(&Arc::new(grammar));
+        assert!(items.advance(b"["));
+        if (0..120).filter(|_| items.advance(&next(&mut rng))).count() < 60 {
+            continue;
+        }
+        for _ in 0..4 {
+            let (mut state, text) = (items.fork(), next(&mut rng));
+            for (i, b) in text.iter().enumerate() {
+                if !state.advance(&[*b]) {
+                    break;
+                }
+                let mut committed = state.fork();
+                committed.commit();
+                assert_eq!(view(&mut committed), view(&mut state), "after {}\nfor {schema}", text[..=i].escape_ascii());
+                places += 1;
+            }
+        }
+    }
+    println!("{places} places");
+    assert!(places > 1000, "{places} places");
 }
 
 #[test]

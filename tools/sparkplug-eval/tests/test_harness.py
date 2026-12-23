@@ -6,12 +6,19 @@ arithmetic by example, and every tool end to end against the mock server in ``mo
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import errno
+import functools
+import http.client
 import inspect
+import io
 import itertools
 import json
 import math
 import os
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -71,6 +78,56 @@ class SseParserTest(unittest.TestCase):
     def test_bytes_that_are_not_utf8_are_an_error(self):
         with self.assertRaises(UnicodeDecodeError):
             kit.SseParser().feed(b"data: \xff\n\n")
+
+    def test_a_byte_order_mark_may_come_first(self):
+        stream = "\ufeffdata: one\n\n\ufeffdata: two\n\ndata: \ufeffthree\n\n".encode()
+        for size in (1, 2, 3, 4, len(stream)):
+            parser = kit.SseParser()
+            cuts = (stream[at:at + size] for at in range(0, len(stream), size))
+            events = [event.data for cut in cuts for event in parser.feed(cut)]
+            self.assertEqual(events, ["one", "\ufeffthree"], "anywhere else it is a character like any other")
+
+
+class JsonTest(unittest.TestCase):
+    def test_what_json_does_not_have_is_an_error(self):
+        self.assertEqual(kit.read_json(b'{"a": [1e3, "\\u00e9", null]}'), {"a": [1000.0, "é", None]})
+        for text in ("NaN", "[Infinity]", '{"logprob": -Infinity}', "", "{", b"\xff", "9" * 5000 + "}"):
+            with self.assertRaises(ValueError, msg=text[:20]):
+                kit.read_json(text)
+
+    def test_a_model_that_repeats_a_bracket_is_an_error_and_not_the_end_of_the_run(self):
+        for opened, closed in (("[", "]"), ('{"a":', "}")):
+            kit.read_json(opened * 256 + "0" + closed * 256)
+            for levels in (257, 1500, 200_000):
+                for text in (opened * levels + "0" + closed * levels, opened * levels):
+                    with self.assertRaises(ValueError):
+                        kit.read_json(text)
+        deep = b'{"error": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"
+        self.assertRegex(kit.Reply(500, {}, deep, 0.0).describe(), r'^HTTP 500 \{"error": \[\[\[')
+        with self.assertRaisesRegex(kit.RunFailed, "is not JSON"):
+            kit.Reply(200, {}, deep, 0.0).json()
+
+    def test_counts_are_whole_numbers_from_zero_up(self):
+        usage = {"a": 3, "zero": 0, "less": -1, "half": 1.5, "text": "3", "true": True, "none": None, "in": {"b": 4}}
+        self.assertEqual([kit.count_of(usage, *path) for path in (("a",), ("zero",), ("in", "b"))], [3, 0, 4])
+        for path in (("less",), ("half",), ("text",), ("true",), ("none",), ("in",), ("b",), ("a", "b"), ("text", "b")):
+            self.assertIsNone(kit.count_of(usage, *path), path)
+        self.assertIsNone(kit.count_of([usage], "a"))
+
+    def test_what_a_server_gave_up_did_not_succeed(self):
+        def ends(*reasons) -> dict:
+            return {"choices": [{"finish_reason": reason} for reason in reasons]}
+
+        for answer, expected in (
+            ({"error": {"message": "lost"}, **ends("stop")}, 'the reply carried an error: {"message": "lost"}'),
+            ({"error": {}}, "the reply carried an error: {}"),
+            ({"error": False}, "the reply carried an error: false"),
+            (ends("abort"), "the server gave the request up (finish_reason `abort`)"),
+            (ends("stop", "error"), "the server gave the request up (finish_reason `error`)"),
+            ({"error": None, **ends("stop", "length", "tool_calls", "content_filter", None, ["abort"])}, None),
+            ({"choices": "abort"}, None), ({"choices": ["abort"]}, None), ({}, None), (["error"], None), (None, None),
+        ):
+            self.assertEqual(kit.failure(answer), expected)
 
 
 class ChunkAssemblerTest(unittest.TestCase):
@@ -135,8 +192,9 @@ class ChunkAssemblerTest(unittest.TestCase):
 
     def test_what_breaks_the_protocol_is_said(self):
         start = chunk({"role": "assistant", "content": ""})
-        first = chunk(self.call(0, id="a", type="function", name="f"))
-        no_index = chunk(self.call(None, id="a", type="function", name="f"))
+        first, no_index, below_zero, no_number = (
+            chunk(self.call(index, id="a", type="function", name="f")) for index in (0, None, -1, False)
+        )
         usage = {**chunk({}), "choices": [], "usage": {"total_tokens": 1}}
         for expected, chunks in (
             ("does not start with the role", [chunk({"content": "x"})]),
@@ -147,8 +205,12 @@ class ChunkAssemblerTest(unittest.TestCase):
             ("`object` is 'chat.completion'", [{**start, "object": "chat.completion"}]),
             ("a chunk without `choices`", [{"id": "c"}]),
             ("no integer `index` or no `delta`", [{**start, "choices": [{"index": 0}]}]),
+            ("no integer `index` or no `delta`", [chunk({"role": "assistant", "content": ""}, index=True)]),
+            ("no integer `index` or no `delta`", [chunk({"role": "assistant", "content": ""}, index=-1)]),
             ("after the usage chunk", [start, usage, chunk({}, "stop")]),
             ("has no `index`, which clients merge by", [start, no_index]),
+            ("has no `index`, which clients merge by", [start, below_zero]),
+            ("has no `index`, which clients merge by", [start, no_number]),
             ("the first delta of tool call 0 has no `id`", [start, chunk(self.call(0, type="function", name="f"))]),
             ("the first delta of tool call 0 has no `name`", [start, chunk(self.call(0, id="a", type="function"))]),
             ("repeats its id or name", [start, first, chunk(self.call(0, "{}", id="a"))]),
@@ -227,6 +289,49 @@ class ClientTest(unittest.TestCase):
             kit.Client("http://me:hunter2@host")
         self.assertNotIn("hunter2", str(refused.exception))
 
+    def test_an_address_that_nothing_can_be_sent_to_is_a_usage_error(self):
+        for bad, why in (
+            ("http://[::1", "not a valid address"), ("http://me:hunter2@[::1", "not a valid address"),
+            ("http://host:0", "port 0"), ("http://host:65536", "not a number up to 65535"),
+            ("http://a..b", "host name"), ("http://" + "a" * 64, "host name"), ("http://\ud800", "host name"),
+            ("http://a b", "host name"), ("http://a\x01b", "host name"),
+            ("http://host/é", "percent-encoded"), ("http://host/a b", "percent-encoded"),
+        ):
+            with self.subTest(ascii(bad)), self.assertRaisesRegex(kit.UsageError, why) as refused:
+                kit.Client(bad)
+            self.assertNotIn("hunter2", str(refused.exception))
+        for good in ("http://my_host", "http://bücher.example", "http://example.com.", "http://" + "a" * 63):
+            self.assertEqual(kit.Client(good).url, f"{good}:80")
+
+    def test_a_key_that_no_header_can_carry_is_refused_and_not_shown(self):
+        for bad in ("hunter2\r", "hunter2\n", "hunter\n2", "hunter2\x00", "hunter2ж"):
+            with self.subTest(ascii(bad)), self.assertRaisesRegex(kit.UsageError, "the API key has") as refused:
+                kit.Client("http://host", bad)
+            self.assertNotIn("hunter", str(refused.exception))
+        with MockServer(api_key="hunter2") as server:
+            self.assertEqual(kit.Client(server.url, "hunter2").get("/v1/models").status, 200)
+        self.assertEqual(kit.Client("http://host", "clé").headers()["Authorization"], "Bearer clé", "Latin-1 can")
+
+    def test_a_timeout_may_be_longer_than_a_socket_can_wait(self):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            for timeout in (1e300, 2**32 / 1000 + 0.05):  # The second is 50 ms to a socket.
+                conn = kit.Client(f"http://127.0.0.1:{server.getsockname()[1]}", timeout=timeout).connect()
+                peer, _ = server.accept()
+                with self.subTest(timeout), peer:
+                    self.assertEqual(conn.sock.gettimeout(), kit.LONGEST_WAIT)
+                    late = threading.Timer(0.2, peer.sendall, (b"x",))
+                    late.start()
+                    self.assertEqual(conn.sock.recv(1), b"x")
+                    late.join()
+                conn.close()
+
+    def test_a_connection_that_http_client_refuses_is_an_error_of_the_stream(self):
+        called = []
+        with mock.patch.object(kit.Client, "connect", side_effect=http.client.InvalidURL("no such place")):
+            stream = kit.stream_chat(kit.Client("http://host"), {}, ready=lambda: called.append(True))
+        self.assertIn("no such place", stream.error)
+        self.assertEqual(called, [True])
+
     def test_what_goes_wrong_on_the_wire_is_told_apart(self):
         head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
         for expected, replies in (
@@ -254,6 +359,10 @@ class ClientTest(unittest.TestCase):
         for body, described in (
             (json.dumps({"error": error}).encode(), "HTTP 400 invalid_value: `n` is wrong"),
             (b"upstream\n  is down", "HTTP 400 upstream is down"),
+            (b'{"error": {"message": "wrong"}}', "HTTP 400 wrong"),
+            (b'{"error": {"type": "bad_request"}}', "HTTP 400 bad_request"),
+            (b'{"error": {"code": 400, "message": null}}', "HTTP 400 400"),
+            (b'{"error": {"param": "n"}}', 'HTTP 400 {"error": {"param": "n"}}'),
             (b"[1]", "HTTP 400 [1]"),
             (b"", "HTTP 400"),
         ):
@@ -269,7 +378,10 @@ class ClientTest(unittest.TestCase):
             ("the stream ended without [DONE]", sse(text), 1),
             ("the stream ended without [DONE]", sse(text, end=b"data: [DONE]\n"), 1),
             ("the stream carried an error: {\"message\": \"device lost\"", sse(text, error, text), 1),
+            ("the stream carried an error: {}", sse(text, '{"error": {}}', "[DONE]"), 1),
             ("an event is not JSON: {\"id", sse(text, "{\"id"), 1),
+            ("an event is not JSON: {\"a\": NaN}", sse(text, '{"a": NaN}'), 1),
+            ("an event is not JSON: [[[[", sse(text, "[" * 100_000 + "]" * 100_000), 1),
             ("a chunk is not shaped as one", sse(json.dumps({**chunk({}), "choices": [7]})), 0),
             ("an event is not UTF-8", sse(end=b"data: \xff\n\n"), 0),
             ("HTTP 503 busy", refused, 0),
@@ -279,6 +391,33 @@ class ClientTest(unittest.TestCase):
                 stream = kit.stream_chat(kit.Client(server.url, timeout=5), {})
                 self.assertIn(expected, stream.error)
                 self.assertEqual(len(stream.text_at), chunks)
+
+    def test_a_stream_that_the_server_gave_up_is_not_finished(self):
+        text = json.dumps(chunk({"role": "assistant", "content": "x"}))
+        for reason in ("abort", "error"):
+            last = json.dumps(chunk({"content": "y"}, reason))
+            with self.subTest(reason), RawServer(sse(text, last, "[DONE]")) as server:
+                stream = kit.stream_chat(kit.Client(server.url, timeout=5), {}, leave_after=2)
+                self.assertEqual(stream.error, f"the server gave the request up (finish_reason `{reason}`)")
+                self.assertEqual((stream.message["content"], stream.finish_reason), ("xy", reason), "as far as it got")
+                self.assertFalse(stream.left, "the server hung up first")
+
+    def test_media_types_have_no_case(self):
+        text = json.dumps(chunk({"role": "assistant", "content": "x"}))
+        reply = sse(text, "[DONE]").replace(b"text/event-stream", b"Text/Event-Stream; charset=UTF-8")
+        with RawServer(reply) as server:
+            stream = kit.stream_chat(kit.Client(server.url, timeout=5), {})
+        self.assertEqual((stream.error, stream.reply, stream.message["content"]), (None, None, "x"))
+
+    def test_a_usage_that_is_not_one_counts_nothing(self):
+        stream = kit.ChatStream(sent=0.0, text_at=[1.0, 2.0])
+        for usage in (
+            {"prompt_tokens": "9", "completion_tokens": -9, "prompt_tokens_details": [{"cached_tokens": 5}]},
+            {"prompt_tokens": True, "completion_tokens": 1.5, "prompt_tokens_details": {"cached_tokens": "5"}},
+            {"prompt_tokens_details": "none"},
+        ):
+            stream.chunks.usage = usage
+            self.assertEqual((stream.usage("prompt_tokens"), stream.cached_tokens, stream.tokens), (None, None, 2))
 
     def test_a_stream_is_timed_from_the_request_to_each_chunk_of_text(self):
         start, text = chunk({"role": "assistant", "content": ""}), chunk({"content": "x"})
@@ -337,7 +476,8 @@ class ClientTest(unittest.TestCase):
             self.assertEqual((reply.status, refusals), (200, 2))
         self.assertEqual(sleep.call_args_list.count(mock.call(0.01)), 4, "as long as Retry-After says")
         for headers, seconds in (({}, 1), ({"retry-after": "3"}, 3), ({"retry-after": "3600"}, 30),
-                                 ({"retry-after": "-1"}, 0), ({"retry-after": "Tue, 22 Dec 2026 07:28:00 GMT"}, 1)):
+                                 ({"retry-after": "-1"}, 0), ({"retry-after": "Tue, 22 Dec 2026 07:28:00 GMT"}, 1),
+                                 ({"retry-after": "nan"}, 1), ({"retry-after": "inf"}, 30)):
             self.assertEqual(kit.retry_after(kit.Reply(429, headers, b"", 0.0)), seconds)
 
     def test_ready_is_called_even_if_the_connection_fails(self):
@@ -355,13 +495,15 @@ class PacedReply:
 
     status = 200
 
-    def __init__(self, timeout: float, pieces):
+    def __init__(self, timeout: float, pieces, head: float = 0.0):
         self.sock = self
         self.timeout = timeout
         self.pieces = iter(pieces)
         self.now = 0.0
+        self.head = head
 
     def getresponse(self) -> "PacedReply":
+        self.now += self.head  # the status line and the headers take so long to come
         return self
 
     def getheaders(self) -> list[tuple[str, str]]:
@@ -391,10 +533,10 @@ class SilenceTest(unittest.TestCase):
     DONE = b"data: [DONE]\n\n"
     KEEP_ALIVE = b": keep-alive\n\n"
 
-    def watch(self, *pieces: tuple[float, bytes]) -> tuple[kit.ChatStream, float]:
+    def watch(self, *pieces: tuple[float, bytes], head: float = 0.0) -> tuple[kit.ChatStream, float]:
         """A stream as a client saw it that allows 900 s of silence, and when it had seen enough."""
         client = kit.Client("http://server", timeout=900)
-        reply = PacedReply(client.timeout, pieces)
+        reply = PacedReply(client.timeout, pieces, head)
         with (mock.patch.object(client, "connect", return_value=reply),
               mock.patch.object(time, "perf_counter", lambda: reply.now)):
             return kit.stream_chat(client, {}), reply.now
@@ -412,6 +554,15 @@ class SilenceTest(unittest.TestCase):
             with self.subTest(what):
                 stream, now = self.watch(*pieces)
                 self.assertEqual((stream.error, now), (f"POST http://server:80{kit.CHAT}: {silence}", seconds))
+
+    def test_the_headers_of_a_reply_are_no_event(self):
+        """The silence was counted from the headers on: a request whose headers came after 600 s could stay without an
+        event for 1,500 s, where 900 are allowed."""
+        silence = "no answer within the timeout: no event for 900 s, keep-alive comments aside"
+        stream, now = self.watch(*[(15, self.KEEP_ALIVE)] * 1000, head=600)
+        self.assertEqual((stream.error, now), (f"POST http://server:80{kit.CHAT}: {silence}", 900))
+        stream, now = self.watch((299, self.TEXT), (899, self.DONE), head=600)
+        self.assertEqual((stream.error, stream.ttft_ms, now), (None, 899_000, 1798), "an event in time, and the next one")
 
     def test_it_can_be_over_before_the_client_asks_for_more(self):
         with RawServer(sse("x"), hold=True) as server, kit.Client(server.url, timeout=0.2).stream("/x", {}) as stream:
@@ -448,6 +599,14 @@ class StatisticsTest(unittest.TestCase):
             for b in range(n + 1):
                 uneven = sum(abs(2 * h - n) >= abs(2 * b - n) for h in heads)
                 self.assertAlmostEqual(kit.mcnemar_exact(b, n - b), uneven / 2**n, places=12)
+
+    def test_mcnemar_does_not_take_minutes_over_thousands_of_pairs(self):
+        started = time.process_time()
+        p = kit.mcnemar_exact(20_000, 19_000)
+        self.assertLess(time.process_time() - started, 10)
+        # The normal approximation, with half a pair of correction, is this close with so many.
+        self.assertAlmostEqual(p / math.erfc((1000 - 1) / math.sqrt(2 * 39_000)), 1, places=2)
+        self.assertEqual(kit.mcnemar_exact(10**5, 0), 0.0, "less than a float holds")
 
     def test_how_many_lost_items_are_more_than_chance(self):
         self.assertEqual(kit.fewest_lost(0, 0.05), 6, "2 / 2^6 is below 0.05, and 2 / 2^5 is not")
@@ -509,6 +668,7 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(m.total("odd", b="x"), float("inf"), "a brace and a quote inside a label")
         self.assertIsNone(m.total("sparkplug_batch_size"), "names are matched whole")
         self.assertIsNone(m.total("odd", b="y"))
+        self.assertEqual(kit.Metrics('a{name="x"} 1\na{name="y"} 2').total("a", name="y"), 2, "any label at all")
 
     def test_what_happened_between_two_scrapes(self):
         before = kit.Metrics(
@@ -534,6 +694,44 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(kit.counted(kit.Metrics(""), any_source), {"drafted": 10, "acceptance": 0.4})
         self.assertEqual(kit.counted(None, vllm), {}, "a server without /metrics")
 
+    def test_counters_that_say_nothing_are_left_out(self):
+        full = kit.Metrics(self.TEXT)
+        self.assertEqual(kit.counted(full, kit.Metrics(
+            "sparkplug_batch_size_sum 2\nsparkplug_batch_size_count 1\n"
+            "sparkplug_mtp_drafted_total 3\nsparkplug_mtp_accepted_total 2\n"
+            'sparkplug_requests_total{outcome="cancelled"} 1\nsparkplug_requests_by_mode_total{mode="speculative"} 2\n'
+        )), {}, "the server was started anew in between")
+        for value in ("NaN", "+Inf", "-Inf"):
+            odd = kit.Metrics(
+                f"sparkplug_batch_size_sum {value}\nsparkplug_batch_size_count 4\n"
+                f"sparkplug_mtp_drafted_total {value}\nsparkplug_mtp_accepted_total 2\n"
+                f'sparkplug_requests_total{{outcome="cancelled"}} {value}\n'
+                f'sparkplug_requests_by_mode_total{{mode="lossy"}} {value}\n'
+            )
+            self.assertEqual(kit.counted(kit.Metrics(""), odd), {}, value)
+        half = kit.Metrics(
+            "sparkplug_batch_size_count 4\nsparkplug_mtp_drafted_total 9\nsparkplug_mtp_accepted_total NaN\n"
+        )
+        self.assertEqual(kit.counted(kit.Metrics(""), half), {"drafted": 9}, "and no share accepted, which is not 0")
+
+    def test_the_counters_of_a_server_that_ran_all_the_while(self):
+        whole = kit.Metrics(self.TEXT)
+        for before, after in ((whole, whole), (kit.Metrics(""), whole), (None, whole), (whole, None), (None, None)):
+            self.assertTrue(kit.credible(before, after))
+        for was, now, one_server in (
+            ("size_count 4", "size_count 3", False), ("size_count 4", "size_count NaN", False),
+            ('mode="speculative"} 9', 'mode="speculative"} 8', False), ('mode="lossy"} 0', 'mode="lossy"} 7', True),
+            ('sparkplug_mtp_accepted_total{position="2"} 2', "", False), ("+Inf 17", "5 17", True),
+        ):
+            with self.subTest(was, now=now):
+                self.assertIn(was, self.TEXT)
+                later = kit.Metrics(self.TEXT.replace("size_sum 20", "size_sum 90").replace(was, now))
+                self.assertEqual(kit.credible(whole, later), one_server)
+
+    def test_a_label_may_hold_what_other_texts_end_a_line_with(self):
+        m = kit.Metrics('a{b="one\x0ctwo\u2028three"} 5\r\nc 7\r\n')
+        self.assertEqual((m.total("a", b="one\x0ctwo\u2028three"), m.total("c")), (5, 7))
+
 
 class TargetTest(unittest.TestCase):
     def test_the_model_under_test(self):
@@ -552,11 +750,19 @@ class TargetTest(unittest.TestCase):
     def test_a_server_that_cannot_be_tested(self):
         for body, status, expected in (
             (b'{"data": []}', 200, "lists no model"), (b"[]", 200, "lists no model"), (b"<html>", 200, "is not JSON"),
+            (b'{"data": 5}', 200, "lists no model"), (b'{"data": {"id": "m"}}', 200, "lists no model"),
+            (b'{"data": [7, {"id": 7}]}', 200, "lists no model"), (b"[" * 100_000, 200, "is not JSON"),
             (b"no", 401, "HTTP 401 no"),
         ):
             with mock.patch.object(kit.Client, "get", return_value=kit.Reply(status, {}, body, 0.0)):
                 with self.assertRaisesRegex(kit.RunFailed, expected):
                     kit.connect(kit.Client("http://127.0.0.1:9"))
+
+    def test_what_a_server_says_of_itself_may_be_odd(self):
+        entry = {"id": "m", "owned_by": 7, "max_model_len": "32768", "x_sparkplug": {"max_concurrency": -1}}
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), entry)
+        self.assertEqual((target.max_model_len, target.max_concurrency, target.server), (None, None, "sparkplug"))
+        self.assertEqual(kit.Target(target.client, {**entry, "x_sparkplug": [1]}).server, "7")
 
     def test_the_key_can_come_from_the_environment(self):
         args = kit.parser("").parse_args(["--url", "http://127.0.0.1:9"])
@@ -586,6 +792,92 @@ class ReportTest(HarnessTest):
         for path in (self.scratch / "out").iterdir():
             self.assertNotIn("sekrit", path.read_text(encoding="utf-8"))
 
+    def finish(self, results: dict, page: str = "Fine.", **given) -> str:
+        """Writes a report of these results. Returns what is printed."""
+        given = {"label": "x", "out_dir": self.scratch / "out", "overwrite": False, **given}
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            kit.Report("test", argparse.Namespace(**given)).finish({}, {}, results, [], page)
+        return out.getvalue()
+
+    def test_what_a_file_cannot_hold_does_not_cost_the_report(self):
+        half = "half a pair: \ud83d"
+        page = self.finish({"rate": math.nan, "rates": (1.5, math.inf), "deep": {"x": [-math.inf]}, "text": half}, half)
+        text = (self.scratch / "out/test.json").read_text(encoding="utf-8")
+        self.assertEqual(kit.read_json(text)["results"], {
+            "rate": None, "rates": [1.5, None], "deep": {"x": [None]}, "text": half,
+        })
+        self.assertIn(half, page)
+        self.assertIn("half a pair: \\ud83d\n", (self.scratch / "out/test.md").read_text(encoding="utf-8"))
+
+    def test_a_full_disk_costs_neither_the_page_nor_the_report_before(self):
+        def full(path, mode="r", **more):
+            file = open(path, mode, **more)
+            file.write("{")
+            file.write = mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left on device"))
+            return file
+
+        args = ("--contexts", "1k", "--depths", "50", "--out-dir", self.scratch / "out", "--overwrite")
+        with MockServer() as server:
+            self.assertEqual(self.run_tool(needle, "--url", server.url, *args), kit.OK)
+            before = {path.name: path.read_bytes() for path in (self.scratch / "out").iterdir()}
+            for what, broken in (
+                ("while a file is written", mock.patch.object(kit, "open", full, create=True)),
+                ("at the very end", mock.patch.object(os, "replace", side_effect=OSError(errno.EIO, "I/O error"))),
+            ):
+                with self.subTest(what), broken:
+                    self.assertEqual(self.run_tool(needle, "--url", server.url, *args), kit.RUN_FAILED)
+                    self.assertIn("error: the results could not be written: ", self.err)
+                    self.assertIn("**needle-1k: pass**", self.out, "the questions were asked all the same")
+                after = {path.name: path.read_bytes() for path in (self.scratch / "out").iterdir()}
+                self.assertEqual(after, before, "neither changed, nor with a file beside them")
+
+    def test_files_that_are_replaced_stay_where_they_are_and_whose_they_are(self):
+        self.finish({"run": 1})
+        kept, link = self.scratch / "kept.json", self.scratch / "out/test.json"
+        link.rename(kept)
+        kept.chmod(0o640)
+        link.symlink_to(kept)
+        self.finish({"run": 2}, overwrite=True)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual((json.loads(kept.read_text())["results"], kept.stat().st_mode & 0o777), ({"run": 2}, 0o640))
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write anywhere")
+    def test_a_folder_that_takes_no_files_is_found_before_anything_is_asked(self):
+        (self.scratch / "out").mkdir()
+        self.addCleanup((self.scratch / "out").chmod, 0o700)
+        with MockServer() as server:
+            for mode in (0o500, 0o000):
+                (self.scratch / "out").chmod(mode)
+                code = self.run_tool(needle, "--url", server.url, "--out-dir", self.scratch / "out")
+                self.assertEqual((code, self.out), (kit.USAGE, ""))
+                self.assertRegex(self.err, "error: --out-dir .*/out: Permission denied")
+            self.assertEqual(server.seen, [])
+
+    def test_a_page_is_printed_whatever_the_encoding(self):
+        latin = io.TextIOWrapper(io.BytesIO(), encoding="latin-1")
+        with mock.patch.object(sys, "stdout", latin), contextlib.redirect_stderr(io.StringIO()):
+            report = kit.Report("test", argparse.Namespace(label="x", out_dir=None, overwrite=False))
+            kit.cli(lambda _argv: report.finish({}, {}, {}, [], "é → \ud83d"))([])
+        self.assertTrue(latin.buffer.getvalue().endswith(b"\n\xe9 \\u2192 \\ud83d\n"))
+
+    def test_a_result_that_cannot_be_printed_is_an_error_with_a_reason(self):
+        full = mock.Mock(write=mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left on device")))
+        full.fileno.side_effect = io.UnsupportedOperation  # so that the real one stays as it is
+        with mock.patch.object(sys, "stdout", full), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(kit.cli(lambda _argv: kit.say("x"))([]), kit.RUN_FAILED)
+        self.assertEqual(err.getvalue(), "error: the result could not be printed: [Errno 28] No space left on device\n")
+
+    def test_the_commit_is_found_whatever_the_files_beside_it_are_called(self):
+        (self.scratch / "git").write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'caf\\xe9')\n")
+        (self.scratch / "git").chmod(0o700)
+        with mock.patch.dict(os.environ, PATH=str(self.scratch)):
+            self.assertEqual(kit.git_revision(), "caf\ufffd-dirty")
+
+    def test_progress_never_ends_up_in_the_report(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(sys, "stderr", None):
+            kit.log("started")  # as with 2>&-
+        self.assertEqual(out.getvalue(), "")
+
     def test_exit_codes(self):
         passed, failed, unjudged = (kit.Gate("g", "", "", verdict) for verdict in (kit.PASS, kit.FAIL, kit.UNJUDGED))
         for gates, strict, code in (
@@ -598,6 +890,29 @@ class ReportTest(HarnessTest):
         shown = kit.table(["a", "b"], [["x|y", None], ["1\n2", 0]])
         self.assertEqual(shown, "| a | b |\n|---|---|\n| x\\|y | – |\n| 1 2 | 0 |")
         self.assertEqual((kit.number(1234.56), kit.number(None)), ("1,234.6", None))
+
+
+class CommandLineTest(HarnessTest):
+    def test_what_every_tool_refuses(self):
+        for option, *values in (
+            ("--request-timeout", "0", "-1", "nan", "inf", "1e999", "1000001", "4294967.35", "soon", ""),
+            ("--extra-body", "[1]", "{", '{"a": NaN}', '{"a": -Infinity}', '{"a": 1e999}', '{"a": "\\ud800"}',
+             '{"a": ' + "[" * 100_000),
+        ):
+            for value in values:
+                with self.subTest(option, value=value[:20]):
+                    self.assertEqual(self.run_tool(needle, option, value), kit.USAGE)
+                    self.assertIn(f"error: argument {option}: ", self.err)
+        args = kit.parser("").parse_args(["--request-timeout", "0.25", "--extra-body", '{"a": "\\ud83d\\ude80"}'])
+        self.assertEqual((args.request_timeout, args.extra_body), (0.25, {"a": "🚀"}))
+
+    def test_no_extra_field_may_change_what_a_tool_asks(self):
+        # Nothing listens there, so a tool that connects first says something else.
+        for tool in (needle, probe, parity):
+            for name, value in (("model", "other"), ("messages", []), ("stream", False)):
+                code = self.run_tool(tool, "--url", "http://127.0.0.1:9", "--extra-body", json.dumps({name: value}))
+                self.assertEqual((code, self.out), (kit.USAGE, ""))
+                self.assertIn(f"error: --extra-body: {name} is set by the tool itself", self.err)
 
 
 # --- Needle -------------------------------------------------------------------------------------
@@ -664,6 +979,7 @@ class NeedleCaseTest(unittest.TestCase):
             self.assertRaises(needle.argparse.ArgumentTypeError, needle.size, bad)
         for bad in ("", "-1", "101", "half", "nan"):
             self.assertRaises(needle.argparse.ArgumentTypeError, needle.percent, bad)
+        self.assertEqual(f"{needle.percent('-0'):g}", "0", "or the case at the start would have another code")
 
 
 class NeedleRunTest(HarnessTest):
@@ -741,6 +1057,15 @@ class NeedleRunTest(HarnessTest):
         self.assertEqual((result["cached_tokens"], result["prefill_tok_s"]), (600, 200), "400 tokens in 2 s")
         page = needle.render(needle.summarize([result]), [result])
         self.assertIn("1 of 1 prompts were partly in the prefix cache", page)
+        stream.chunks.usage["prompt_tokens_details"] = {"cached_tokens": 1200}
+        with mock.patch.object(kit, "stream_chat", return_value=stream):
+            self.assertIsNone(needle.ask(target, case, 16)["prefill_tok_s"], "no server reads less than nothing")
+
+    def test_a_row_has_a_length(self):
+        for length in ("0", "-55", "nan", "inf"):
+            code = self.run_tool(needle, "--url", "http://127.0.0.1:9", "--tokens-per-row", length)
+            self.assertEqual(code, kit.USAGE)
+            self.assertIn("error: argument --tokens-per-row: ", self.err)
 
 
 # --- The probe ----------------------------------------------------------------------------------
@@ -758,8 +1083,11 @@ class ProbeVerdictTest(unittest.TestCase):
         refused, broken = kit.ChatStream(status=429, error="HTTP 429"), kit.ChatStream(status=200, error="cut")
         odd = finished()
         odd.chunks.problem("two roles")
+        unexplained = kit.ChatStream(status=200)
+        unexplained.chunks.add(chunk({"role": "assistant", "content": "x"}))
         for streams, expected, reason in (
             ([finished(), finished()], kit.PASS, ""),
+            ([finished(), unexplained], kit.FAIL, "stream 1: the stream ended without a finish_reason"),
             ([finished(), refused], kit.UNJUDGED, "for 2 at once, start sparkplug with --queue-capacity 2"),
             ([finished(), broken], kit.FAIL, "stream 1: cut"),
             ([refused, broken], kit.FAIL, "stream 1: cut"),
@@ -784,6 +1112,7 @@ class ProbeVerdictTest(unittest.TestCase):
             (kit.FAIL, "next round, stream 1: cut", {"after_failed": ["stream 1: cut"]}),
             (kit.UNJUDGED, "429", {"after_refused": 1}),
             (kit.UNJUDGED, "no client got to hang up", {"left_mid_stream": 0, "left_before_first_token": 0}),
+            (kit.UNJUDGED, "no client got to hang up mid-stream", {"left_mid_stream": 0}),
         ):
             gate = probe.judge_aborts(4, {**fine, **changed}, same_text_promised=True)
             self.assertEqual(gate.verdict, expected, gate)
@@ -801,6 +1130,80 @@ class ProbeVerdictTest(unittest.TestCase):
             gate = probe.judge_aborts(4, aborts, same_text_promised=True)
             self.assertEqual((gate.verdict, gate.value), (expected, "1 left, 2 of 2 others finished"))
             self.assertIn(reason, gate.reason)
+
+    def test_a_stream_that_ends_without_a_reason_is_not_finished(self):
+        fine, left, unexplained = finished(), kit.ChatStream(status=200, left=True), kit.ChatStream(status=200)
+        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
+        with mock.patch.object(probe, "run_pass", side_effect=[[fine, left, unexplained, left], [fine] * 4]):
+            aborts = probe.disturb(target, [fine] * 4, ["a"] * 4, ["b"] * 4, {})
+        self.assertEqual((aborts["stayed_finished"], aborts["text_changed"]), (1, []))
+        self.assertEqual(aborts["failed"], ["stream 2: the stream ended without a finish_reason"], "who left may do so")
+        self.assertEqual(probe.of_stream(0, unexplained)["error"], "the stream ended without a finish_reason")
+
+    def test_a_server_at_rest(self):
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+        for replies, idle in (
+            ([{"active": 0, "queue_depth": 0}], True), ([{"active": 0}], True),
+            ([{"active": 0, "queue_depth": 1}], False), ([{"active": 1}], False), ([None], False),
+            ([None, {"active": 2}, {"active": 0}], True),
+        ):
+            health = itertools.chain(replies, itertools.repeat(replies[-1]))
+            with (mock.patch.object(probe, "DRAIN_TIMEOUT", 5 if idle else 0.1),
+                  mock.patch.object(kit.Target, "health", lambda _self: next(health))):
+                self.assertEqual(probe.wait_idle(target) is not None, idle, replies)
+
+    def test_rest_that_is_heard_of_too_late_is_not_rest_in_time(self):
+        """The time was looked at before /healthz was asked, not after: an answer that took longer than all the time
+        there is counted as rest, and `aborts` passed with "slots still taken 15 s later" untold."""
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+
+        def late(_self):
+            time.sleep(0.4)
+            return {"active": 0, "queue_depth": 0}
+
+        with mock.patch.object(probe, "DRAIN_TIMEOUT", 0.2), mock.patch.object(kit.Target, "health", late):
+            self.assertIsNone(probe.wait_idle(target))
+        with mock.patch.object(probe, "DRAIN_TIMEOUT", 5), mock.patch.object(kit.Target, "health", late):
+            self.assertAlmostEqual(probe.wait_idle(target), 0.4, delta=0.3)
+
+    def test_a_server_that_goes_silent_when_clients_hang_up_has_not_come_to_rest(self):
+        fine, left, hung_up = finished(), kit.ChatStream(status=200, left=True), []
+
+        def run_pass(_target, _prompts, _config, leavers=()) -> list[kit.ChatStream]:
+            hung_up.extend(leavers)
+            return [fine, left if leavers else fine]
+
+        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
+        for silent, expected in ((False, (kit.PASS, None)), (True, (kit.FAIL, "slots still taken 0.1 s later"))):
+            hung_up.clear()
+            at_rest = {"active": 0, "queue_depth": 0}
+            with (mock.patch.object(probe, "run_pass", run_pass),
+                  mock.patch.object(probe, "DRAIN_TIMEOUT", 0.1 if silent else 5),
+                  mock.patch.object(kit.Target, "health", lambda _self: None if silent and hung_up else at_rest)):
+                aborts = probe.disturb(target, [fine] * 2, ["a"] * 2, ["b"] * 2, {})
+                gate = probe.judge_aborts(2, aborts, same_text_promised=True)
+            self.assertEqual((gate.verdict, gate.reason), expected)
+
+    def test_a_thread_that_cannot_be_started_does_not_leave_the_others_waiting(self):
+        start, started = threading.Thread.start, []
+
+        def limited(thread: threading.Thread) -> None:
+            if len(started) == 2:
+                raise RuntimeError("can't start new thread")
+            started.append(thread)
+            start(thread)
+
+        def stream_chat(_client, _body, ready, _leave_after) -> kit.ChatStream:
+            ready()
+            return kit.ChatStream()
+
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+        # With a barrier that waits for ever, as the probe's does, a mistake here would never end.
+        barrier = functools.partial(threading.Barrier, timeout=5)
+        with (mock.patch.object(kit, "stream_chat", stream_chat), mock.patch.object(threading.Thread, "start", limited),
+              mock.patch.object(threading, "Barrier", barrier)):
+            with self.assertRaisesRegex(kit.UsageError, "3 streams at once are too many for this host: can't start"):
+                probe.run_pass(target, ["a", "b", "c"], {"max_tokens": 1, "ignore_eos": True})
 
     def test_no_two_streams_of_a_run_send_the_same_beginning(self):
         prompts = [
@@ -880,6 +1283,13 @@ class ProbeRunTest(HarnessTest):
         self.assertIn("slots still taken 0.3 s later; next round, stream 0: ", self.out)
         self.assertIn("no event for 1 s, keep-alive comments aside", self.out)
 
+    def test_answers_too_short_to_hang_up_on(self):
+        with MockServer(step_s=0.001) as server:
+            self.assertEqual(self.run_probe(server, "--levels", 4, "--max-tokens", 2, "--gate"), kit.NOT_JUDGED)
+        self.assertEqual(self.verdicts, {"streams@c4": kit.PASS, "aborts@c4": kit.UNJUDGED})
+        self.assertIn("aborts@c4: not judged**: 1 left, 2 of 2 others finished", self.out)
+        self.assertIn("no client got to hang up mid-stream", self.out)
+
     def test_streams_that_break_and_requests_that_are_refused(self):
         with MockServer(faults=["cut_streams"]) as server:
             self.assertEqual(self.run_probe(server, "--levels", 2), kit.GATE_FAILED)
@@ -956,6 +1366,7 @@ CAUGHT = {
     "response_event_name": "responses.stream",
     "response_done_marker": "responses.stream",
     "response_text_differs": "responses.stream",
+    "response_pieces_differ": "responses.stream",
     "response_says_completed": "responses.incomplete",
     "response_no_text": "responses.sync",
     "silent": "chat.stream responses.sync",
@@ -1074,8 +1485,44 @@ class ParityTest(HarnessTest):
             (None, 0, ["x is 0, not null"]),
             (1, True, ["x is true, not 1"]),
             (parity.a_count, -1, ["x is -1, not a count"]),
+            (parity.a_log_probability, -9999.0, []),
+            (parity.a_log_probability, 0.5, ["x is 0.5, not a log probability"]),
+            (parity.a_log_probability, -math.inf, ["x is -Infinity, not a log probability"]),
+            (parity.a_log_probability, math.nan, ["x is NaN, not a log probability"]),
         ):
             self.assertEqual(list(parity.mismatches(value, spec, "x")), expected)
+
+    def test_a_reply_that_cannot_be_read_fails_its_check_and_not_the_run(self):
+        deep = "[" * 100_000 + "]" * 100_000
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+        with mock.patch.object(parity.Suite, "_find_short_answers"):
+            suite = parity.Suite(target)
+        checks = {one.name: one for one in parity.CHECKS}
+        choice = {"index": 0, "text": "x", "logprobs": None, "finish_reason": "stop"}
+        whole = {"id": "a", "object": "text_completion", "model": "m", "choices": [choice],
+                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+
+        def ended(name: str, body: str, *events: str) -> dict:
+            """How a check ends if every reply is this body, and every stream has these events."""
+            reply = kit.Reply(200, {"content-type": "application/json"}, body.encode(), 0.0)
+            events = [kit.SseEvent("message", event) for event in events]
+            with (mock.patch.object(kit.Client, "request", return_value=reply),
+                  mock.patch.object(parity.Suite, "events", return_value=events)):
+                return parity.run_check(checks[name], suite)
+
+        for name, body, *events in (
+            ("models.list", deep), ("chat.sync", deep),
+            ("completions.sync", json.dumps({**whole, "created": 10**400})),
+            ("completions.stream", json.dumps(whole), deep, "[DONE]"),
+            ("completions.stream", json.dumps(whole), "NaN", "[DONE]"),
+            ("responses.stream", json.dumps({"output": [], "status": "completed"}), deep),
+        ):
+            with self.subTest(name, body=body[:20]):
+                result = ended(name, body, *events)
+                self.assertEqual(result["outcome"], kit.FAIL)
+                self.assertTrue(result["problems"])
+        with self.assertRaisesRegex(kit.RunFailed, "the content is not JSON"):
+            parity.json_object(deep, "the content")
 
     def test_a_model_with_random_weights_may_say_nothing(self):
         with MockServer(faults=["silent"]) as server:
@@ -1138,6 +1585,25 @@ class ProcessTest(HarnessTest):
             self.assertEqual((process.returncode, out), (kit.RUN_FAILED, ""))
             self.assertIn("Connection refused", err)
             self.assertNotIn("Traceback", err)
+
+    def test_a_reader_who_has_seen_enough_does_not_change_the_verdict(self):
+        with MockServer(faults=["needle_missed"]) as server:
+            needles = ("needle_suite.py", "--url", server.url, "--contexts", "1k", "--depths", "50")
+            for code, command in ((kit.OK, ("openai_parity.py", "--list")), (kit.GATE_FAILED, needles)):
+                process = self.start(*command)
+                process.stdout.close()  # long before it has something to say
+                err = process.stderr.read()
+                process.stderr.close()
+                self.assertEqual((process.wait(60), "Error" in err), (code, False), err)
+
+    def test_a_run_goes_on_when_nobody_reads_how_it_goes(self):
+        with MockServer() as server:
+            process = self.start("needle_suite.py", "--url", server.url, "--contexts", "1k", "--depths", "50")
+            process.stderr.close()
+            page = process.stdout.read()
+            process.stdout.close()
+            self.assertEqual(process.wait(60), kit.OK)
+        self.assertIn("**needle-1k: pass**", page)
 
     def test_a_dry_run_against_the_mock_as_a_process(self):
         server = self.start("tests/mock_openai.py", "--port", 0, "--step-ms", 0.1)

@@ -1,8 +1,12 @@
-//! `sparkplug export-taps`. Model inspection and JSONL validation need no backend.
+//! `sparkplug export-taps`: what a 3-tap EAGLE-3 drafter is trained on (ADR-013 §2.1), in SPK3TAPS shards. The model and
+//! the whole input are checked before a backend is made; then the engine reads sequence after sequence on a backend
+//! that hands out its taps ([`trunk`]).
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 use serde_json::Value;
+use sparkplug_core::telemetry::MemInfo;
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{MetaKind, WeightStore};
 use sparkplug_eagle3::{capture_sequence, RotatingTapShardWriter, TapConfig, TapPrefillProvider, TapShardHeader};
@@ -10,19 +14,58 @@ use sparkplug_format::reader::{MmapStore, OpenOptions};
 use sparkplug_format::Tekken;
 
 use crate::cli::ExportTapsArgs;
-use crate::fail::{print, Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK};
+use crate::fail::{print, Fail, Result, DEVICE_FAULT, INVALID_ARTIFACT, IO, OK};
+use crate::files;
+use crate::memory;
+use crate::model::{self, Loaded, PoolArgs};
+
+mod trunk;
+
+use trunk::Trunk;
 
 pub fn run(args: ExportTapsArgs) -> Result<u8> {
-    // Attach the GPU provider here when the trunk exposes its prefill captures.
-    let shards = run_with_provider(&args, None)?;
+    let shards = export_with(&args, &PoolArgs::single())?;
+    let (mut sequences, mut tokens) = (0, 0);
     for (i, header) in shards.iter().enumerate() {
         print(format_args!("shard_{i:06}.spk3taps  {} sequences  {} tokens\n", header.num_sequences, header.total_tokens))?;
+        sequences += header.num_sequences;
+        tokens += header.total_tokens;
     }
+    print(format_args!("{} shards  {sequences} sequences  {tokens} tokens  in {}\n", shards.len(), args.output.display()))?;
     Ok(OK)
 }
 
-fn run_with_provider(args: &ExportTapsArgs, provider: Option<&mut dyn TapPrefillProvider>) -> Result<Vec<TapShardHeader>> {
-    // Check the index and inventory without paging the weights in or starting a device.
+/// The command, with the engine of `pool`: everything that can be wrong with the model, the input and the output is
+/// said before the weights are loaded.
+fn export_with(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<Vec<TapShardHeader>> {
+    let (config, eps, sequences) = checked(args)?;
+    model::check_trace(&args.engine, [("--model", Some(args.model.as_path())), ("--input", Some(args.input.as_path()))])?;
+    let made = place_for_shards(&args.output)?;
+    let written = open(args, pool).and_then(|(mut loaded, mut trunk)| {
+        let shards = export(args, sequences, config, eps, &mut trunk);
+        // The engine goes before its record is closed.
+        drop(trunk);
+        loaded.finish_trace()?;
+        shards
+    });
+    if written.is_err() && made {
+        // Only if nothing is in it: a shard that was finished stays.
+        let _ = std::fs::remove_dir(&args.output);
+    }
+    written
+}
+
+/// A sequence of the input, with the line it is on.
+type Sequence = (usize, Vec<u32>);
+
+/// What the artifact and the input say without a backend: the layout of the shards, the epsilon of the model's norms,
+/// and the sequences that are asked for.
+fn checked(args: &ExportTapsArgs) -> Result<(TapConfig, f32, Vec<Sequence>)> {
+    let id = model::declared_arch(&args.model)?;
+    if id.is_dense() || id.is_qwen4() {
+        return Err(Fail::usage(format!("--model {}: {} has no taps; the drafter that is trained on them is the hybrid's", args.model.display(), id.name())));
+    }
+    // The index and the inventory, without paging the weights in or starting a device.
     let (store, _) = MmapStore::prepare(&args.model, &OpenOptions::default())?;
     let arch = sparkplug_models::arch_from_store(&store, &Default::default())?;
     let dims = &arch.dims;
@@ -32,6 +75,8 @@ fn run_with_provider(args: &ExportTapsArgs, provider: Option<&mut dyn TapPrefill
     if dims.d_model == 0 || dims.vocab == 0 || !dims.eps.is_finite() || dims.eps <= 0.0 {
         return Err(Fail::new(INVALID_ARTIFACT, "invalid teacher dimensions or norm_eps"));
     }
+    // As the engine will have it, which keeps room for one token of an answer.
+    let (.., max_context) = model::architecture(&store, &args.engine)?;
     let tokenizer = store.metadata(MetaKind::TokTab).map(|_| Tekken::from_store(&store)).transpose()?;
     let teacher = Teacher {
         config: TapConfig {
@@ -42,18 +87,17 @@ fn run_with_provider(args: &ExportTapsArgs, provider: Option<&mut dyn TapPrefill
             unit_rms: !args.raw_taps,
             logit_dtype: args.logit_dtype,
         },
-        eps: dims.eps,
-        max_context: dims.max_context,
+        max_tokens: max_context.saturating_sub(1),
         tokenizer: tokenizer.as_ref().map(|t| t as &dyn Tokenizer),
     };
     let input = File::open(&args.input).map_err(|e| Fail::new(IO, format!("--input {}: {e}", args.input.display())))?;
-    export(args, BufReader::new(input), teacher, provider)
+    Ok((teacher.config, dims.eps, teacher.read(BufReader::new(input), args.max_sequences.map(|n| n.get()))?))
 }
 
 struct Teacher<'a> {
     config: TapConfig,
-    eps: f32,
-    max_context: u32,
+    /// The tokens of a sequence at most.
+    max_tokens: u32,
     tokenizer: Option<&'a dyn Tokenizer>,
 }
 
@@ -73,52 +117,87 @@ impl Teacher<'_> {
                 crate::chat::raw(tokenizer, text)
             }
         };
-        if ids.is_empty() || ids.len() > self.max_context as usize {
-            return Err(format!("expected 1 to {} tokens, got {}", self.max_context, ids.len()));
+        if ids.is_empty() || ids.len() > self.max_tokens as usize {
+            return Err(format!("expected 1 to {} tokens, got {}", self.max_tokens, ids.len()));
         }
         if let Some(id) = ids.iter().find(|&&id| id >= self.config.vocab_size) {
             return Err(format!("token ID {id} outside vocabulary of {}", self.config.vocab_size));
         }
         Ok(ids)
     }
+
+    /// The first `most` sequences of the input, or all of them. A line that is wrong is named, and so is an input
+    /// without a sequence.
+    fn read(&self, input: impl BufRead, most: Option<usize>) -> Result<Vec<Sequence>> {
+        let mut sequences = Vec::new();
+        for (index, line) in input.lines().enumerate() {
+            if most.is_some_and(|n| sequences.len() == n) {
+                break;
+            }
+            let number = index + 1;
+            let line = line.map_err(|e| Fail::new(IO, format!("--input line {number}: {e}")))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            sequences.push((number, self.parse(&line).map_err(|e| Fail::usage(format!("--input line {number}: {e}")))?));
+        }
+        if sequences.is_empty() {
+            return Err(Fail::usage("--input has no sequences"));
+        }
+        Ok(sequences)
+    }
 }
 
-/// With no provider, validate the entire requested input before reporting the missing hook.
-/// The rotating writer creates its first file only after a successful capture.
-fn export(args: &ExportTapsArgs, input: impl BufRead, teacher: Teacher<'_>, mut provider: Option<&mut dyn TapPrefillProvider>) -> Result<Vec<TapShardHeader>> {
-    if args.output.exists() && !args.output.is_dir() {
+/// Makes sure of the directory for the shards before the minutes that the weights take: it is there or made now (and
+/// that is what is returned), and holds no shard yet. A shard is never replaced, and a number that is taken would
+/// end the export when it gets there.
+fn place_for_shards(dir: &Path) -> Result<bool> {
+    let unusable = |e: std::io::Error| Fail::new(IO, format!("--output {}: {e}", dir.display()));
+    if dir.exists() && !dir.is_dir() {
         return Err(Fail::usage("--output must be a directory"));
     }
+    let made = !dir.exists();
+    std::fs::create_dir_all(dir).map_err(unusable)?;
+    let mut first = None;
+    for entry in std::fs::read_dir(dir).map_err(unusable)? {
+        let name = entry.map_err(unusable)?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("shard_") && name.ends_with(".spk3taps") && first.as_ref().is_none_or(|first| name < *first) {
+            first = Some(name);
+        }
+    }
+    if let Some(name) = first {
+        return Err(Fail::new(IO, format!("--output {}: {name} already exists, and no shard is replaced", dir.display())));
+    }
+    // Whether a file can be made there is known now, too.
+    files::writable(&dir.join("shard_000000.spk3taps")).map_err(unusable)?;
+    Ok(made)
+}
+
+/// The engine that the flags ask for, on a backend that captures the taps of `args`.
+fn open(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<(Loaded, Trunk)> {
+    let reserve = memory::reserve(None, MemInfo::read().map_or(0, |machine| machine.total));
+    let mut taps = None;
+    let mut loaded = model::open_with(&args.model, &args.engine, pool, &mut |plan| memory::check(plan, reserve), &mut |backend, store| {
+        let (backend, handle) = trunk::tap(backend, store, args.taps)?;
+        taps = Some(handle);
+        Ok(Box::new(backend))
+    })?;
+    loaded.ready(0.0);
+    let trunk = Trunk::new(loaded.engine.clone(), taps.expect("an engine is opened on its backend"));
+    Ok((loaded, trunk))
+}
+
+/// Writes the shards of `sequences` as `provider` reads them. The rotating writer makes a file only for a sequence that
+/// was captured whole, and publishes it when it is full: what a failure leaves are finished shards.
+fn export(args: &ExportTapsArgs, sequences: Vec<Sequence>, config: TapConfig, eps: f32, provider: &mut dyn TapPrefillProvider) -> Result<Vec<TapShardHeader>> {
     let output_error = |e| Fail::new(IO, format!("--output {}: {e}", args.output.display()));
-    let mut writer = RotatingTapShardWriter::new(&args.output, teacher.config, args.shard_tokens.get()).map_err(output_error)?;
-    let mut sequences = 0;
-    for (index, line) in input.lines().enumerate() {
-        let number = index + 1;
-        let line = line.map_err(|e| Fail::new(IO, format!("--input line {number}: {e}")))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let ids = teacher.parse(&line).map_err(|e| Fail::usage(format!("--input line {number}: {e}")))?;
-        if let Some(p) = provider.as_deref_mut() {
-            let seq = capture_sequence(p, ids, teacher.config, teacher.eps).map_err(|e| Fail::new(DEVICE_FAULT, format!("prefill at line {number}: {e}")))?;
-            writer.write_sequence(&seq).map_err(output_error)?;
-        }
-        sequences += 1;
-        if args.max_sequences.is_some_and(|n| sequences == n.get()) {
-            break;
-        }
-    }
-    if sequences == 0 {
-        return Err(Fail::usage("--input has no sequences"));
-    }
-    if provider.is_none() {
-        return Err(Fail::new(
-            DEVICE_UNSUPPORTED,
-            format!(
-                "model and input validated ({sequences} records). The GPU prefill tap capture hook is not yet attached. \
-             Use a build with a TapPrefillProvider for the hybrid trunk (ADR-013 §8.4)."
-            ),
-        ));
+    let mut writer = RotatingTapShardWriter::new(&args.output, config, args.shard_tokens.get()).map_err(output_error)?;
+    let (all, mut tokens) = (sequences.len(), 0);
+    for (done, (number, ids)) in sequences.into_iter().enumerate() {
+        tokens += ids.len();
+        let seq = capture_sequence(provider, ids, config, eps).map_err(|e| Fail::new(DEVICE_FAULT, format!("prefill at line {number}: {e}")))?;
+        writer.write_sequence(&seq).map_err(output_error)?;
+        tracing::debug!(sequence = done + 1, of = all, tokens, "captured");
     }
     writer.finish().map_err(output_error)
 }

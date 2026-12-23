@@ -41,8 +41,9 @@ class HarnessTest(unittest.TestCase):
         return json.loads((self.scratch / folder / f"{name}.json").read_text(encoding="utf-8"))
 
     def start(self, script: str, *args) -> subprocess.Popen:
-        """A script as a user starts it: isolated from the environment, and with warnings as errors."""
-        command = [sys.executable, "-I", "-W", "error", str(TOOLS / script), *map(str, args)]
+        """A script as a user starts it: isolated from the environment, and with warnings as errors. ``-B``: a test run
+        leaves no ``__pycache__`` beside the tools."""
+        command = [sys.executable, "-I", "-B", "-W", "error", str(TOOLS / script), *map(str, args)]
         env = {k: v for k, v in os.environ.items() if k != "SPARKPLUG_API_KEY"}
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.scratch,

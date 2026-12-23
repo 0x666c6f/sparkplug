@@ -1,9 +1,10 @@
 # P4 and P5: the experts' scratch, and packed MXFP4 scales
 
-Status: built, compiled for `sm_121a` and tested on the CPU. **Nothing here has run on a GPU.** Date: 2026-12-22. Both
-leads are in the engine behind switches that are off by default, `--expert-ring` (P4) and `--packed-scales` (P5). `main`
-stands below for the engine without them, as it was at 816f28d and 6562d82. P4 and P5 are two leads of a performance
-backlog that is not in the repository. Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels:
+Status: built, compiled for `sm_121a` and tested on the CPU; when this was written, **nothing here had run on a GPU.**
+Since then the device tests of both have passed on a GB10, and the ring has been timed in the engine, without a gain
+(§1.3). Date: 2026-12-22. Both leads are in the engine behind switches that are off by default, `--expert-ring` (P4) and
+`--packed-scales` (P5). `main` stands below for the engine without them, as it was at 816f28d and 6562d82. P4 and P5 are
+two leads of a performance backlog that is not in the repository. Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels:
 [CUDA_KERNELS.md](CUDA_KERNELS.md).
 
 Tags: `[MEASURED-CPU]` a test of `tools/p4_p5_proto` or of the patched crates; `[MEASURED-COMPILE]` nvcc 13.0.88 and
@@ -64,7 +65,9 @@ order of the slots*, so its sums are `main`'s.
 It writes 15.4% less of `y`: `main`'s reduction fills the slots without a route with zeros, 37,847 B a layer at 8
 rows. In `h` those slots are not touched today either. It allocates as much as before, since a step may use every slot.
 If all of those zeros went to DRAM, a step of 24 rows would gain 0.014 ms `[ROOFLINE]`, so expect no difference. The
-price is a second reduction kernel and an indirection.
+price is a second reduction kernel, an indirection, and two registers more in `k_expert_batch_w1`, which fills the
+map: 74 instead of `main`'s 72 `[MEASURED-COMPILE]` (§3). The routes of an expert that is not there get no entry,
+since no kernel writes their `y`; `main` leaves such a slot out too.
 The patch is complete and tested, behind `SPK_K06_COMPACT`: with 0 the machine code of both files is `main`'s
 `[MEASURED-COMPILE]`. With 1, `tests/experts.rs` may no longer compare `y` slot by slot.
 
@@ -80,6 +83,12 @@ The patch is complete and tested, behind `SPK_K06_COMPACT`: with 0 the machine c
 
 That is about as much as the expert weights such a pass reads, 25.4 GB. Today G-P1 (5,960 tokens) takes 1,624 ms and
 G-P2 (8,139 tokens) 2,235 ms `[MEASURED: M2_NOTES.md §1 at 9563432, on 6562d82]`.
+
+**On the device.** The ring has made no pass faster so far `[MEASURED: bench prefill, two runs of three passes each, in
+turn with the engine without it]`. Beside the kernels of 48252ffb38, at a load of 20 to 60, a pass took 1 to 2 % fewer SM
+cycles with it, which is less than its runs differed. Since #121 a pass takes a fifth less time without the ring:
+`k_expert_gemm` now asks for a window of `h` in L2 before it computes over it, among other things. Beside that the ring
+takes 3 to 4 % more cycles.
 
 **The ring.** One grid runs both stages. A *chunk* is up to 96 routes of one expert, and `h` has room for 24 chunks:
 24 × 96 × 8,192 = 18,874,368 B, which fits L2 (25,165,824 B). The engine allocates whole rows, 231 of them:
@@ -259,8 +268,11 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
 | `k_expert_ring` | 80 | 56 | 112 / 80 | `k_expert_gemm<1,1,256,1>` and | 80 | 40 | 76 / 44 |
 | | | | | `k_expert_gemm<2,2,256,1>` | 80 | 48 | 188 / 172 |
 | `k_expert_gather` (variant A) | 40 | 0 | 0 / 0 | `k_expert_reduce` | 64 | 0 | 0 / 0 |
+| `k_expert_batch_w1` (variant A) | 74 | 0 | 0 / 0 | `k_expert_batch_w1` | 72 | 0 | 0 / 0 |
+| `k_expert_line<1,2,1,1>` (variant A) | 42 | 0 | 0 / 0 | `k_expert_line<1,2,1,1>` | 40 | 0 | 0 / 0 |
 
-- No new kernel of a step spills. The ring does, less than the two kernels it stands for together: 768 threads a block
+- (Since #121 `k_expert_gemm` spills 72 / 40 in W1 and 52 / 36 in W2, with 40 and 24 B of stack.)
+- No new kernel of a step spills. The ring does, less than the two kernels it stands for together did: 768 threads a block
   leave a thread 80 registers. What it spills are the offsets of its routes, read back once a window of 256 columns. The
   loops around the MMAs have no spill instruction `[MEASURED-COMPILE: the SASS]`.
 - The lint of `build.rs` (a 32-bit uniform LEA used as an address) finds nothing in any object.
@@ -270,12 +282,13 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
   policy of its own. Eight other ways to write the far rows' address did not change that; one policy for the whole
   kernel did (ADR-013 §8.6).
 - Shared memory of a block: `k_expert_ring` 80,912 B with 512 experts; the S2 kernels as much as those they stand for
-  (2,144 to 8,976 B in a step).
+  (2,144 to 9,616 B in a step of 1 to 16 rows).
 
 ## 4. The checks
 
 `tools/p4_p5_proto/README.md` says how to run them. The kernels run on the CPU: `emu/transpile.py` turns a `.cu` into
-C++, and `emu/` runs its threads as fibers, with warps, shuffles, barriers, `cp.async` and MMAs.
+C++, and `emu/` runs its threads as fibers, with warps, shuffles, barriers, `cp.async` and MMAs. The scripts have tests
+of their own: `test_proto.py`, `test_savings.py` and `test_transpile.py`.
 
 | Test | What it went through `[MEASURED-CPU]` | Result |
 |---|---|---|
@@ -287,12 +300,13 @@ C++, and `emu/` runs its threads as fibers, with warps, shuffles, barriers, `cp.
 | | 3 and 17 rows with slots in `h` for one row less | an error, and nothing is written |
 | | format 22 off a line boundary, and experts [2048, 256], with garbage where the packed scales are | `h`, `y` and `out` bit for bit `main`'s |
 | | format 22 with another offset, stride or size, or handed to K07 | an error, and nothing is written |
+| `s2_grid` | 17, 24 and 70 rows, with `s2-prefill-grid.patch` (§5) | `main`'s bits again, and W1 and W2 in no more blocks than the SMs hold at once |
 | `p4_layouts` | 240 random routings, 2,240 rows, 13,907 routes, four layouts of `y` | one sum for all of them, bit for bit; another order of adding changes 1,704 rows |
 | `p4_compact` | 42 step calls of 1 to 24 rows, W25 and MXFP4, 915 routes in 1,548 slots | `out` bit for bit, `h` and `y` of each route too, KL exactly 0 |
 | `p4_ring`, `p4_ring3`, `p4_ring1` | rings of 24, 3 and 1 places: chunks at their limits, empty groups, more than one lap; 1 to 7 blocks, also with only 2 of 6 resident; blocks that fall behind at random; 3 rounding rules; every call twice | `y` and `out` bit for bit `main`'s, the state back at zero |
 | | K06, K07 and K08, 3 to 240 rows, with too few slots in `h` for a kernel that keeps every route, and for the ring | an error, and nothing is written |
 | `p4_order` | the ring's waits, counts and fences, read from the kernel's text, in *every* order in which ten small rings (1 to 3 blocks, 1 or 2 places) can run where a thread's writes come out late and in any order, a read may give any value since the thread's last fence, and not every block is resident: 6.5 million states | W2 reads its chunk and nothing else, no sum in `y` is lost, the counters end at zero, and some block can always go on |
-| `emulator` | a diverged warp, a write past shared memory, data used before `cp.async` is done, a missing barrier | each is seen |
+| `emulator` | a diverged warp, a write past shared memory or a buffer, a load off its boundary, data used before `cp.async` is done, a missing barrier, a stack that overflows; a launch with more threads or shared memory than the device takes or the kernel may have | each is seen, for its own reason |
 | | `main`'s kernels against the plain definition of an expert | within 1.7e-3 (BF16) |
 | `proto.py mutants` | 30 kernels with one bug each: 15 of S2, 3 of variant A, 12 of the ring | all 30 are caught |
 
@@ -333,8 +347,10 @@ The kernels are `kernels/k07_ring.cu` and `kernels/k08_s2.cu` of `crates/sparkpl
   less than `rows`, they refuse such a call instead of writing behind `h`, and so does the reference backend, so that a
   CPU test would see one. The engine makes none: a step's rows always have their slots, and only recipes whose trunk is
   W25 shrink `h`. This and the start-up zeroing of §1.3 are the only changes that hold with the switches off.
-- The memory plan of `sparkplug doctor` does not know the ring and counts 622 MiB more scratch than the engine then
-  takes.
+- The memory plan knows the ring: the check `serve` makes before it loads the weights and
+  `sparkplug_memory_plan_bytes` count the scratch that the engine then takes. `sparkplug doctor` makes no device and
+  goes by `sparkplug_cuda::EXPERT_RING`, which is what the CUDA backend answers `expert_ring()` with. (Until
+  2026-12-23 the plan left the ring out and had 622 MiB too much.)
 
 **Beside the patches of [P1_P2_P3_PREP.md](P1_P2_P3_PREP.md)**, in `crates/sparkplug-cuda/prototypes/patches`. All of
 them and both leads went onto 6562d82 together, in either order, and gave one tree. It passed clippy, the type check of

@@ -190,17 +190,16 @@ static void windows(uint32_t kind, uint32_t rows, uint32_t n_experts) {
      100.0 * p.stats.w2_far / (x.n * kLat));
 }
 
-/* A prefill window, and routes outside the window, which both leave out. */
+/* A step or a prefill window, and routes of rows, slots and experts there are not, which both leave out. */
 static void routes_outside(uint32_t rows) {
   Runtime rt;
   Rng rng(21);
-  const Experts x(MXFP4, 5, rng, {0.1, false});
+  const Experts x(MXFP4, 6, rng, {0.1, false});
   const Pair p(rt, x);
-  std::vector<Route> r = random_routes(rng, rows, 4, x.n, 0, 3, true);
-  r.push_back({rows, 1, 0, 0.5f});
-  r.push_back({0xFFFFFFF0u, 2, 1, 0.5f});
-  r.push_back({0, 3, 4, 0.5f});
+  std::vector<Route> r = random_routes(rng, rows, 4, x.n - 3, 0, 3, true);
+  add_strays(r, rows, 4, x.n);
   const Groups g(std::move(r), x.n, rows, 4);
+  g.too_many();
   Call a(p.plain, g, rng, true);
   run(rt, main_k_mxfp4_moe, a, "main");
   for (const Home home : {IN_PLACE, STORED}) {
@@ -209,7 +208,7 @@ static void routes_outside(uint32_t rows) {
     run(rt, s2_k_mxfp4_moe, b, "S2");
     CHECK(same(a.y, b.y, a.y.bytes(), "y") && same(a.out, b.out, a.out.bytes(), "out"), "%u rows, home %d", rows, (int)home);
   }
-  ok("%u rows with routes that lie outside the window: y and out have main's bits", rows);
+  ok("%u rows with routes of rows, slots and experts there are not: y and out have main's bits", rows);
 }
 
 /* KL. Exactly 0 with the packing; not 0 when far rows are cut to what two bits can say. */
@@ -299,7 +298,8 @@ static void by_original_scales(uint32_t nm, uint32_t kl, uint32_t shift, uint32_
   ok("%2u rows, format 22, experts [%u, %u] %u bytes off a line: h, y and out have main's bits", rows, nm, kl, shift);
 }
 
-/* What says it is a tensor of format 22 and is not laid out as one is an error, before anything is written. */
+/* What says it is a tensor of format 22 and is not laid out as one is an error, before anything is written. So are
+ * planes made at load that lie off a line, or are for experts of another shape than the kernels'. */
 static void not_format_22() {
   Runtime rt;
   Rng rng(81);
@@ -323,8 +323,14 @@ static void not_format_22() {
     a.args.experts = good;
     refused(rt, s2_k_w25_prefill, a, "K07 with format 22", "expert format 22");
     refused(rt, main_k_mxfp4_moe, a, "main's K08 with format 22", "expert format 22");
+    a.args.experts = p.weight(BESIDE), a.args.experts.aux += 64;
+    refused(rt, s2_k_mxfp4_moe, a, "S2 planes off a line", "not line-aligned");
+    a.args.experts = p.weight(BESIDE), a.args.experts.dev = p.beside.mem.as() + 64, a.args.experts.bytes = kRecord[MXFP4];
+    refused(rt, s2_k_mxfp4_moe, a, "experts off a line", "not line-aligned");
+    a.args.experts = p.weight(BESIDE), a.args.experts.n = kMid / 2, a.args.experts.stride_bytes /= 2;
+    refused(rt, s2_k_mxfp4_moe, a, "S2 planes for experts of another shape", "have no S2 planes");
   }
-  ok("a tensor of format 22 with another offset, stride or size is refused, before anything is written");
+  ok("a tensor of format 22 with another offset, stride or size is refused, and so are S2 planes off a line or for experts of another shape, before anything is written");
 }
 
 /* More far rows than a plane has room for: the call says so and leaves the experts alone. */
@@ -340,6 +346,38 @@ static void too_many_far() {
   CHECK(s2_rt_s2_pack(&rt.rt, &w, image.as(), 1, &st) == SPK_OK && !st.usable, "%u far rows of W1 in an expert were taken", st.most_w1_far);
   CHECK(memcmp(x.mem.as(), y.mem.as(), x.mem.bytes()) == 0, "an unusable packing was installed");
   ok("%u far rows of W1 in one expert: not usable, and nothing is installed", st.most_w1_far);
+}
+
+/* An exponent that does not read back as it was: a byte of the second plane changes between the packing and its check.
+ * The call says so and leaves the experts alone. */
+static void changed_exponents() {
+  Runtime rt;
+  Rng rng(52);
+  const Experts x(MXFP4, 2, rng, {0.15, false});
+  const Experts y(x);
+  const SpkWeight w = y.weight();
+  Memory image(2ull * s2::kPlane);
+  SpkS2Stats st;
+  CHECK(s2_rt_s2_pack(&rt.rt, &w, image.as(), 0, &st) == SPK_OK && st.usable, "%s", rt.rt.err);
+  uint8_t* const plane = image.as() + s2::kPlane;
+  uint32_t near1 = 0, far1 = 0, near2 = 0;
+  while (plane[8 * near1 + 7] != 0) near1++;
+  while (plane[8 * far1 + 7] == 0) far1++;
+  while (plane[s2::kBases + near2] == 255) near2++;
+  const uint32_t place = *(const uint32_t*)(plane + 8 * far1);
+  const struct { const char* what; uint32_t at; } bytes[] = {
+      {"the base of a row of W1", 8 * near1}, {"its deltas", 8 * near1 + 3}, {"the place of a far row", 8 * far1}, {"its exponents", s2::kOver + place * 24 + 5},
+      {"the base of a row of W2", s2::kBases + near2}, {"its deltas", s2::kDeltas + 32 * near2 + 9},
+  };
+  for (const auto& b : bytes) {
+    uint32_t launch = 0;
+    emu::before_launch = [&] { plane[b.at] ^= launch++ == 1; };
+    const SpkStatus s = s2_rt_s2_pack(&rt.rt, &w, image.as(), 1, &st);
+    emu::before_launch = nullptr;
+    CHECK(s == SPK_OK && launch == 2 && st.changed != 0 && !st.usable, "%s: %u launches, %u exponents changed, usable %u", b.what, launch, st.changed, st.usable);
+    CHECK(memcmp(x.mem.as(), y.mem.as(), x.mem.bytes()) == 0, "%s: a wrong packing was installed", b.what);
+  }
+  ok("a packing that has changed, in any of its six parts, is seen: not usable, and nothing is installed");
 }
 
 /* With packed scales too, a call whose h has too little room is an error, for either kind of kernel. */
@@ -379,6 +417,7 @@ int main(int argc, char** argv) {
     for (double far : {0.0, 0.15})
       for (uint32_t rows : {3u, kWide}) parts.push_back([=] { bytes_read(far, rows); });
     parts.push_back(too_many_far);
+    parts.push_back(changed_exponents);
     parts.push_back([] { by_original_scales(kMid, kLat, 4, kWide); });
     parts.push_back([] { by_original_scales(2048, 256, 0, kWide); });
   }

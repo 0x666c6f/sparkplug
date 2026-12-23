@@ -36,8 +36,9 @@ pub const EXPERT_COUNT: u64 = 28 * 512;
 pub const W25_ARTIFACT_BYTES: u64 = 31_794_925_568;
 
 /// Bytes of an artifact whose routed experts are records of `record_bytes`, everything else as in `w25-int4-mxfp8`.
+/// Saturates at `u64::MAX`.
 pub fn artifact_bytes(record_bytes: u64) -> u64 {
-    W25_ARTIFACT_BYTES - EXPERT_COUNT * W25_RECORD_BYTES + EXPERT_COUNT * record_bytes
+    (W25_ARTIFACT_BYTES - EXPERT_COUNT * W25_RECORD_BYTES).saturating_add(EXPERT_COUNT.saturating_mul(record_bytes))
 }
 
 /// The dense matrices of lever L8 (SPEC.md §4.5) as `(rows, columns, matrices per step)`:
@@ -142,6 +143,7 @@ mod tests {
         let sizes: Vec<u64> = (4..=8).map(|h| artifact_bytes(TrellisExpert::record_size(EXPERT, &TrellisSpec::recipe(h).unwrap()))).collect();
         assert_eq!(sizes, [29_820_456_960, 35_457_601_536, 41_094_746_112, 46_731_890_688, 52_369_035_264]);
         assert_eq!(EXPERT_COUNT * EXPERT_WEIGHTS, 90_194_313_216, "weights to encode per rate");
+        assert_eq!((artifact_bytes(0), artifact_bytes(u64::MAX)), (6_427_774_976, u64::MAX), "no record size makes it small again");
     }
 
     /// Lever L8 with a trellis instead of the 2.25 bpw of SPEC.md §4.5 (docs/V2_IDEAS.md).

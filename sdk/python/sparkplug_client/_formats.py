@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import random
 import re
 import string
@@ -179,8 +180,31 @@ def conversation(messages: Union[str, Sequence[Message]]) -> Sequence[Message]:
 
 
 def described(tools: Optional[Iterable[Tool]]) -> List[Mapping[str, Any]]:
-    """The tools of a request, as `chat` sends them."""
-    return [tool_for_chat(tool) for tool in tools or ()]
+    """The tools of a request, as the server shows them to a model."""
+    return [_shown(tool_for_chat(tool)) for tool in tools or ()]
+
+
+def _shown(tool: Mapping[str, Any]) -> Mapping[str, Any]:
+    function = tool.get("function")
+    name = function.get("name") if isinstance(function, Mapping) else None
+    if tool.get("type", "function") != "function" or not isinstance(name, str) or not name.strip():
+        raise ValueError(f"a tool is a `function` with a `name`, not {tool!r:.200}")
+    # Whether it is strict is between the client and the server, and the model is not told.
+    return {**tool, "function": {key: value for key, value in function.items() if key != "strict"}}
+
+
+def schema_of(response_format: Optional[Mapping[str, Any]]) -> Tuple[str, Optional[Mapping[str, Any]]]:
+    """The type of a `response_format`, and the schema of the one that has any."""
+    format = response_format or {}
+    if not isinstance(format, Mapping) or (kind := format.get("type", "text")) not in ("text", "json_object", "json_schema"):
+        raise ValueError(f"a `response_format` has the type text, json_object or json_schema, unlike {format!r:.200}")
+    if kind != "json_schema":
+        return kind, None
+    named = format.get("json_schema")
+    schema = named.get("schema") if isinstance(named, Mapping) else None
+    if not isinstance(schema, Mapping):
+        raise ValueError("a `response_format` of the type `json_schema` has its schema in `json_schema.schema`")
+    return kind, schema
 
 
 def list_of(value: Any, what: str) -> Sequence[Any]:
@@ -221,11 +245,20 @@ def calls_of(message: Message) -> List[Tuple[str, Any]]:
 
 
 def parsed(arguments: str, name: str) -> Any:
-    """The arguments of a call that are given as JSON."""
+    """The arguments of a call that are given as JSON. The server refuses what only Python reads there: a number that is not
+    finite, and half of a surrogate pair."""
     try:
-        return json.loads(arguments)
+        value = json.loads(arguments, parse_float=_number, parse_constant=_number)
+        dumps(value).encode()
+        return value
     except (ValueError, RecursionError) as e:
         raise ValueError(f"the arguments of the call of {name} are not JSON: {e}") from None
+
+
+def _number(text: str) -> float:
+    if not math.isfinite(number := float(text)):
+        raise ValueError(f"{text} is not a finite number")
+    return number
 
 
 def as_text(value: Any) -> str:

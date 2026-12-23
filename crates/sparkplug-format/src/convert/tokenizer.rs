@@ -38,6 +38,9 @@ pub fn read(ckpt: &Checkpoint, dims: &Dims, params: &[u8]) -> Result<(Vec<u8>, T
 /// its turns with one never stops where it should.
 pub fn misfit(tab: &TokTab, dims: &Dims, params: &[u8]) -> Option<String> {
     let size = tab.vocab_size() as u64;
+    if size == 0 {
+        return Some("it has no tokens".into());
+    }
     let fits = match tab.layout {
         IdLayout::SpecialsFirst => size == dims.vocab,
         IdLayout::RegularFirst => size <= dims.vocab,

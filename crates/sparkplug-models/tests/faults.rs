@@ -55,8 +55,23 @@ fn ended_by_the_panic(ev: &[Event]) -> bool {
     matches!(ev.last(), Some(Event::Failed(EngineError::Device(m))) if m.contains("panicked"))
 }
 
+/// What the engine is once the round it is in is over. A request that ends by itself, with all of its text or with a
+/// fault of its own, has its last event before that: whoever looks because of the event can find the engine `Busy` still.
+fn after_the_round(r: &Rig) -> Health {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = r.engine.health();
+        if now != Health::Busy {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "the round does not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The engine after a fault: `Failed`, taking no request, and `Failed` still once it was drained,
-/// which is where the caller learns why.
+/// which is where the caller learns why. This does not wait: the engine is `Failed` before anybody hears of its fault.
+/// Only the request whose own fault was one too many hears of that one alone, and earlier ([`after_the_round`]).
 fn assert_failed_for_good(r: &Rig, requests: u64) {
     assert_eq!(r.engine.health(), Health::Failed);
     assert_eq!(r.engine.submit(fixed(&long_prompt(r, 10), 1)).err(), Some(Rejected::NotAccepting));
@@ -680,7 +695,7 @@ fn numeric_faults_that_keep_coming_are_the_engines() {
             assert_failed_for_good(&r, 1 + n as u64);
         } else {
             assert_eq!(emitted_tokens(&ev[0]), whole[0]);
-            assert_eq!((r.engine.stats().numeric_faults, r.engine.health()), (3, Health::Ready));
+            assert_eq!((after_the_round(&r), r.engine.stats().numeric_faults), (Health::Ready, 3));
         }
     }
 }
@@ -737,6 +752,8 @@ fn non_finite_logits_are_a_fault_before_the_first_token() {
             assert!(is_empty(&r, 0), "{what}");
             assert_eq!(r.engine.stats().numeric_faults, i as u64 + 1, "{what}");
         }
+        // The engine gives up at the end of the fourth one's round, and there is nobody else to tell.
+        assert_eq!(after_the_round(&r), Health::Failed);
         assert_failed_for_good(&r, 4);
     }
 }

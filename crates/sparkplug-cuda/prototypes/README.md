@@ -7,7 +7,7 @@ What the prototypes are worth, and why, is in [docs/P1_P2_P3_PREP.md](../../../d
 
 | Path | What it is |
 |---|---|
-| `p1_mxf4/mxf4.cuh` | A stock MXFP4 record as the operand of `mma…kind::mxf4.block_scale`: fragments, UE8M0 scale words, selectors; FP16 activations as exact FP4 digits |
+| `p1_mxf4/mxf4.cuh` | An MXFP4 record of the checkpoint as the operand of `mma…kind::mxf4.block_scale`: fragments, UE8M0 scale words, selectors; FP16 activations as exact FP4 digits |
 | `p1_mxf4/groups.cuh` | Routes grouped by expert, padded to 16 (or 32) lanes |
 | `p1_mxf4/p1_experts.{h,cu}` | `spk_p1_mxfp4_prefill`: K08 for a prefill window, in three block shapes |
 | `p1_mxf4/probe.cuh` | Operands read back through the instruction, on the CPU and on the device |

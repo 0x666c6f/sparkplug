@@ -50,17 +50,28 @@ fn squeeze(x: u64) -> u64 {
 
 /// The W1 word of one row of `S1` (`k_lat / 32` exponents).
 pub fn pack_w1_row(s: &[u8]) -> u64 {
+    // A row of the real geometry fills a word. Where its length is known, the compiler needs no loop and no copy for it,
+    // which is half the time.
+    if let Ok(row) = <&[u8; W1_MAX_BLOCKS]>::try_from(s) {
+        return w1_word(row, min_max(row).unwrap());
+    }
     if s.is_empty() || s.len() > W1_MAX_BLOCKS {
         return W1_FALLBACK;
     }
+    // A block that the row does not have gets the delta 0.
     let (mn, mx) = min_max(s).unwrap();
+    let mut row = [mn; W1_MAX_BLOCKS];
+    row[..s.len()].copy_from_slice(s);
+    w1_word(&row, (mn, mx))
+}
+
+/// The word of a row that has every block, from its exponents and the least and the greatest of them.
+#[inline]
+fn w1_word(row: &[u8; W1_MAX_BLOCKS], (mn, mx): (u8, u8)) -> u64 {
     if mx - mn > MAX_SPAN {
         return W1_FALLBACK;
     }
-    // Eight blocks at a time. None is less than `mn`, so no byte of their difference borrows from the next one. A block
-    // that the row does not have gets the delta 0.
-    let mut row = [mn; W1_MAX_BLOCKS];
-    row[..s.len()].copy_from_slice(s);
+    // Eight blocks at a time. None is less than `mn`, so no byte of their difference borrows from the next one.
     let least = u64::from_le_bytes([mn; 8]);
     let deltas = row.chunks_exact(8).rev().fold(0, |w, e| w << 16 | squeeze(u64::from_le_bytes(e.try_into().unwrap()) - least));
     deltas << 8 | mn as u64

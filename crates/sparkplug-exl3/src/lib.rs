@@ -10,7 +10,7 @@
 //! weight, with no dependence between weights; encoding is a Viterbi search.
 //!
 //! - [`trellis`], [`codebook`] and [`matrix`]: the code, its Viterbi encoder, sub-tiles and records.
-//! - [`lane`]: the same decode as a kernel does it, from aligned words and without a table.
+//! - [`lane`]: the same decode as a kernel does it, lane by lane and from aligned words.
 //! - [`tensor`]: the records of a MoE block as a tensor of a `.splug` artifact, a rate per record.
 //! - [`recipe`] and [`budget`]: which routed expert gets which rate, and what a step streams then.
 //!
@@ -45,11 +45,12 @@ pub enum Exl3Error {
     Spec(String),
     /// A tensor shape the sub-tile layout cannot hold.
     Shape(String),
-    /// A weight is NaN or infinite, or so large that its squared error is not finite in FP32.
+    /// A weight is NaN or infinite, or so large that its squared error is not finite in FP32 or its scale not in FP16.
     NonFinite,
     /// Bytes no writer of this crate makes: a record, a directory or the descriptor of a tensor.
     Record(String),
     /// A recipe problem no assignment can satisfy: the byte budget is below the cheapest one, or an input is not a finite positive number.
+    /// Or a recipe that is not one rate of its ladder for every routed expert.
     Budget(String),
 }
 
@@ -58,7 +59,7 @@ impl Exl3Error {
     pub(crate) fn within(self, what: &str) -> Self {
         let message = match self {
             Exl3Error::Spec(m) | Exl3Error::Shape(m) | Exl3Error::Record(m) | Exl3Error::Budget(m) => m,
-            Exl3Error::NonFinite => "a weight or its squared error is not finite".into(),
+            Exl3Error::NonFinite => "a weight, its squared error or its scale is not finite".into(),
         };
         Exl3Error::Record(format!("{what}: {message}"))
     }

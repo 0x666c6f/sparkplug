@@ -73,7 +73,7 @@ for the `cuda` feature are exempt from the third rule: they need the device.
 
 ### Waived tests
 
-All but the two of `sampling.rs` and the four of Qwen4 came with the EAGLE-3 and dual-stream crates; a tree without
+All but the two of `sampling.rs`, the four of Qwen4 and the one of `mxfp4_s2.rs` came with the EAGLE-3 and dual-stream crates; a tree without
 those has none of them.
 
 | Tests | Need | Run by hand |
@@ -85,6 +85,7 @@ those has none of them.
 | `h10_host_sampler_timings`, there as well: a timing aid | a release build and a quiet core | `taskset -c 7 cargo test --release -p sparkplug-models --test sampling h10 -- --ignored --nocapture` |
 | `the_released_codes` in `sparkplug-format/tests/nvfp4.rs`: which half of a byte is the even column of an NVFP4 matrix (gate G-QW8 of [ADR-016](../../docs/ADRs/ADR-016-qwen4-release.md)) | a shard of each quantized release of Qwen4 with a block in common | `QWEN4_NVFP4=<dir> QWEN4_FP8=<dir> cargo test --release -p sparkplug-format --test nvfp4 the_released_codes -- --ignored --nocapture` |
 | `time_the_pages_of_the_table` in `sparkplug-format/tests/qwen4.rs`: gate G-QW5 of [ADR-014](../../docs/ADRs/ADR-014-muse-qwen4.md), a timing aid | a release build, a quiet machine, up to 20 GB of its disk | `cargo test --release -p sparkplug-format --test qwen4 time_the_pages -- --ignored --nocapture` |
+| `cpu_time_of_the_exponents_of_a_record` in `sparkplug-core/src/layouts/mxfp4_s2.rs`: a timing aid | a release build and a quiet core | `cargo test --release -p sparkplug-core --lib cpu_time_of_the_exponents -- --ignored --nocapture` |
 | `speculation_changes_no_token_…_widths`, two in `sparkplug-models/tests/qwen4_program.rs` | a release build, in which they are not ignored | `cargo test --release -p sparkplug-models --test qwen4_program widths` |
 | `ptxas_accepts_every_generated_form`, `nvcc_compiles_the_blueprint_header` | the CUDA toolkit, no device | `SPARKPLUG_CUDA_BIN=/usr/local/cuda/bin cargo test -p sparkplug-dualstream l2hint` |
 
