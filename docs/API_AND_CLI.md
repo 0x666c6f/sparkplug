@@ -152,7 +152,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--cpu-affinity off\|auto\|LIST` | `off` | which CPUs the threads run on ([OPS_DEPLOY.md](OPS_DEPLOY.md) §4). `off` leaves that to the system. `auto` takes the fast ones of a machine that has slower ones too, the best cluster of them for the engine thread and the others for all other threads: 15–19 and 5–9 on a GB10. A list such as `5-9,15-19` is for all threads alike; one that is none exits 2. What cannot be had is no error: the log says what came of it. Linux only. The tokens are the same either way. Also `SPARKPLUG_CPU_AFFINITY`, and on `run` and `bench` |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
-| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13), at intervals, and at once when a request has ended with `numeric_fault` (§6.9); a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact and these router flags. A `FILE` that is not for them exits 2 |
+| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13), at intervals, and at once when a request has ended with `numeric_fault` (§6.9); a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact, these router flags and this `--prefill-fp8`. A `FILE` that is not for them exits 2 |
 | `--self-check-interval SECS` | `3600` | seconds between two self-checks of a running server; 0 leaves the ones at the start, on request and after a numeric fault |
 | `--self-check-record` | off | do not serve: verify the checksums of all weights, ask the engine for the answers, write them to the file of `--self-check` and exit. For a machine whose answers are known to be right. A file that is there keeps its prompts and gets new answers |
 | `--stall-timeout SECS` | `120`; `0` on the reference backend | an engine that has work and gets nowhere for this long hangs: the open requests get 500 `device_fault`, and the exit code is 9; 0 waits for ever |
@@ -222,7 +222,7 @@ loads no weights and needs no GPU.
 | `ssd_cache` | with `--ssd-cache` only: whether that directory can be used, and whether 16 GiB are free on its drive, below which nothing is saved. It does not see that another server has the cache open |
 | `trace_out` | with `--trace-out` only: whether that file can be written, and is none that `serve` reads |
 | `port` | `--host` and `--port` |
-| `self_check` | whether there are known answers, and whether they are those of this artifact and these router flags |
+| `self_check` | whether there are known answers, and whether they are those of this artifact, these router flags and this `--prefill-fp8` |
 
 A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
 is named. A finding comes with one line of advice. The checks run in the order in which `serve` meets what they

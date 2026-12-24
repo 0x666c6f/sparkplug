@@ -406,7 +406,7 @@ fn a_restart_costs_no_conversation() {
     assert_eq!(srv.wait(STUCK), Some(0), "{}", srv.log.join("\n"));
 }
 
-/// The answers of another artifact, or of other router settings, say nothing about this server. Found beside the
+/// The answers of another artifact, or of other settings, say nothing about this server. Found beside the
 /// artifact they are passed over; asked for by name they are a mistake.
 #[test]
 fn answers_that_are_not_meant_for_this_server_are_not_asked_for() {
@@ -421,7 +421,7 @@ fn answers_that_are_not_meant_for_this_server_are_not_asked_for() {
         assert!(srv.log.iter().any(|l| l.contains("self-check: not done with ") && l.contains(why)), "{flags:?}: {}", srv.log.join("\n"));
         assert_eq!(page(&srv, "sparkplug_self_check_prompts"), 0.0);
     };
-    let router = "were recorded with other router settings";
+    let router = "were recorded with other settings";
     passed_over(&["--no-router-pruning"], router);
     refused(&["--no-router-pruning", "--self-check", s(&t.answers)], 2, router);
     let mut file = read(&t.answers);
