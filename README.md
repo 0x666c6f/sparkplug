@@ -302,6 +302,7 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · e
 | `crates/sparkplug-tp`, `sparkplug-exl3`, `sparkplug-mxfp4s2`, `sparkplug-prune`, `sparkplug-shortlist`, `sparkplug-dualstream` | Version-2 / experimental tracks (TP2 RDMA, quantization, pruning, a two-stage LM head, dual-stream steps) |
 | `sdk/python` | Zero-dependency Python client (`sparkplug-client`) |
 | `tools/prod_bench` | `prod-bench` HTTP load, decode, prefill, and Needle-in-a-Haystack benchmark tool |
+| `tools/agent_replay.py` | Replays recorded coding-agent sessions against two servers by turns and compares what the prefix cache kept |
 | `deploy/` | Systemd / observability configs (Grafana dashboard & alerts in `deploy/observability/`) |
 
 Architecture details and ADRs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/ROADMAP.md](docs/ROADMAP.md).
