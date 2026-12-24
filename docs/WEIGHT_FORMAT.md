@@ -1214,7 +1214,9 @@ cold-start win.
    whether ext4 on this kernel (7.0.0-1027-nvidia) maps *this* file with 2 MiB entries was `[UNVERIFIED]` when this
    was written (it does, §7.6) and is reported at start-up from `/proc/self/smaps` (`FilePmdMapped`).
 5. Populate page tables: `madvise(MADV_POPULATE_READ)` from at most 8 threads, which take the sections in chunks of
-   64 MiB from one queue. Unlike `MAP_POPULATE` it reports errors and can run in parallel.
+   64 MiB from one queue. Unlike `MAP_POPULATE` it reports errors and can run in parallel. What is copied into device
+   memory (tier C) is read in beside its copy, never more than 2 GiB ahead of it (`OpenOptions::populate_ahead`; §7.6),
+   and stays locked until it is copied (`mlock2`, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it).
 6. Register the payload, one range up to the end of the last section served:
    `spk_rt_register(rt, host_ptr, bytes, SPK_REG_MAPPED | SPK_REG_READ_ONLY, &dev_ptr)`. A device pointer that differs
    from the host pointer fails the load (exit 4). Tiers B and C allocate and copy instead (§7.3).
@@ -1267,14 +1269,30 @@ changes in this section:
   demotion rule above is what decides it, with the measurement made once instead of at every start. A
   fifth tier, **`hybrid`**, keeps the hot sections (trunk, head, MTP: 4.78 GB) in device memory and
   reads the rest zero-copy; it loads in 0.30 s and is not the default.
-- **Tier C as built**: page-cache population and `cudaMalloc` run side by side, then a streaming kernel
-  copies from the device-readable mapping into device memory (0.31 s for 31.8 GB, where `cudaMemcpy`
-  took 1.8–5.5 s). The mapping stays for the metadata the CPU reads, and the file stays in the page
-  cache unless the loader is asked to drop it (`OpenOptions::drop_page_cache`). Since M2 every tensor's
+- **Tier C as built**: a streaming kernel copies from the device-readable mapping into device memory
+  (0.31 s for 31.8 GB, where `cudaMemcpy` took 1.8–5.5 s), 64 MiB in a launch. The mapping stays for the
+  metadata the CPU reads, and the file stays in the page cache unless the loader is asked to drop it
+  (`OpenOptions::drop_page_cache`). Since M2 every tensor's
   copy is read back by a kernel that computes its CRC32C (`spk_rt_crc32c`) and held against the
   artifact's: a section with a damaged tensor is copied once more, with a warning, and the load fails if
   it is damaged again. Nothing after the load would notice, because a model on damaged weights still
   answers, with other tokens. It takes 0.16 s for the 666 tensors `[MEASURED: check_s, three starts]`.
+- **What is copied has to be in memory.** Up to 0.1.0 the whole file was populated beside the allocation of the
+  device's copy, and the copies came last. With 58 GB of weights (`mxfp4` and the image encoder) the two do not
+  fit: pages were gone again when the kernel came to them, and it read them from the drive. Loads of that file by
+  turns, on a machine that also compiled `[MEASURED: total_s, copy_s]`:
+
+  | | nothing of the file in memory | 59 to 91 % of it |
+  |---|---|---|
+  | whole file first | 30.4, 30.6, 53.5 s; copies 9.5 to 39.6 s | 4.2, 28.9, 45.0 s; copies 1.4 to 35.4 s |
+  | 2 GiB ahead of the copies | 10.6, 13.5, 13.0 s; copies 0.7 to 1.0 s | 12.5, 19.7, 22.8 s; copies 0.7 to 2.1 s |
+
+  A copy that waits is also what ended loads now and then. While a kernel waits for a page from the drive, the GPU
+  cannot turn to another program. If one wants it, such as the remote desktop, and the drive is busy, the driver gives
+  up after about 4.3 s: `CTX SWITCH TIMEOUT` (Xid 109), an MMU fault (Xid 31), and `an illegal memory access` for the
+  program. A test program had this in 2 of 2 tries when its pages were taken away while it read them, with 1.6 GiB in
+  one launch and with 64 MiB in each. With the drive as busy and nothing taken away it waited 11.6 s for one launch and
+  went on `[MEASURED]`. So it takes pages that stay: small launches do not prevent it.
 - **Huge pages (§7.4 step 4)**: ext4 on this kernel does map the file with 2 MiB entries when it was
   read in through the `MADV_HUGEPAGE` mapping (31.70 GB of `FilePmdMapped`); a file read or written
   through `read()`/`write()` sits in small folios and loads several times slower until its cache is
