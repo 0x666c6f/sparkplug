@@ -491,6 +491,10 @@ class Mutants(Case):
     def test_a_test_that_somebody_stopped_saw_nothing(self):
         """Only signal 9 was somebody's: a test that `kill`, a closed terminal or Ctrl-C ended had caught its bug."""
         for sent in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGKILL):
+            # Under `nohup` or behind an `&` these tests ignore some of them, and so would the shell below.
+            if signal.getsignal(sent) == signal.SIG_IGN:
+                signal.signal(sent, signal.SIG_DFL)
+                self.addCleanup(signal.signal, sent, signal.SIG_IGN)
             with self.subTest(sent):
                 out, code, _ = proto.execute(SH, "-c", f"echo ok; kill -{int(sent)} $$")
                 self.assertEqual((code, proto.verdict(out, code)[0]), (-sent, "NOT RUN"))

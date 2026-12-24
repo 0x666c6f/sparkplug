@@ -192,6 +192,21 @@ impl VFile for MeteredFile {
     }
 }
 
+/// What the system has counted of a thread, by its directory in `/proc`: its time on a CPU, and how long it was ready to run
+/// while others had them. Nothing where the system does not count.
+fn counted(thread: &Path) -> [Duration; 2] {
+    let says = std::fs::read_to_string(thread.join("schedstat")).unwrap_or_default();
+    let mut numbers = says.split_whitespace().map(|ns| Duration::from_nanos(ns.parse().unwrap()));
+    [(); 2].map(|()| numbers.next().unwrap_or_default())
+}
+
+/// The same for all threads of the store whose names begin with `name`.
+fn of_the_store(name: &str) -> [Duration; 2] {
+    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().map(|thread| thread.unwrap().path());
+    let named = threads.filter(|thread| std::fs::read_to_string(thread.join("comm")).is_ok_and(|n| n.starts_with(name)));
+    named.map(|thread| counted(&thread)).fold([Duration::ZERO; 2], |sum, one| [sum[0] + one[0], sum[1] + one[1]])
+}
+
 /// The gate for a spill, and the raw rate of Spark A's drive it was derived from, in bytes per
 /// second.
 const SPILL: f64 = 1.5e9;
@@ -201,6 +216,9 @@ const RAW: f64 = 3.2e9;
 /// 3.2 GB/s. How fast this drive is, today, is not the store's doing. So the test holds the store to
 /// what is: it asks the drive for one write per chunk and two flushes per restore point, and
 /// everything else it does — hashing above all — fits in the time the gate leaves it.
+///
+/// Where others have the CPUs all the time, no spill may do so. Then two things still say that it is the store: a spill that
+/// takes too long without all that its threads have waited for a CPU, and threads that compute for too long.
 #[test]
 fn a_spill_keeps_up_with_the_drive() {
     let _turn = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
@@ -214,7 +232,10 @@ fn a_spill_keeps_up_with_the_drive() {
     let drive = Metered::default();
     let (cache, _) = SsdPrefixCache::open_on(Arc::new(drive.clone()), &dir.path().join("ssd"), &ns, cfg).unwrap();
 
-    let mut best = Duration::MAX;
+    let hash_threads = SsdCacheConfig::default().hash_threads as u32;
+    let this_one = || counted(Path::new("/proc/thread-self"));
+    let so_far = || [this_one(), of_the_store("spk-ssd-writer"), of_the_store("spk-ssd-hash")];
+    let ([mut best, mut computed], mut undisturbed) = ([Duration::MAX; 2], vec![]);
     let mut limit = Duration::ZERO;
     // Other work on the machine can make a round slow, and nothing can make one fast: the best counts.
     for round in 0..20 {
@@ -235,6 +256,7 @@ fn a_spill_keeps_up_with_the_drive() {
         drive.0.lock().unwrap().clear();
 
         let [strips, checkpoint, more] = chunks;
+        let before = so_far();
         let started = Instant::now();
         let mut txn = cache.begin(cache.root()).unwrap();
         txn.submit(strips);
@@ -243,10 +265,16 @@ fn a_spill_keeps_up_with_the_drive() {
         let mut txn = cache.begin(node(first)).unwrap();
         txn.submit(more);
         let two = txn.commit().unwrap();
+        let handed_over = this_one()[1];
+        // Of all the looks at the receipt, only the one that finds it can be late.
+        let mut last_look = handed_over;
         while two.committed().is_none() {
+            last_look = this_one()[1];
             std::thread::sleep(Duration::from_micros(50));
         }
         let took = started.elapsed();
+        let mut after = so_far();
+        after[0][1] -= last_look - handed_over;
         assert_eq!((one.committed(), two.committed()), (Some(true), Some(true)));
 
         let calls = std::mem::take(&mut *drive.0.lock().unwrap());
@@ -270,8 +298,19 @@ fn a_spill_keeps_up_with_the_drive() {
         if best <= limit {
             return;
         }
+        let [test, writer, hashing] = [0, 1, 2].map(|n| [0, 1].map(|what| after[n][what] - before[n][what]));
+        undisturbed.push(own.saturating_sub(test[1] + writer[1] + hashing[1]));
+        computed = computed.min(writer[0] + hashing[0] / hash_threads);
         // What slowed this one down may be over soon.
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("besides writing, a spill takes {best:?}: more than the {limit:?} that make 1.5 GB/s of 3.2");
+    undisturbed.sort_unstable();
+    // Not the least of them: that is the one that was held up the most, and says the least.
+    let undisturbed = undisturbed[undisturbed.len() / 2];
+    assert!(
+        undisturbed <= limit && computed <= limit,
+        "besides writing, a spill takes {best:?}, mostly {undisturbed:?} without all waiting for a CPU, and computes for {computed:?}: \
+         more than the {limit:?} that make 1.5 GB/s of 3.2"
+    );
+    println!("G-K4: too busy a machine to tell by the clock; a spill computes for {computed:?} ({limit:?})");
 }

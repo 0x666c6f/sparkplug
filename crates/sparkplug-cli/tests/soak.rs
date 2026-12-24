@@ -4,11 +4,13 @@
 //! without a GPU (docs/OPS_DEPLOY.md §11).
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use common::{fixture, s, stderr, stdout, turn};
+use common::{faulty_artifact, fixture, http_post, long_answer, s, stderr, stdout, turn, Server};
 use serde_json::Value;
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/soak/soak.py");
@@ -97,4 +99,25 @@ fn a_soak_whose_server_is_killed_says_so() {
     assert_eq!(code, Some(1), "{said}");
     assert!(verdicts(dir.path()).contains(&("the server lives".into(), "FAIL".into())), "{said}");
     assert!(said.contains("server 1, signal 9: no reason given"), "{said}");
+}
+
+/// A failed server ends within 10 s, also if something on its way out hangs: here the flight record, which goes into a pipe
+/// that is full. It said nothing then of what had failed. Beside the soaks, which take longer than these 10 s.
+#[test]
+fn a_fault_is_said_also_where_the_way_out_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("trace.jsonl");
+    let path = std::ffi::CString::new(s(&pipe)).unwrap();
+    // SAFETY: the path is a string that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut nobody_reads = std::fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&pipe).unwrap();
+    let mut srv = Server::try_start_on(&faulty_artifact(dir.path()), &["--trace-out", s(&pipe)]).unwrap_or_else(|e| panic!("{e:?}"));
+    while nobody_reads.write(b"x").is_ok() {}
+    for _ in 0..4 {
+        assert_eq!(http_post(&srv.addr, "/v1/chat/completions", &long_answer(1, false)).0, 500);
+    }
+    assert_eq!(srv.wait(Duration::from_secs(60)), Some(9), "{}", srv.log.join("\n"));
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the device did not shut down within 10 s of its fault"), "nothing hung: {log}");
+    assert!(log.contains("sparkplug: the engine failed: non-finite logits, again and again"), "{log}");
 }

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{bin, code, faulty_artifact, fixture, http_get_with, http_post, long_answer, metric, s, stderr, stdout, Server};
+use common::{bin, code, faulty_artifact, fixture, free_port, http_get_with, http_post, long_answer, metric, s, stderr, stdout, Server};
 
 const UNIT: &str = include_str!("../../../deploy/systemd/sparkplug.service");
 const ENV_EXAMPLE: &str = include_str!("../../../deploy/systemd/sparkplug.env.example");
@@ -268,8 +268,7 @@ fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let mut env = here(shipped_environment());
     env.insert("SPARKPLUG_MODEL".into(), s(&pipe).into());
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    env.insert("SPARKPLUG_PORT".into(), port.to_string());
+    env.insert("SPARKPLUG_PORT".into(), free_port().to_string());
     let mut server = unit_command(&env).stderr(Stdio::null()).spawn().unwrap();
     let artifact = std::fs::File::options().write(true).open(&pipe).unwrap();
     let mut probe = Command::new(WAIT_READY);

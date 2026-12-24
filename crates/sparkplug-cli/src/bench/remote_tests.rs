@@ -25,11 +25,16 @@ fn args(url: &str, extra: &[&str]) -> BenchArgs {
     }
 }
 
-/// A soak of `seconds` from four clients.
-fn soak_of(options: Options, seconds: &str) -> (Stub, Section) {
-    let stub = Stub::start(options);
-    let s = soak::run(&args(&stub.url, &["--suite", "soak", "--duration", seconds, "--max-concurrency", "4"]), &mut Room::new()).expect("the soak runs");
-    (stub, s)
+/// A soak of `seconds` from four clients. What comes up in that time depends on the machine: it is repeated, longer, until it
+/// has `seen` enough, and the last one counts whatever it has seen.
+fn soak_of(options: Options, seconds: u32, seen: impl Fn(&Stub, &Section) -> bool) -> (Stub, Section) {
+    let soak = |seconds: u32| {
+        let stub = Stub::start(options.clone());
+        let argv = ["--suite", "soak", "--duration", &seconds.to_string(), "--max-concurrency", "4"];
+        let s = soak::run(&args(&stub.url, &argv), &mut Room::new()).expect("the soak runs");
+        (stub, s)
+    };
+    [seconds, 8 * seconds].into_iter().map(soak).find(|(stub, s)| seen(stub, s)).unwrap_or_else(|| soak(60 * seconds))
 }
 
 fn count(s: &Section, key: &str) -> u64 {
@@ -270,23 +275,26 @@ fn a_prefill_slower_than_its_bound_fails_its_gate() {
 
 #[test]
 fn soak_over_http_runs_every_scenario_and_finds_nothing_on_a_sound_server() {
-    let (stub, s) = soak_of(Options { token_delay: Duration::from_micros(200), ..Options::default() }, "2");
+    const KINDS: [&str; 8] = ["short", "long", "sampled", "turn", "stop", "cancel", "tools", "plain"];
+    let of = |s: &Section, kind: &str, outcome: &str| s.body["scenarios"][kind][outcome].as_u64().unwrap_or(0);
+    let (stub, s) = soak_of(Options { token_delay: Duration::from_micros(200), ..Options::default() }, 2, |stub, s| {
+        KINDS.iter().all(|kind| of(s, kind, "completed") + of(s, kind, "cancelled") > 0) && stub.disconnects() > 0 && count(s, "requests") > 20
+    });
     assert_eq!((count(&s, "errors"), count(&s, "invariant_violations")), (0, 0), "{:#?}", s.notes);
     assert!(count(&s, "invariant_checks") > 100 && count(&s, "requests") > 20);
-    for kind in ["short", "long", "sampled", "turn", "stop", "cancel", "tools", "plain"] {
-        let n = &s.body["scenarios"][kind];
-        assert!(n["completed"].as_u64().unwrap_or(0) + n["cancelled"].as_u64().unwrap_or(0) > 0, "scenario {kind}: {}", s.body["scenarios"]);
-        assert_eq!(n["failed"], 0);
+    for kind in KINDS {
+        assert!(of(&s, kind, "completed") + of(&s, kind, "cancelled") > 0, "scenario {kind}: {}", s.body["scenarios"]);
+        assert_eq!(s.body["scenarios"][kind]["failed"], 0);
     }
     // The client hung up mid-stream, and the server saw it go.
     assert!(s.body["scenarios"]["cancel"]["cancelled"].as_u64().unwrap() > 0);
     assert!(stub.disconnects() > 0);
     assert_eq!((s.mode.as_str(), s.k), ("speculative", Some(k::GATE_K)));
-    // A clean two seconds is not G-S1, and a client does not see the server's memory.
+    // A few clean seconds are not G-S1, and a client does not see the server's memory.
     let g = &s.gates[0];
     assert_eq!((g.id, g.verdict()), ("G-S1", Verdict::NotJudged));
-    for says in ["G-S1 is a soak of 1800 s; this one ran 2 s", "has 8 client streams (--max-concurrency), this one 4", "the memory clause is judged in-process"]
-    {
+    let short = format!("G-S1 is a soak of 1800 s; this one ran {} s", s.body["duration_s"]);
+    for says in [&short, "has 8 client streams (--max-concurrency), this one 4", "the memory clause is judged in-process"] {
         assert!(g.line().contains(says), "{says:?} in {}", g.line());
     }
     assert_eq!(s.body["windows"].as_array().unwrap().len(), soak::WINDOWS);
@@ -374,15 +382,17 @@ fn smoothness_says_what_it_cannot_measure() {
 #[test]
 fn a_soak_says_when_its_tokens_were_not_counted_by_the_server() {
     let says = |s: &Section| s.notes.iter().any(|n| n.contains(" streams came without usage: "));
-    let (_, s) = soak_of(Options { fault: Fault::NoUsage, ..Options::default() }, "1");
+    let (_, s) = soak_of(Options { fault: Fault::NoUsage, ..Options::default() }, 1, |_, s| says(s));
     assert!(says(&s) && count(&s, "invariant_violations") == 0, "{:#?}", s.notes);
-    let (_, s) = soak_of(Options::default(), "1");
+    let (_, s) = soak_of(Options::default(), 1, |_, s| count(s, "requests") > 0);
     assert!(!says(&s), "{:#?}", s.notes);
 }
 
 #[test]
 fn backpressure_is_not_an_error() {
-    let (stub, s) = soak_of(Options { max_active: 2, token_delay: Duration::from_micros(500), ..Options::default() }, "1");
+    let refused = |s: &Section| s.body["scenarios"].as_object().unwrap().values().map(|k| k["rejected"].as_u64().unwrap()).sum::<u64>();
+    let options = Options { max_active: 2, token_delay: Duration::from_micros(500), ..Options::default() };
+    let (stub, s) = soak_of(options, 1, |_, s| refused(s) > 0);
     assert!(stub.refused() > 0, "four clients on a server of two: some were refused");
     assert_eq!((count(&s, "errors"), count(&s, "invariant_violations")), (0, 0), "{:#?}", s.notes);
     // Each of them came again, and is one request: in the windows as in the total.
@@ -390,7 +400,7 @@ fn backpressure_is_not_an_error() {
     let of_all = |key: &str| windows.iter().map(|w| w[key].as_u64().unwrap()).sum::<u64>();
     assert!(of_all("rejected") > 0 && of_all("requests") == of_all("completed") + of_all("cancelled") + of_all("failed"), "{windows:?}");
     assert!(of_all("requests") <= count(&s, "requests"), "{windows:?}");
-    let refused: u64 = s.body["scenarios"].as_object().unwrap().values().map(|k| k["rejected"].as_u64().unwrap()).sum();
+    let refused = refused(&s);
     assert!(refused > 0 && refused <= stub.refused(), "a request that waits is counted as refused once");
     assert!(stub.counters.max_active_seen.load(std::sync::atomic::Ordering::SeqCst) <= 2);
 }
@@ -399,21 +409,22 @@ fn backpressure_is_not_an_error() {
 fn a_server_that_breaks_a_rule_fails_the_soak_whatever_its_length() {
     let failed = |s: &Section| s.gates[0].verdict() == Verdict::Fail && matches!(gate_outcome(std::slice::from_ref(s)), GateOutcome::Failed(_));
     let violation = |s: &Section, needle: &str| s.notes.iter().any(|n| n.starts_with("violation: ") && n.contains(needle));
+    let soak_with = |fault: Fault, needle: &str| soak_of(Options { fault, ..Options::default() }, 1, |_, s| violation(s, needle)).1;
     // The same request, another answer.
-    let (_, s) = soak_of(Options { fault: Fault::Unstable, ..Options::default() }, "1");
+    let s = soak_with(Fault::Unstable, "the same request answered differently");
     assert!(count(&s, "invariant_violations") > 0 && failed(&s), "{:#?}", s.notes);
     assert!(violation(&s, "the same request answered differently"), "{:#?}", s.notes);
     // A stop string that does not stop.
-    let (_, s) = soak_of(Options { fault: Fault::IgnoresStop, ..Options::default() }, "1");
+    let s = soak_with(Fault::IgnoresStop, "stop: with stop");
     assert!(violation(&s, "stop: with stop") && failed(&s), "{:#?}", s.notes);
     // A stream that just ends.
-    let (_, s) = soak_of(Options { fault: Fault::NoDone, ..Options::default() }, "1");
+    let s = soak_with(Fault::NoDone, "the stream ended without [DONE]");
     assert!(violation(&s, "the stream ended without [DONE]") && failed(&s), "{:#?}", s.notes);
     // More tokens billed than asked for.
-    let (_, s) = soak_of(Options { fault: Fault::Overcount, ..Options::default() }, "1");
+    let s = soak_with(Fault::Overcount, "completion tokens with max_tokens");
     assert!(violation(&s, "completion tokens with max_tokens") && failed(&s), "{:#?}", s.notes);
     // A server that fails every request: errors, not violations.
-    let (_, s) = soak_of(Options { fault: Fault::Broken, ..Options::default() }, "1");
+    let (_, s) = soak_of(Options { fault: Fault::Broken, ..Options::default() }, 1, |_, s| count(s, "errors") > 0);
     assert!(count(&s, "errors") > 0 && failed(&s), "{:#?}", s.notes);
     assert!(s.notes.iter().any(|n| n.starts_with("error: ") && n.contains("HTTP 500")), "{:#?}", s.notes);
 }
@@ -435,8 +446,7 @@ fn a_target_that_cannot_be_measured_says_why() {
     assert_eq!(e.code, USAGE);
     assert!(e.message.contains("--model nope") && e.message.contains("stub-model"), "{}", e.message);
     // Nobody listening.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let e = decode::run(&args(&format!("http://127.0.0.1:{port}"), &["--suite", "decode"]), None, 0.0, "decode", &mut Room::new()).unwrap_err();
+    let e = decode::run(&args("http://127.0.0.1:1", &["--suite", "decode"]), None, 0.0, "decode", &mut Room::new()).unwrap_err();
     assert_eq!(e.code, IO, "{}", e.message);
     assert_eq!(decode::run(&args("https://example.invalid", &["--suite", "decode"]), None, 0.0, "decode", &mut Room::new()).unwrap_err().code, USAGE);
     // A stream without [DONE] is not a measurement.

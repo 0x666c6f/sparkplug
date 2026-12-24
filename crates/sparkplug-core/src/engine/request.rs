@@ -168,6 +168,8 @@ pub enum DoneReason {
     Length,
     Cancelled,
     Failed,
+    /// The engine could not go on with it, and no fault is the reason: it asked for what cannot be had.
+    Rejected,
 }
 
 /// A handle to a submitted request. Dropping it cancels the request.

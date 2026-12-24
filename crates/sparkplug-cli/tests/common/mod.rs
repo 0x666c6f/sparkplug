@@ -5,8 +5,11 @@ pub mod stub;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -43,8 +46,17 @@ pub fn run(args: &[&str]) -> Output {
 }
 
 /// Runs a conversion into `dir`, which is empty, and sends it `signal` while it writes its temporary file. That is a matter
-/// of milliseconds here: it is held at the first sight of the file, and one that was faster is started again.
+/// of milliseconds here: it is held at the first sight of the file, and one that was faster is started again. It starts with
+/// `signal` as a terminal's shell hands it on, also if these tests run under `nohup` or behind an `&`: a conversion leaves
+/// alone what it is started to ignore.
 pub fn signalled_while_it_writes(c: &mut Command, dir: &Path, signal: i32) -> ExitStatus {
+    // SAFETY: between `fork` and `exec` only what is safe in a signal handler may be called, and `signal` is.
+    unsafe {
+        c.pre_exec(move || match libc::signal(signal, libc::SIG_DFL) {
+            libc::SIG_ERR => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
     let writes = || std::fs::read_dir(dir).unwrap().any(|e| e.unwrap().file_name().to_str().unwrap().contains(".tmp."));
     for _ in 0..100 {
         let mut child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
@@ -88,6 +100,16 @@ pub fn stderr(o: &Output) -> String {
 
 pub fn s(p: &Path) -> &str {
     p.to_str().unwrap()
+}
+
+/// A port for a server that has to be told which: nobody has it, and nobody is given it who asks the system for any port, as
+/// most tests do. One that such a test has had for a moment may be somebody else's when the server takes it.
+pub fn free_port() -> u16 {
+    static TAKEN: AtomicU16 = AtomicU16::new(0);
+    // Below those that the system gives away. Tests that run at the same time begin at different places.
+    let nth = |n: u16| 10_000 + ((std::process::id() * 64) as u16).wrapping_add(n) % 20_000;
+    let mut candidates = std::iter::repeat_with(|| nth(TAKEN.fetch_add(1, Ordering::Relaxed))).take(20_000);
+    candidates.find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok()).expect("a free port")
 }
 
 /// A disk without room: nothing can be written there.
@@ -234,10 +256,14 @@ pub fn qwen4_nvfp4_fixture() -> &'static Converted {
     F.get_or_init(|| converted(|dir| fixture::qwen4::write_checkpoint(dir, 7, Form::Nvfp4)))
 }
 
+/// Ends what hangs, and is no measure of what is slow. A start with the shipped settings takes gigabytes for checkpoints:
+/// where the system has to find those first, a minute is not enough.
+pub const HANGS: Duration = Duration::from_secs(600);
+
 /// One POST of a JSON body on a fresh connection: status and body.
 pub fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.set_read_timeout(Some(HANGS)).unwrap();
     write!(s, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
         .unwrap();
     let mut r = String::new();
@@ -254,7 +280,7 @@ pub fn http_get(addr: &str, path: &str) -> (u16, String) {
 /// [`http_get`] with more header lines, each ending in `\r\n`.
 pub fn http_get_with(addr: &str, path: &str, headers: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_read_timeout(Some(HANGS)).unwrap();
     write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n").unwrap();
     let mut r = String::new();
     s.read_to_string(&mut r).unwrap();
@@ -271,7 +297,7 @@ pub fn request(method: &str, path: &str, body: &str) -> String {
 /// and body as they came.
 pub fn exchange(addr: &str, request: &str) -> std::io::Result<String> {
     let mut s = std::net::TcpStream::connect(addr)?;
-    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    s.set_read_timeout(Some(HANGS))?;
     s.write_all(request.as_bytes())?;
     let mut raw = String::new();
     s.read_to_string(&mut raw)?;
@@ -352,7 +378,7 @@ impl Server {
             }
         });
         let mut server = Server { child, addr: String::new(), lines, log: vec![] };
-        match server.line_with("listening on ", Duration::from_secs(60)) {
+        match server.line_with("listening on ", HANGS) {
             Some(l) => {
                 server.addr = l.split("listening on ").nth(1).unwrap().trim().to_string();
                 Ok(server)
@@ -397,8 +423,8 @@ impl Server {
         loop {
             match self.child.try_wait().unwrap() {
                 Some(status) => {
-                    // Whatever it still had to say.
-                    while let Ok(l) = self.lines.recv_timeout(Duration::from_millis(200)) {
+                    // Whatever it still had to say: the lines end with the process.
+                    while let Ok(l) = self.lines.recv_timeout(HANGS) {
                         self.log.push(l);
                     }
                     return status.code();
@@ -415,6 +441,17 @@ impl Server {
 
     pub fn get(&self, path: &str) -> (u16, String) {
         http_get(&self.addr, path)
+    }
+
+    /// The same of a server that may be gone.
+    pub fn try_get(&self, path: &str) -> std::io::Result<(u16, String)> {
+        let raw = exchange(&self.addr, &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))?;
+        Ok((status(&raw), raw))
+    }
+
+    /// Whether the first answer has come to its last token, or the server is gone.
+    pub fn is_over(&self) -> bool {
+        !self.try_get("/metrics").is_ok_and(|(_, page)| metric(&page, "sparkplug_requests_total{outcome=\"length\"}") == Some(0.0))
     }
 }
 

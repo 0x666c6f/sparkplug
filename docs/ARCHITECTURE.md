@@ -1018,7 +1018,7 @@ the fault at the latest if the device no longer answers its own teardown.
               │                      │             │            │
               │ cancel               └─────────────┴────────────┴── cancel ─► Finalizing ─► Done(Cancelled)
               ▼                                                  any fault ─► Done(Failed) + slot evicted
-        Done(Cancelled)
+        Done(Cancelled)                        no token allowed, no memory ─► Done(Rejected)
 ```
 
 | State | What happens | Leaves when |

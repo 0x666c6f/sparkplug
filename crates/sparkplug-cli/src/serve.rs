@@ -74,12 +74,16 @@ const PARITY_LOOK: Duration = Duration::from_secs(5);
 /// on [`FAULT_EXIT`] as well: closing connections, the flight record and the device's own teardown
 /// are done long before it, unless the device no longer answers.
 fn device_fault(why: impl Into<String>) -> Fail {
-    std::thread::spawn(|| {
+    let fault = Fail::new(DEVICE_FAULT, why);
+    let unsaid = fault.clone();
+    std::thread::spawn(move || {
         std::thread::sleep(FAULT_EXIT);
+        // Said last of all otherwise, which it does not come to here.
+        unsaid.say();
         say(format_args!("sparkplug: the device did not shut down within {} s of its fault", FAULT_EXIT.as_secs()));
         leave(DEVICE_FAULT);
     });
-    Fail::new(DEVICE_FAULT, why)
+    fault
 }
 
 fn engine_failed(context: &str, e: &EngineError) -> Fail {
@@ -589,8 +593,9 @@ mod tests {
         let recipe = RecipeId::W25_INT4_MXFP8;
         sparkplug_format::fixture::build_artifact(dir.path(), 7, recipe).unwrap();
         let artifact = dir.path().join(format!("tiny-{}.splug", recipe.name()));
-        // A port that was free a moment ago.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        // A free port, and none of those that the system gives to whoever asks for any, as other tests do.
+        let mut ports = (0..20_000).map(|n| 10_000 + (std::process::id() + n) % 20_000);
+        let port = ports.find(|&port| TcpListener::bind(("127.0.0.1", port as u16)).is_ok()).unwrap().to_string();
         let small = ["--max-context", "1024", "--checkpoint-budget", "64MiB", "--cpu-affinity", "off", "--shutdown-grace", "5"];
         let argv = ["sparkplug", "serve", artifact.to_str().unwrap(), "--host", "127.0.0.1", "--port", &port].into_iter().chain(small);
         let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else { unreachable!() };

@@ -71,7 +71,7 @@ fn is_full(srv: &Server, slots: usize, waiting: usize) -> bool {
 fn drain(srv: &mut Server) -> Instant {
     let t = Instant::now();
     srv.signal(SIGTERM);
-    until("the server drains", || srv.get("/healthz").0 == 503);
+    until("the server drains", || !srv.try_get("/healthz").is_ok_and(|(status, _)| status == 200));
     t
 }
 
@@ -108,27 +108,37 @@ fn assert_stopped(srv: &mut Server, within: Duration, since: Instant) {
 #[test]
 fn a_drain_with_time_enough_finishes_what_runs() {
     at_c4_c8_and_c16(|slots| {
-        // Two seconds of work for all the slots together.
-        let tokens = 4_000 / slots as u32;
-        let mut srv = serve(slots, 60);
-        let running = ask(&srv, slots, tokens);
-        until("every slot is taken", || is_full(&srv, slots, 0));
-        let waiting = ask(&srv, slots, tokens);
-        until("the queue is full", || is_full(&srv, slots, slots));
-        let since = drain(&mut srv);
-
-        let late = answers(ask(&srv, slots, tokens));
-        assert!(late.iter().all(|raw| status(raw) == 503 && is_told(raw) && says_close(raw)), "c{slots}: {late:#?}");
-        assert!(srv.child.try_wait().unwrap().is_none(), "c{slots}: the server did not wait for its answers");
-        for raw in answers(running) {
-            let letters = raw.matches(r#""content":"a""#).count() + raw.matches(&"a".repeat(tokens as usize)).count() * tokens as usize;
-            assert!(letters == tokens as usize && raw.contains(r#""finish_reason":"length""#), "c{slots}, {letters} of {tokens}: {raw}");
-        }
-        let waiting = answers(waiting);
-        assert!(waiting.iter().all(|raw| is_told(raw)), "c{slots}: {waiting:#?}");
-        assert_stopped(&mut srv, STUCK, since);
-        assert_eq!(logged(&srv), [("cancelled".into(), slots), ("length".into(), slots), ("rejected".into(), slots)], "c{slots}");
+        // Two seconds of work for all the slots together. Where that is over before everybody has come, it has shown nothing:
+        // once more, with longer answers.
+        let mut work = [4_000, 16_000, 62_400].iter().map(|all| (all / slots as u32).min(3_900));
+        assert!(work.any(|tokens| finishes_what_runs(slots, tokens)), "c{slots}: the server did not wait for its answers");
     });
+}
+
+/// Whether the answers ran until everybody had come and gone who comes during the drain.
+fn finishes_what_runs(slots: usize, tokens: u32) -> bool {
+    let mut srv = serve(slots, 60);
+    let running = ask(&srv, slots, tokens);
+    until("every slot is taken", || is_full(&srv, slots, 0) || srv.is_over());
+    let waiting = ask(&srv, slots, tokens);
+    until("the queue is full", || is_full(&srv, slots, slots) || srv.is_over());
+    let since = drain(&mut srv);
+
+    let late: Result<Vec<_>, _> = ask(&srv, slots, tokens).into_iter().map(JoinHandle::join).collect();
+    if srv.is_over() {
+        return false;
+    }
+    let late = late.unwrap();
+    assert!(late.iter().all(|raw| status(raw) == 503 && is_told(raw) && says_close(raw)), "c{slots}: {late:#?}");
+    for raw in answers(running) {
+        let letters = raw.matches(r#""content":"a""#).count() + raw.matches(&"a".repeat(tokens as usize)).count() * tokens as usize;
+        assert!(letters == tokens as usize && raw.contains(r#""finish_reason":"length""#), "c{slots}, {letters} of {tokens}: {raw}");
+    }
+    let waiting = answers(waiting);
+    assert!(waiting.iter().all(|raw| is_told(raw)), "c{slots}: {waiting:#?}");
+    assert_stopped(&mut srv, STUCK, since);
+    assert_eq!(logged(&srv), [("cancelled".into(), slots), ("length".into(), slots), ("rejected".into(), slots)], "c{slots}");
+    true
 }
 
 #[test]

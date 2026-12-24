@@ -375,6 +375,11 @@ async fn a_shutdown_ends_the_requests_and_not_the_engine() {
 /// An engine that is slow does not hang, and one that has nothing to do does not either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_that_is_slow_or_idle_does_not_hang() {
+    // Here the steps come from the test: one that stands still is an engine that hangs.
+    unless_it_stood_still(slow_and_idle).await;
+}
+
+async fn slow_and_idle() {
     let limit = Duration::from_millis(400);
     let rig = real(server_config(), EngineOptions { pause_on: Some(decode_start()), ..Default::default() });
     let guard = rig.state.guard().clone();
