@@ -618,6 +618,9 @@ All notable changes to this project are documented in this file. The format is b
 - With an artifact of the recipe `mxfp4`, a step of 17 to 32 rows gives every row the bits it has alone, as a step of up to
   16 rows did. K08 changed to a kernel that adds in another order there, so what a stream got depended on how many others
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
+- A model whose `n_heads`, `head_dim` and `dsa.topk` need more floats for the partial sums of the attention than 32
+  bits count is refused when it is opened. 64 heads of 128 with a `topk` of 524,288 need 4,362,076,160, and the kernel
+  was told 67,108,864. Models that run on the device are not affected: that kernel takes at most 16 heads.
 
 ## [0.1.0] - 2026-12-22
 

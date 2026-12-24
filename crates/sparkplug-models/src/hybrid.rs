@@ -387,6 +387,12 @@ impl HybridArch {
         fits("dim", &[d.d_model])?;
         fits("n_heads and head_dim", &[d.attn_heads, d.head_dim])?;
         fits("dsa.n_heads and dsa.head_dim", &[d.idx_heads, d.idx_dim])?;
+        // The partial sums of the attention (`attn_parts`) for the largest step program of the device, in floats.
+        let parts = smqa_parts_floats(SPK_STEP_ROWS.max(PART_ROWS), d.idx_topk.div_ceil(32), d.attn_heads, d.head_dim);
+        if dsa && u32::try_from(parts).is_err() {
+            let sizes = [d.attn_heads, d.head_dim, d.idx_topk];
+            return Err(ArchError::BadShape(format!("params.json: n_heads, head_dim and dsa.topk {sizes:?} is more than this runtime counts")));
+        }
         fits("gdp.n_qk_heads, gdp.num_householder and the larger head", &[g.heads, g.householder, g.key_dim.max(g.value_dim)])
     }
 
@@ -801,6 +807,10 @@ impl ModelArch for HybridArch {
         let q2 = if self.screen { Some((w(TensorRole::HeadQ2Codes, None)?, w(TensorRole::HeadQ2Params, None)?)) } else { None };
         let s = |name: &str| scratch.get(name);
         let opt = |name: &str| scratch.buffers.get(name).map(|b| b.dev).unwrap_or(0);
+        // `check_sizes` counted them for the device's programs. Another backend may have longer ones.
+        let parts = scratch.buffers.get("attn_parts").map_or(0, |b| b.bytes / F32);
+        let attn_parts_floats =
+            u32::try_from(parts).map_err(|_| ArchError::Unsupported(format!("{parts} floats of attention scratch (at most {})", u32::MAX)))?;
         let bufs = Bufs {
             streams: s("streams")?,
             xa: s("xa")?,
@@ -813,7 +823,7 @@ impl ModelArch for HybridArch {
             idx_scores: opt("idx_scores"),
             score_stride: scratch.buffers.get("idx_scores").map(|b| (b.bytes / (SCORE_ROWS as u64 * F32)) as u32).unwrap_or(0),
             attn_parts: opt("attn_parts"),
-            attn_parts_floats: scratch.buffers.get("attn_parts").map(|b| (b.bytes / F32) as u32).unwrap_or(0),
+            attn_parts_floats,
             qkv: opt("qkv"),
             head_w: opt("head_w"),
             x_ln: opt("x_ln"),
