@@ -3,7 +3,7 @@
 **Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by
 streams, K and draft source, traces over OTLP/HTTP with JSON where this ADR said gRPC, and a dashboard
 and alert rules that a test holds to `/metrics`; 2026-12-24: what the engine did in each long pause of a
-stream, and how evenly streams write by how many there are)
+stream, how evenly streams write by how many there are, and why the prefix cache did not save a prompt)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
@@ -58,7 +58,7 @@ speculative or lossy ones.
 - **Exact per-request record** (`RequestRecord`, one per request, handed to the recorder over a channel
   before the client sees the end of its stream): queue wait; restore time; exact cached tokens, shared
   prefix and **cache outcome** (`miss`, `repeat` = the whole prompt was cached, `continuation` = a
-  cached conversation is extended); every prefill chunk; TTFT; completion tokens; decode steps; step
+  cached conversation is extended); why the rest of the prompt was read; every prefill chunk; TTFT; completion tokens; decode steps; step
   time and **ITL/TPOT p50/p95/p99/max** from exact order statistics (not buckets); MTP drafted and
   accepted per draft position (0–6: a window holds up to seven drafts); **`mean_a`** = tokens committed per decode step
   = `1 + mean accepted drafts` (exactly 1.0 at K = 0); head rescore candidates; KV bytes held; largest
@@ -106,6 +106,20 @@ speculative or lossy ones.
   the tokens in them, the longest gap of the last five minutes, and the tokens of the slowest stream ÷ those of the
   median one over ten seconds. Classes, because sixteen labels × 30 buckets are 500 series; `sparkplug-live` has
   exact percentiles for every number of streams over the last minute.
+- **Why cached tokens were lost.** A lookup knows what is cached, not what was: a conversation that was evicted a minute
+  ago and one that nobody ever had are both a miss. So the prefix cache notes a fingerprint of every strip of 64 tokens
+  that its last holder gives up, with the place (`state/loss.rs`), and one of the text that ended within a strip. A
+  lookup follows its prompt through the tree as before and then through the fingerprints. The lease carries the answer
+  (`SlotLease::known`), the pool behind the SSD adds what the drive has or had, and the engine puts the split into the
+  request's record and into free bits of the word that the `restore` span has already.
+  - *Cost.* All of it is part of giving out a slot, none of a step: one hash per token of a strip that enters the tree,
+    and one entry of a table per strip that leaves it. The tables have a fixed size, 4 MB each, and are made with the pool. With
+    an SSD prefix cache, a request that has 64 tokens or more that are not in RAM walks the drive's index once more.
+  - *What it cannot know.* The table forgets: an entry that another fingerprint has overwritten answers "perhaps", and
+    the tokens are `unknown`. So is what follows a lost strip, because the strip that came next is not noted with it. After a
+    restart nothing is known of what was lost before.
+  - *Why no text.* The tokens of evicted prompts would answer better and be a second store of what users wrote. The
+    fingerprints are salted per process, cannot be read back and never leave it.
 - **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
   `/proc/meminfo` (total, available, page cache, dirty, anonymous, committed, swap used) and the HTTP connection

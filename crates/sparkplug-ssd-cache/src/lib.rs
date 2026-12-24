@@ -20,7 +20,9 @@ pub mod vfs;
 pub use format::{Kind, Layout};
 pub use key::{Key, Namespace, NamespaceBuilder};
 pub use pool::{SsdMonitor, SsdPoolStats, SsdStatePool};
-pub use store::{Chunk, Entry, IoMode, Observer, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdPrefixCache, Stats};
+pub use store::{
+    Chunk, Entry, Held, IoMode, Observer, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdPrefixCache, Stats,
+};
 
 /// Why the SSD prefix cache could not be opened or configured. Nothing at run time returns this to the
 /// engine: once open, a failure is a miss and a counter. Only [`SsdPrefixCache::distrust`] can fail, for

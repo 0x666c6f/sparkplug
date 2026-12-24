@@ -14,8 +14,8 @@ use serde_json::Value;
 use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Precapture};
 use sparkplug_core::ids::RecipeId;
 use sparkplug_core::telemetry::{
-    CacheOutcome, DraftSource, Ending, FlightRecorder, Mode, Pause, PauseCause, Pauses, RestoreNote, RestoreSource, Span, SpanKind, StepNote, Telemetry,
-    MTP_POSITIONS, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM,
+    CacheOutcome, DraftSource, Ending, FlightRecorder, LossReason, Mode, Pause, PauseCause, Pauses, RestoreNote, RestoreSource, Span, SpanKind, StepNote,
+    Telemetry, MTP_POSITIONS, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM,
 };
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::weights::{TensorRole, WeightStore};
@@ -464,8 +464,8 @@ fn t13_graphs_clients_and_the_source_of_a_restore_are_on_the_spans() {
         spans
     };
     let from = |s: &Span| (s.kind == SpanKind::Restore).then(|| RestoreNote::unpack(s.args[3]));
-    let (miss, repeat) = (RestoreNote::default(), RestoreNote { cache: CacheOutcome::Repeat, from: RestoreSource::Slot });
-    assert_eq!(spans().iter().filter_map(from).collect::<Vec<_>>(), [miss, repeat]);
+    let (miss, repeat) = (RestoreNote::default(), RestoreNote { cache: CacheOutcome::Repeat, from: RestoreSource::Slot, loss: None });
+    assert_eq!(spans().iter().filter_map(from).collect::<Vec<_>>(), [miss, repeat], "nothing is lost: the second reads its last token");
     let graphs = |s: &Span| matches!(s.kind, SpanKind::FirstToken | SpanKind::DecodeStep).then(|| StepNote::unpack(s.args[3]).graph_us);
     let stats = r.engine.stats();
     assert!(stats.step_graphs > 0);
@@ -488,4 +488,55 @@ fn t13_graphs_clients_and_the_source_of_a_restore_are_on_the_spans() {
     let p = all.iter().max_by_key(|p| p.gap_us).unwrap();
     assert_eq!((p.request, p.cause(), p.by[PauseCause::Client as usize]), (deaf.id.0, PauseCause::Client, p.lost_us()), "{p:?}");
     assert!(p.gap_us >= 200_000, "{p:?}");
+}
+
+/// T-14: why a prompt was read, in the record, on the span and in the totals. One slot, and prompts whose split can be
+/// done by hand.
+#[test]
+fn t14_what_was_read_of_a_prompt_says_why() {
+    let r = rig_with(RigOptions { slots: 1, ..Default::default() });
+    let t = r.engine.telemetry();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace.jsonl");
+    let rec = FlightRecorder::start(t.clone(), &path).unwrap();
+    let a = long_prompt(&r, 300);
+    let edited: Vec<_> = a.iter().take(200).copied().chain(distinct_prompt(&r, 100).into_iter().rev()).collect();
+    assert_ne!(edited[200], a[200]);
+    // New; the same with a token of its own at 200; another text, for which the slot gives that up; and that once more.
+    let other = distinct_prompt(&r, 150);
+    for p in [&a, &edited, &other, &edited] {
+        r.greedy(p, 1);
+    }
+    rec.finish().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines = || text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let records: Vec<Value> = lines().filter(|v| v["type"] == "request").collect();
+    let of = |i: usize| (records[i]["cached_tokens"].as_u64().unwrap(), &records[i]["cache_loss"]);
+    // The prompts all begin with the same token, which is no text to speak of; but it is where they part.
+    let shared = common(&edited, &other);
+    assert!(shared < 64, "{shared}");
+    assert_eq!(of(0), (0, &serde_json::json!({"reason": "never_seen", "at": 0, "tokens": {"never_seen": 299}})));
+    // A prompt of 300 tokens leaves checkpoints at 192 and 256: of the 200 that are the same, 8 are read again.
+    assert_eq!(of(1), (192, &serde_json::json!({"reason": "differs", "at": 200, "tokens": {"no_checkpoint": 8, "differs": 99}})));
+    let (last, rest) = (299 - shared, 149 - shared);
+    assert_eq!(of(2), (0, &serde_json::json!({"reason": "differs", "at": shared, "tokens": {"no_checkpoint": shared, "differs": rest}})));
+    assert_eq!(of(3), (0, &serde_json::json!({"reason": "evicted_slot", "at": shared, "tokens": {"no_checkpoint": shared, "evicted_slot": last}})));
+    let restores: Vec<Value> = lines().filter(|v| v["kind"] == "restore").collect();
+    assert_eq!((&restores[0]["loss"], &restores[3]["loss"], &restores[3]["loss_tokens"]), (&Value::Null, &"evicted_slot".into(), &last.into()));
+
+    let read = |r: LossReason| t.read_tokens(r) as usize;
+    let want = [8 + 2 * shared, last, 0, 0, 99 + rest, 0, 299];
+    assert_eq!(LossReason::ALL.map(read), want);
+    assert_eq!(want.iter().sum::<usize>(), 299 + 107 + 149 + 299, "every token but the last of each and those of the restore");
+    assert_eq!(LossReason::LOST.map(|r| t.losses(r)), [0, 1, 0, 0, 2, 0]);
+    let mut page = String::new();
+    t.render_prometheus(&mut page);
+    let line = format!("sparkplug_prefix_cache_read_tokens_total{{reason=\"evicted_slot\"}} {last}\n");
+    assert!(page.contains(&line) && page.contains("sparkplug_prefix_cache_losses_total{reason=\"differs\"} 2\n"), "{page}");
+    assert!(!page.contains("losses_total{reason=\"never_seen\"}"), "new text is no loss");
+}
+
+/// Tokens that two prompts begin with alike.
+fn common(a: &[sparkplug_core::ids::TokenId], b: &[sparkplug_core::ids::TokenId]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }

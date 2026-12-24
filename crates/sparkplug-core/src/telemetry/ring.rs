@@ -3,7 +3,7 @@
 //! ring behind counts the records it lost (ADR-007).
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
-use super::{CacheOutcome, DraftSource};
+use super::{CacheOutcome, DraftSource, LossReason};
 
 /// What a span measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,20 +131,41 @@ impl RestoreSource {
 }
 
 /// The last word of a [`SpanKind::Restore`]: the outcome in the first byte, as it always was, and where the tokens
-/// came from in the second.
+/// came from in the second. What was lost has the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RestoreNote {
     pub cache: CacheOutcome,
     pub from: RestoreSource,
+    /// What the request lost: tokens that the prefix cache has or had, and that it read all the same.
+    pub loss: Option<LossNote>,
 }
+
+/// The reason that cost a request the most tokens, how many, and the first position that no cached text had
+/// ([`super::CacheLoss`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossNote {
+    pub reason: LossReason,
+    pub at: u64,
+    pub tokens: u64,
+}
+
+/// Bits for a number of tokens in the word: four million of them, and a larger number counts as that.
+const TOKENS: u32 = 22;
 
 impl RestoreNote {
     pub fn pack(self) -> u64 {
-        self.cache as u64 | (self.from as u64) << 8
+        let most = (1 << TOKENS) - 1;
+        let loss = self.loss.map_or(0, |l| (l.reason as u64 + 1) << 16 | l.at.min(most) << 20 | l.tokens.min(most) << (20 + TOKENS));
+        self.cache as u64 | (self.from as u64) << 8 | loss
     }
     pub fn unpack(w: u64) -> RestoreNote {
         let [cache, from, ..] = w.to_le_bytes();
-        RestoreNote { cache: CacheOutcome::from_code(cache as u64), from: RestoreSource::ALL.get(from as usize).copied().unwrap_or_default() }
+        let reason = (w >> 16 & 0xf).checked_sub(1).and_then(|r| LossReason::ALL.get(r as usize).copied());
+        RestoreNote {
+            cache: CacheOutcome::from_code(cache as u64),
+            from: RestoreSource::ALL.get(from as usize).copied().unwrap_or_default(),
+            loss: reason.map(|reason| LossNote { reason, at: w >> 20 & ((1 << TOKENS) - 1), tokens: w >> (20 + TOKENS) }),
+        }
     }
 }
 
@@ -344,12 +365,19 @@ mod tests {
     #[test]
     fn the_last_words_come_back_and_begin_with_the_code_that_was_there_alone() {
         for cache in CacheOutcome::ALL {
-            assert_eq!(RestoreNote::unpack(cache as u64), RestoreNote { cache, from: RestoreSource::Nothing });
+            assert_eq!(RestoreNote::unpack(cache as u64), RestoreNote { cache, ..Default::default() });
             for from in RestoreSource::ALL {
-                let n = RestoreNote { cache, from };
+                let n = RestoreNote { cache, from, loss: None };
                 assert_eq!(RestoreNote::unpack(n.pack()), n);
+                for reason in LossReason::LOST {
+                    let n = RestoreNote { loss: Some(LossNote { reason, at: 4_194_303, tokens: 1 }), ..n };
+                    assert_eq!(RestoreNote::unpack(n.pack()), n);
+                }
             }
         }
+        // More than the word has room for counts as the most it can say.
+        let huge = RestoreNote { loss: Some(LossNote { reason: LossReason::Differs, at: 1, tokens: u64::MAX }), ..Default::default() };
+        assert_eq!(RestoreNote::unpack(huge.pack()).loss, Some(LossNote { reason: LossReason::Differs, at: 1, tokens: 4_194_303 }));
         for source in DraftSource::ALL {
             assert_eq!(StepNote::unpack(source as u64), StepNote { source, ..Default::default() });
             let n = StepNote { source, waited: true, graph_us: 1_234_567 };

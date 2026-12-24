@@ -1990,7 +1990,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "s",
           "color": {"mode": "fixed", "fixedColor": "#338ced"},
           "custom": {
             "drawStyle": "bars",
@@ -2355,6 +2355,135 @@
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
           "expr": "sum by (streams) (rate(sparkplug_stream_fairness_ratio_sum{instance=\"$instance\"}[5m])) / sum by (streams) (rate(sparkplug_stream_fairness_ratio_count{instance=\"$instance\"}[5m]))",
           "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {"id": 53, "type": "row", "title": "Lost prompt tokens", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 111}, "panels": []},
+    {
+      "id": 54,
+      "type": "timeseries",
+      "title": "Prompt tokens that were read, by why",
+      "description": "never_seen is new text. All else is or was in the prefix cache: after the last checkpoint, given up by a slot, the RAM tier or the SSD, or behind the token where the prompt leaves the closest cached text.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 112},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "no_checkpoint"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8a8a8a"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_slot"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ram"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#5fc9b4"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ssd"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "differs"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "unknown"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "never_seen"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (reason) (rate(sparkplug_prefix_cache_read_tokens_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 55,
+      "type": "timeseries",
+      "title": "Requests that lost cached tokens, a minute",
+      "description": "Each request under the reason that cost it the most tokens.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 112},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "no_checkpoint"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8a8a8a"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_slot"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ram"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#5fc9b4"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ssd"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "differs"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "unknown"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * sum by (reason) (rate(sparkplug_prefix_cache_losses_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
         }
       ]
     }

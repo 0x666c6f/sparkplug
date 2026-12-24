@@ -186,6 +186,11 @@ All notable changes to this project are documented in this file. The format is b
 - `/metrics` says how evenly streams write, by how many write at once: `stream_gap_seconds`, `stream_gap_max_seconds`,
   `stream_piece_tokens_total` and, for the slowest stream against the median one, `stream_fairness_ratio`. The Speed page of
   the dashboard has the same as a table, with exact percentiles of the last minute.
+- `/metrics` says why prompt tokens were read and not restored: `prefix_cache_read_tokens_total` and
+  `prefix_cache_losses_total` tell apart new text, tokens behind the last checkpoint, tokens that a slot, the RAM tier or the SSD
+  gave up, and a prompt that leaves the closest cached one at some position. The record of a request has the split and the
+  position as `cache_loss`, the `restore` span the main reason, and the dashboard shows both
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.8).
 
 ### Changed
 

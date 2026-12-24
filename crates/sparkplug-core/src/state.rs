@@ -82,6 +82,7 @@ use crate::ids::{floor64, Position, SlotId, TokenId};
 use crate::telemetry::RestoreSource;
 
 use arena::Arena;
+pub use loss::{Known, LostPrefixes, Place, Trace};
 use retain::{standing, Kept, Standing, NOTHING_TO_LOSE};
 pub use retain::{CacheKey, CachePriority, CacheRetention, RetentionClock, RetentionLimits};
 use tier::{Hit, Losing, Tier};
@@ -91,6 +92,7 @@ use tree::{common, NodeId, Tree, STRIP};
 mod arena;
 #[cfg(test)]
 mod demand_tests;
+mod loss;
 #[cfg(test)]
 mod oracle;
 pub mod paged;
@@ -140,6 +142,9 @@ pub struct SlotLease {
     pub shared_prefix: Position,
     /// Where they came from: whoever restores more sets it.
     pub from: RestoreSource,
+    /// What the prefix cache had of the prompt when the lease was made, and what it no longer had. `None`:
+    /// it was not asked.
+    pub known: Option<Known>,
     /// The ring entry holding the restored (or zero) GDP state.
     pub ring_base: u32,
     prompt_len: Position,
@@ -592,8 +597,8 @@ impl HostStatePool {
     /// Cuts a slot back to its first `upto` tokens.
     fn truncate(&mut self, slot: SlotId, upto: Position) {
         self.drop_checkpoints(slot, upto);
-        self.tree.cut(slot, upto);
         let s = &mut self.slots[slot as usize];
+        self.tree.cut(slot, upto, &s.history[..s.stored as usize]);
         s.history.truncate(upto as usize);
         s.committed_from = upto;
         s.stored = s.stored.min(upto);
@@ -919,6 +924,8 @@ impl HostStatePool {
         // A slot at work goes on with tokens it does not have yet.
         let goes_on = |(s, &shared): (&Slot, &Position)| shared == found.longest && (s.leased || s.history.len() as Position > shared);
         found.parts = self.slots.iter().zip(&found.shared).any(goes_on) || in_tier == (found.longest, true);
+        let whole = &path[..found.longest as usize / STRIP];
+        found.known = Some(Known::new(found.longest, found.parts, self.tree.lost_after(whole, prompt)));
         found
     }
 
@@ -1086,6 +1093,8 @@ struct Lookup {
     /// goes on after that, where the prompt goes its own way.
     longest: Position,
     parts: bool,
+    /// The same for the record of the request, and what of the prompt was there once.
+    known: Option<Known>,
     /// The time by the pool's clock at which the slots stood as their matches say.
     now: Duration,
 }
@@ -1197,7 +1206,8 @@ impl StatePool for HostStatePool {
         // Where the prompt leaves the closest cached history. If it resumes from there, that checkpoint
         // may be a mere tail, and gone two grid positions later.
         let branch = if stores && self.grid() { floor64(found.longest.min(l.saturating_sub(1))) } else { 0 };
-        let lease = SlotLease { slot, restored_to, shared_prefix, from, ring_base: 0, prompt_len: l, policy, branch, parts: found.parts, drafts };
+        let lease =
+            SlotLease { slot, restored_to, shared_prefix, from, known: found.known, ring_base: 0, prompt_len: l, policy, branch, parts: found.parts, drafts };
         if stores && restored_to > 0 {
             // The restore point may be this request's own prompt-end turn checkpoint, or its branch checkpoint.
             let roles = self.roles_at(&lease, restored_to) & (TURN | BRANCH);

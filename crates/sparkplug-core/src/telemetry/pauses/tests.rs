@@ -28,7 +28,7 @@ impl Engine {
 
     fn restore(&mut self, request: u64, dur: u64, from: RestoreSource) {
         let cache = CacheOutcome::Continuation;
-        self.span(SpanKind::Restore, request, dur, [64, 64, 100, RestoreNote { cache, from }.pack()]);
+        self.span(SpanKind::Restore, request, dur, [64, 64, 100, RestoreNote { cache, from, loss: None }.pack()]);
         self.now += dur;
     }
 

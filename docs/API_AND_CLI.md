@@ -1007,6 +1007,8 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `constraint_redrawn_total` | counter | | tokens drawn again because a constraint did not allow the first one ([ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md)) |
 | `constraint_masks_total`, `constraint_mask_seconds_total` | counter | | masks made for answers that are held to something, one for each row of a step's window, and the time that took, added up over the threads that did |
 | `prefix_cache_lookups_total` | counter | `result` (`miss`, `repeat`, `continuation`) | |
+| `prefix_cache_read_tokens_total` | counter | `reason` (`no_checkpoint`, `evicted_slot`, `evicted_ram`, `evicted_ssd`, `differs`, `unknown`, `never_seen`) | prompt tokens that finished requests read and did not restore, by why (below) |
+| `prefix_cache_losses_total` | counter | `reason` (all but `never_seen`) | finished requests that read tokens the prefix cache has or had, each under the reason that cost it the most tokens |
 | `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |
 | `prefix_cache_restored_tokens_total` | counter | | |
 | `prefix_cache_recomputed_tokens_total` | counter | | tail recompute |
@@ -1065,6 +1067,30 @@ Two streams that wait for the same prompt lose its time twice. The figures are w
 page is asked for, not on the engine's thread. The ring holds 16,384 spans: about 70 s of eight streams at 25 steps a
 second. A server that is scraped less often than that, or for the first time after a while, misses pauses and says how
 many spans it missed. A scrape every 15 s, as in deploy/observability, misses none.
+
+**Why a prompt was read.** `prefix_cache_lookups_total` says whether a request resumed from cached state. Of the tokens
+that it read all the same, the prefix cache tells apart, in this order from the front of the prompt:
+
+| `reason` | The tokens |
+|---|---|
+| `no_checkpoint` | are cached, and come after the last point where the request can resume: up to 63 tokens at every turn of a hybrid model. Also state that a request with drafts cannot use because it lacks the drafter's rows, and state on the SSD that is not worth the read or could not be read |
+| `evicted_ssd`, `evicted_ram`, `evicted_slot` | were cached, and that place gave them up last. A slot gives up what it holds for another conversation, and the end of a conversation when a request goes back to an earlier point of it |
+| `differs` | come after position *N*, where the prompt leaves the closest cached text, which goes on with something else |
+| `never_seen` | come after everything that was ever cached for such a beginning since the server started. This is new text and no loss |
+| `unknown` | may have been cached once. Of what is evicted, only fingerprints stay, so it is not known what else began like it; and a fingerprint may have made room for a later one |
+
+The sum is the prompt without its restored part and without its last token, which is always computed. A request with the
+cache off is not counted. What is or was cached and shares less than 64 tokens after the last multiple of 64 with the prompt
+does not show, unless it ended there; what is only on the SSD shows in whole strips of 64 tokens, so that *N* may be up to 63
+too small. A conversation with a changed beginning and a new one behind the same system prompt look alike: both are `differs`,
+at the *N* that says where.
+
+The record of a request (`--trace-out`) has it as `cache_loss`, `null` if nothing but the last token was read:
+`{"reason": "differs", "at": 500, "tokens": {"no_checkpoint": 52, "differs": 569}}`. `reason` is the one with the most tokens,
+`never_seen` only if there is no other, and `at` is *N*, the first position that no cached text had. The `restore` span has
+`loss`, `loss_at` and `loss_tokens` for a request that lost something, and the page of the request shows them. No text and no
+token is kept for this: a fingerprint is 28 bits of a hash that begins with a random number of the process, in a table of
+4 MB (another 4 MB with an SSD prefix cache) that is not written anywhere.
 
 The acceptance rate (`mtp_accepted_total ÷ mtp_drafted_total`), the mean active k and the cached-token
 ratio are the three numbers the study had to dig out of the baseline's counters to explain its

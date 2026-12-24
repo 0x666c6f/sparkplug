@@ -16,6 +16,8 @@ use std::ops::{Index, IndexMut, Range};
 
 use crate::ids::{Position, SlotId, TokenId};
 
+use super::loss::{extend, LostPrefixes, Place, Trail};
+
 /// Tokens of a whole strip: the spacing of the checkpoint grid.
 pub(super) const STRIP: usize = 64;
 
@@ -30,6 +32,8 @@ pub(super) struct Node {
     pub end: Position,
     /// Its last strip.
     pub tokens: Box<[TokenId]>,
+    /// The fingerprint of the prefix.
+    mark: u64,
     pub children: Vec<NodeId>,
     /// How many slots have the prefix in their history.
     pub slots: u32,
@@ -59,6 +63,8 @@ pub(super) struct Tree {
     free: Vec<NodeId>,
     /// The nodes of every slot's history, whole strip by whole strip, as of its last `sync`.
     paths: Vec<Vec<NodeId>>,
+    /// Fingerprints of what was here and is not any more.
+    lost: LostPrefixes,
 }
 
 impl Index<NodeId> for Tree {
@@ -81,8 +87,10 @@ pub(super) fn common(a: &[TokenId], b: &[TokenId]) -> usize {
 
 impl Tree {
     pub fn new(slots: usize) -> Tree {
-        let root = Node { parent: ROOT, end: 0, tokens: Box::default(), children: vec![], slots: 0, frame: None, drafted: false, point: None };
-        Tree { nodes: vec![Some(root)], free: vec![], paths: vec![vec![]; slots] }
+        let lost = LostPrefixes::default();
+        let root =
+            Node { parent: ROOT, end: 0, tokens: Box::default(), mark: lost.root(), children: vec![], slots: 0, frame: None, drafted: false, point: None };
+        Tree { nodes: vec![Some(root)], free: vec![], paths: vec![vec![]; slots], lost }
     }
 
     /// The child of `parent` whose strip is exactly `strip`.
@@ -97,7 +105,8 @@ impl Tree {
         }
         debug_assert!((1..=STRIP).contains(&strip.len()) && self[parent].end % STRIP as Position == 0);
         let end = self[parent].end + strip.len() as Position;
-        let node = Node { parent, end, tokens: strip.into(), children: vec![], slots: 0, frame: None, drafted: false, point: None };
+        let mark = extend(self[parent].mark, strip);
+        let node = Node { parent, end, tokens: strip.into(), mark, children: vec![], slots: 0, frame: None, drafted: false, point: None };
         let id = match self.free.pop() {
             Some(id) => {
                 self.nodes[id as usize] = Some(node);
@@ -151,14 +160,30 @@ impl Tree {
         self.paths[slot as usize] = path;
     }
 
-    /// A slot's history now ends at `upto`.
-    pub fn cut(&mut self, slot: SlotId, upto: Position) {
+    /// A slot's history now ends at `upto`. `stored` is the part of it that was there for others: of that, what
+    /// goes is noted as lost.
+    pub fn cut(&mut self, slot: SlotId, upto: Position, stored: &[TokenId]) {
+        // First what no node stands for: an end within a strip, and what came since the last `sync`.
+        let path = &self.paths[slot as usize];
+        let (mut end, mut mark) = (path.len() * STRIP, self[path.last().copied().unwrap_or(ROOT)].mark);
+        for strip in stored.get(end..).unwrap_or_default().chunks(STRIP) {
+            (end, mark) = (end + strip.len(), extend(mark, strip));
+            if end as Position > upto {
+                self.lost.note(mark, Place::Slot, strip.len() < STRIP);
+            }
+        }
         let keep = upto as usize / STRIP;
         while self.paths[slot as usize].len() > keep {
             let n = self.paths[slot as usize].pop().expect("longer than `keep`");
             self[n].slots -= 1;
-            self.prune(n);
+            let there = self[n].end <= stored.len() as Position;
+            self.prune(n, there.then_some(Place::Slot));
         }
+    }
+
+    /// What was lost of a prompt after its first whole strips, whose nodes are `path`.
+    pub fn lost_after(&self, path: &[NodeId], prompt: &[TokenId]) -> Trail {
+        self.lost.follow(self[path.last().copied().unwrap_or(ROOT)].mark, &prompt[path.len() * STRIP..])
     }
 
     /// The nodes of a slot's history.
@@ -183,12 +208,17 @@ impl Tree {
     }
 
     /// Removes a node nobody holds. Its parent is held by whoever held it, so there is nothing to do
-    /// further up until that one lets go too.
-    pub fn prune(&mut self, node: NodeId) {
+    /// further up until that one lets go too. `from` is the place that held it last, if it was there for others.
+    pub fn prune(&mut self, node: NodeId, from: Option<Place>) {
         let n = &self[node];
         if node == ROOT || n.slots > 0 || n.frame.is_some() || !n.children.is_empty() {
             return;
         }
+        let (mark, short) = (n.mark, n.tokens.len() < STRIP);
+        if let Some(place) = from {
+            self.lost.note(mark, place, short);
+        }
+        let n = &self[node];
         let parent = n.parent;
         self[parent].children.retain(|&c| c != node);
         self.nodes[node as usize] = None;
@@ -230,6 +260,7 @@ impl Tree {
             assert!(n.slots > 0 || n.frame.is_some(), "node {id} is held by nobody");
             assert_eq!(up.children.iter().filter(|&&c| c == id).count(), 1, "node {id} is its parent's child, once");
             assert_eq!(n.end, up.end + n.tokens.len() as Position);
+            assert_eq!(n.mark, extend(up.mark, &n.tokens));
             assert!(up.end % STRIP as Position == 0, "nothing hangs below a short strip");
             assert!((1..=STRIP).contains(&n.tokens.len()));
             assert!(n.tokens.len() == STRIP || n.slots == 0 && n.children.is_empty(), "only a leaf of the RAM tier is short");
@@ -293,15 +324,15 @@ mod tests {
         t.check(&h);
         // Cut off the grid: the strip the cut falls into is no longer whole.
         h[0].truncate(100);
-        t.cut(0, 100);
+        t.cut(0, 100, &[]);
         assert_eq!((t.path(0).len(), t.iter().count()), (1, 4));
         t.check(&h);
         // What both held is there until the last one lets go.
         h[1].clear();
-        t.cut(1, 0);
+        t.cut(1, 0, &[]);
         assert_eq!(t.iter().count(), 1);
         h[0].clear();
-        t.cut(0, 0);
+        t.cut(0, 0, &[]);
         assert_eq!(t.iter().count(), 0);
         t.check(&h);
         // Its place is taken again.
@@ -318,11 +349,11 @@ mod tests {
         t.sync(0, &h);
         let first = t.path(0)[0];
         t[first].frame = Some(3);
-        t.cut(0, 0);
+        t.cut(0, 0, &[]);
         t.check(&[vec![]]);
         assert_eq!((t.walk(&h), t.prefix(first)), (vec![first], h[..64].to_vec()));
         t[first].frame = None;
-        t.prune(first);
+        t.prune(first, None);
         assert!(t.walk(&h).is_empty() && t.iter().next().is_none());
     }
 }

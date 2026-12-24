@@ -84,7 +84,7 @@ fn on_the_way(n: StepNote) -> impl Iterator<Item = (&'static str, Field)> {
 impl Span {
     /// What this kind of span carries besides its time, request, slot and mode. The flight record
     /// and the exported traces use these names. What was not there has no field: a graph that was captured, a client
-    /// that was waited for, a place that tokens were restored from.
+    /// that was waited for, a place that tokens were restored from, cached tokens that were read again.
     pub fn fields(&self) -> SmallVec<[(&'static str, Field); 11]> {
         use Field::{Int, Name};
         let a = self.args;
@@ -96,6 +96,9 @@ impl Span {
                 f.extend([("cached_tokens", Int(a[0])), ("shared_prefix", Int(a[1])), ("prompt_tokens", Int(a[2])), ("cache", Name(note.cache.name()))]);
                 if note.from != RestoreSource::Nothing {
                     f.push(("from", Name(note.from.name())));
+                }
+                if let Some(l) = note.loss {
+                    f.extend([("loss", Name(l.reason.name())), ("loss_at", Int(l.at)), ("loss_tokens", Int(l.tokens))]);
                 }
             }
             SpanKind::PrefillChunk => f.extend([("start", Int(a[0])), ("rows", Int(a[1])), ("index", Int(a[2]))]),
@@ -245,16 +248,19 @@ mod tests {
     /// Who reads the fields sees what a step had to wait for only where it did.
     #[test]
     fn a_note_adds_fields_only_where_it_says_something() {
-        use crate::telemetry::{CacheOutcome, DraftSource};
+        use crate::telemetry::{CacheOutcome, DraftSource, LossNote, LossReason};
         let fields = |kind, last: u64| Span { kind, mode: 0, slot: 0, request: 7, start_us: 1, dur_us: 0, args: [0, 0, 0, last] }.fields();
         let plain = fields(SpanKind::DecodeStep, DraftSource::Mtp as u64);
         assert_eq!((plain.len(), plain[8]), (9, ("source", Field::Name("mtp"))));
         let noted = fields(SpanKind::DecodeStep, StepNote { source: DraftSource::Mtp, waited: true, graph_us: 40 }.pack());
         assert_eq!((&noted[..9], &noted[9..]), (&plain[..], &[("graph_us", Field::Int(40)), ("client_waited", Field::Int(1))][..]));
         assert_eq!(fields(SpanKind::FirstToken, 0).len(), 1);
-        let restore = |from| fields(SpanKind::Restore, RestoreNote { cache: CacheOutcome::Repeat, from }.pack());
+        let restore = |from| fields(SpanKind::Restore, RestoreNote { cache: CacheOutcome::Repeat, from, loss: None }.pack());
         assert_eq!(restore(RestoreSource::Nothing).last(), Some(&("cache", Field::Name("repeat"))));
         assert_eq!(restore(RestoreSource::Ssd).last(), Some(&("from", Field::Name("ssd"))));
+        let loss = Some(LossNote { reason: LossReason::EvictedRam, at: 640, tokens: 200 });
+        let lost = fields(SpanKind::Restore, RestoreNote { loss, ..Default::default() }.pack());
+        assert_eq!(lost[4..], [("loss", Field::Name("evicted_ram")), ("loss_at", Field::Int(640)), ("loss_tokens", Field::Int(200))]);
     }
 
     #[test]

@@ -94,6 +94,11 @@ impl Offer {
         best
     }
 
+    /// The most tokens of the prompt that any slot has.
+    pub fn longest(&self) -> Position {
+        self.slots.iter().map(|s| s.shared).max().unwrap_or(0)
+    }
+
     /// Where the request resumes, and how many tokens of its prompt to show the pool for that. A
     /// request that `drafts` does not start where a cached conversation parts from its prompt, but
     /// at a checkpoint before: it would keep the drafter's KV row of the position before, made with

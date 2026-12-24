@@ -9,6 +9,7 @@ mod gaps;
 mod hist;
 mod jsonl;
 mod live;
+mod loss;
 mod meminfo;
 mod pauses;
 mod ring;
@@ -26,10 +27,11 @@ pub use gaps::GapTracker;
 pub use hist::{us_to_secs, HistSnapshot, Histogram, Quantiles, BATCH_BUCKETS, LATENCY_BUCKETS_US, STEP_BUCKETS_US};
 pub use jsonl::FlightRecorder;
 pub use live::LiveCounters;
+pub use loss::{CacheLoss, LossReason};
 pub use meminfo::{MemInfo, ProcessMemory};
 pub use pauses::{Pause, PauseCause, PauseTotals, Pauses, LONG_PAUSE_US};
 pub use ring::{
-    RestoreNote, RestoreSource, Span, SpanKind, SpanRing, StepNote, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS,
+    LossNote, RestoreNote, RestoreSource, Span, SpanKind, SpanRing, StepNote, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS,
     SUBMITTED_STREAM,
 };
 use shape::ShapeTable;
@@ -239,6 +241,8 @@ pub struct RequestRecord {
     pub cached_tokens: u32,
     pub shared_prefix: u64,
     pub cache: CacheOutcome,
+    /// Why the rest of the prompt was read; `None` if the prefix cache was not asked, or if there was no rest.
+    pub loss: Option<CacheLoss>,
     pub queue_wait_us: u64,
     /// Prefix-cache lookup and restore (`StatePool::acquire` and the slot record write).
     pub restore_us: u64,
@@ -273,8 +277,8 @@ impl RequestRecord {
         let _ = write!(
             s,
             "{{\"type\":\"request\",\"request\":{},\"slot\":{},\"mode\":\"{}\",\"runtime_profile\":\"{}\",\"k_requested\":{},\"k_effective_max\":{},\"max_batch\":{},\
-             \"prompt_tokens\":{},\"cached_tokens\":{},\"shared_prefix\":{},\"cache\":\"{}\",\"queue_wait_us\":{},\"restore_us\":{},\
-             \"prefill_us\":{},\"prefill_chunks\":[",
+             \"prompt_tokens\":{},\"cached_tokens\":{},\"shared_prefix\":{},\"cache\":\"{}\",\"cache_loss\":{},\"queue_wait_us\":{},\
+             \"restore_us\":{},\"prefill_us\":{},\"prefill_chunks\":[",
             self.request,
             self.slot,
             self.mode.name(),
@@ -286,6 +290,7 @@ impl RequestRecord {
             self.cached_tokens,
             self.shared_prefix,
             self.cache.name(),
+            self.loss.map_or_else(|| "null".into(), |l| l.json()),
             self.queue_wait_us,
             self.restore_us,
             self.prefill_us
@@ -404,6 +409,9 @@ pub struct Telemetry {
     pub sse_gap: Histogram,
     requests: [AtomicU64; 3],
     lookups: [AtomicU64; 3],
+    /// Prompt tokens that were read, and requests that lost any, by [`LossReason`].
+    read_tokens: [AtomicU64; LossReason::COUNT],
+    losses: [AtomicU64; LossReason::COUNT],
     prompt_tokens: AtomicU64,
     cached_tokens: AtomicU64,
     mtp_drafted: [AtomicU64; MTP_POSITIONS],
@@ -487,6 +495,8 @@ impl Telemetry {
             sse_gap: step(),
             requests: Default::default(),
             lookups: Default::default(),
+            read_tokens: Default::default(),
+            losses: Default::default(),
             prompt_tokens: AtomicU64::new(0),
             cached_tokens: AtomicU64::new(0),
             mtp_drafted: Default::default(),
@@ -685,6 +695,10 @@ impl Telemetry {
         }
         self.requests[r.mode as usize].fetch_add(1, Relaxed);
         self.lookups[r.cache as usize].fetch_add(1, Relaxed);
+        if let Some(loss) = &r.loss {
+            self.read_tokens.iter().zip(loss.tokens).for_each(|(sum, n)| _ = sum.fetch_add(n as u64, Relaxed));
+            self.losses[loss.reason() as usize].fetch_add(1, Relaxed);
+        }
         self.prompt_tokens.fetch_add(r.prompt_tokens as u64, Relaxed);
         self.cached_tokens.fetch_add(r.cached_tokens as u64, Relaxed);
         self.queue_wait.observe(r.queue_wait_us);
@@ -747,6 +761,16 @@ impl Telemetry {
     }
     pub fn lookups(&self, o: CacheOutcome) -> u64 {
         self.lookups[o as usize].load(Relaxed)
+    }
+
+    /// Prompt tokens that were read for this reason, [`RequestRecord::loss`].
+    pub fn read_tokens(&self, r: LossReason) -> u64 {
+        self.read_tokens[r as usize].load(Relaxed)
+    }
+
+    /// Requests that lost the most for this reason.
+    pub fn losses(&self, r: LossReason) -> u64 {
+        self.losses[r as usize].load(Relaxed)
     }
     pub fn ttft(&self, o: CacheOutcome) -> &Histogram {
         &self.ttft[o as usize]
@@ -832,18 +856,6 @@ impl Telemetry {
 
     /// Prometheus text exposition (format 0.0.4) of every series, `sparkplug_` prefixed.
     pub fn render_prometheus(&self, out: &mut String) {
-        let gauge = |out: &mut String, name: &str, help: &str, lines: &[(String, String)]| {
-            let _ = writeln!(out, "# HELP sparkplug_{name} {help}\n# TYPE sparkplug_{name} gauge");
-            for (l, v) in lines {
-                let _ = writeln!(out, "sparkplug_{name}{l} {v}");
-            }
-        };
-        let counter = |out: &mut String, name: &str, help: &str, lines: &[(String, u64)]| {
-            let _ = writeln!(out, "# HELP sparkplug_{name} {help}\n# TYPE sparkplug_{name} counter");
-            for (l, v) in lines {
-                let _ = writeln!(out, "sparkplug_{name}{l} {v}");
-            }
-        };
         gauge(out, "telemetry_enabled", "1 when the engine records telemetry (default on).", &[(String::new(), (self.enabled as u8).to_string())]);
         if let Some(p) = self.runtime_profile {
             let line = |r: ResolvedProfile| {
@@ -892,6 +904,19 @@ impl Telemetry {
             "prefix_cache_lookups_total",
             "Prefix-cache lookups by outcome.",
             &CacheOutcome::ALL.map(|o| (format!("{{result=\"{}\"}}", o.name()), self.lookups(o))),
+        );
+        let label = |r: LossReason| format!("{{reason=\"{}\"}}", r.name());
+        counter(
+            out,
+            "prefix_cache_read_tokens_total",
+            "Prompt tokens that finished requests read and did not restore, by why; without the last token of each prompt.",
+            &LossReason::ALL.map(|r| (label(r), self.read_tokens(r))),
+        );
+        counter(
+            out,
+            "prefix_cache_losses_total",
+            "Finished requests that read tokens the prefix cache has or had, by the reason that cost the most tokens.",
+            &LossReason::LOST.map(|r| (label(r), self.losses(r))),
         );
         gauge(out, "prefix_cache_hit_ratio", "Lookups that restored a prefix ÷ all lookups.", &[(String::new(), format!("{}", self.lookup_hit_ratio()))]);
         let tok_ratio = if self.prompt_tokens_total() == 0 { 0.0 } else { self.cached_tokens_total() as f64 / self.prompt_tokens_total() as f64 };
@@ -1028,6 +1053,21 @@ impl Telemetry {
         for source in self.sources.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             source(out);
         }
+    }
+}
+
+/// `lines`: labels in braces, or none, and values.
+fn gauge(out: &mut String, name: &str, help: &str, lines: &[(String, String)]) {
+    let _ = writeln!(out, "# HELP sparkplug_{name} {help}\n# TYPE sparkplug_{name} gauge");
+    for (labels, v) in lines {
+        let _ = writeln!(out, "sparkplug_{name}{labels} {v}");
+    }
+}
+
+fn counter(out: &mut String, name: &str, help: &str, lines: &[(String, u64)]) {
+    let _ = writeln!(out, "# HELP sparkplug_{name} {help}\n# TYPE sparkplug_{name} counter");
+    for (labels, v) in lines {
+        let _ = writeln!(out, "sparkplug_{name}{labels} {v}");
     }
 }
 

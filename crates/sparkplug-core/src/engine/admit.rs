@@ -241,9 +241,14 @@ impl Runner {
         // up to an id that no history has.
         let shown = self.shown(a);
         let lease = if shown < prompt.len() {
+            let longest = self.offer(a).longest();
             let mut less = prompt.clone();
             less[shown] = TokenId::MAX;
-            self.pool.acquire_for(&less, a.q.req.cache, a.speculates, self.backend.as_mut())
+            let lease = self.pool.acquire_for(&less, a.q.req.cache, a.speculates, self.backend.as_mut());
+            lease.map(|mut lease| {
+                lease.known.iter_mut().for_each(|k| k.at_least(longest));
+                lease
+            })
         } else {
             self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())
         };
@@ -271,7 +276,8 @@ impl Runner {
         a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
         // The recompute is `[restore point, L − 1)`: the prompt's last token is the first step's.
         a.read = restored;
-        let note = RestoreNote { cache: a.tr.cache, from: lease.from };
+        a.tr.loss = lease.known.and_then(|k| k.loss(restored, l));
+        let note = RestoreNote { cache: a.tr.cache, from: lease.from, loss: a.tr.loss.and_then(|l| l.note()) };
         a.lease = Some(lease);
         a.usage.cached_tokens = restored as u32;
         sh.stat(|s| {

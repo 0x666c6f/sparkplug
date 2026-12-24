@@ -4,12 +4,11 @@
 //! so what is measured is the time between two of them ([`super::Pause::gap_us`]) and how many tokens a piece has, not a
 //! time per token that nobody waited for. Like the causes of pauses, this is worked out from the spans by their reader.
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use super::hist::{HistSnapshot, Histogram};
 use super::pauses::Pause;
 use super::ring::{Span, SpanKind, StepNote, StepShapeWord};
-use super::{histogram_header, render_hist, us_to_secs};
+use super::{counter, gauge, histogram_header, render_hist, us_to_secs};
 
 /// Upper ends of the classes that the numbers of streams on `/metrics` fall in: 1, 2, 3 and 4, 5 to 8, 9 to 16.
 const CLASSES: [u8; 5] = [1, 2, 4, 8, 16];
@@ -153,25 +152,21 @@ impl Smoothness {
     pub(super) fn render(&self, now_us: u64, out: &mut String) {
         let label = |i: usize| format!("streams=\"{}\"", CLASSES[i]);
         let classes = || self.classes.iter().enumerate();
-        let name = "stream_gap_seconds";
-        histogram_header(out, name, "Time between two pieces of text of a stream, by the streams that decoded with it (at most so many).");
-        classes().for_each(|(i, c)| render_hist(out, name, &label(i), &c.gaps, true));
-        let name = "stream_piece_tokens_total";
-        let _ = writeln!(out, "# HELP sparkplug_{name} Tokens of the pieces that ended these gaps.\n# TYPE sparkplug_{name} counter");
-        for (i, c) in classes() {
-            let _ = writeln!(out, "sparkplug_{name}{{{}}} {}", label(i), c.tokens);
-        }
-        let name = "stream_gap_max_seconds";
-        let _ = writeln!(out, "# HELP sparkplug_{name} The longest of these gaps in the last five minutes.\n# TYPE sparkplug_{name} gauge");
+        histogram_header(out, "stream_gap_seconds", "Time between two pieces of text of a stream, by the streams that decoded with it (at most so many).");
+        classes().for_each(|(i, c)| render_hist(out, "stream_gap_seconds", &label(i), &c.gaps, true));
+        let tokens: Vec<_> = classes().map(|(i, c)| (format!("{{{}}}", label(i)), c.tokens)).collect();
+        counter(out, "stream_piece_tokens_total", "Tokens of the pieces that ended these gaps.", &tokens);
         let minute = now_us / MINUTE_US;
-        for (i, c) in classes() {
-            let longest = c.longest.iter().filter(|(of, _)| of + MAX_MINUTES as u64 > minute).map(|(_, us)| *us).max();
-            let _ = writeln!(out, "sparkplug_{name}{{{}}} {}", label(i), us_to_secs(longest.unwrap_or(0)));
-        }
-        let name = "stream_fairness_ratio";
-        histogram_header(out, name, "Tokens of the slowest stream / those of the median one, of streams that wrote together for ten seconds.");
+        let longest = |c: &Class| c.longest.iter().filter(|(of, _)| of + MAX_MINUTES as u64 > minute).map(|(_, us)| *us).max();
+        let longest: Vec<_> = classes().map(|(i, c)| (format!("{{{}}}", label(i)), us_to_secs(longest(c).unwrap_or(0)))).collect();
+        gauge(out, "stream_gap_max_seconds", "The longest of these gaps in the last five minutes.", &longest);
+        histogram_header(
+            out,
+            "stream_fairness_ratio",
+            "Tokens of the slowest stream / those of the median one, of streams that wrote together for ten seconds.",
+        );
         // One stream has nobody to be compared with.
-        classes().skip(1).for_each(|(i, c)| render_hist(out, name, &label(i), &c.fairness, true));
+        classes().skip(1).for_each(|(i, c)| render_hist(out, "stream_fairness_ratio", &label(i), &c.fairness, true));
     }
 }
 

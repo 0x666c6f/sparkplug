@@ -50,8 +50,8 @@ use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::speculation::{program_rows, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
-    mtp_observe, CacheOutcome, ChunkRecord, DraftSource, Ending, HeadFallback, LiveCounters, Mode, PanicSite, Quantiles, RequestRecord, SpanKind, StateGauges,
-    StepNote, StepShapeWord, MTP_POSITIONS,
+    mtp_observe, CacheLoss, CacheOutcome, ChunkRecord, DraftSource, Ending, HeadFallback, LiveCounters, Mode, PanicSite, Quantiles, RequestRecord, SpanKind,
+    StateGauges, StepNote, StepShapeWord, MTP_POSITIONS,
 };
 use crate::weights::{Residency, TensorRole, WeightStore};
 
@@ -246,6 +246,7 @@ pub(super) struct Trace {
     pub(super) restore_us: u64,
     pub(super) shared_prefix: u64,
     pub(super) cache: CacheOutcome,
+    pub(super) loss: Option<CacheLoss>,
     pub(super) chunks: Vec<ChunkRecord>,
     pub(super) step_us: Vec<u64>,
     pub(super) itl_us: Vec<u64>,
@@ -1385,6 +1386,7 @@ impl Runner {
             cached_tokens: a.usage.cached_tokens,
             shared_prefix: a.tr.shared_prefix,
             cache: a.tr.cache,
+            loss: a.tr.loss,
             queue_wait_us: a.timings.queue_wait.as_micros() as u64,
             restore_us: a.tr.restore_us,
             prefill_us: a.tr.chunks.iter().map(|c| c.dur_us).sum(),
