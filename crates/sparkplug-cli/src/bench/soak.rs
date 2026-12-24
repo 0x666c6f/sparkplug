@@ -445,11 +445,14 @@ fn allowed(alone: &[TokenLogprobs], ids: &[u32]) -> bool {
     a.top.iter().find(|x| x.0 == *id).is_some_and(|x| f64::from(a.logprob - x.1) <= UNDECIDED)
 }
 
+/// A token's text and its log-probability.
+type Likely = (String, f64);
+
 /// What a server answers over HTTP without the prefix cache, with how likely the model held each token and others in
 /// its place.
 struct Alone {
     answer: Answer,
-    tokens: Vec<(String, f64, Vec<(String, f64)>)>,
+    tokens: Vec<(Likely, Vec<Likely>)>,
 }
 
 impl Alone {
@@ -460,10 +463,8 @@ impl Alone {
         reply.wrote(Part::Reasoning, reasoning_of(m));
         reply.wrote(Part::Content, m["content"].as_str().unwrap_or(""));
         let one = |t: &Value| Some((t["token"].as_str()?.to_string(), t["logprob"].as_f64()?));
-        let tokens = choice["logprobs"]["content"].as_array()?.iter().map(|t| {
-            let (token, logprob) = one(t)?;
-            Some((token, logprob, t["top_logprobs"].as_array()?.iter().filter_map(one).collect()))
-        });
+        let tokens = choice["logprobs"]["content"].as_array()?.iter();
+        let tokens = tokens.map(|t| Some((one(t)?, t["top_logprobs"].as_array()?.iter().filter_map(one).collect())));
         Some(Alone { answer: Answer { in_order: false, ..reply.answer(limit) }, tokens: tokens.collect::<Option<_>>()? })
     }
 
@@ -477,7 +478,7 @@ impl Alone {
         let (mut mine, mut theirs) = (mine.as_str(), theirs.as_str());
         // Whether a token before this one may have been a longer one: "It" goes on from "I" as well.
         let mut longer = false;
-        for (token, logprob, instead) in &self.tokens {
+        for ((token, logprob), instead) in &self.tokens {
             // One that is no text is passed over, such as the mark that opens the reasoning.
             let Some(rest) = mine.strip_prefix(token.as_str()).filter(|_| !token.is_empty()) else { continue };
             let as_likely = |least: usize| instead.iter().any(|(t, p)| t.len() >= least && theirs.starts_with(t.as_str()) && logprob - p <= UNDECIDED);
