@@ -599,6 +599,11 @@ const CAUSES = {
   prompt: ['Prompts of others', 'c-orange'], slot: ['Giving out a slot', 'c-slots'], restore_ram: ['Restoring from RAM', 'c-ram'], restore_ssd: ['Restoring from the SSD', 'c-ssd'],
   graph: ['Capturing a graph', 'c-violet'], slow_step: ['A slow step', 'c-red'], other_steps: ['Steps of others', 'c-blue'], client: ['The client did not read', 'c-aqua'], unknown: ['Not known', 'c-grey'],
 };
+/** Why tokens of a prompt were read and not restored (`sparkplug_prefix_cache_read_tokens_total`). */
+const LOSSES = {
+  no_checkpoint: 'cached, after the last point to resume from', evicted_slot: 'evicted from a slot', evicted_ram: 'evicted from RAM', evicted_ssd: 'evicted from the SSD',
+  differs: 'not what the cached text goes on with', unknown: 'may have been cached once', never_seen: 'new text',
+};
 const WORK = { queued: 'waiting', restoring: 'restoring', prefilling: 'reading', decoding: 'writing', finalizing: 'finishing', done: 'done' };
 const ENDED = { stop: 'answered', tool_calls: 'answered', length: 'length limit', cancelled: 'cancelled', rejected: 'refused', failed: 'failed' };
 const CACHE = { miss: 'a new prompt', repeat: 'a prompt seen before', continuation: 'the next turn of a conversation' };
@@ -990,11 +995,15 @@ function tiers(d) {
   ].filter(Boolean);
   const parts = SOURCE_OF_PROMPTS.map(([id, name, color]) => ({ name, color, value: ever[id] })).filter(p => p.value !== null);
   const sum = parts.reduce((n, p) => n + p.value, 0);
+  const read = Object.entries(LOSSES).map(([id, name]) => [name, ...['read_tokens', 'losses'].map(what => at(`prefix_cache_${what}_total{reason="${id}"}`))]).filter(([, tokens]) => tokens > 0);
+  const reads = read.reduce((n, [, tokens]) => n + tokens, 0);
   put('m-cache',
     ['h4', null, 'Where all prompt tokens came from'],
     ...(sum ? [segments(parts.map(p => ({ ...p, text: many(p.value, 'token') })), $('m-cache').clientWidth),
       ['ul', { class: 'legend' }, ...parts.map(p => ['li', { key: p.name }, ['i', { class: `key ${p.color}` }], `${p.name} `, ['b', null, percent(p.value / sum)]])]] : [nothing('No prompt has been read yet.')]),
     ['div', { class: 'scroll inner' }, table(['Where', 'Holds', 'May hold', 'Hits', 'Misses', 'Evicted', 'Restored, tok/s'], rows)],
+    ...(reads ? [['h4', null, 'Why the others were read'], ['div', { class: 'scroll inner' }, table(['Tokens that were', 'Tokens', 'Share', 'Requests, mostly for this'],
+      read.map(([name, tokens, requests]) => [name, { n: fixed(tokens) }, { n: percent(tokens / reads) }, { n: known(requests) ? fixed(requests) : '' }]))]] : []),
     ['p', { class: 'note' }, `“Restored” is over ${lastMinute(d)}, all else since the start.`, !ram || !ssd ? ` The cache ${!ram && !ssd ? 'in RAM and the one on the SSD are' : ram ? 'on the SSD is' : 'in RAM is'} not switched on.` : '']);
 }
 
@@ -1260,6 +1269,7 @@ function requestCard(d) {
   put('r-one-facts', facts([
     ['State', r.finish ? named(ENDED, r.finish) : WORK[r.state] ?? r.state, over && !r.finish && 'how it ended is not known'], ['Came at', when(r.submitted_unix_ms, d.frame.unix_ms)], [over ? 'Took' : 'Age', ms(r.age_ms)],
     ['Prompt', many(r.prompt_tokens, 'token'), r.cache && named(CACHE, r.cache)], ['From the cache', r.cache ? many(r.cached_tokens, 'token') : UNKNOWN],
+    ...(r.cache_loss ? [['Read all the same', many(r.cache_loss.tokens, 'token'), `${named(LOSSES, r.cache_loss.reason)}; the cache has the first ${fixed(r.cache_loss.at)}`]] : []),
     ['Written', many(r.output_tokens, 'token'), r.max_new_tokens > 0 && `at most ${fixed(r.max_new_tokens)}`], ['First token after', ms(r.ttft_ms)], ['Speed', perSecond(r.tokens_per_s)],
     ['Between tokens, p95', us(r.itl_p95_us)], ['Drafts', r.k ? `up to ${r.k} a step` : 'none', r.acceptance === null ? null : `${percent(r.acceptance)} accepted`], ['Memory', bytes(r.kv_bytes + r.ring_bytes)],
     ['Kind', kindOf(r)]]),

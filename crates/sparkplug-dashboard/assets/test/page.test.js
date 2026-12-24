@@ -70,8 +70,8 @@ test('every view can be drawn, whatever the server knows', async () => {
 test('a server that was started again has requests of its own', async () => {
   const step = { kind: 'decode_step', at_ms: 40, ms: 25, rows: 3, tokens: 2, streams: 1 };
   const detail = (at, more) => ({ request: ended(7, at, more), spans: [step] });
-  const page = await open({ details: { 7: detail(START - 5_000, { prompt_tokens: 1_111, pauses: [{ at_ms: 1_000, ms: 320, cause: 'prompt', lost_ms: { prompt: 300 }, rows: 4_096, streams: 2 }] }) } }, { hash: '#requests/7' });
-  assert.match(page.text('#r-one-facts'), /1,111 tokens/);
+  const page = await open({ details: { 7: detail(START - 5_000, { prompt_tokens: 1_111, cache_loss: { reason: 'evicted_slot', at: 500, tokens: 569 }, pauses: [{ at_ms: 1_000, ms: 320, cause: 'prompt', lost_ms: { prompt: 300 }, rows: 4_096, streams: 2 }] }) } }, { hash: '#requests/7' });
+  assert.match(page.text('#r-one-facts'), /1,111 tokens.*Read all the same569 tokensevicted from a slot; the cache has the first 500/);
   assert.equal(page.text('#r-one-pauses'), 'Longest pauses while it wroteafter 1.00 s320 ms: prompts of others 300 ms (4,096 rows)');
   assert.match(page.text('#r-one'), /Writing/);
 
@@ -81,6 +81,7 @@ test('a server that was started again has requests of its own', async () => {
   page.server.details = { 7: detail(START + 60_000, { state: 'decoding', finish: null, prompt_tokens: 2_222 }) };
   await page.show();
   assert.match(page.text('#r-one-facts'), /2,222 tokens/);
+  assert.doesNotMatch(page.text('#r-one-facts'), /all the same/);
   assert.equal(page.text('#r-one-pauses'), '');
   page.server.details = {};
   page.server.snapshot = restarted(START + 120_000, SHA);

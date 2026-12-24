@@ -287,6 +287,8 @@ pub struct Request {
     pub k: u32,
     pub mode: String,          // lossless_k0, speculative, lossy
     pub cache: Option<String>, // miss, repeat, continuation; None while it waits
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_loss: Option<Loss>, // None if it read nothing that is or was cached
     pub flags: Vec<String>,    // stream, constrained, logprobs, ignore_eos, stalled, repeats
     pub tokens_per_s: Option<f64>,
     pub acceptance: Option<f64>,
@@ -301,6 +303,12 @@ pub struct Request {
     pub finish: Option<String>, // stop, length, cancelled, rejected, failed
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pauses: Vec<StreamPause>, // of 0.1 s or more, at most five, the longest first
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loss {
+    pub reason: String, // no_checkpoint, evicted_slot, evicted_ram, evicted_ssd, differs, unknown
+    pub at: u32,        // the first position of the prompt that no cached text had
+    pub tokens: u32,    // read for this reason
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamPause {

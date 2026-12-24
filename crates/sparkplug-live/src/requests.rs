@@ -4,13 +4,13 @@
 //! span, the engine's own count of its requests says that a row is left over, and its log how the request ended.
 use std::collections::{BTreeMap, VecDeque};
 
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, LossNote, Mode};
 
 use crate::dist::dist;
 use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM};
 use crate::pauses::Worst;
 use crate::rates::SECOND;
-use crate::schema::{Dist, Phase, Request, SlotUse};
+use crate::schema::{Dist, Loss, Phase, Request, SlotUse};
 
 /// Open rows in a frame, and rows that the engine is asked about in one second.
 const SHOWN: usize = 64;
@@ -90,6 +90,7 @@ struct Row {
     slot: Option<u32>,
     mode: Mode,
     cache: Option<CacheOutcome>,
+    loss: Option<LossNote>,
     flags: u64,
     prompt: u32,
     cached: u32,
@@ -130,6 +131,7 @@ impl Row {
             slot: None,
             mode: Mode::default(),
             cache: None,
+            loss: None,
             flags: 0,
             prompt: 0,
             cached: 0,
@@ -258,8 +260,8 @@ impl Table {
             What::Admitted { prompt } => {
                 (r.prompt, r.submitted, r.came, r.admitted, r.phase) = (prompt, e.start, true, Some(e.end), Phase::Restoring);
             }
-            What::Restored { cached, prompt, cache } => {
-                (r.prompt, r.cached, r.reached, r.positions, r.cache) = (prompt, cached, cached, cached, Some(cache));
+            What::Restored { cached, prompt, cache, loss } => {
+                (r.prompt, r.cached, r.reached, r.positions, r.cache, r.loss) = (prompt, cached, cached, cached, Some(cache), loss);
                 r.restore += e.end - e.start;
                 r.phase = Phase::Prefilling;
                 self.restored += cached as u64;
@@ -533,6 +535,7 @@ impl Table {
             k: r.k,
             mode: r.mode.name().into(),
             cache: r.cache.map(|c| c.name().into()),
+            cache_loss: r.loss.map(|l| Loss { reason: l.reason.name().into(), at: l.at as u32, tokens: l.tokens as u32 }),
             flags: flags.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_string()).collect(),
             tokens_per_s: r.trail.as_ref().and_then(|t| t.rate(known)),
             acceptance: (r.drafted > 0).then(|| r.accepted as f64 / r.drafted as f64),
@@ -671,6 +674,8 @@ fn expire(waits: &mut VecDeque<Wait>, now: u64) {
 mod tests {
     use std::cell::Cell;
 
+    use sparkplug_core::telemetry::LossReason;
+
     use super::*;
     use crate::testing::Dice;
 
@@ -689,12 +694,15 @@ mod tests {
         What::Step(Step { position, streams: 1, rows: 3, drafted: 2, emitted, accepted: emitted - 1, source: Default::default() })
     }
 
+    /// Of the 100 tokens of [`begin`], ten were cached and could not be resumed.
+    const LOSS: Option<LossNote> = Some(LossNote { reason: LossReason::NoCheckpoint, at: 50, tokens: 10 });
+
     /// From its arrival to its first token: 100 tokens of prompt, 40 of them cached. It came at `at` ms and got its token 30 ms later.
     fn begin(t: &mut Table, id: u64, slot: u32, at: u64) {
         let cache = CacheOutcome::Continuation;
         t.apply(&event(id, 0, [at, at], What::Submitted { prompt: 100, max_new: 500, k: 2, flags: STREAM | LOGPROBS }));
         t.apply(&event(id, slot, [at, at + 5], What::Admitted { prompt: 100 }));
-        t.apply(&event(id, slot, [at + 5, at + 7], What::Restored { cached: 40, prompt: 100, cache }));
+        t.apply(&event(id, slot, [at + 5, at + 7], What::Restored { cached: 40, prompt: 100, cache, loss: LOSS }));
         t.apply(&event(id, slot, [at + 7, at + 20], What::Prefilled { reached: 100, rows: 60 }));
         t.apply(&event(id, slot, [at + 20, at + 30], What::First { positions: 100 }));
     }
@@ -734,6 +742,7 @@ mod tests {
         assert_eq!((r.state, r.slot, r.cached_tokens, r.prefilled_tokens, r.output_tokens), (Phase::Decoding, Some(2), 40, 100, 1));
         assert_eq!((r.queue_ms, r.restore_ms, r.prefill_ms, r.decode_ms, r.ttft_ms), (5.0, 2.0, 13.0, 5.0, Some(30.0)));
         assert_eq!((r.cache.as_deref(), r.kv_bytes, r.ring_bytes, r.mode.as_str()), (Some("continuation"), 1000, 700, "speculative"));
+        assert_eq!(r.cache_loss, Some(Loss { reason: "no_checkpoint".into(), at: 50, tokens: 10 }));
         assert_eq!((t.counts(), t.restored()), ([1, 0], 40));
 
         // The gap runs from the end of the token before, whatever the engine did in between.

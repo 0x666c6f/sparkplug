@@ -584,6 +584,11 @@ impl World {
                 k: if self.play == Play::Dense { 0 } else { 2 },
                 mode: if self.play == Play::Dense { "lossless_k0" } else { "speculative" }.into(),
                 cache: Some(cache.into()),
+                cache_loss: (cache != "miss").then(|| Loss {
+                    reason: "no_checkpoint".into(),
+                    at: old.min(prompt),
+                    tokens: old.min(prompt.saturating_sub(1)).saturating_sub(cached),
+                }),
                 flags,
                 tokens_per_s: None,
                 acceptance: None,
@@ -623,6 +628,10 @@ impl World {
             self.count(&format!("prefix_cache_lookups_total{{result=\"{kind}\"}}"), 1.0);
             self.count("prefix_cache_restored_tokens_total", f64::from(s.r.cached_tokens));
             self.count("prefix_cache_recomputed_tokens_total", f64::from(s.r.prompt_tokens - s.r.cached_tokens));
+            let lost = s.r.cache_loss.as_ref().map_or(0, |l| l.tokens);
+            self.count("prefix_cache_read_tokens_total{reason=\"no_checkpoint\"}", f64::from(lost));
+            self.count("prefix_cache_losses_total{reason=\"no_checkpoint\"}", f64::from(u8::from(lost > 0)));
+            self.count("prefix_cache_read_tokens_total{reason=\"never_seen\"}", f64::from((s.r.prompt_tokens - s.r.cached_tokens).saturating_sub(lost + 1)));
             // What a tier counts is what it adds to the places before it.
             let helped = self.dice.roll();
             if self.play == Play::Dense {

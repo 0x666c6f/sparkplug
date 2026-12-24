@@ -1,5 +1,5 @@
 //! Spans to events. The only file that knows `SpanKind`, how a span packs its arguments, and which kinds are new.
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, Mode, RestoreNote, Span, SpanKind, StepNote, StepShapeWord};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, LossNote, Mode, RestoreNote, Span, SpanKind, StepNote, StepShapeWord};
 /// Flags of a request, as its first span carries them.
 pub(crate) use sparkplug_core::telemetry::{
     SUBMITTED_CONSTRAINED as CONSTRAINED, SUBMITTED_IGNORE_EOS as IGNORE_EOS, SUBMITTED_LOGPROBS as LOGPROBS, SUBMITTED_STREAM as STREAM,
@@ -26,7 +26,7 @@ pub(crate) enum What {
     /// It has left the queue, where it was from `start` to `end`.
     Admitted { prompt: u32 },
     /// It has a slot, whose first `cached` positions are its prompt's.
-    Restored { cached: u32, prompt: u32, cache: CacheOutcome },
+    Restored { cached: u32, prompt: u32, cache: CacheOutcome, loss: Option<LossNote> },
     /// One pass over its prompt, up to `reached`.
     Prefilled { reached: u32, rows: u32 },
     /// Its first token; the slot holds `positions` after it.
@@ -60,7 +60,10 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
     let small = |v: u64| v.min(u32::MAX as u64) as u32;
     let what = match s.kind {
         SpanKind::QueueWait => What::Admitted { prompt: small(a[0]) },
-        SpanKind::Restore => What::Restored { cached: small(a[0]), prompt: small(a[2]), cache: RestoreNote::unpack(a[3]).cache },
+        SpanKind::Restore => {
+            let RestoreNote { cache, loss, .. } = RestoreNote::unpack(a[3]);
+            What::Restored { cached: small(a[0]), prompt: small(a[2]), cache, loss }
+        }
         SpanKind::PrefillChunk => What::Prefilled { reached: small(a[0].saturating_add(a[1])), rows: small(a[1]) },
         SpanKind::FirstToken => What::First { positions: small(a[0].saturating_add(1)) },
         SpanKind::DecodeStep => {
@@ -134,7 +137,7 @@ mod tests {
     fn every_kind_of_span_says_what_its_arguments_mean() {
         let of = |kind, args| event(&span(kind, args)).unwrap().what;
         assert_eq!(of(SpanKind::QueueWait, [900, 0, 0, 0]), What::Admitted { prompt: 900 });
-        assert_eq!(of(SpanKind::Restore, [640, 700, 900, 2]), What::Restored { cached: 640, prompt: 900, cache: CacheOutcome::Continuation });
+        assert_eq!(of(SpanKind::Restore, [640, 700, 900, 2]), What::Restored { cached: 640, prompt: 900, cache: CacheOutcome::Continuation, loss: None });
         assert_eq!(of(SpanKind::PrefillChunk, [640, 259, 0, 0]), What::Prefilled { reached: 899, rows: 259 });
         assert_eq!(of(SpanKind::FirstToken, [899, 0, 0, 0]), What::First { positions: 900 });
         let word = StepShapeWord { batch: 8, graph_batch: 4, k: 2, rows: 3, n_emit: 2, n_acc: 1 }.pack();
@@ -164,7 +167,7 @@ mod tests {
         let of = |kind, args| event(&span(kind, args)).unwrap().what;
         assert_eq!(of(SpanKind::QueueWait, [u64::MAX, 0, 0, 0]), What::Admitted { prompt: u32::MAX });
         assert_eq!(of(SpanKind::PrefillChunk, [u64::MAX, 8, 0, 0]), What::Prefilled { reached: u32::MAX, rows: 8 });
-        assert_eq!(of(SpanKind::Restore, [0, 0, 1, 77]), What::Restored { cached: 0, prompt: 1, cache: CacheOutcome::Miss });
+        assert_eq!(of(SpanKind::Restore, [0, 0, 1, 77]), What::Restored { cached: 0, prompt: 1, cache: CacheOutcome::Miss, loss: None });
         assert_eq!(of(SpanKind::FirstToken, [u64::MAX, 0, 0, 0]), What::First { positions: u32::MAX });
         let unknown = What::Finished { finish: "failed", tokens: u32::MAX, cached: 0, kv_bytes: u64::MAX };
         assert_eq!(of(SpanKind::Finished, [u64::MAX, u64::MAX, 0, u64::MAX]), unknown);

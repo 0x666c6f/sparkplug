@@ -357,6 +357,9 @@ pub struct Request {
     pub mode: String,
     /// `miss`, `repeat`, `continuation`; `None` while it waits.
     pub cache: Option<String>,
+    /// Why it had to read tokens that are or were cached; `None` if it read none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_loss: Option<Loss>,
     /// `stream`, `constrained`, `logprobs`, `ignore_eos`, `stalled`, `repeats`.
     pub flags: Vec<String>,
     pub tokens_per_s: Option<f64>,
@@ -375,6 +378,17 @@ pub struct Request {
     /// Its longest pauses of 0.1 s or more, at most five, the longest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pauses: Vec<StreamPause>,
+}
+
+/// What a request lost of what the prefix cache has or had of its prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loss {
+    /// The one that cost the most: `no_checkpoint`, `evicted_slot`, `evicted_ram`, `evicted_ssd`, `differs`, `unknown`.
+    pub reason: String,
+    /// The first position of the prompt that no cached text had.
+    pub at: u32,
+    /// Tokens that were read for this reason.
+    pub tokens: u32,
 }
 
 /// A long pause between two tokens, as [`PauseSplit`] counts them.
