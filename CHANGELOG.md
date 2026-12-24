@@ -648,8 +648,8 @@ All notable changes to this project are documented in this file. The format is b
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 - With `--vision`, a long conversation that was read anew had every picture encoded again once its pictures took more than
   `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
-- A start no longer fails now and then with `spk_rt_stream_read: … an illegal memory access`, and one with the 4-bit
-  artifact no longer takes up to a minute. The whole file was read into memory beside the device's copy of it. A DGX Spark
+- A start with the 4-bit artifact took up to a minute, and now and then one failed with `spk_rt_stream_read: … an illegal
+  memory access`, most likely for the same reason. The whole file was read into memory beside the device's copy. A DGX Spark
   does not have room for both, so pages were gone again before they were copied, and the GPU waited for the drive. It
   cannot turn to another program meanwhile, such as the remote desktop, and the driver ends a load that keeps one waiting
   for 4 s (Xid 109). The file is now read in at most 2 GiB ahead of its copy. Where memory is short those pages are locked
