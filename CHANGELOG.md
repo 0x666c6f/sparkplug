@@ -621,6 +621,8 @@ All notable changes to this project are documented in this file. The format is b
 - A model whose `n_heads`, `head_dim` and `dsa.topk` need more floats for the partial sums of the attention than 32
   bits count is refused when it is opened. 64 heads of 128 with a `topk` of 524,288 need 4,362,076,160, and the kernel
   was told 67,108,864. Models that run on the device are not affected: that kernel takes at most 16 heads.
+- A stream of `/v1/messages` sends no `partial_json` for a call whose arguments are blanks alone. The same answer in
+  one piece has `{}`, but blanks are no JSON to a client that puts the pieces together.
 
 ## [0.1.0] - 2026-12-22
 

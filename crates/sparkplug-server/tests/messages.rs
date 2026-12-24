@@ -340,7 +340,7 @@ async fn a_stream_is_named_events_without_a_last_word() {
 async fn a_stream_adds_up_to_the_answer_in_one_piece() {
     let rig = scripted(server_config());
     let tools = json!([weather(), {"name": "f", "input_schema": {"type": "object"}}]);
-    let scripts: [&[&[&str]]; 10] = [
+    let scripts: [&[&[&str]]; 12] = [
         &[&["Yes.", "</s>"]],
         &[&["</s>"]],
         &[&["[THINK]", "Hm.", "[/THINK]", "</s>"]],
@@ -353,6 +353,9 @@ async fn a_stream_adds_up_to_the_answer_in_one_piece() {
         &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": NaN}", "</s>"]],
         &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": 12345678901234567890123, \"y\": \"\\u00e9\"}", "</s>"]],
         &[&["[TOOL_CALLS]", "f", "[ARGS]", " {\"x\":\n[1.50, null]}", "</s>"]],
+        // Blanks alone, which are no JSON to a client that reads `partial_json`, and blanks before some.
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", " "], &["\n", "</s>"]],
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", " "], &["\n", "{\"x\": 1}", "</s>"]],
     ];
     for steps in scripts {
         let fields = json!({"messages": user("q"), "tools": tools, "thinking": {"type": "adaptive"}});
