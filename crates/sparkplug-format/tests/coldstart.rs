@@ -110,6 +110,19 @@ fn resident(addr: u64, bytes: u64) -> (usize, usize) {
     (vec.iter().filter(|&&v| v & 1 == 1).count(), pages)
 }
 
+/// Whether a page of `[addr, addr + bytes)` is in a part of a mapping that is locked in memory (`lo` of its `VmFlags`).
+fn locked(addr: u64, bytes: u64) -> bool {
+    let mut inside = false;
+    std::fs::read_to_string("/proc/self/smaps").unwrap().lines().any(|line| {
+        let first = line.split_whitespace().next().unwrap_or("");
+        let ends = first.split_once('-').and_then(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)));
+        if let Some((from, to)) = ends {
+            inside = from < addr + bytes && to > addr;
+        }
+        inside && first == "VmFlags:" && line.split_whitespace().any(|f| f == "lo")
+    })
+}
+
 /// The host tier's load: every stage is timed, the payload is populated from a shared queue of
 /// chunks, and the report is consistent with itself.
 #[test]
@@ -182,9 +195,9 @@ struct FlakyDevice {
     /// The copy, counted from 0, that the device refuses.
     refuses: Option<usize>,
     /// Another mapping of the file: address and bytes. Of each copy, `launches` has its bytes and the pages of the
-    /// file in memory when it began.
+    /// file in memory when it began, and whether its own pages were locked.
     watch: Option<(u64, u64)>,
-    launches: Vec<(u64, usize)>,
+    launches: Vec<(u64, usize, bool)>,
 }
 
 impl FlakyDevice {
@@ -201,7 +214,7 @@ impl Backend for FlakyDevice {
     }
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
         if let Some((addr, len)) = self.watch {
-            self.launches.push((bytes, resident(addr, len).0));
+            self.launches.push((bytes, resident(addr, len).0, locked(src, bytes)));
         }
         if self.refuses == Some(self.copies) {
             return Err(BackendError::Device("refused".into()));
@@ -420,7 +433,7 @@ fn the_file_is_read_in_only_a_little_ahead_of_its_copy() {
         let rest = rep.device_bytes - device.launches.iter().map(|l| l.0).sum::<u64>();
         assert!(rest < 16 * device.launches.len() as u64, "{threads} threads: {rest} bytes were not copied");
         let mut copied = 0;
-        for (k, &(bytes, pages)) in device.launches.iter().enumerate() {
+        for (k, &(bytes, pages, _)) in device.launches.iter().enumerate() {
             assert!(bytes <= 64 * MIB, "{threads} threads: launch {k} reads {bytes} bytes");
             // What was copied, this chunk, and the index region with the small sections.
             let most = copied + bytes + 16 * MIB;
@@ -433,6 +446,30 @@ fn the_file_is_read_in_only_a_little_ahead_of_its_copy() {
         }
         assert!(device.launches.len() > 4);
         drop(store);
+    }
+}
+
+/// What a launch reads stays in memory until it was copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids that. A GPU that
+/// waits for a page from the drive cannot turn to another program, and the driver ends a load that keeps it waiting for 4 s.
+#[test]
+fn what_is_about_to_be_copied_is_locked_until_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    // SAFETY: a record of two integers, which the call fills.
+    let limit = unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l), 0);
+        l.rlim_cur
+    };
+    for (mlock, damaged) in [(MlockPolicy::Auto, 0), (MlockPolicy::Auto, 1), (MlockPolicy::Off, 0)] {
+        let mut device = FlakyDevice { watch: Some((0, 0)), ..FlakyDevice::new(damaged) };
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, mlock, populate_ahead: 0, ..OpenOptions::default() };
+        let (store, _) = MmapStore::open_on(&path, opts, &mut device).unwrap();
+        // One chunk is read in while the one before it is copied.
+        let allowed = mlock != MlockPolicy::Off && limit >= 256 << 20;
+        let held = device.launches.iter().filter(|l| l.2).count();
+        assert_eq!(held, if allowed { device.launches.len() } else { 0 }, "{mlock:?}, limit {limit}, {damaged} damaged copies");
+        assert!(!locked(store.bytes().as_ptr() as u64, store.bytes().len() as u64), "{mlock:?}: something is still locked");
     }
 }
 

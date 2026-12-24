@@ -381,7 +381,7 @@ impl ResidencyPolicy {
 pub enum MlockPolicy {
     /// Lock the sections a device reads from the page cache when nothing else pins them (tiers A′
     /// and `hybrid`; tier A where registration does not page-lock), if `RLIMIT_MEMLOCK` allows.
-    /// Never on the host tier or on the copy tiers, whose kernels do not read the mapping.
+    /// Never on the host tier. On the copy tiers only what is about to be copied, until it is.
     #[default]
     Auto,
     /// Lock every section served from the mapping; the load fails if the kernel refuses.
@@ -540,6 +540,15 @@ impl Mapping {
         unsafe { libc::munlock(self.base.add(off as usize) as *const libc::c_void, len as usize) };
     }
 
+    /// Reads `[off, off + len)` in for a kernel that is about to copy it. With `lock` the pages stay until
+    /// [`Mapping::unlock`]; a kernel that refuses the lock (`RLIMIT_MEMLOCK`) most likely keeps them that long anyway.
+    fn hold(&self, off: u64, len: u64, lock: bool) -> Result<(), i32> {
+        if lock {
+            let _ = self.lock_onfault(off, len);
+        }
+        self.populate_range(off, len)
+    }
+
     /// Bytes of this mapping the kernel maps with 2 MiB entries (`FilePmdMapped` of its VMAs).
     fn pmd_mapped_bytes(&self) -> u64 {
         let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else { return 0 };
@@ -580,7 +589,9 @@ pub const POPULATE_THREADS: usize = 8;
 const POPULATE_CHUNK: u64 = 64 << 20;
 /// How far step 5 may be ahead of the copies into device memory. A file and its copy do not always fit into
 /// memory side by side: 54 GB twice are most of a GB10. Pages that were read in long before their copy
-/// are gone again when the kernel comes to them, and it waits for the drive page by page.
+/// are gone again when the kernel comes to them, and it waits for the drive page by page. While it does, the GPU
+/// cannot turn to another program. If one wants it and the drive is busy, the driver gives up after 4 s: Xid 109,
+/// and "an illegal memory access" for the load.
 pub const POPULATE_AHEAD: u64 = 2 << 30;
 
 /// `sections` cut into `(offset, bytes)` chunks of at most `chunk` bytes, in the order given.
@@ -603,6 +614,8 @@ struct ReadAhead<'a> {
     map: &'a Mapping,
     chunks: Vec<(u64, u64)>,
     ahead: u64,
+    /// Whether the pages are locked from when they are read in until they are copied.
+    lock: bool,
     next: AtomicUsize,
     state: Mutex<AheadState>,
     changed: Condvar,
@@ -620,10 +633,10 @@ struct AheadState {
 }
 
 impl<'a> ReadAhead<'a> {
-    fn new(map: &'a Mapping, sections: &[(usize, SectionEntry)], ahead: u64) -> ReadAhead<'a> {
+    fn new(map: &'a Mapping, sections: &[(usize, SectionEntry)], ahead: u64, lock: bool) -> ReadAhead<'a> {
         let chunks = populate_chunks(sections, POPULATE_CHUNK);
         let state = Mutex::new(AheadState { present: vec![false; chunks.len()], copied: 0, errno: 0, over: false });
-        ReadAhead { map, chunks, ahead, next: AtomicUsize::new(0), state, changed: Condvar::new() }
+        ReadAhead { map, chunks, ahead, lock, next: AtomicUsize::new(0), state, changed: Condvar::new() }
     }
 
     fn state(&self) -> MutexGuard<'_, AheadState> {
@@ -647,7 +660,7 @@ impl<'a> ReadAhead<'a> {
                 return;
             }
             drop(st);
-            let read = self.map.populate_range(off, len);
+            let read = self.map.hold(off, len, self.lock);
             self.change(|s| match read {
                 Ok(()) => s.present[i] = true,
                 Err(errno) => s.errno = errno,
@@ -663,6 +676,14 @@ impl<'a> ReadAhead<'a> {
             0 => Ok(t.elapsed().as_secs_f64()),
             errno => Err(populate_err(errno)),
         }
+    }
+
+    /// Chunk `[off, off + len)` was copied: its pages may go.
+    fn copied(&self, off: u64, len: u64) {
+        if self.lock {
+            self.map.unlock(off, len);
+        }
+        self.change(|s| s.copied += len);
     }
 }
 
@@ -899,10 +920,8 @@ impl MmapStore {
         }
     }
 
-    /// Copies section `s` from the mapping to backend memory at `dst`, a chunk in each launch. A kernel that reads a
-    /// page the host does not have waits for the drive and cannot be interrupted meanwhile: over a whole section
-    /// that took longer than the driver lets the device wait, and it ended the load (Xid 109). `ready` is called
-    /// before each chunk and returns when its pages are there.
+    /// Copies section `s` from the mapping to backend memory at `dst`, a chunk in each launch. `ready` is called
+    /// before each chunk and returns when its pages are there ([`POPULATE_AHEAD`]), `copied` after it.
     fn copy_section(
         &self,
         backend: &mut dyn Backend,
@@ -910,12 +929,12 @@ impl MmapStore {
         s: &(usize, SectionEntry),
         kernel_copy: bool,
         ready: &mut dyn FnMut(u64, u64) -> Result<(), FormatError>,
-        copied: &mut dyn FnMut(u64),
+        copied: &mut dyn FnMut(u64, u64),
     ) -> Result<(), FormatError> {
         for (off, len) in populate_chunks(std::slice::from_ref(s), POPULATE_CHUNK) {
             ready(off, len)?;
             self.copy_range(backend, dst + (off - s.1.offset), off, len, kernel_copy)?;
-            copied(len);
+            copied(off, len);
         }
         Ok(())
     }
@@ -942,14 +961,19 @@ impl MmapStore {
     /// tensors, and copies the section once more when one differs. A program that runs on damaged
     /// weights still answers, only with other tokens, so nothing later would notice. Returns the
     /// seconds taken; does nothing on a backend without the kernel.
-    fn check_copy(&self, backend: &mut dyn Backend, dst: u64, section: &(usize, SectionEntry), kernel_copy: bool) -> Result<f64, FormatError> {
+    fn check_copy(&self, backend: &mut dyn Backend, dst: u64, section: &(usize, SectionEntry), kernel_copy: bool, lock: bool) -> Result<f64, FormatError> {
         let t0 = Instant::now();
         let (i, s) = section;
         if self.art.header.checksum_kind & CHECKSUM_CRC32C != 0 {
             if let Some(what) = self.damaged_copy(backend, dst, *i, s)? {
                 tracing::warn!("device memory holds a damaged copy of {what}; copying section {i} again");
-                let mut again = |off, len| if kernel_copy { self.map.populate_range(off, len).map_err(populate_err) } else { Ok(()) };
-                self.copy_section(backend, dst, section, kernel_copy, &mut again, &mut |_| ())?;
+                let mut again = |off, len| if kernel_copy { self.map.hold(off, len, lock).map_err(populate_err) } else { Ok(()) };
+                let mut copied = |off, len| {
+                    if lock {
+                        self.map.unlock(off, len)
+                    }
+                };
+                self.copy_section(backend, dst, section, kernel_copy, &mut again, &mut copied)?;
                 if let Some(what) = self.damaged_copy(backend, dst, *i, s)? {
                     return Err(FormatError::Checksum(format!("device memory holds a damaged copy of {what} (`--verify-payload` checks the file itself)")));
                 }
@@ -1160,7 +1184,8 @@ impl MmapStore {
         let kernel_copy = !pinned && pageable;
         let t = Instant::now();
         let store = &*self;
-        let ahead = ReadAhead::new(&store.map, if kernel_copy { &copied } else { &[] }, opts.populate_ahead);
+        let lock = kernel_copy && opts.mlock != MlockPolicy::Off;
+        let ahead = ReadAhead::new(&store.map, if kernel_copy { &copied } else { &[] }, opts.populate_ahead, lock);
         let threads = opts.populate_threads.clamp(1, POPULATE_THREADS);
         let mut bufs = Vec::with_capacity(copied.len());
         let (made, populated, waited) = std::thread::scope(|sc| {
@@ -1191,11 +1216,11 @@ impl MmapStore {
                         }
                         Ok(())
                     };
-                    store.copy_section(backend, buf.dev, section, kernel_copy, &mut ready, &mut |bytes| ahead.change(|a| a.copied += bytes))?;
+                    store.copy_section(backend, buf.dev, section, kernel_copy, &mut ready, &mut |off, len| ahead.copied(off, len))?;
                 }
                 rep.copy_s += t.elapsed().as_secs_f64() - (waited - before);
                 if !pinned {
-                    rep.check_s += store.check_copy(backend, buf.dev, section, kernel_copy)?;
+                    rep.check_s += store.check_copy(backend, buf.dev, section, kernel_copy, lock)?;
                 }
                 if opts.drop_page_cache {
                     crate::pagecache::drop_range(&store.file, s.offset, s.bytes);
@@ -1251,7 +1276,7 @@ impl MmapStore {
                         // Advisory; a device that walks the host's page tables may not implement it.
                         let _ = backend.advise_read_mostly(addr, bytes);
                     }
-                    // In chunks for the reason of `copy_section`: nothing holds these pages in memory.
+                    // In chunks, so that the GPU can turn to another program between two of them.
                     for (off, len) in populate_chunks(std::slice::from_ref(section), POPULATE_CHUNK) {
                         if len >= 16 {
                             backend.stream_read(self.map.base as u64 + off, len / 16 * 16).map_err(backend_err)?;
