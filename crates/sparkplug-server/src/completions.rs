@@ -218,7 +218,8 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     let prompts = tokens.into_iter().map(|tokens| s.generate(tokens, Some(max_tokens), reported, &common)).collect();
     let shape = Completions { echo, n, include_usage };
     let Common { model, stream, stop, logit_bias, .. } = common;
-    let reading = Reading { markup: Markup::Plain, start: Start::Content, max_calls: 0, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Columns) };
+    let reading =
+        Reading { markup: Markup::Plain, start: Start::Content, max_calls: 0, held: false, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Columns) };
     Ok(Asked { shape, model, stream, prompts, listed, logit_bias, n: candidates, prediction: vec![], reading })
 }
 

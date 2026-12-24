@@ -202,6 +202,8 @@ impl Fields {
         let form = unknown.find_map(|(name, value)| match name.as_str() {
             "response_format" => is_json(value).then_some("response_format"),
             "text" => value.get("format").is_some_and(is_json).then_some("text.format"),
+            // As Anthropic's API had it before `output_config.format`.
+            "output_format" => is_json(value).then_some("output_format"),
             // As vLLM, SGLang and llama.cpp have it.
             "guided_json" | "guided_regex" | "guided_choice" | "guided_grammar" | "structured_outputs" | "regex" | "ebnf" | "grammar" | "json_schema" => {
                 (!value.is_null()).then_some(name.as_str())
@@ -286,7 +288,8 @@ pub(crate) fn is_json(format: &Value) -> bool {
 
 /// The refusal of a field that asks for an answer of a certain form, in an endpoint that holds none to one.
 pub(crate) fn no_such_form(name: &str) -> ApiError {
-    let message = format!("this endpoint has no `{name}`: a chat has `response_format`, and a response has `text.format`");
+    let message =
+        format!("this endpoint has no `{name}`: a chat has `response_format`, a response has `text.format`, and a message has `output_config.format`");
     ApiError::unsupported_parameter(name, message)
 }
 
@@ -669,9 +672,16 @@ fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields) 
     let tool_choice = tool_choice(body, &declared)?;
     // What a response cannot be the continuation of: the parser would have no call to attach the
     // arguments to.
-    if let Some(Message::Assistant { tool_calls: Some(calls), prefix: true, .. }) = messages.last() {
-        if !calls.is_empty() {
+    if let Some(Message::Assistant { tool_calls, prefix: true, .. }) = messages.last() {
+        let calls = |calls: &Option<Vec<_>>| calls.as_ref().is_some_and(|calls| !calls.is_empty());
+        if calls(tool_calls) {
             return Err(ApiError::invalid_value("messages", "a prefix message cannot have `tool_calls`"));
+        }
+        // The template makes one turn of what the assistant says in a row, with the calls at its end.
+        let turn = messages.iter().rev().map_while(|m| if let Message::Assistant { tool_calls, .. } = m { Some(tool_calls) } else { None });
+        if turn.into_iter().any(calls) {
+            let message = "the answer cannot go on with the last message: right before it the assistant has made a tool call that has no result";
+            return Err(ApiError::invalid_value("messages", message));
         }
     }
     let request = template::ChatRequest { messages, tools, tool_choice, reasoning_effort: None, response_format };
@@ -1151,6 +1161,11 @@ mod tests {
             // The continuation of a tool call would have no call to belong to.
             (
                 r#"[{"role": "user", "content": "a"}, {"role": "assistant", "prefix": true, "tool_calls": [{"id": "abc123xyz", "function": {"name": "f", "arguments": "{}"}}]}]"#,
+                invalid("messages"),
+            ),
+            // Nor would that of a text right behind one: the template makes a turn of the two.
+            (
+                r#"[{"role": "user", "content": "a"}, {"role": "assistant", "tool_calls": [{"id": "abc123xyz", "function": {"name": "f", "arguments": "{}"}}]}, {"role": "assistant", "content": "So", "prefix": true}]"#,
                 invalid("messages"),
             ),
         ] {

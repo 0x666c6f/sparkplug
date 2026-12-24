@@ -1,4 +1,4 @@
-//! SD-1…SD-7: sampled drafts under the residual rule (`EngineConfig::draft_rule`, `sampled_drafts`)
+//! SD-1…SD-8: sampled drafts under the residual rule (`EngineConfig::draft_rule`, `sampled_drafts`)
 //! at seam S1 on the tiny fixture and the reference backend.
 //!
 //! With the rule the drafter draws its draft from its own distribution and the row behind it is
@@ -393,4 +393,69 @@ fn sd7_sampled_drafts_are_kept() {
     };
     println!("first drafts kept: greedy {:.4}, residual {:.4}", rate(&greedy), rate(&residual));
     assert!(rate(&residual) > 0.0);
+}
+
+/// SD-8: the same test for what cuts a distribution down and for who runs beside it: `top_k`, `top_p` and `min_p`, in
+/// programs of up to four entries of which one is greedy, one is sampled by the host and one is covered with parameters
+/// of its own. K = 2 and an answer of four tokens, so its last ones come from windows that the budget cuts short.
+///
+/// Few tokens are left at each place, so each place and the whole answer can be counted: their distributions have to be
+/// those of K = 0 alone, from seeds of its own.
+///
+/// SD-6 does not notice a rule that draws from `p` after a rejection, and not from what `q` leaves of it: the fixture's
+/// drafter hardly ever proposes a token that its trunk would say, and then the two are the same. So the prompts here are
+/// ones where it does (of a few hundred, those with the most drafts kept), and it draws at a twentieth of the request's
+/// temperature, nearly always its best token. That rule gives such a token up to twice its due, and all three tests fail.
+fn the_answers_beside_others_are_those_of_k0(drawn: u32, top_k: u32, top_p: f32, min_p: f32) {
+    const SEEDS: u64 = 1_500;
+    const N: usize = 4;
+    let prompt: Vec<TokenId> = (0..12).map(|i| 100 + (drawn * 7_919 + i * 104_729 + drawn * i * 31) % 400).collect();
+    let cut = |seed| {
+        let mut req = hot(&prompt, N as u32, seed, 1.0);
+        (req.sampling.top_k, req.sampling.top_p, req.sampling.min_p) = (top_k, top_p, min_p);
+        req
+    };
+    let base = rig();
+    let want: Vec<Vec<TokenId>> = (0..SEEDS).map(|seed| tokens(&base, cut(1_000_000 + seed))).collect();
+    let r = rig_k(2, DraftRule::Residual { scale: 0.05 }, RigOptions { slots: 4, max_concurrency: Some(4), step_batch: 4, ..screened() });
+    let got: Vec<Vec<TokenId>> = (0..SEEDS)
+        .map(|seed| {
+            let logprobs = GenerateRequest { logprobs: Some(1), ..hot(&prompt, 5, 50_000 + seed, 1.0) };
+            let all = [cut(seed), fixed(&prompt, 5), logprobs, hot(&prompt, 5, 70_000 + seed, 0.7)];
+            let running: Vec<_> = all.into_iter().map(|req| r.engine.submit(req).unwrap()).collect();
+            let mut done = running.into_iter().map(|g| emitted_tokens(&g.collect_blocking()));
+            let own = done.next().unwrap();
+            done.for_each(drop);
+            own
+        })
+        .collect();
+    assert!(got.iter().chain(&want).all(|answer| answer.len() == N));
+    let tel = r.engine.telemetry();
+    println!("{} of {} first drafts kept", tel.mtp_accepted(0), tel.mtp_drafted(0));
+    let holds = |what: String, (stat, df): (f64, usize)| {
+        println!("{what}: chi-square {stat:.1} with {df} degrees of freedom, limit {:.1}", chi2_limit(df.max(1)));
+        assert!(stat < chi2_limit(df.max(1)), "{what}: chi-square {stat:.1} with {df} degrees of freedom, limit {:.1}", chi2_limit(df.max(1)));
+        df
+    };
+    for i in 0..N {
+        let at = |s: &[Vec<TokenId>]| s.iter().map(|t| t[i]).collect::<Vec<_>>();
+        holds(format!("token {i}"), chi2(&at(&got), &at(&want)));
+    }
+    let whole = |s: &[Vec<TokenId>]| s.iter().map(|t| <[TokenId; N]>::try_from(&t[..]).unwrap()).collect::<Vec<_>>();
+    assert!(holds("the answer".into(), chi2(&whole(&got), &whole(&want))) >= 5, "no distribution to speak of");
+}
+
+#[test]
+fn sd8_under_top_k_the_answers_beside_others_are_those_of_k0() {
+    the_answers_beside_others_are_those_of_k0(89, 3, 1.0, 0.02);
+}
+
+#[test]
+fn sd8_under_top_p_the_answers_beside_others_are_those_of_k0() {
+    the_answers_beside_others_are_those_of_k0(6, 0, 0.04, 0.02);
+}
+
+#[test]
+fn sd8_under_min_p_the_answers_beside_others_are_those_of_k0() {
+    the_answers_beside_others_are_those_of_k0(6, 0, 1.0, 0.7);
 }

@@ -114,10 +114,15 @@ struct Answer {
 fn settings(e: &EngineArgs) -> Value {
     // By its shortest digits, as it was typed: 0.9, and not 0.8999999761581421.
     let cum_mass: f64 = e.router_cum_mass.to_string().parse().unwrap_or(f64::from(e.router_cum_mass));
-    json!({
+    let mut settings = json!({
         "router_min_k": e.router_min_k, "router_cum_mass": cum_mass,
         "router_unpruned_blocks": e.router_unpruned_blocks, "router_pruning": !e.no_router_pruning,
-    })
+    });
+    // Only where it is on: the files from before the flag are of runs without it.
+    if !e.prefill_fp8.is_empty() {
+        settings["prefill_fp8"] = json!(e.prefill_fp8.to_string());
+    }
+    settings
 }
 
 /// The file that `--self-check auto` looks for.
@@ -200,7 +205,7 @@ impl KnownAnswers {
             return Err(format!("the answers are those of artifact {}, and this is {uuid}", self.uuid));
         }
         if self.settings != settings(e) {
-            return Err(format!("the answers were recorded with other router settings: {}, and these are {}", self.settings, settings(e)));
+            return Err(format!("the answers were recorded with other settings: {}, and these are {}", self.settings, settings(e)));
         }
         Ok(())
     }
@@ -431,8 +436,14 @@ mod tests {
         assert_eq!(read.meant_for("0100", &engine(&[])).unwrap_err(), "the answers are those of artifact 00ff, and this is 0100");
         for flags in [&["--router-min-k", "2"][..], &["--router-cum-mass", "0.5"], &["--no-router-pruning"]] {
             let why = read.meant_for("00ff", &engine(flags)).unwrap_err();
-            assert!(why.starts_with("the answers were recorded with other router settings: "), "{flags:?}: {why}");
+            assert!(why.starts_with("the answers were recorded with other settings: "), "{flags:?}: {why}");
         }
+        // Prefill that rounds its activations may choose other tokens, so its answers are its own.
+        let fp8 = engine(&["--prefill-fp8", "all"]);
+        assert!(read.meant_for("00ff", &fp8).unwrap_err().contains("\"prefill_fp8\""));
+        let of_fp8 = KnownAnswers { settings: settings(&fp8), ..read };
+        assert_eq!(of_fp8.meant_for("00ff", &fp8), Ok(()));
+        assert!(of_fp8.meant_for("00ff", &engine(&[])).is_err() && of_fp8.meant_for("00ff", &engine(&["--prefill-fp8", "mlp.w2"])).is_err());
     }
 
     #[test]

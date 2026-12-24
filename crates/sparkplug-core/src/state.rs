@@ -1314,9 +1314,14 @@ impl StatePool for HostStatePool {
             self.label(slot, floor64(len), TURN);
             self.enforce_retention(slot);
         }
-        if lease.policy == CachePolicy::Bypass {
-            // Nothing here can be resumed: the next cold start takes this slot.
-            self.slots[slot as usize].last_used = 0;
+        // Nothing here can be resumed: the client left before a row was computed, or the request was to store nothing.
+        if lease.policy == CachePolicy::Bypass || if self.grid() { self.owned(slot).next().is_none() } else { len == 0 } {
+            // So there is nothing for a hint to keep, and the next cold start takes this slot. Only a conversation that
+            // is too short for a checkpoint waits for its turn.
+            self.slots[slot as usize].kept = None;
+            if len == 0 || lease.policy != CachePolicy::UseAndStore {
+                self.slots[slot as usize].last_used = 0;
+            }
         }
         // The lifetime of a hint begins when its request has ended.
         let now = self.now();
