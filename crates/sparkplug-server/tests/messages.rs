@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Timings, Usage};
 use sparkplug_core::{ByteTokenizer, CacheKey, CacheRetention, EngineError, Rejected, RetentionLimits, Tokenizer};
 use sparkplug_server::schema::ReasoningEffort;
-use sparkplug_server::{Grammar, ServerConfig};
+use sparkplug_server::{Grammar, Outcome, ServerConfig};
 
 const PATH: &str = "/v1/messages";
 const COUNT: &str = "/v1/messages/count_tokens";
@@ -1249,6 +1249,21 @@ async fn every_error_is_in_the_envelope_of_the_api() {
     }
     let (status, _, text) = request.await.unwrap();
     assert_eq!((status.as_u16(), error_of(&serde_json::from_str(&text).unwrap())), (500, ("api_error".to_owned(), "lost".to_owned())));
+    // A request for whose state the device has no memory (`--on-demand-kv`) is told to come again, like one that finds
+    // the queue full, and it counts as refused.
+    let full = || Event::Failed(EngineError::OutOfMemory("no memory for 4096 positions".into()));
+    let refused = rig.state.metrics().outcome(Outcome::Rejected);
+    let request = start(false);
+    rig.source.feed(3).await.send(full()).await.unwrap();
+    let (status, headers, text) = request.await.unwrap();
+    let (kind, why) = error_of(&serde_json::from_str(&text).unwrap());
+    assert_eq!((status.as_u16(), kind.as_str(), why.contains("no memory for 4096 positions")), (429, "rate_limit_error", true), "{text}");
+    assert!(headers.iter().any(|(name, seconds)| name == "retry-after" && seconds == "5"), "{headers:?}");
+    let request = start(true);
+    rig.source.feed(4).await.send(full()).await.unwrap();
+    let events = events_of(&request.await.unwrap().2);
+    assert_eq!((events.len(), &events[0]["type"], &events[0]["error"]["type"]), (1, &json!("error"), &json!("rate_limit_error")), "{events:?}");
+    assert_eq!(rig.state.metrics().outcome(Outcome::Rejected), refused + 2);
 }
 
 /// A client that waits is told that the server is there, in a way that the API has for it.
@@ -1419,7 +1434,9 @@ async fn a_mark_reaches_the_engine_as_a_lifetime() {
     let mut counts = vec![];
     for fields in [json!({"messages": user("q")}), block(five), large] {
         for headers in [&[VERSION][..], &[VERSION, SUB_AGENT][..]] {
-            counts.push(call(&rig.app, sent(COUNT, headers, &message(fields.clone()))).await.2);
+            let (status, _, text) = call(&rig.app, sent(COUNT, headers, &message(fields.clone()))).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            counts.push(text);
         }
     }
     assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
@@ -1621,7 +1638,10 @@ async fn a_count_is_the_length_of_the_prompt_and_asks_the_engine_for_nothing() {
     assert!(counted > 4096, "{counted}");
     let (status, kind, says) = refusal(&rig, PATH, &message(long)).await;
     assert_eq!((status, kind.as_str()), (400, "invalid_request_error"), "{says}");
+    // It stops counting once the prompt is too long, so it names no more than there are.
+    let named: usize = says.split(' ').find_map(|word| word.parse().ok()).unwrap();
     assert!(says.starts_with("prompt is too long: ") && says.ends_with(" tokens > 1024 maximum"), "{says}");
+    assert!((1_025..=counted).contains(&named), "{says}");
     // What is wrong with the request is wrong with its count.
     assert_eq!(invalid(&rig, COUNT, &body(json!({}))).await, "`messages` is required");
     assert_eq!(invalid(&rig, COUNT, &json!({"messages": user("q")}).to_string()).await, "`model` is required");
