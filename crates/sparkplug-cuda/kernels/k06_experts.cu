@@ -38,9 +38,9 @@
  * request (M1_NOTES.md §5.2). The line kernel reads each code line once, as one coalesced load,
  * and no code moves between lanes — see its comment for how the tensor core is used. It works
  * route by route, so a row of a window comes out bit for bit as it does alone: what makes K = 2
- * and K = 0 emit the same tokens (G-X1). An expert two rows of the window share is streamed once
- * per route. Its sums run in another order than the template's, so an MXFP4 row is not the
- * template's bit for bit.
+ * and K = 0 emit the same tokens (G-X1). Of an expert that rows of the window share W1 is streamed
+ * once for up to three routes (kLineShare), W2 once per route. Its sums run in another order than the
+ * template's, so an MXFP4 row is not the template's bit for bit.
  *
  * A step program of more rows (the windows of several slots) takes the kernels of k06_batch.cu for
  * W25: they stream an expert once for up to eight routes and give every route the bits of the line
@@ -52,7 +52,7 @@
 namespace {
 
 constexpr uint32_t kLineRows = 4;         /* rows of a prefill window `k_expert_line` takes */
-constexpr uint32_t kStepRows = 32;        /* rows of a step program, all of which it or k06_batch.cu takes: SPK_MAX_ENTRIES windows of 1 + K */
+constexpr uint32_t kStepRows = 32;        /* rows of a step program at most (SPK_STEP_ROWS), all of which it or k06_batch.cu takes */
 constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES; /* the same for the drafter (K08), whose step programs have a row per entry */
 constexpr uint32_t kLineAhead = 1;        /* pairs of code lines a warp of `k_expert_line` has in flight (2: no gain) */
 constexpr uint32_t kScaleLines = 4;       /* scale lines of a warp's rows, at most */
@@ -992,8 +992,8 @@ SpkStatus launch_line_ep(SpkRt* rt, const ExpP& p) {
 }
 
 /* W1 over a window takes up to three routes of an expert in one item — the rows of a K = 2 window
- * that chose it share its lines. One row, and W2, take one route an item: such a block holds 55
- * registers, not 40 (9 blocks an SM, not 12), and a row alone has no route to share. Three rows of
+ * that chose it share its lines. One row, and W2, take one route an item: a block for three holds 64
+ * registers, not 40 (8 blocks an SM, not 12), and a row alone has no route to share. Three rows of
  * eight routes whose experts number 20 (18, 14, 8): 188.2 µs a call against 196.7 (183.1, 173.6,
  * 145.3) one route an item; 216 µs either way when no expert is shared. */
 template <int FMT, int STAGE>
@@ -1008,8 +1008,8 @@ SpkStatus launch_line(SpkRt* rt, const ExpP& p) {
 
 constexpr uint32_t kXgSmemLimit = 98304;
 
-/* W1 (4,096 rows): one tile per warp, 256-column windows one at a time. W2 (768 rows): two tiles
- * per warp, 128-column windows double-buffered (see k_expert_gemm). */
+/* W1 (4,096 rows): one tile per warp. W2 (768 rows): two. Both read 256-column windows, one at a time
+ * (see k_expert_gemm). */
 template <int STAGE>
 struct XgPlan {
   static constexpr uint32_t TPW = STAGE == 1 ? 1u : 2u, KW = 256u, NBUF = 1u;

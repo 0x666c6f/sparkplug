@@ -42,7 +42,7 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// The GB10 at the practical bandwidth the design is sized for (SPEC.md §2) and 2.5 µs per
+    /// The GB10 at the practical bandwidth the design is sized for (SPEC.md §3.1) and 2.5 µs per
     /// launch. `[ROOFLINE]`
     pub const GB10: Machine = Machine { gb_per_s: PRACTICAL_GB_S, launch_ps: 2_500_000 };
 
@@ -72,8 +72,9 @@ pub enum Schedule {
     /// `latent_down`, routed experts) needs the shortcut read only, which the block's first
     /// K02 took before the mixer ran, so it runs while the mixer's partials cross; the K02
     /// that needs the mixer's sum and the shared expert run while the latent partials cross.
-    /// The last exchange of every block, the head merge and three of the five exchanges of a
-    /// draft step stay: nothing of the same rank is left to do before them.
+    /// The last exchange of every block, that of the mixer in a block with a dense FFN, the head
+    /// merge and three of the five exchanges of a draft step stay: nothing of the same rank is
+    /// left to do before them.
     Overlapped,
 }
 

@@ -9,8 +9,8 @@
 //! - The artifacts have the trunk that the shards were exported from (`sparkplug export-taps --raw-taps`),
 //!   and an MTP drafter each, a plain one or a 3-tap one.
 //! - `--k`: the most drafts to a window, 1 to 7. Beside the steps with exactly so many there are those that the
-//!   engine takes if it picks the number itself, as it does unless a request names one: `≤ K` in the table, for
-//!   a stream that has the device to itself.
+//!   engine takes if it picks the number itself, as `serve` does unless a request names one: `≤ K` in the table,
+//!   for a stream that has the device to itself, and without the draft screen, whose doubts would count too.
 //! - `--prompt`: how many tokens of every text are its prompt. Not needed for texts that were written
 //!   greedily: their teacher tells. On a device it does not always: a prefill and a decode step can take
 //!   different tokens of a near-tie.

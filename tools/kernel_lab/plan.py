@@ -45,7 +45,8 @@ def most_k(streams):
 
 
 def default_k(streams):
-    """The drafts of a step under the engine's defaults (engine/batch.rs `drafts_for_batch`)."""
+    """The drafts of a step with `--k-policy fixed`, the default of `run` and `bench` (engine/batch.rs `drafts_for_batch`).
+    With `auto`, that of `serve`, the engine picks them by what they bring."""
     return min(DEFAULT_K if streams <= FULL_K_STREAMS else 1, most_k(streams))
 
 

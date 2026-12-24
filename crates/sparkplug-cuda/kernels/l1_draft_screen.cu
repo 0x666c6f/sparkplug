@@ -41,8 +41,8 @@
  * k03_linear.cu) on the same call (the same `rows`), as CUDA_KERNELS.md §6.1 requires of K13's
  * rescore. K03 takes one of two paths and this file reproduces whichever it would take:
  *
- *   rows ≤ 4 and (D/32) % 16 = 0 → k_linear_u4, or for a window of 2 … 4 rows k_linear_u4_rows,
- *       which gives every row the one-row kernel's bits. The fixed point is per 32-column group: its
+ *   (D/32) % 16 = 0 → k_linear_u4, or for a window of several rows k_linear_u4_rows, which gives
+ *       every row the one-row kernel's bits: this file takes this path at any number of rows. The fixed point is per 32-column group: its
  *       digits (fixed_digits, copied) and its two exponent factors fa, fb come from the largest
  *       exponent of the group's own activations. Per group the integer Σ (code − zp) · pair_t(x)
  *       over the eight base-16 digits is an exact integer whatever the order, so it is computed

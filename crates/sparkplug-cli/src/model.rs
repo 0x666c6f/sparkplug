@@ -583,7 +583,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
             "expert scales packed"
         );
     }
-    // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
+    // Binding and the engine's own start, with the step graphs of `--precapture`; the others are captured when their shape first runs.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
     let ready_s = origin.elapsed().as_secs_f64();
     let engine = Arc::new(engine);

@@ -5,8 +5,9 @@
 //! if it is the token that the trunk gives at its position, be it the likeliest or drawn with the request's
 //! seed: the token that the text has there. So [`replay`] drafts behind every row of the text with the
 //! engine's drafter ([`crate::forward`]), and [`walk`] takes the steps that the engine would have taken with
-//! any number of drafts to a window, [`walk_priced`] those that it takes if it picks the number itself, as it
-//! does unless told otherwise. `tests/engine.rs` compares them with those it does take.
+//! any number of drafts to a window, [`walk_priced`] those that it takes if it picks the number itself and
+//! drafts without the screen (`--no-draft-screen`): with it the engine also goes by how sure the drafter is of
+//! each draft. `tests/engine.rs` compares them with those it does take.
 //!
 //! One export serves every drafter of its trunk: the plain MTP head, which reads the last tap alone, and
 //! 3-tap drafters in any format. They are all judged by the same text, so [`Walk::gain`] compares them block

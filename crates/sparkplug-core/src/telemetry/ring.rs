@@ -78,8 +78,8 @@ pub struct Span {
 /// The decode-step shape packed into one word: batch size, graph batch, K, rows, emitted and
 /// accepted tokens (8 bits each).
 ///
-/// `k` counts the MTP drafter's drafts, whose acceptance is told from it. The window of a host
-/// drafter has `k` = 0 and `rows` − 1 drafts, of which `n_acc` were accepted.
+/// `k` counts the drafts that the request's window verified, whoever made them ([`DraftSource`](super::DraftSource),
+/// beside it in the span), and `n_acc` those of them that were accepted. `rows` is the longest window of the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepShapeWord {
     pub batch: u8,

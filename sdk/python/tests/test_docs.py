@@ -1,4 +1,5 @@
-"""docs/SDK.md: its code runs as it stands there, and what it refers to exists."""
+"""docs/SDK.md: its code runs as it stands there, and what it refers to exists. The code runs against `sparkplug serve`
+of this checkout, which `support.built` makes first with `cargo build`."""
 import contextlib
 import io
 import json

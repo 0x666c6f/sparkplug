@@ -10,8 +10,8 @@
 //! host       launch | masks |            waits               | logits, a token per row, commit
 //! ```
 //!
-//! One thread is enough: for sixteen streams with two drafts it takes a millisecond of a step of a
-//! hundred, and with the hardest schemas thirty.
+//! One thread is enough: for sixteen streams with two drafts it takes a quarter of a millisecond of a step of a
+//! hundred, and with the hardest schemas fifteen (docs/V2_GRAMMAR_CONSTRAINED.md §5.3).
 use crate::spec::SpecGrammarSession;
 use crate::vocab::{Allowed, VocabMaskIndex};
 use std::fmt::Debug;

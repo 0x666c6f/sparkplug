@@ -372,7 +372,7 @@ struct Record {
     owner: Option<Owner>,
 }
 
-/// Plain host memory (through a backend's allocator) for the reference backend.
+/// The state pool of every backend, over memory from its allocator that the host can address.
 pub struct HostStatePool {
     geom: StateGeometry,
     cfg: PoolConfig,

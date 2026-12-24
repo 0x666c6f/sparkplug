@@ -155,7 +155,7 @@ struct Group {
 /// The programs of a round while they are looked for. The first ones, at a rate of nothing, are one for each slot.
 type Groups = SmallVec<[Group; MAX_CONCURRENCY as usize]>;
 
-/// The programs of a round: one or two, or for sixteen slots with nothing but copies six of three.
+/// The programs of a round: one or two, or for sixteen slots with nothing but copies four of four.
 pub type Plans = SmallVec<[BatchPlan; 8]>;
 
 /// Slots that may share a program: a stretch of the order. If their requests all name their K, they take turns.

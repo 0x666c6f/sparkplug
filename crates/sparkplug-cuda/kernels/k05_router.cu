@@ -1,10 +1,11 @@
 /* K05 router_topk — router scores, top-k, adaptive pruning, weights and route grouping
  * (CUDA_KERNELS.md K05; semantics: sparkplug-core/src/reference/k05.rs).
  *
- *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows. A lane
- *                  has its whole share of the row in flight at once: the kernel runs beside the
- *                  mixer's first matrix, whose requests fill the memory system's queues, and there
- *                  every load that waits for another costs microseconds.
+ *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows. For up
+ *                  to three rows a lane has its whole share of the row in flight at once, for more
+ *                  half of it: the kernel runs beside the mixer's first matrix, whose requests fill
+ *                  the memory system's queues, and there every load that waits for another costs
+ *                  microseconds.
  *                  A step program over several slots (`entry_rows`) with more rows takes
  *                  router_gate_rows, one pass over the gate with the operations of router_gate in
  *                  its order: every row has the logits it has alone. Prefill takes the BF16 path of
