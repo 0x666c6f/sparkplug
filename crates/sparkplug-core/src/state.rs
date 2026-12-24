@@ -73,6 +73,19 @@
 //! what it resumes from, whoever had the slot before. If the machine has no memory for a slot to grow, idle
 //! slots give theirs, the least recently used first, and with it what they cached; if that is not enough, the
 //! request that asked hears [`BackendError::OutOfMemory`], and nobody else notices.
+//!
+//! **A shared pool** ([`HostStatePool::shared`], ADR-017). Slots have no arenas then: they take pages of 256
+//! positions from one pool, and a page table says which. What is said above holds, with these differences:
+//!
+//! - a fork names the pages of the prefix once more and copies at most the one it ends in, so that a slot's
+//!   end always lies in a page that the slot alone names;
+//! - a conversation whose slot goes to another one is not lost. It is *published*: its pages and checkpoints
+//!   stay where they are, behind the slots, and a prompt that continues it takes it up again as it would an
+//!   idle slot. Hints, checkpoints and faults treat it as one;
+//! - a request has the pages of its prompt and the first of its answer before it starts, or it does not
+//!   start ([`StateError::NoPages`]). For its pages, idle and published conversations are given up in the order
+//!   above, but for those that would free none, and the RAM tier takes over what it can.
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::arch::{GridBitmap, StateGeometry};
@@ -81,10 +94,12 @@ use crate::error::{BackendError, StateError};
 use crate::ids::{floor64, Position, SlotId, TokenId};
 use crate::telemetry::RestoreSource;
 
-use arena::Arena;
+use arena::{Arena, Rows};
 pub use loss::{Known, LostPrefixes, Place, Trace};
+use paged::PagedPoolConfig;
 use retain::{standing, Kept, Standing, NOTHING_TO_LOSE};
 pub use retain::{CacheKey, CachePriority, CacheRetention, RetentionClock, RetentionLimits};
+use shared::{refused, SharedKv, Source, PAGE};
 use tier::{Hit, Losing, Tier};
 pub use tier::{TierMonitor, TierStats};
 use tree::{common, NodeId, Tree, STRIP};
@@ -99,6 +114,9 @@ pub mod paged;
 mod retain;
 #[cfg(test)]
 mod retain_tests;
+mod shared;
+#[cfg(test)]
+mod shared_tests;
 mod tier;
 mod tree;
 
@@ -210,6 +228,32 @@ pub struct PoolStats {
     /// The RAM tier. Leases that resumed from it count in `tier.restores`, and not as forks, in
     /// place or cold.
     pub tier: TierStats,
+    /// The shared pool of KV pages; all zeros where every slot has an arena.
+    pub pages: PageStats,
+}
+
+/// A shared pool of KV pages (ADR-017), and what came of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageStats {
+    /// Pages of the pool, of [`KvPoolConfig::PAGE`] positions each.
+    pub total: u32,
+    /// Pages that one slot can have.
+    pub per_slot: u32,
+    pub free: u32,
+    /// Free pages that are promised to running requests.
+    pub reserved: u32,
+    /// Pages that more than one conversation names.
+    pub shared: u32,
+    /// Pages that only conversations without a running request name: what others can still have.
+    pub idle: u32,
+    /// The most pages that were in use at a time.
+    pub peak: u32,
+    /// Pages copied because a request went on in the middle of one that others name too.
+    pub copies: u64,
+    /// Conversations that are kept without a slot.
+    pub published: u32,
+    /// Idle conversations given up for the pages they held, or because there were too many.
+    pub evicted: u64,
 }
 
 /// At most this many prefill checkpoints per pass (staging records).
@@ -302,6 +346,43 @@ pub struct PoolConfig {
     pub turn_keep: u32,
 }
 
+/// A pool of KV pages that all slots share ([`HostStatePool::shared`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPoolConfig {
+    /// Positions it has memory for, for all conversations together; rounded up to whole pages of 256.
+    pub positions: u64,
+    /// Conversations that stay when their slot goes to another one, at most. There are never more than can have
+    /// a checkpoint each, nor more than the pool has pages.
+    pub published: u32,
+    /// Pages a request is promised beyond its prompt when it starts, and again each time it has used them up.
+    pub quantum: u32,
+}
+
+impl KvPoolConfig {
+    /// Positions of a page.
+    pub const PAGE: Position = PAGE;
+
+    /// As many published conversations as there can be, and 4,096 positions of an answer at a time.
+    pub fn of(positions: u64) -> KvPoolConfig {
+        KvPoolConfig { positions, published: u32::MAX, quantum: 16 }
+    }
+
+    /// Whole pages of `positions`.
+    pub fn pages(&self) -> u64 {
+        self.positions.div_ceil(PAGE)
+    }
+
+    /// What the page tables of `slots` slots take that can have `capacity` positions each.
+    pub fn table_bytes(slots: u32, capacity: u64) -> u64 {
+        PagedPoolConfig::for_context(PAGE as u32, 0, slots, capacity, 0).table_bytes()
+    }
+
+    /// What the KV rows and indexer keys of the pool take.
+    pub fn bytes(&self, geom: &StateGeometry) -> u64 {
+        self.pages() * PAGE * geom.kv_layers as u64 * (geom.kv_row_bytes as u64 + geom.index_key_bytes as u64)
+    }
+}
+
 impl Default for PoolConfig {
     fn default() -> Self {
         PoolConfig { slots: 8, capacity_tokens: 131_072, checkpoint_budget: 4 << 30, turn_keep: 8 }
@@ -390,7 +471,13 @@ pub struct HostStatePool {
     /// Anchor spacing in tokens, a multiple of 64; 0 keeps no anchors.
     anchor_interval: Position,
     fork_threshold: f32,
+    /// Those that requests can have, and behind them, in a shared pool, published conversations.
     slots: Vec<Slot>,
+    /// The pages of all slots, where they have no arenas (ADR-017).
+    pages: Option<SharedKv>,
+    /// Published conversations there may be at most, and the pages a request is promised beyond its prompt.
+    published: usize,
+    quantum: u32,
     /// Finds every cached prefix, in the slots and in the RAM tier.
     tree: Tree,
     tier: Option<Tier>,
@@ -420,31 +507,44 @@ const KV_AHEAD: Position = 256;
 impl HostStatePool {
     /// Allocates everything up front (ARCHITECTURE.md §6 rule 1).
     pub fn new(geom: StateGeometry, cfg: PoolConfig, backend: &mut dyn Backend) -> Result<Self, StateError> {
+        Self::make(geom, cfg, None, backend)
+    }
+
+    /// The same with one pool of KV pages for all slots instead of an arena for each (ADR-017).
+    /// `cfg.capacity_tokens` is then what one conversation may have at most, and takes no memory.
+    pub fn shared(geom: StateGeometry, cfg: PoolConfig, pool: KvPoolConfig, backend: &mut dyn Backend) -> Result<Self, StateError> {
+        Self::make(geom, cfg, Some(pool), backend)
+    }
+
+    fn make(geom: StateGeometry, cfg: PoolConfig, pool: Option<KvPoolConfig>, backend: &mut dyn Backend) -> Result<Self, StateError> {
         if geom.kv_layers > 16 {
             return Err(StateError::Exhausted("at most 16 KV layers".into()));
         }
+        #[cfg(test)]
+        let pool = pool.or_else(|| shared_tests::in_place_of_arenas(&cfg));
         let mut slots = vec![];
         let rb = geom.recurrent_bytes.max(1);
+        let slot = |arena, ring| Slot {
+            arena,
+            ring,
+            history: vec![],
+            committed_from: 0,
+            stored: 0,
+            drafted: 0,
+            last_used: 0,
+            leased: false,
+            lease: 0,
+            copied: vec![],
+            doubtful: false,
+            turn: 0,
+            first_prompt: 0,
+            last_prompt: 0,
+            kept: None,
+        };
         for _ in 0..cfg.slots.max(1) {
-            let arena = Arena::new(&geom, cfg.capacity_tokens, backend)?;
+            let arena = if pool.is_some() { Arena::none() } else { Arena::new(&geom, cfg.capacity_tokens, backend)? };
             let ring = backend.alloc(geom.ring_entries.max(1) as u64 * rb, MemClass::State)?;
-            slots.push(Slot {
-                arena,
-                ring,
-                history: vec![],
-                committed_from: 0,
-                stored: 0,
-                drafted: 0,
-                last_used: 0,
-                leased: false,
-                lease: 0,
-                copied: vec![],
-                doubtful: false,
-                turn: 0,
-                first_prompt: 0,
-                last_prompt: 0,
-                kept: None,
-            });
+            slots.push(slot(arena, ring));
         }
         let mut records = vec![];
         let staging = if geom.recurrent_bytes > 0 {
@@ -457,7 +557,16 @@ impl HostStatePool {
             None
         };
         let zero = if geom.recurrent_bytes > 0 { Some(backend.alloc(rb, MemClass::Scratch)?) } else { None };
-        let stats = PoolStats { slots: slots.len() as u32, checkpoint_capacity: records.len() as u32, ..Default::default() };
+        let (mut pages, mut published) = (None, 0);
+        if let Some(pool) = pool {
+            let points = if geom.recurrent_bytes > 0 { pool.pages().min(records.len() as u64) } else { pool.pages().min(256) };
+            published = pool.published.min(points as u32) as usize;
+            // One place more than there may be: a slot is emptied into it before another one is taken up.
+            let behind = if published > 0 { published + 1 } else { 0 };
+            pages = Some(SharedKv::new(&geom, pool.positions, cfg.capacity_tokens, slots.len() as u32, behind as u32, backend)?);
+            slots.extend((0..behind).map(|_| slot(Arena::none(), Buf { dev: 0, bytes: 0, class: MemClass::State })));
+        }
+        let stats = PoolStats { slots: cfg.slots.max(1), checkpoint_capacity: records.len() as u32, ..Default::default() };
         Ok(HostStatePool {
             geom,
             cfg,
@@ -467,6 +576,9 @@ impl HostStatePool {
             tier: None,
             in_tier: vec![],
             slots,
+            pages,
+            published,
+            quantum: pool.map_or(0, |pool| pool.quantum),
             records,
             staging,
             zero,
@@ -561,22 +673,40 @@ impl HostStatePool {
     /// whose hints, if any, stand lowest.
     fn idle_slot(&self, except: Option<SlotId>) -> Option<SlotId> {
         let now = self.now();
-        (0..self.slots.len()).filter(|&i| !self.slots[i].leased && except != Some(i as SlotId)).min_by_key(|&i| self.order(i, now)).map(|i| i as SlotId)
+        (0..self.leasable()).filter(|&i| !self.slots[i].leased && except != Some(i as SlotId)).min_by_key(|&i| self.order(i, now)).map(|i| i as SlotId)
+    }
+
+    /// The slots requests can have. What `slots` has behind them are published conversations.
+    fn leasable(&self) -> usize {
+        self.stats.slots as usize
     }
 
     /// Holds a group to the slots it may keep by its hints: of more, those of the lowest priority lose theirs, and of
-    /// one priority those used longest ago.
+    /// one priority those used longest ago. In a shared pool a published conversation counts as a slot, and a group
+    /// keeps no more than half of the pages by its hints; a conversation that has more by itself keeps none.
     fn hold_to_its_share(&mut self, key: Option<CacheKey>) {
         let now = self.now();
         let mut held: Vec<usize> = (0..self.slots.len()).filter(|&i| self.slots[i].kept.is_some_and(|kept| kept.key == key && kept.holds(now))).collect();
         held.sort_by_key(|&i| std::cmp::Reverse((self.slots[i].kept.map(|kept| kept.priority), self.slots[i].last_used)));
-        for &i in held.iter().skip(self.limits.slots_per_key(self.slots.len())) {
+        for &i in held.iter().skip(self.limits.slots_per_key(self.leasable() + self.published)) {
             self.slots[i].kept = None;
+        }
+        let Some(kv) = &self.pages else { return };
+        // A page that several of them have counts once.
+        let (share, mut pages) = (kv.pages.total_pages() as usize / 2, HashSet::<u32>::new());
+        for i in held {
+            let has = kv.pages.page_table_slice(i as SlotId).unwrap_or_default();
+            if has.len() <= share {
+                pages.extend(has);
+            }
+            if has.len() > share || pages.len() > share {
+                self.slots[i].kept = None;
+            }
         }
     }
 
     fn exhausted(&self) -> StateError {
-        StateError::Exhausted(format!("all {} slots are leased", self.slots.len()))
+        StateError::Exhausted(format!("all {} slots are leased", self.leasable()))
     }
 
     fn find(&self, slot: SlotId, at: Position) -> Option<usize> {
@@ -603,6 +733,9 @@ impl HostStatePool {
         let s = &mut self.slots[slot as usize];
         self.tree.cut(slot, upto, &s.history[..s.stored as usize]);
         s.history.truncate(upto as usize);
+        if let Some(kv) = &mut self.pages {
+            kv.pages.rollback_slot_to(slot, s.history.len() as Position).expect("a slot's pages end where its history does");
+        }
         s.committed_from = upto;
         s.stored = s.stored.min(upto);
         s.drafted = s.drafted.min(upto);
@@ -650,6 +783,17 @@ impl HostStatePool {
             tier.clear(&mut self.tree);
             self.in_tier.clear();
         }
+    }
+
+    /// The conversation of an idle slot makes way for another one. In a shared pool it is published as far as it can
+    /// be resumed from: this returns where it is then. Otherwise it is gone, but for what the RAM tier takes over.
+    fn make_way(&mut self, slot: SlotId, pin: Option<NodeId>, sink: &mut dyn Backend) -> Result<Option<SlotId>, StateError> {
+        let published = self.publish(slot, self.resumable(slot));
+        if published.is_none() {
+            self.save(slot, 0, pin, sink)?;
+            self.recycle(slot);
+        }
+        Ok(published)
     }
 
     /// Prepares an idle slot for a new conversation.
@@ -729,16 +873,27 @@ impl HostStatePool {
         }
         // Slot by slot from the one that gives way first ([`HostStatePool::order`]), the requesting slot last.
         let now = self.now();
-        let mut order: Vec<SlotId> = (0..self.slots.len() as SlotId).collect();
+        // An empty place for a published conversation has no checkpoints.
+        let mut order: Vec<SlotId> = (0..self.slots.len()).filter(|&i| i < self.leasable() || !self.slots[i].history.is_empty()).map(|i| i as SlotId).collect();
         order.sort_by_key(|&s| (s == slot, self.order(s as usize, now)));
+        // Who has more than tails, so that the walk below does not look for it conversation by conversation.
+        let mut spares = vec![false; self.slots.len()];
+        self.records.iter().filter_map(|r| r.owner).filter(|o| o.roles & TAIL == 0).for_each(|o| spares[o.slot as usize] = true);
         for &s in &order {
             // An anchor does not displace the other checkpoints of its own conversation.
             if s == slot && roles & (TAIL | TURN) == 0 {
                 break;
             }
-            if let Some(i) = self.first_to_go(s) {
+            if let Some(i) = spares[s as usize].then(|| self.first_to_go(s)).flatten() {
                 self.records[i].owner = None;
                 self.stats.checkpoints_evicted += 1;
+                if s as usize >= self.leasable() {
+                    // Behind its last restore point a published conversation is of no use to anybody.
+                    match self.resumable(s) {
+                        0 => self.clear_slot(s),
+                        keep => self.truncate(s, keep),
+                    }
+                }
                 return Some(i);
             }
         }
@@ -839,13 +994,21 @@ impl HostStatePool {
     fn fork(&mut self, src: SlotId, dst: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
         // Memory for the copy first, and no more: if there is none, `dst` still caches what it did.
         self.grow(dst, upto, false, Some(src), sink)?;
-        self.save(dst, 0, None, sink)?;
+        self.make_way(dst, None, sink)?;
         // Committed positions only: the restore point lies in the history.
         let prefix = self.slots[src as usize].history[..upto as usize].to_vec();
-        self.recycle(dst);
-        // What the slot held is gone, and the lease begins with zeros behind what it resumes from.
-        self.slots[dst as usize].arena.release_from(upto, sink)?;
-        self.slots[dst as usize].arena.copy(0, &self.slots[src as usize].arena, 0, upto, sink)?;
+        if let Some(kv) = &mut self.pages {
+            // The same pages, but for the one the prefix ends in.
+            kv.pages.fork_slot(src, dst, upto).map_err(refused)?;
+            if let Err(e) = kv.own_end(dst, sink) {
+                kv.pages.release_slot(dst).map_err(refused)?;
+                return Err(e);
+            }
+        } else {
+            // What the slot held is gone, and the lease begins with zeros behind what it resumes from.
+            self.slots[dst as usize].arena.release_from(upto, sink)?;
+            self.slots[dst as usize].arena.copy(0, &self.slots[src as usize].arena, 0, upto, sink)?;
+        }
         self.refill(dst, &prefix);
         self.slots[dst as usize].copied = self.computed_by(src);
         self.slots[dst as usize].stored = self.slots[src as usize].stored.min(upto);
@@ -875,6 +1038,9 @@ impl HostStatePool {
         self.truncate(slot, upto);
         // The lease begins with zeros behind what it resumes from: nothing of the turns that went on from here.
         self.slots[slot as usize].arena.release_from(upto, sink)?;
+        if let Some(kv) = &mut self.pages {
+            kv.own_end(slot, sink)?;
+        }
         self.label(slot, upto, TAIL);
         self.stats.in_place += 1;
         Ok(())
@@ -901,14 +1067,9 @@ impl HostStatePool {
         let now = self.now();
         let mut found = Lookup { now, ..Lookup::default() };
         // Leased slots are looked at too: their committed prefix is shared by forking.
-        for (i, s) in self.slots.iter().enumerate() {
-            let strips = self.tree.shared_strips(i as SlotId, &path) * STRIP;
-            let shared = (strips + common(&s.history[strips..], &prompt[strips..])) as Position;
+        for ((i, s), (shared, restore)) in self.slots.iter().enumerate().zip(self.offers(prompt, &path, drafts)) {
             found.shared.push(shared);
-            // At least one prompt token is always recomputed: the last one's logits are needed.
-            let limit = shared.min(limit).min(if drafts { s.drafted } else { shared });
-            let restore = if self.grid() { self.owned(i as SlotId).map(|(_, o)| o.at).filter(|&p| p <= limit).max() } else { Some(limit).filter(|&r| r > 0) };
-            if let Some(restore) = restore.filter(|_| !s.doubtful) {
+            if let Some(restore) = restore {
                 let m = Match { slot: i as SlotId, shared, restore, leased: s.leased, order: self.order(i, now) };
                 if found.slot.is_none_or(|b| m.rank() > b.rank()) {
                     found.slot = Some(m);
@@ -934,6 +1095,33 @@ impl HostStatePool {
         found
     }
 
+    /// For each slot the tokens a prompt shares with it, and where it can resume from it, if anywhere. `path` is the
+    /// prompt's walk through the tree.
+    fn offers(&self, prompt: &[TokenId], path: &[NodeId], drafts: bool) -> Vec<(Position, Option<Position>)> {
+        // At least one prompt token is always recomputed: the last one's logits are needed.
+        let last = (prompt.len() as Position).saturating_sub(1);
+        let mut offers = Vec::with_capacity(self.slots.len());
+        let mut limits = Vec::with_capacity(self.slots.len());
+        for (i, s) in self.slots.iter().enumerate() {
+            let strips = self.tree.shared_strips(i as SlotId, path) * STRIP;
+            let shared = (strips + common(&s.history[strips..], &prompt[strips..])) as Position;
+            let limit = shared.min(last).min(if drafts { s.drafted } else { shared });
+            offers.push((shared, Some(limit).filter(|&at| at > 0 && !self.grid())));
+            limits.push(limit);
+        }
+        if self.grid() {
+            // One walk over the checkpoints for all of them: a shared pool keeps many conversations.
+            for o in self.records.iter().filter_map(|r| r.owner).filter(|o| o.at <= limits[o.slot as usize]) {
+                let restore = &mut offers[o.slot as usize].1;
+                *restore = (*restore).max(Some(o.at));
+            }
+        }
+        for (offer, _) in offers.iter_mut().zip(&self.slots).filter(|(_, s)| s.doubtful) {
+            offer.1 = None;
+        }
+        offers
+    }
+
     /// Whether a prompt that shares `shared` tokens with an idle slot continues its conversation: it
     /// contains what the conversation started with, and enough of its history.
     fn continues(&self, slot: SlotId, shared: Position) -> bool {
@@ -942,33 +1130,53 @@ impl HostStatePool {
         shared > 0 && shared >= s.first_prompt.min(len) && shared as f64 >= self.fork_threshold as f64 * len as f64
     }
 
-    /// Resumes `prompt` from the RAM tier, in the idle slot whose conversation it continues, else in
-    /// the least recently used one. Returns the slot.
-    fn unpack(&mut self, prompt: &[TokenId], hit: Hit, found: &Lookup, drafts: bool, sink: &mut dyn Backend) -> Result<SlotId, StateError> {
-        let own = (0..self.slots.len() as SlotId)
+    /// The idle slot whose conversation `prompt` continues, if any, and how much of what the RAM tier has up to
+    /// `hit` is in it already.
+    fn own(&self, hit: Hit, found: &Lookup, drafts: bool) -> Option<Source> {
+        let slot = (0..self.slots.len() as SlotId)
             .filter(|&s| !self.slots[s as usize].leased && self.continues(s, found.shared[s as usize]))
-            .max_by_key(|&s| (found.shared[s as usize], std::cmp::Reverse(self.slots[s as usize].last_used)));
-        let slot = own.or_else(|| self.idle_slot(None)).ok_or_else(|| self.exhausted())?;
+            .max_by_key(|&s| (found.shared[s as usize], std::cmp::Reverse(self.slots[s as usize].last_used)))?;
         // The rows of what the slot shares with the prompt are there already, the drafter's as far as it has them.
-        let from = if own.is_some() { found.shared[slot as usize].min(hit.at) } else { 0 };
-        let from = if drafts { from.min(self.slots[slot as usize].drafted) } else { from };
-        self.save(slot, from, Some(hit.node), sink)?;
-        if own.is_some() {
-            self.truncate(slot, from);
-        } else {
-            self.recycle(slot);
-            self.slots[slot as usize].first_prompt = prompt.len() as Position;
-        }
+        let at = found.shared[slot as usize].min(hit.at);
+        let at = if drafts { at.min(self.slots[slot as usize].drafted) } else { at };
+        Some(Source { slot, at, in_place: true })
+    }
+
+    /// Resumes `prompt` from the RAM tier, in the idle slot whose conversation it continues ([`Self::own`]), else in
+    /// the least recently used one. Returns the slot.
+    fn unpack(&mut self, prompt: &[TokenId], hit: Hit, own: Option<Source>, found: &Lookup, sink: &mut dyn Backend) -> Result<SlotId, StateError> {
+        let (slot, from) = match own {
+            Some(own) => {
+                let slot = self.bring(own.slot, Some(hit.node), sink)?;
+                self.save(slot, own.at, Some(hit.node), sink)?;
+                self.truncate(slot, own.at);
+                (slot, own.at)
+            }
+            None => {
+                let slot = self.idle_slot(None).ok_or_else(|| self.exhausted())?;
+                self.make_way(slot, Some(hit.node), sink)?;
+                self.slots[slot as usize].first_prompt = prompt.len() as Position;
+                (slot, 0)
+            }
+        };
         self.slots[slot as usize].arena.release_from(from, sink)?;
         self.grow(slot, hit.at, false, None, sink)?;
+        if let Some(kv) = &mut self.pages {
+            kv.own_end(slot, sink)?;
+            kv.pages.prepare_append(slot, hit.at - from).map_err(refused)?;
+        }
         let ring = self.grid().then(|| self.ring_entry(slot, 0));
         if let Some(tier) = &mut self.tier {
             let s = &mut self.slots[slot as usize];
-            let drafted = tier.load(&mut self.tree, hit, from, &s.arena, ring, sink)?;
+            let rows = self.pages.as_ref().map_or(Rows::flat(&s.arena), |kv| kv.rows(slot));
+            let drafted = tier.load(&mut self.tree, hit, from, rows, ring, sink)?;
             if s.drafted == from {
                 s.drafted = drafted;
             }
             tier.resumed(hit.at - found.slot.map_or(0, |m| m.restore));
+        }
+        if let Some(kv) = &mut self.pages {
+            kv.pages.append(slot, hit.at - from).map_err(refused)?;
         }
         self.refill(slot, &prompt[from as usize..hit.at as usize]);
         self.slots[slot as usize].copied = self.running(self.slots[slot as usize].copied.iter().chain(&self.in_tier).copied());
@@ -1005,7 +1213,8 @@ impl HostStatePool {
         debug_assert!(lost.iter().all(|l| l.0 <= s.history.len() as Position), "a checkpoint of tokens the slot does not have");
         self.tree.sync(slot, &s.history);
         let path = self.tree.path(slot).to_vec();
-        let losing = Losing { path: &path, history: &s.history, drafted: s.drafted, arena: &s.arena, kept: s.kept, now };
+        let rows = self.pages.as_ref().map_or(Rows::flat(&s.arena), |kv| kv.rows(slot));
+        let losing = Losing { path: &path, history: &s.history, drafted: s.drafted, rows, kept: s.kept, now };
         tier.save(&mut self.tree, &losing, &lost, pin, sink)?;
         // Also if the tier had all of these: for the drafter's rows it may have copied its strips of them once more.
         self.in_tier = self.running(self.in_tier.iter().copied().chain(self.computed_by(slot)));
@@ -1068,6 +1277,227 @@ impl HostStatePool {
         self.slots[victim].arena.release_from(0, sink)?;
         self.stats.kv_slots_reclaimed += 1;
         Ok(true)
+    }
+
+    // ---- a shared pool of pages --------------------------------------------------------------------
+
+    /// A place for one more published conversation. There is always one between two leases.
+    fn vacant(&self) -> Option<SlotId> {
+        (self.leasable()..self.slots.len()).find(|&i| self.slots[i].history.is_empty()).map(|i| i as SlotId)
+    }
+
+    /// Publishes the first `keep` tokens of an idle slot's conversation, if there are any and there is a place.
+    fn publish(&mut self, slot: SlotId, keep: Position) -> Option<SlotId> {
+        let to = self.vacant().filter(|_| keep > 0)?;
+        self.truncate(slot, keep);
+        self.carry(slot, to);
+        Some(to)
+    }
+
+    /// The conversation of `from`, which no request holds, is that of `to` from now on, which has none: its
+    /// history, its pages and its checkpoints. Nothing is copied.
+    fn carry(&mut self, from: SlotId, to: SlotId) {
+        let (a, b) = (from as usize, to as usize);
+        debug_assert!(!self.slots[a].leased && !self.slots[b].leased && self.slots[b].history.is_empty());
+        for owner in self.records.iter_mut().filter_map(|r| r.owner.as_mut()).filter(|o| o.slot == from) {
+            owner.slot = to;
+        }
+        self.tree.carry(from, to);
+        self.slots.swap(a, b);
+        // The ring is the slot's, whoever has the slot.
+        (self.slots[a].ring, self.slots[b].ring) = (self.slots[b].ring, self.slots[a].ring);
+        if let Some(kv) = &mut self.pages {
+            let len = self.slots[b].history.len() as Position;
+            let moved = kv.pages.fork_slot(from, to, len).and_then(|_| kv.pages.release_slot(from));
+            moved.expect("an empty place takes a conversation up");
+        }
+    }
+
+    /// The idle conversation of `slot` in a slot that a request can have: where it is, or, if it is a published
+    /// one, in the idle slot that gives way first.
+    fn bring(&mut self, slot: SlotId, pin: Option<NodeId>, sink: &mut dyn Backend) -> Result<SlotId, StateError> {
+        if (slot as usize) < self.leasable() {
+            return Ok(slot);
+        }
+        let to = self.idle_slot(None).ok_or_else(|| self.exhausted())?;
+        self.make_way(to, pin, sink)?;
+        self.carry(slot, to);
+        Ok(to)
+    }
+
+    /// An idle conversation is given up whole, wherever it is. The RAM tier takes over what it can.
+    fn give_up(&mut self, slot: SlotId, pin: Option<NodeId>, sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.save(slot, 0, pin, sink)?;
+        self.recycle(slot);
+        self.stats.pages.evicted += 1;
+        Ok(())
+    }
+
+    /// The pages a request of `prompt` tokens is to have before it starts: those of its prompt and of the first
+    /// token after it, and a quantum of its answer, as far as one conversation can have that many.
+    fn pages_to_start(&self, prompt: Position) -> u32 {
+        let Some(kv) = &self.pages else { return 0 };
+        let (least, most) = (SharedKv::pages_of(prompt + 1), kv.pages.total_pages().min(SharedKv::pages_of(self.cfg.capacity_tokens)));
+        least.max(least.saturating_add(self.quantum).min(most))
+    }
+
+    /// Sees to it that a slot can get `pages`, those among them that it takes over from `source`. For that, idle
+    /// conversations other than `source` are given up in their order ([`HostStatePool::order`]), but for those
+    /// that free no page even if all of them go. Of two of the same rank, one that frees pages by itself goes
+    /// first. If that cannot be enough, nothing is given up, and the answer is no.
+    fn make_room(&mut self, pages: u32, source: Option<Source>, pin: Option<NodeId>, sink: &mut dyn Backend) -> Result<bool, StateError> {
+        let now = self.now();
+        loop {
+            let Some(kv) = &self.pages else { return Ok(true) };
+            if kv.lacking(pages, source, &kv.going(source, &[])) == 0 {
+                return Ok(true);
+            }
+            let idle = |&i: &SlotId| !self.slots[i as usize].leased && !self.slots[i as usize].history.is_empty() && source.is_none_or(|s| s.slot != i);
+            let idle: Vec<SlotId> = (0..self.slots.len() as SlotId).filter(idle).collect();
+            let going = kv.going(source, &idle);
+            if kv.lacking(pages, source, &going) > 0 {
+                return Ok(false);
+            }
+            let order = |&i: &SlotId| {
+                let ((rank, until), used) = self.order(i as usize, now);
+                (rank, !kv.frees(i, source, &going).1, until, used)
+            };
+            let Some(victim) = idle.into_iter().filter(|&i| kv.frees(i, source, &going).0).min_by_key(order) else { return Ok(false) };
+            self.give_up(victim, pin, sink)?;
+        }
+    }
+
+    /// [`StatePool::acquire_for`] in a shared pool: a slot that begins with the longest cached prefix, and has the
+    /// pages the request needs to start. Returns the slot, where it resumes, and what the prompt shares with
+    /// what it was restored from. If the pages are not to be had, everything is as it was.
+    fn acquire_pages(
+        &mut self,
+        prompt: &[TokenId],
+        deeper: Option<Hit>,
+        found: &Lookup,
+        drafts: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<(SlotId, Position, Position), StateError> {
+        let l = prompt.len() as Position;
+        let pages = self.pages_to_start(l);
+        let first = self.idle_slot(None).ok_or_else(|| self.exhausted())?;
+        let mut source = match (deeper, found.slot) {
+            (Some(hit), _) => self.own(hit, found, drafts),
+            (None, Some(m)) => {
+                // In place as everywhere: the prompt continues the conversation, or that would go anyway. With
+                // room to publish it, it does not.
+                let other = self.idle_slot(Some(m.slot));
+                let goes_anyway = || self.vacant().is_none() && other.is_none_or(|o| self.order(o as usize, found.now) >= m.order);
+                Some(Source { slot: m.slot, at: m.restore, in_place: !m.leased && (self.continues(m.slot, m.shared) || goes_anyway()) })
+            }
+            (None, None) => None,
+        };
+        let pin = deeper.map(|hit| hit.node);
+        if !self.make_room(pages, source, pin, sink)? {
+            // Without the pages of what goes on from the prefix, then: that conversation ends there.
+            let last = source.as_mut().filter(|s| !s.in_place && !self.slots[s.slot as usize].leased);
+            let possible = last.map(|s| s.in_place = true).is_some() && self.make_room(pages, source, pin, sink)?;
+            if !possible {
+                let available = self.pages.as_ref().map_or(0, |kv| kv.pages.available_pages());
+                return Err(StateError::NoPages { needed: pages, available });
+            }
+        }
+        let taken = match (deeper, found.slot, source) {
+            (Some(hit), ..) => (self.unpack(prompt, hit, source, found, sink)?, hit.at, found.tier_shared),
+            (None, Some(m), Some(Source { in_place: true, .. })) => {
+                let continues = self.continues(m.slot, m.shared);
+                let slot = self.bring(m.slot, None, sink)?;
+                self.rewind(slot, m.restore, sink)?;
+                if !continues {
+                    self.slots[slot as usize].first_prompt = l;
+                }
+                (slot, m.restore, m.shared)
+            }
+            (None, Some(m), _) => {
+                // The only idle slot may be the one with the prefix: its conversation is published first.
+                let dst = self.idle_slot(Some(m.slot)).unwrap_or(m.slot);
+                let keep = self.resumable(m.slot).max(m.restore);
+                let src = if dst == m.slot { self.publish(dst, keep).ok_or_else(|| self.exhausted())? } else { m.slot };
+                self.fork(src, dst, m.restore, sink)?;
+                self.slots[dst as usize].first_prompt = l;
+                // The source was useful: it is not the next one to go, and it is older than its fork.
+                self.slots[src as usize].last_used = self.clock;
+                self.clock += 1;
+                (dst, m.restore, m.shared)
+            }
+            (None, None, _) => {
+                let slot = self.idle_slot(None).unwrap_or(first);
+                self.start_cold(slot, l, sink)?;
+                (slot, 0, 0)
+            }
+        };
+        // One more may have been published than there may be.
+        let now = self.now();
+        while (self.leasable()..self.slots.len()).filter(|&i| !self.slots[i].history.is_empty()).count() > self.published {
+            let behind = (self.leasable()..self.slots.len()).filter(|&i| !self.slots[i].history.is_empty());
+            let Some(victim) = behind.min_by_key(|&i| self.order(i, now)) else { break };
+            self.give_up(victim as SlotId, None, sink)?;
+        }
+        if let Some(kv) = &mut self.pages {
+            let slot = taken.0;
+            kv.publish_table(slot, sink)?;
+            let has = kv.pages.slot_pages(slot).map_err(refused)?;
+            kv.pages.reserve(slot, pages.saturating_sub(has)).map_err(refused)?;
+        }
+        Ok(taken)
+    }
+
+    /// [`StatePool::ensure_kv`] in a shared pool. A slot that has used up what it was promised is promised
+    /// another quantum, or as much as it needs now.
+    fn map_pages(&mut self, slot: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
+        let upto = upto.min(self.cfg.capacity_tokens);
+        let Some(kv) = &self.pages else { return Ok(()) };
+        let (len, has) = (kv.pages.slot_len(slot).map_err(refused)?, kv.pages.slot_pages(slot).map_err(refused)?);
+        let reserved = kv.pages.slot_reserved(slot).map_err(refused)?;
+        let needed = SharedKv::pages_of(upto).saturating_sub(has);
+        if needed == 0 {
+            return Ok(());
+        }
+        if needed > reserved {
+            let left = SharedKv::pages_of(self.cfg.capacity_tokens).saturating_sub(has);
+            let quantum = needed.max(self.quantum.min(left));
+            let more = [quantum, needed].map(|pages| pages - reserved);
+            let more = if self.make_room(more[0], None, None, sink)? {
+                more[0]
+            } else if self.make_room(more[1], None, None, sink)? {
+                more[1]
+            } else {
+                self.stats.kv_growth_refused += 1;
+                let available = self.pages.as_ref().map_or(0, |kv| kv.pages.available_pages() + reserved);
+                return Err(StateError::NoPages { needed, available });
+            };
+            if let Some(kv) = &mut self.pages {
+                kv.pages.reserve(slot, more).map_err(refused)?;
+            }
+        }
+        let Some(kv) = &mut self.pages else { return Ok(()) };
+        if let Some(cow) = kv.pages.prepare_append(slot, upto - len).map_err(refused)?.cow {
+            kv.copy_page(cow, len % PAGE, sink)?;
+        }
+        Ok(kv.publish_table(slot, sink)?)
+    }
+
+    /// The rows of a slot, by position, wherever they lie (tests).
+    #[cfg(test)]
+    fn rows(&self, slot: SlotId) -> Rows<'_> {
+        self.pages.as_ref().map_or(Rows::flat(&self.slots[slot as usize].arena), |kv| kv.rows(slot))
+    }
+
+    /// A slot begins an empty conversation: zero state.
+    fn start_cold(&mut self, slot: SlotId, prompt: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.make_way(slot, None, sink)?;
+        self.slots[slot as usize].arena.release_from(0, sink)?;
+        self.slots[slot as usize].first_prompt = prompt;
+        if let Some(zero) = self.zero {
+            sink.copy(self.ring_entry(slot, 0), zero.slice(0, self.geom.recurrent_bytes))?;
+        }
+        self.stats.cold += 1;
+        Ok(())
     }
 
     /// How much of an idle slot a later request can resume from: on the grid, up to its deepest checkpoint;
@@ -1138,7 +1568,8 @@ impl StatePool for HostStatePool {
         // Out of the RAM tier only what no slot has as far: a slot costs less to copy or nothing.
         let deeper = found.tier.filter(|hit| found.slot.is_none_or(|m| hit.at > m.restore));
         let (slot, restored_to, shared_prefix) = match (deeper, found.slot) {
-            (Some(hit), _) => (self.unpack(prompt, hit, &found, drafts, sink)?, hit.at, found.tier_shared),
+            _ if self.pages.is_some() => self.acquire_pages(prompt, deeper, &found, drafts, sink)?,
+            (Some(hit), _) => (self.unpack(prompt, hit, self.own(hit, &found, drafts), &found, sink)?, hit.at, found.tier_shared),
             (None, Some(m)) => {
                 let other = self.idle_slot(Some(m.slot));
                 // In place: the prompt continues this slot's conversation, or the slot is the one a
@@ -1176,14 +1607,7 @@ impl StatePool for HostStatePool {
             (None, None) => {
                 // Cold: the least recently used idle slot, zero state.
                 let slot = self.idle_slot(None).ok_or_else(|| self.exhausted())?;
-                self.save(slot, 0, None, sink)?;
-                self.recycle(slot);
-                self.slots[slot as usize].arena.release_from(0, sink)?;
-                self.slots[slot as usize].first_prompt = l;
-                if let Some(zero) = self.zero {
-                    sink.copy(self.ring_entry(slot, 0), zero.slice(0, self.geom.recurrent_bytes))?;
-                }
-                self.stats.cold += 1;
+                self.start_cold(slot, l, sink)?;
                 (slot, 0, 0)
             }
         };
@@ -1224,8 +1648,10 @@ impl StatePool for HostStatePool {
 
     fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
         let limit = (prompt.len() as Position).saturating_sub(1);
-        let (hit, _) = self.tier.as_ref()?.find(&self.tree, &self.tree.walk(prompt), prompt, limit, drafts);
-        hit.map(|hit| hit.at).filter(|&p| p > at)
+        let path = self.tree.walk(prompt);
+        let in_tier = self.tier.as_ref().and_then(|tier| tier.find(&self.tree, &path, prompt, limit, drafts).0).map(|hit| hit.at);
+        let published = || self.offers(prompt, &path, drafts).into_iter().skip(self.leasable()).filter_map(|o| o.1).max();
+        in_tier.max(if self.published > 0 { published() } else { None }).filter(|&p| p > at)
     }
 
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
@@ -1233,6 +1659,9 @@ impl StatePool for HostStatePool {
         s.committed_from = s.history.len() as Position;
         s.history.extend_from_slice(tokens);
         assert_eq!(s.history.len() as Position, upto, "history must equal the committed length");
+        if let Some(kv) = &mut self.pages {
+            kv.pages.append(lease.slot, tokens.len() as u64).expect("a slot has the pages of its rows, and to itself, before they are written");
+        }
         if lease.drafts {
             debug_assert_eq!(s.drafted, s.committed_from, "a request that drafts has the drafter's rows of its prefix");
             s.drafted = upto;
@@ -1321,6 +1750,12 @@ impl StatePool for HostStatePool {
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         let slot = lease.slot;
         self.slots[slot as usize].leased = false;
+        if let Some(kv) = &mut self.pages {
+            // What it was promised, and the pages it had for rows that were never committed.
+            let len = self.slots[slot as usize].history.len() as Position;
+            let settled = kv.pages.unreserve(slot).and_then(|_| kv.pages.rollback_slot_to(slot, len));
+            settled.expect("a slot's pages end where its history does");
+        }
         if outcome == Outcome::Faulted {
             self.drop_copies(self.slots[slot as usize].lease);
         }
@@ -1351,6 +1786,10 @@ impl StatePool for HostStatePool {
         if let Some(kept) = &mut self.slots[slot as usize].kept {
             kept.ended(now);
         }
+        // Only now is it known how many pages the conversation holds.
+        if let Some(kept) = self.slots[slot as usize].kept.filter(|kept| self.pages.is_some() && kept.priority != CachePriority::Low) {
+            self.hold_to_its_share(kept.key);
+        }
     }
 
     fn retain(&mut self, lease: &SlotLease, hint: &CacheRetention) {
@@ -1365,6 +1804,9 @@ impl StatePool for HostStatePool {
 
     fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
         self.memory_fault()?;
+        if self.pages.is_some() {
+            return self.map_pages(lease.slot, upto, backend);
+        }
         self.grow(lease.slot, upto, true, None, backend)
     }
 
@@ -1404,7 +1846,10 @@ impl StatePool for HostStatePool {
             recurrent_bytes: self.geom.recurrent_bytes,
             ..Default::default()
         };
-        for (i, [rows, keys]) in s.arena.layers.iter().enumerate() {
+        if let Some(kv) = &self.pages {
+            v.page_table = kv.table(lease.slot);
+        }
+        for (i, [rows, keys]) in self.pages.as_ref().map_or(&s.arena, SharedKv::arena).layers.iter().enumerate() {
             v.kv_rows[i] = rows.dev;
             v.index_keys[i] = keys.dev;
         }
@@ -1421,12 +1866,34 @@ impl StatePool for HostStatePool {
                 CheckpointKind::Anchor => s.anchor_checkpoints += 1,
             }
         }
-        s.slots_used = self.slots.iter().filter(|s| !s.history.is_empty()).count() as u32;
+        let used = |slots: &[Slot]| slots.iter().filter(|s| !s.history.is_empty()).count() as u32;
+        s.slots_used = used(&self.slots[..self.leasable()]);
         s.slots_leased = self.slots.iter().filter(|s| s.leased).count() as u32;
         let per_pos = self.slots.first().map_or(0, |s| s.arena.position_bytes());
         s.kv_bytes_used = self.slots.iter().map(|x| x.history.len() as u64).sum::<u64>() * per_pos;
         s.kv_bytes_reserved = self.slots.len() as u64 * self.cfg.capacity_tokens * per_pos;
         s.kv_bytes_committed = self.slots.iter().map(|x| x.arena.committed()).sum::<u64>() * per_pos;
+        if let Some(kv) = &self.pages {
+            let named = kv.pages.stats();
+            let idle: Vec<SlotId> = (0..self.slots.len()).filter(|&i| !self.slots[i].leased).map(|i| i as SlotId).collect();
+            let going = kv.going(None, &idle);
+            let count = |of: &dyn Fn(u32, u32) -> bool| going.iter().zip(0..).filter(|&(&n, page)| of(n, kv.pages.refcount(page))).count() as u32;
+            s.pages = PageStats {
+                total: named.total_pages,
+                per_slot: SharedKv::pages_of(self.cfg.capacity_tokens),
+                free: named.free_pages,
+                reserved: named.reserved_pages,
+                shared: count(&|_, names| names > 1),
+                idle: count(&|idle, names| names > 0 && idle == names),
+                peak: named.peak_used_pages,
+                copies: named.cow_copies,
+                published: used(&self.slots[self.leasable()..]),
+                evicted: s.pages.evicted,
+            };
+            s.kv_bytes_used = kv.pages.used_pages() as u64 * kv.page_bytes();
+            s.kv_bytes_reserved = named.total_pages as u64 * kv.page_bytes();
+            s.kv_bytes_committed = s.kv_bytes_reserved;
+        }
         s.ring_bytes = self.slots.iter().map(|x| x.ring.bytes).sum();
         s.checkpoint_bytes = s.checkpoints as u64 * self.geom.recurrent_bytes;
         s.tier = self.tier.as_ref().map(Tier::stats).unwrap_or_default();
@@ -1464,6 +1931,19 @@ mod tests {
         HostStatePool::new(geom(), PoolConfig { slots: 2, capacity_tokens: 1024, checkpoint_budget: budget_records * RB, turn_keep: 8 }, b).unwrap()
     }
 
+    /// Writes the KV rows of a slot's first positions, wherever they lie.
+    fn write_rows(p: &HostStatePool, lease: &SlotLease, bytes: &[u8], b: &mut ReferenceBackend) {
+        for (at, place, n) in p.rows(lease.slot).runs(0, bytes.len() as u64 / 72) {
+            b.write(p.slot_view(lease).kv_rows[0] + place * 72, &bytes[at as usize * 72..][..n as usize * 72]).unwrap();
+        }
+    }
+
+    /// The KV rows of a slot's first positions.
+    fn read_rows(p: &HostStatePool, slot: SlotId, positions: u64, b: &ReferenceBackend) -> Vec<u8> {
+        let rows = p.rows(slot);
+        rows.runs(0, positions).iter().flat_map(|&(_, place, n)| b.mem().read(rows.arena.layers[0][0].dev + place * 72, n as usize * 72).unwrap()).collect()
+    }
+
     /// `n` tokens of stream `id`: streams share no token.
     fn seq(id: u32, n: usize) -> Vec<u32> {
         (0..n as u32).map(|i| id * 100_000 + i).collect()
@@ -1477,6 +1957,7 @@ mod tests {
     fn reach(p: &mut HostStatePool, lease: &mut SlotLease, tokens: &[u32], at: Position, kind: CheckpointKind, b: &mut ReferenceBackend) {
         let from = p.history(lease.slot).len();
         if from < at as usize {
+            p.ensure_kv(lease, at, b).unwrap();
             p.commit(lease, &tokens[from..at as usize], at);
         }
         p.store_checkpoint(lease, at, kind, 0, b).unwrap();
@@ -1560,6 +2041,7 @@ mod tests {
                     self.b.write(self.p.checkpoint_staging() + k as u64 * RB, &state_of(&prompt[..p as usize])).unwrap();
                 }
                 self.p.absorb_checkpoints(&mut lease, &positions, &mut self.b).unwrap();
+                self.p.ensure_kv(&lease, s + len as Position, &mut self.b).unwrap();
                 self.p.commit(&mut lease, &prompt[s as usize..s as usize + len as usize], s + len as Position);
                 passes.push((s, len));
                 s += len as Position;
@@ -1574,6 +2056,7 @@ mod tests {
             for &t in &response[..response.len().saturating_sub(1)] {
                 history.push(t);
                 let n = history.len() as Position;
+                self.p.ensure_kv(&lease, n, &mut self.b).unwrap();
                 self.p.commit(&mut lease, &[t], n);
                 if n % 64 == 0 {
                     let entry = (n / 64 % 4) as u8;
@@ -1648,6 +2131,7 @@ mod tests {
         // Pretend prefill left a recognisable state in ring entry 1 and commit the prompt.
         let ring1 = p.ring_entry(lease.slot, 1);
         b.write(ring1.dev, &[7u8; 256]).unwrap();
+        p.ensure_kv(&lease, 100, &mut b).unwrap();
         p.commit(&mut lease, &prompt, 100);
         p.store_checkpoint(&mut lease, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
         let slot = lease.slot;
@@ -1688,7 +2172,7 @@ mod tests {
         let mut plain = pool(&mut b, 8);
         let lease = plain.acquire(&[1; 10], CachePolicy::Bypass, &mut b).unwrap();
         let want = plain.slot_view(&lease);
-        assert_eq!(want.page_table, 0, "a pool of arenas names no table");
+        assert_eq!(want.page_table == 0, plain.pages.is_none(), "a pool of arenas names no table");
         // 1,024 positions are four pages.
         assert_eq!(PageOrder::InOrder.table(4), [0, 1, 2, 3]);
         let shuffled = PageOrder::Shuffled(5).table(64);
@@ -1697,21 +2181,12 @@ mod tests {
         let tabled = PageTabledPool::new(Box::new(plain), 1024, PageOrder::Shuffled(9), &mut b).unwrap();
         let got = tabled.slot_view(&lease);
         assert!(got.page_table != 0);
-        assert_eq!(SpkSlotView { page_table: 0, ..got }, want);
+        assert_eq!(SpkSlotView { page_table: want.page_table, ..got }, want);
         let mut raw = [0u8; 16];
         b.read(got.page_table, &mut raw).unwrap();
         let held: Vec<u32> = raw.chunks_exact(4).map(|e| u32::from_le_bytes(e.try_into().unwrap())).collect();
         assert_eq!(held, tabled.table());
         assert_eq!(held, PageOrder::Shuffled(9).table(4));
-        // Only while a file exists, asked for each record.
-        let file = std::env::temp_dir().join(format!("sparkplug-tabled-pool-{}", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let tabled = tabled.only_while(file.clone());
-        assert_eq!(tabled.slot_view(&lease), want);
-        std::fs::write(&file, b"").unwrap();
-        assert_eq!(tabled.slot_view(&lease), got);
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(tabled.slot_view(&lease), want);
     }
 
     #[test]
@@ -1720,8 +2195,8 @@ mod tests {
         let mut p = pool(&mut b, 8);
         let prompt: Vec<u32> = (0..100).collect();
         let mut a = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
-        let va = p.slot_view(&a);
-        b.write(va.kv_rows[0], &[9u8; 64 * 72]).unwrap();
+        p.ensure_kv(&a, 100, &mut b).unwrap();
+        write_rows(&p, &a, &[9u8; 64 * 72], &mut b);
         b.write(p.ring_entry(a.slot, 1).dev, &[5u8; 256]).unwrap();
         p.commit(&mut a, &prompt, 100);
         p.store_checkpoint(&mut a, 64, CheckpointKind::Tail, 1, &mut b).unwrap();
@@ -1731,8 +2206,7 @@ mod tests {
         let f = p.acquire(&longer, CachePolicy::UseAndStore, &mut b).unwrap();
         assert_ne!(f.slot, a.slot);
         assert_eq!((f.restored_to, f.shared_prefix), (64, 100));
-        let vf = p.slot_view(&f);
-        assert_eq!(b.mem().read(vf.kv_rows[0], 64 * 72).unwrap(), vec![9u8; 64 * 72]);
+        assert_eq!(read_rows(&p, f.slot, 64, &b), vec![9u8; 64 * 72]);
         assert_eq!(b.mem().read(p.ring_entry(f.slot, 0).dev, 256).unwrap(), vec![5u8; 256]);
         assert_eq!(p.history(f.slot), prompt[..64].to_vec());
         assert_eq!(p.history(a.slot), prompt, "the source keeps its history");
@@ -2223,6 +2697,7 @@ mod tests {
         let mut p = HostStatePool::new(geom(), cfg, &mut b).unwrap();
         let mut tails = |p: &mut HostStatePool, id: u32| {
             let mut lease = p.acquire(&seq(id, 10), CachePolicy::UseAndStore, &mut b).unwrap();
+            p.ensure_kv(&lease, 200, &mut b).unwrap();
             p.commit(&mut lease, &seq(id, 200), 200);
             for at in [64, 128] {
                 p.store_checkpoint(&mut lease, at, CheckpointKind::Tail, 0, &mut b).unwrap();
@@ -2377,6 +2852,7 @@ mod tests {
                 s.b.write(s.p.checkpoint_staging() + k as u64 * RB, &state_of(&prompt[..p as usize])).unwrap();
             }
             s.p.absorb_checkpoints(&mut lease, &positions, &mut s.b).unwrap();
+            s.p.ensure_kv(&lease, start + len as u64, &mut s.b).unwrap();
             s.p.commit(&mut lease, &prompt[start as usize..(start + len as u64) as usize], start + len as u64);
         }
         s.p.release(lease, Outcome::Cancelled);
@@ -2419,6 +2895,7 @@ mod tests {
         let prompt = seq(1, 100);
         let mut lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
         assert_eq!((lease.restored_to, p.prefill_pass_rows(&lease, 0, 8192), p.wanted_checkpoints(&lease, 0, 100)), (0, 100, GridBitmap(0)));
+        p.ensure_kv(&lease, 109, &mut b).unwrap();
         p.commit(&mut lease, &prompt, 100);
         p.commit(&mut lease, &seq(2, 9), 109);
         p.release(lease, Outcome::Ok);
@@ -2580,6 +3057,7 @@ mod tests {
         let prompt = seq(1, 300);
         let mut lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
         let slot = lease.slot;
+        p.ensure_kv(&lease, 322, &mut b).unwrap();
         let mut store = |p: &mut HostStatePool, lease: &mut SlotLease, at: Position, kind: CheckpointKind| {
             let before = (p.checkpoints(slot).len(), p.stats().checkpoints_refused);
             p.store_checkpoint(lease, at, kind, 0, &mut b).unwrap();
@@ -2615,6 +3093,7 @@ mod tests {
         let slot = lease.slot;
         let at = |p: &HostStatePool| p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
         p.absorb_checkpoints(&mut lease, &[64, 128], &mut b).unwrap();
+        p.ensure_kv(&lease, 150, &mut b).unwrap();
         p.commit(&mut lease, &prompt[..150], 150);
         // Off the grid, past the prompt, before the pass: no scan writes that.
         p.absorb_checkpoints(&mut lease, &[200, 320, 128], &mut b).unwrap();
@@ -2766,6 +3245,7 @@ mod tests {
         let mut open = |p: &mut HostStatePool, prompt: &[u32]| {
             let mut lease = p.acquire(prompt, CachePolicy::UseAndStore, &mut b).unwrap();
             let from = lease.restored_to as usize;
+            p.ensure_kv(&lease, prompt.len() as Position, &mut b).unwrap();
             p.commit(&mut lease, &prompt[from..], prompt.len() as Position);
             lease
         };

@@ -284,6 +284,15 @@ fn longest_wait(s: &Snapshot, waits: &[Waited], times: &[(Wait, f64)], mean_ms: 
             };
             (format!("{average} the queue: {taken}."), s.more_places(MOST_AT_A_TIME, "Requests would begin sooner, and each would be written more slowly."))
         }
+        // Nobody records what each of them waited for.
+        Wait::Queue if on(s.series.kv_pool) && on(s.series.kv_waits) => (
+            format!(
+                "{average} the queue, although places were free: a request gets in when the pass or step under way has ended and the pool of KV memory has \
+                 room for its prompt. {:.0} have waited for that room since the start.",
+                s.series.kv_waits.unwrap_or(0.0)
+            ),
+            Some("A larger --kv-pool has room for more prompts at a time.".into()),
+        ),
         Wait::Queue => (
             format!("{average} the queue, although places were free: a request gets in when the pass or step under way has ended."),
             Some("With fewer --max-prefill-rows a pass ends sooner, and prompts are read a little more slowly.".into()),
@@ -463,10 +472,15 @@ impl Snapshot {
         }
         // The page reckons the same way: a twentieth of the memory stays free.
         let (total, free) = m.vram.as_ref().map_or((m.total_bytes, m.available_bytes), |v| (v.total_bytes, v.free_bytes));
-        let more = free.saturating_sub(total / 20).checked_div(e.kv_bytes_per_slot.saturating_add(e.ring_bytes_per_slot))?;
+        // Slots that share one pool of KV memory (--kv-pool) have none of their own.
+        let pool = on(self.series.kv_pool);
+        let kv = if pool { 0 } else { e.kv_bytes_per_slot };
+        let more = free.saturating_sub(total / 20).checked_div(kv.saturating_add(e.ring_bytes_per_slot))?;
         let fit = u64::from(most).min(more.saturating_add(e.slots.into()));
         Some(if fit > places.into() {
             format!("The memory has room for {fit} requests at a time instead of {places} (--max-concurrency, --slots). {then}")
+        } else if pool {
+            "The memory has no room for another slot. A smaller --kv-pool leaves room for some.".into()
         } else {
             "The memory has no room for another slot. A smaller --max-context makes each of them smaller.".into()
         })
@@ -497,7 +511,7 @@ impl Snapshot {
     }
 }
 
-/// Whether a tier of the prefix cache is switched on.
+/// Whether a tier of the prefix cache is switched on, or something else that has a size: it has more than none.
 fn on(budget: Option<f64>) -> bool {
     budget.is_some_and(|bytes| bytes > 0.0)
 }
@@ -563,6 +577,8 @@ read! {
         #[serde(rename = "sparkplug_telemetry_enabled")] telemetry: Option<f64>,
         #[serde(rename = "sparkplug_ram_tier_budget_bytes")] ram_tier: Option<f64>,
         #[serde(rename = "sparkplug_ssd_prefix_cache_budget_bytes")] ssd_cache: Option<f64>,
+        #[serde(rename = "sparkplug_kv_pool_pages")] kv_pool: Option<f64>,
+        #[serde(rename = "sparkplug_kv_pool_waits_total")] kv_waits: Option<f64>,
     }
 }
 
@@ -591,7 +607,8 @@ mod tests {
                 "bandwidth": {"bytes_per_s": 186.4e9, "basis": "counted"}, "gpu": {"throttle": null}, "requests": [],
             },
             "recent": [],
-            "series": {"sparkplug_telemetry_enabled": 1.0, "sparkplug_ram_tier_budget_bytes": null, "sparkplug_ssd_prefix_cache_budget_bytes": null},
+            "series": {"sparkplug_telemetry_enabled": 1.0, "sparkplug_ram_tier_budget_bytes": null, "sparkplug_ssd_prefix_cache_budget_bytes": null,
+                "sparkplug_kv_pool_pages": 0.0, "sparkplug_kv_pool_waits_total": 0.0},
         })
     }
 
@@ -884,6 +901,45 @@ mod tests {
         let at =
             [("/engine/max_concurrency", json!(2)), ("/engine/slots", json!(2)), ("/frame/load/streams_per_step", json!(2.0)), ("/frame/memory/vram", vram)];
         assert_eq!(with(&[&at[..], &[("/frame/decode/busy_ratio", json!(1.0))]].concat()).throughput.advice, room(5));
+    }
+
+    /// `--kv-pool`: a further slot takes its recurrent state, 220 bytes here, and shares what KV memory there is.
+    #[test]
+    fn a_slot_of_a_shared_pool_needs_no_kv_of_its_own() {
+        let advice = |pages: f64, available: u64| {
+            let two = [("/engine/max_concurrency", json!(2)), ("/engine/slots", json!(2)), ("/frame/load/streams_per_step", json!(2.0))];
+            let now = [
+                ("/series/sparkplug_kv_pool_pages", json!(pages)),
+                ("/frame/memory/available_bytes", json!(available)),
+                ("/frame/decode/busy_ratio", json!(1.0)),
+            ];
+            with(&[&two[..], &now].concat()).throughput.advice.unwrap()
+        };
+        assert!(advice(0.0, 6_000).contains("room for 3 requests at a time instead of 2"), "{}", advice(0.0, 6_000));
+        assert!(advice(512.0, 6_000).contains("room for 6 requests at a time instead of 2"), "{}", advice(512.0, 6_000));
+        assert_eq!(advice(512.0, 5_219), "The memory has no room for another slot. A smaller --kv-pool leaves room for some.");
+        assert_eq!(advice(0.0, 5_219), "The memory has no room for another slot. A smaller --max-context makes each of them smaller.");
+    }
+
+    #[test]
+    fn a_queue_beside_free_places_may_be_one_for_the_shared_pool() {
+        let waited = json!([request(15_000, 9_000, 2_060.0, [2_000.0, 0.0, 30.0])]);
+        let first = |pages: f64, waits: f64| {
+            let pool =
+                [("/series/sparkplug_kv_pool_pages", json!(pages)), ("/series/sparkplug_kv_pool_waits_total", json!(waits)), ("/recent", waited.clone())];
+            with(&pool).first_token.finding
+        };
+        let full = first(512.0, 7.0);
+        assert!(full.limit == Some(Wait::Queue) && full.text.ends_with("room for its prompt. 7 have waited for that room since the start."), "{}", full.text);
+        assert_eq!(full.advice.as_deref(), Some("A larger --kv-pool has room for more prompts at a time."));
+        // No pool, or one that nobody has waited for.
+        for other in [first(0.0, 0.0), first(512.0, 0.0)] {
+            assert!(
+                other.text.ends_with("when the pass or step under way has ended.") && other.advice.unwrap().contains("--max-prefill-rows"),
+                "{}",
+                other.text
+            );
+        }
     }
 
     #[test]

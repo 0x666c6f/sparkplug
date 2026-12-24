@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use sparkplug_core::backend::{SpkSlotView, SpkStepCtl, SPK_STAGING_BYTES};
-use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
+use sparkplug_core::state::{KvPoolConfig, MAX_PASS_CHECKPOINTS};
 use sparkplug_core::{Limits, ModelArch, StateGeometry};
 
 use crate::host::{Machine, Process};
@@ -59,6 +59,8 @@ pub struct MemoryPlan {
     pub image_encoder: u64,
     /// `None` without `--vision`.
     pub pictures: Option<PictureBudgets>,
+    /// Positions of the KV pool that the slots share (`--kv-pool`); 0 where each has memory of its own.
+    pub kv_pool: u64,
     /// `MemAvailable` before the first allocation. Without it nobody can say what else took memory since.
     pub available_before: Option<u64>,
     /// How much of them is in memory is only counted with `profile_mem`.
@@ -92,7 +94,19 @@ impl MemoryPlan {
     /// `payload_span` is that of the artifact, `limits` are those the engine sizes its scratch by. `on_device` says that the engine runs
     /// on the GPU with a copy of the weights; the reference backend has its rows in the process and reads the weights from the file.
     pub fn new(arch: Arc<dyn ModelArch>, payload_span: u64, on_device: bool, slots: u32, checkpoint_budget: u64, limits: Limits) -> MemoryPlan {
-        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, image_encoder: 0, pictures: None, available_before: None, files: vec![] }
+        MemoryPlan {
+            arch,
+            payload_span,
+            on_device,
+            slots,
+            checkpoint_budget,
+            limits,
+            image_encoder: 0,
+            pictures: None,
+            kv_pool: 0,
+            available_before: None,
+            files: vec![],
+        }
     }
 
     pub(crate) fn geometry(&self) -> StateGeometry {
@@ -111,7 +125,11 @@ impl MemoryPlan {
         let limits = Limits { max_step_entries: entries, max_context, ..self.limits };
         Parts {
             weights: self.payload_span,
-            kv: n * g.kv_layers as u64 * max_context as u64 * (g.kv_row_bytes + g.index_key_bytes) as u64,
+            kv: match self.kv_pool {
+                0 => n * g.kv_layers as u64 * max_context as u64 * (g.kv_row_bytes + g.index_key_bytes) as u64,
+                // Every slot has a page table, and no memory of its own.
+                positions => KvPoolConfig::of(positions).bytes(&g) + KvPoolConfig::table_bytes(slots.max(1), max_context as u64),
+            },
             rings: n * g.ring_entries.max(1) as u64 * record,
             checkpoints: records((self.checkpoint_budget / record).max(4)),
             // Those that a pass over a prompt writes, and the empty one.
@@ -186,9 +204,14 @@ impl Ledger {
         let row = |id: &str, place, reserved_bytes, used_bytes| MemoryRow { id: id.into(), place, reserved_bytes, used_bytes };
         let all = |id: &str, place, bytes| row(id, place, bytes, Some(bytes));
         let recorded = |bytes: u64| r.records.then_some(bytes);
+        let kv = match self.plan.kv_pool {
+            0 => recorded(r.slots.iter().map(|s| s.kv_bytes).sum()),
+            // What several conversations have in common is there once, and what none of the slots has may still be kept.
+            _ => r.page.get(KV_POOL_USED).map(|pages| bytes(pages).saturating_mul(KvPoolConfig::of(KvPoolConfig::PAGE).bytes(&self.plan.geometry()))),
+        };
         let mut out = vec![
             if self.plan.on_device { row("weights", place, p.weights, Some(self.tensors)) } else { row("weights", Place::PageCache, p.weights, None) },
-            row("kv", place, p.kv, recorded(r.slots.iter().map(|s| s.kv_bytes).sum())),
+            row("kv", place, p.kv, kv),
             row("rings", place, p.rings, Some(r.leased as u64 * self.ring_per_slot)),
             row("checkpoints", place, p.checkpoints, recorded(r.checkpoints)),
             all("pass_records", place, p.pass_records),
@@ -236,7 +259,11 @@ impl Ledger {
         Some(signed(self.plan.available_before?).saturating_sub(explained))
     }
 
-    pub fn memory(&self, r: Readings) -> Memory {
+    pub fn memory(&self, mut r: Readings) -> Memory {
+        if self.plan.kv_pool > 0 {
+            // What is kept of a conversation that has ended is the pool's, and may have been given up since.
+            r.slots.iter_mut().filter(|s| !s.active).for_each(|s| *s = SlotUse::default());
+        }
         Memory {
             total_bytes: r.machine.total,
             available_bytes: r.machine.available,
@@ -308,13 +335,19 @@ impl Ledger {
             None => (memory.total_bytes, memory.available_bytes.saturating_add(held).saturating_add(of_pictures), self.pictures()),
         };
         let fits = |slots, context| self.plan.parts(slots, context).total() + pictures + tier + total / 20 <= free;
-        let longest = self.plan.arch.spec().max_context / 1024;
+        // One conversation has at most the whole pool.
+        let pool = if self.plan.kv_pool > 0 { self.plan.kv_pool } else { u64::MAX };
+        let longest = (self.plan.arch.spec().max_context as u64).min(pool) as u32 / 1024;
+        let of_slots = |n: u32| {
+            let p = self.plan.parts(n, context);
+            p.kv + p.rings
+        };
         let page = Page {
             schema: SCHEMA,
             memory,
             planned_bytes: self.parts.total() + self.pictures() + tier,
             available_before_bytes: self.plan.available_before,
-            one_more_slot_bytes: (self.parts.kv + self.parts.rings) / slots.max(1) as u64,
+            one_more_slot_bytes: of_slots(slots.max(1) + 1) - of_slots(slots.max(1)),
             fits: Fits { slots: (1..=64).rev().find(|&n| fits(n, context)), max_context: (1..=longest).rev().map(|k| k * 1024).find(|&c| fits(slots, c)) },
             scratch: self.parts.scratch.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect(),
             mappings: mappings.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect(),
@@ -331,6 +364,9 @@ const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkpl
 const PICTURES: [&str; 2] = ["sparkplug_picture_cache_bytes", "sparkplug_picture_request_bytes"];
 /// The rows of the plan for them.
 const PICTURE_ROWS: [&str; 2] = ["picture_rows", "picture_requests"];
+
+/// Pages of the pool of `--kv-pool` that hold something.
+const KV_POOL_USED: &str = "sparkplug_kv_pool_pages_used";
 
 /// The budget of the RAM tier. The pool takes all of it at the start, where it has its slots: on a device it is in no figure of the
 /// process, and what the tier holds of it does not count as growth.
@@ -584,6 +620,42 @@ pub(crate) mod tests {
         let slots = v["fits"]["slots"].as_u64().unwrap() as u32;
         assert!(fits(slots, 131_072) && (slots == 64 || !fits(slots + 1, 131_072)) && slots > 8, "{slots}");
         assert_eq!(v["fits"]["max_context"], 131_072);
+    }
+
+    /// `--kv-pool 524288`: 2,048 pages of 256 positions and a page table for each of the eight slots.
+    #[test]
+    fn slots_that_share_a_pool_have_its_pages_and_none_of_their_own() {
+        const PAGE: u64 = 1_520_640;
+        let pool = || MemoryPlan { kv_pool: 524_288, available_before: Some(120 << 30), ..plan(nano(), PAYLOAD_SPAN, &DEFAULTS) };
+        let l = ledger(pool());
+        let read = |text: &str| {
+            let mut page = Page::default();
+            page.read(text);
+            page
+        };
+        // Two slots go on from the same 512 positions, and a third has ended: its conversation is the pool's now.
+        let slots =
+            |of: &[(Option<u64>, bool, u64)]| of.iter().map(|&(request, active, n)| SlotUse { request, active, kv_bytes: n * 5_940 }).collect::<Vec<_>>();
+        let page = read("sparkplug_kv_pool_pages 2048\nsparkplug_kv_pool_pages_free 2042\nsparkplug_kv_pool_pages_used 6\n");
+        let three = [(Some(1), true, 600), (Some(2), true, 700), (Some(3), false, 9_000)];
+        let m = l.memory(Readings { slots: slots(&three), ..readings(&page) });
+        let kv = |m: &Memory| m.rows.iter().find(|r| r.id == "kv").map(|r| (r.place, r.reserved_bytes, r.used_bytes)).unwrap();
+        assert_eq!(kv(&m), (Place::Device, 2_048 * PAGE + 8 * 512 * 4, Some(6 * PAGE)));
+        assert_eq!(m.slots, slots(&[(Some(1), true, 600), (Some(2), true, 700), (None, false, 0)]));
+        // The engine counts its pages without telemetry too. Nobody knows of them before the page was read.
+        assert_eq!(kv(&l.memory(Readings { records: false, ..readings(&page) })).2, Some(6 * PAGE));
+        let unread = Page::default();
+        assert_eq!(kv(&l.memory(readings(&unread))).2, None);
+
+        // One more slot has its ring and its table. The longest context is the pool's length, if that is less than the model's.
+        let json = |l: &Ledger| serde_json::from_str::<Value>(&l.json(&l.memory(readings(&page)), &[])).unwrap();
+        let v = json(&l);
+        assert_eq!((&v["one_more_slot_bytes"], &v["fits"]["max_context"]), (&(113_639_424u64 + 512 * 4).into(), &131_072.into()));
+        assert_eq!(json(&ledger(MemoryPlan { kv_pool: 65_536, ..pool() }))["fits"]["max_context"], 65_536);
+        // With memory of its own each slot counts for what it holds, whatever the page says.
+        let own = ledger(plan(nano(), PAYLOAD_SPAN, &DEFAULTS));
+        let m = own.memory(Readings { slots: slots(&three), ..readings(&page) });
+        assert_eq!((kv(&m).1, kv(&m).2, m.slots), (6_228_541_440, Some(10_300 * 5_940), slots(&three)));
     }
 
     #[test]

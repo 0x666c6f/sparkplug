@@ -532,6 +532,19 @@ fn long(o: EngineOptions) -> Rig {
 /// Bytes of the rows of one picture of a session: 2 by 1 tokens.
 const ROWS: u64 = 2 * 2 * sparkplug_format::fixture::D as u64;
 
+/// A request that has ended holds nothing. The engine lets go of one just after its client has heard the end.
+async fn holds_nothing(rig: &Rig) {
+    let since = std::time::Instant::now();
+    loop {
+        let held = metric(&rig.metrics().await, "sparkplug_picture_request_bytes");
+        if held == Some(0.0) {
+            return;
+        }
+        assert!(since.elapsed() < STUCK, "requests that have ended still hold {held:?} bytes");
+        tokio::time::sleep(MS).await;
+    }
+}
+
 /// A session with one picture more each turn: the encoder reads that one, and never one of those before it, whether their
 /// rows are kept or not, for they are in the state that the last turn left.
 #[tokio::test]
@@ -544,7 +557,7 @@ async fn a_session_goes_on_past_any_number_of_pictures_and_each_is_read_once() {
                 assert_eq!(status, 200, "{path}, turn {n}: {v}");
                 assert_eq!(encoded(&rig), n as u64, "{path}, turn {n}, {picture_cache} bytes of rows");
             }
-            assert_eq!(metric(&rig.metrics().await, "sparkplug_picture_request_bytes"), Some(0.0), "a request that has ended holds nothing");
+            holds_nothing(&rig).await;
         }
     }
 }
@@ -686,7 +699,7 @@ async fn an_engine_that_has_lost_a_session_refuses_to_read_too_many_pictures_aga
     let events = rig.stream_of(CHAT, &streamed.to_string()).await;
     assert!(events.contains(want), "{events}");
     assert_eq!(encoded(&rig), 9);
-    assert_eq!(metric(&rig.metrics().await, "sparkplug_picture_request_bytes"), Some(0.0));
+    holds_nothing(&rig).await;
     // It is this request alone that was turned away.
     rig.complete(&other).await;
     rig.complete(&session(CHAT, 100..105)).await;

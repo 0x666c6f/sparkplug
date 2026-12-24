@@ -512,6 +512,12 @@ pub trait ModelArch: Send + Sync + 'static {
     fn needs_dense_kernels(&self) -> bool {
         false
     }
+    /// Whether every kernel of the program that reaches a slot's KV rows does it through the slot's page table
+    /// where the slot record has one ([`SpkSlotView::page_table`](crate::backend::SpkSlotView::page_table)). An
+    /// engine whose slots share a pool of pages opens for no other architecture.
+    fn reads_page_tables(&self) -> bool {
+        false
+    }
     /// The most slots one step program of this architecture advances (`StepShape::entries`); the
     /// engine forms no larger one, whatever the backend takes (`DeviceCaps::step_entries`). One that
     /// says nothing gets one slot at a time, because a program that overlooks `entries` would leave

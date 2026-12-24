@@ -22,6 +22,7 @@ use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::numerics::bf16_slice_to_f32;
 use sparkplug_core::reference::vision::VisionEncoderWeights;
 use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::state::KvPoolConfig;
 use sparkplug_core::testing::{scripted_generation, AfterLaunch, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
 use sparkplug_core::weights::{WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, RetentionLimits, Tokenizer};
@@ -71,6 +72,8 @@ pub struct EngineOptions {
     /// The bytes that the prefix cache has for checkpoints.
     pub checkpoints: u64,
     pub slots: u32,
+    /// The positions of the KV pool that the slots share; 0 where each has an arena.
+    pub kv_pool: u64,
     pub max_context: u32,
     pub max_concurrency: u32,
     pub queue_capacity: usize,
@@ -95,6 +98,7 @@ impl Default for EngineOptions {
             max_new_pictures: DEFAULT_MAX_NEW_PICTURES,
             checkpoints: 8 << 20,
             slots: 2,
+            kv_pool: 0,
             max_context: 1024,
             max_concurrency: 2,
             queue_capacity: 8,
@@ -147,7 +151,11 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
         open_pictures(&store, &mut reference, max_patches);
     }
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoints, turn_keep: 4 };
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference).unwrap().with_retention(o.retention);
+    let pool = match o.kv_pool {
+        0 => HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference),
+        positions => HostStatePool::shared(arch.state_geometry(), pool_cfg, KvPoolConfig::of(positions), &mut reference),
+    };
+    let pool = pool.unwrap().with_retention(o.retention);
     let mut backend = InterposedBackend::new(reference);
     if let Some(f) = o.pause_on {
         backend = backend.pause_on(f);

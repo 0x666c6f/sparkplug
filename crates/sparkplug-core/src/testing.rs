@@ -229,6 +229,9 @@ impl Backend for SharedBackend {
     fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
         self.0.lock().unwrap().prefill_fp8(scratch, bytes)
     }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.0.lock().unwrap().pages_named(arrays, names)
+    }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.0.lock().unwrap().copy(dst, src)
     }
@@ -315,6 +318,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         self.inner.demand_memory_stats()
+    }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.inner.pages_named(arrays, names)
     }
     fn max_window_rows(&self) -> u32 {
         self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
@@ -639,6 +645,9 @@ impl<B: Backend> Backend for DemandBackend<B> {
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         self.memory.stats()
     }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.inner.pages_named(arrays, names)
+    }
     fn free(&mut self, buf: Buf) {
         let mut books = self.memory.0.lock().unwrap();
         if let Some((held, chunks)) = books.held.remove(&buf.dev) {
@@ -895,7 +904,7 @@ impl PageOrder {
 
 /// A pool whose slots tell the kernels to find their rows through a page table (ADR-017, stage 1). The slots,
 /// their arenas and everything the pool does are the inner pool's: only the slot record differs, by the one
-/// table that all slots share. No engine is given this pool outside a test or a measurement.
+/// table that all slots share. No engine is given this pool outside a test.
 ///
 /// [`PageOrder::InOrder`] changes no address, so everything that works on the inner pool works on this one.
 /// With [`PageOrder::Shuffled`] the kernels write a position's rows where the table says, and what reads or
@@ -905,8 +914,6 @@ pub struct PageTabledPool {
     inner: Box<dyn StatePool>,
     table: Buf,
     entries: Vec<u32>,
-    /// A request's slot record names the table only if this file exists when the request is admitted.
-    only_while: Option<std::path::PathBuf>,
 }
 
 impl PageTabledPool {
@@ -917,15 +924,7 @@ impl PageTabledPool {
         let entries = order.table(pages);
         let table = backend.alloc((entries.len().max(1) * 4) as u64, MemClass::Control)?;
         backend.write(table.dev, &entries.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<u8>>())?;
-        Ok(PageTabledPool { inner, table, entries, only_while: None })
-    }
-
-    /// The table is in a slot record only while `file` exists, asked when a request is admitted: one engine then
-    /// serves requests with and without a table by turns, which is how two step times are compared closely.
-    /// For a table in order only: any other one puts the rows of the two kinds of request in different places.
-    pub fn only_while(mut self, file: std::path::PathBuf) -> Self {
-        self.only_while = Some(file);
-        self
+        Ok(PageTabledPool { inner, table, entries })
     }
 
     /// The table of every slot: entry `i` is the page of positions `[i << SPK_KV_PAGE_SHIFT, ..)`.
@@ -988,11 +987,7 @@ impl StatePool for PageTabledPool {
         self.inner.maintain(backend)
     }
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
-        let view = self.inner.slot_view(lease);
-        match &self.only_while {
-            Some(file) if !file.exists() => view,
-            _ => SpkSlotView { page_table: self.table.dev, ..view },
-        }
+        SpkSlotView { page_table: self.table.dev, ..self.inner.slot_view(lease) }
     }
     fn stats(&self) -> PoolStats {
         self.inner.stats()

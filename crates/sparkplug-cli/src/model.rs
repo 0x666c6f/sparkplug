@@ -12,8 +12,7 @@ use sparkplug_core::backend::Backend;
 use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, Event, HeadConfig, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::state::StatePool;
-use sparkplug_core::testing::{PageOrder, PageTabledPool};
+use sparkplug_core::state::KvPoolConfig;
 use sparkplug_core::{EngineError, HostStatePool, Limits, ModelArch, PoolConfig, ProfileResolution, RetentionLimits, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
@@ -43,6 +42,8 @@ pub type ProfileHandle = ();
 #[derive(Debug, Clone)]
 pub struct PoolArgs {
     pub slots: u32,
+    /// `--kv-pool`: the positions of the KV pool that the slots share; 0 where each has memory of its own.
+    pub kv_pool: u64,
     pub checkpoint_budget: u64,
     pub turn_keep: u32,
     /// `--anchor-interval`, `--fork-threshold` (ARCHITECTURE.md §8).
@@ -69,6 +70,7 @@ impl PoolArgs {
     pub fn single() -> PoolArgs {
         PoolArgs {
             slots: 1,
+            kv_pool: 0,
             checkpoint_budget: 256 << 20,
             turn_keep: 8,
             anchor_interval: 4096,
@@ -287,6 +289,7 @@ pub fn warn_of_forced(profile: &ProfileResolution) {
 /// is bound to its weights where they are, and here they have no place yet: that costs a millisecond.
 fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolArgs) -> Result<(Plan, Limits)> {
     let (arch, router, profile, max_context) = architecture(store, e)?;
+    wire::cache::kv_pool(p.kv_pool, e, arch.as_ref())?;
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
     let step = memory::step_size(arch.as_ref(), profile, backend.caps().step_entries, backend.max_program_rows());
     // What the backend says, not the flag: a device without such memory allocates the state whole.
@@ -438,28 +441,6 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Pla
     open_with(path, e, p, fits, &mut |backend, _| Ok(backend))
 }
 
-/// A switch for a measurement, and no option of the engine: with `SPARKPLUG_TEST_KV_PAGE_TABLE=in-order` every slot
-/// record names a page table that lists the slot's own arena in order (ADR-017, stage 1). The kernels then go through
-/// a table, and every row lies where it lies without one. `in-order@FILE` does so for the requests that are admitted
-/// while FILE exists, so that one engine can be timed with and without a table by turns. Anything else is refused.
-fn test_page_table(pool: Box<dyn StatePool>, capacity_tokens: u64, backend: &mut dyn Backend) -> Result<Box<dyn StatePool>> {
-    let value = std::env::var("SPARKPLUG_TEST_KV_PAGE_TABLE").unwrap_or_default();
-    let file = match value.as_str() {
-        "" => return Ok(pool),
-        "in-order" => None,
-        v => match v.strip_prefix("in-order@") {
-            Some(file) if !file.is_empty() => Some(file),
-            _ => return Err(Fail::usage(format!("SPARKPLUG_TEST_KV_PAGE_TABLE={v}: `in-order`, or `in-order@FILE`"))),
-        },
-    };
-    tracing::warn!("SPARKPLUG_TEST_KV_PAGE_TABLE={value}: slot records name a page table in order, for a measurement of ADR-017 stage 1");
-    let tabled = PageTabledPool::new(pool, capacity_tokens, PageOrder::InOrder, backend)?;
-    Ok(Box::new(match file {
-        Some(file) => tabled.only_while(file.into()),
-        None => tabled,
-    }))
-}
-
 /// What stands between an engine and its backend: it is given the backend with the weights placed on it, and the
 /// engine runs on what it returns.
 pub type Wrap<'a> = dyn FnMut(Box<dyn Backend>, &MmapStore) -> Result<Box<dyn Backend>> + 'a;
@@ -510,9 +491,12 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let geometry = arch.state_geometry();
     let t = Instant::now();
-    let slots = HostStatePool::new(geometry, pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold).with_retention(p.retention);
+    let slots = match wire::cache::kv_pool(p.kv_pool, e, arch.as_ref())? {
+        Some(shared) => HostStatePool::shared(geometry, pool_cfg, shared, backend.as_mut())?,
+        None => HostStatePool::new(geometry, pool_cfg, backend.as_mut())?,
+    };
+    let slots = slots.with_policy(p.anchor_interval, p.fork_threshold).with_retention(p.retention);
     let (pool, caches) = wire::cache::pool(slots, e, ssd, backend.as_mut())?;
-    let pool = test_page_table(pool, pool_cfg.capacity_tokens, backend.as_mut())?;
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");
@@ -520,14 +504,14 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
-        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}{}{}",
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}{}{}",
         gib(payload),
         gib(load.device_bytes),
         gib(load.pinned_bytes),
         gib(from_page_cache),
         if load.mlocked_bytes > 0 { format!(", {:.3} locked", gib(load.mlocked_bytes)) } else { String::new() },
         p.slots,
-        max_context,
+        if p.kv_pool > 0 { format!("of up to {max_context} in one pool of {}", ps.pages.total as u64 * KvPoolConfig::PAGE) } else { format!("× {max_context}") },
         gib(ps.kv_bytes_reserved),
         if plan.on_demand > 0 { format!(" and {:.3} GiB of it committed (on demand)", gib(ps.kv_bytes_committed)) } else { String::new() },
         gib(ps.ring_bytes),

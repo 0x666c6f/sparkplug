@@ -48,7 +48,8 @@ a previous one.
   supersede this sentence. It is proposed, and nothing of it runs in the engine: #122 brought its allocator and
   K11 and K12 for the CPU that read through a page table, beside today's path. This sentence stands until the
   gates of that ADR are met. Its first stage has met its own since: the device kernels read through a table
-  that only tests give, and the engine has arenas as before.)
+  that only tests give, and the engine has arenas as before. Since its second stage `serve --kv-pool` has the pool in
+  place of the arenas. It is off by default, so this sentence says what the engine does unless it is told otherwise.)
 - **Retention.** Tail: 2 per slot, never evicted while the slot lives. Turn: last 8 turns per slot.
   Anchor: every 4,096 tokens. One budget (default 4 GiB, 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]`);
   eviction begins with the least recently used slot, and there with turn checkpoints, then anchors, the finest

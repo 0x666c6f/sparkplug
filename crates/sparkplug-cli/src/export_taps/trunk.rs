@@ -312,6 +312,9 @@ impl Backend for TapBackend {
     fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> std::result::Result<bool, BackendError> {
         self.inner.prefill_fp8(scratch, bytes)
     }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.inner.pages_named(arrays, names)
+    }
     fn has_dense_kernels(&self) -> bool {
         self.inner.has_dense_kernels()
     }

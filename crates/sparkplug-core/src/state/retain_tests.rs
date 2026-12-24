@@ -91,6 +91,7 @@ impl Rig {
             let len = self.p.prefill_pass_rows(&lease, s, 8_192);
             let positions = self.p.wanted_checkpoints(&lease, s, len).positions(s);
             self.p.absorb_checkpoints(&mut lease, &positions, &mut self.b).unwrap();
+            self.p.ensure_kv(&lease, s + len as Position, &mut self.b).unwrap();
             self.p.commit(&mut lease, &prompt[s as usize..(s + len as Position) as usize], s + len as Position);
             s += len as Position;
         }
@@ -103,6 +104,7 @@ impl Rig {
         let mut n = prompt.len() as Position;
         for &t in &answer[..answer.len().saturating_sub(1)] {
             n += 1;
+            self.p.ensure_kv(&lease, n, &mut self.b).unwrap();
             self.p.commit(&mut lease, &[t], n);
             if n % 64 == 0 {
                 self.p.store_checkpoint(&mut lease, n, CheckpointKind::Tail, 0, &mut self.b).unwrap();

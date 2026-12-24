@@ -192,6 +192,11 @@ impl Tree {
         second.is_some_and(|strip| self[ROOT].children.iter().any(|&c| self.child(c, strip).is_some()))
     }
 
+    /// The history of `from` is that of `to` from now on, which had none, and the other way round.
+    pub fn carry(&mut self, from: SlotId, to: SlotId) {
+        self.paths.swap(from as usize, to as usize);
+    }
+
     /// The nodes of a slot's history.
     pub fn path(&self, slot: SlotId) -> &[NodeId] {
         &self.paths[slot as usize]

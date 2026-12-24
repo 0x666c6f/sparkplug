@@ -225,6 +225,11 @@ All notable changes to this project are documented in this file. The format is b
   requests take and may take, and the settings that they go by. The two have rows of their own in the plan of memory, and
   the row of the process's memory (`host_anon`) has the rest. `/debug/config` has these settings, and `/metrics` has them as
   `picture_…` gauges, with `picture_request_bytes` for what requests hold now.
+- `serve --kv-pool POSITIONS`, off by default: the slots share one pool of KV memory instead of having memory for
+  `--max-context` tokens each. A prefix that conversations have in common is held once, and a conversation stays when its
+  slot goes to another one, until its pages are needed. A request waits while the pool has no room for it, `doctor`
+  counts the pool, and `/metrics` says what is in it (`kv_pool_*`). The tokens are the same either way
+  ([ADR-017](docs/ADRs/ADR-017-shared-paged-kv-pool.md) §14).
 
 ### Changed
 

@@ -8,8 +8,9 @@ use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use common::{code, exchange, http_get_with, http_post, long_answer, run, s, status, stderr, stdout, Server};
+use common::{chat, code, exchange, http_get_with, http_post, long_answer, metric, run, s, status, stderr, stdout, Server};
 use serde_json::{json, Value};
+use sparkplug_core::state::KvPoolConfig;
 use sparkplug_diag::part;
 
 const SIGTERM: i32 = 15;
@@ -421,4 +422,43 @@ fn viewers_that_do_not_read_hold_up_neither_a_request_nor_the_end() {
         .collect();
     // The wait for other connections that do not end is 2 s.
     assert!(ended_in.iter().min().unwrap() < &Duration::from_millis(1_500), "{ended_in:?}");
+}
+
+/// `--kv-pool` (ADR-017): the page has the pages of the pool as `/metrics` has them. What two conversations have in
+/// common counts once, and what is kept without a request is the pool's and no slot's.
+#[test]
+fn the_page_shows_the_pool_that_the_slots_share() {
+    let srv = Server::start(&["--dashboard", "--max-concurrency", "2", "--kv-pool", "2048"]);
+    let common = "A tiny model reads the text and writes it back. ".repeat(17);
+    let prompts = ["One.", "Another one."].map(|end| chat(&srv, &format!("{common}{end}")).1);
+    assert!(prompts.iter().all(|&n| n > 256), "{prompts:?}: a page in common");
+    let shown = |name: &str| format!("sparkplug_kv_pool_pages{name}");
+    let of = |snapshot: &Value, name: &str| snapshot["series"][shown(name)].as_f64().map(|n| n as u64);
+    let mut snapshot = Value::Null;
+    until("the page has read /metrics since the last answer", || {
+        snapshot = json_of(&srv, "/v1/telemetry/snapshot");
+        of(&snapshot, "_shared") > Some(0) && snapshot["frame"]["load"]["active"] == 0
+    });
+    let page = srv.get("/metrics").1;
+    for name in ["", "_free", "_used", "_shared", "_idle"] {
+        assert_eq!(of(&snapshot, name).map(|n| n as f64), metric(&page, &shown(name)), "{name}");
+    }
+    let used = of(&snapshot, "_used").unwrap();
+    assert_eq!((of(&snapshot, ""), of(&snapshot, "_free"), of(&snapshot, "_idle")), (Some(8), Some(8 - used), Some(used)));
+
+    let engine = &snapshot["engine"];
+    let bytes = |name: &str| engine[name].as_u64().unwrap();
+    let kv = |memory: &Value| memory["rows"].as_array().unwrap().iter().find(|row| row["id"] == "kv").unwrap().clone();
+    let row = kv(&snapshot["frame"]["memory"]);
+    let (a_page, tables) = (256 * bytes("kv_bytes_per_token"), KvPoolConfig::table_bytes(2, 1024));
+    assert_eq!((row["used_bytes"].as_u64(), row["reserved_bytes"].as_u64()), (Some(used * a_page), Some(8 * a_page + tables)));
+    let planned = metric(&page, "sparkplug_memory_plan_bytes{part=\"slots\"}").unwrap() as u64;
+    assert_eq!(row["reserved_bytes"].as_u64(), Some(planned - 2 * bytes("ring_bytes_per_slot")), "as the plan of the start has it");
+    let slots = snapshot["frame"]["memory"]["slots"].as_array().unwrap();
+    assert!(slots.len() == 2 && slots.iter().all(|slot| slot["kv_bytes"] == 0 && slot["request"].is_null()), "{slots:?}");
+
+    let ledger = json_of(&srv, "/debug/memory");
+    assert_eq!(kv(&ledger["memory"])["used_bytes"], row["used_bytes"]);
+    assert_eq!(ledger["one_more_slot_bytes"].as_u64(), Some(bytes("ring_bytes_per_slot") + KvPoolConfig::table_bytes(3, 1024) - tables));
+    assert_eq!(json_of(&srv, "/debug/config")["engine"]["kv_pool"], 2048);
 }

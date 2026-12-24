@@ -694,6 +694,7 @@ test('one more slot costs its KV and its state, and leaves a twentieth free', ()
   assert.equal(app.roomForSlots(engine, { ...frame.memory, available_bytes: 1e9 }).more, 0);
   assert.equal(app.roomForSlots(engine, { ...frame.memory, vram: { total_bytes: 24e9, free_bytes: 3e9 } }).more, 2, 'on a discrete GPU its own memory counts');
   assert.equal(app.roomForSlots({ kv_bytes_per_slot: 0, ring_bytes_per_slot: 0 }, frame.memory).more, null);
+  assert.deepEqual(app.roomForSlots(engine, frame.memory, {}), { cost: 113_639_424, more: 520 }, 'one that shares a pool brings no KV of its own');
 });
 
 test('who took the memory that is short', () => {

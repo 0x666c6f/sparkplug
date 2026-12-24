@@ -14,6 +14,9 @@
 //! below every number, and K12 reads nothing there, as if they had not been selected. The reference backend
 //! refuses such a call, so those tests hold the device to what a slot without a table computes.
 //!
+//! The last tests are engines on the tiny model: over slots that have a table each, and over one pool that all of
+//! them share, with the prefix cache on.
+//!
 //! Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
@@ -31,7 +34,7 @@ use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes};
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::state::{CachePolicy, StatePool};
+use sparkplug_core::state::{CachePolicy, KvPoolConfig, StatePool};
 use sparkplug_core::testing::{PageOrder, PageTabledPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::TensorFormat;
@@ -61,6 +64,8 @@ struct Geo {
     d: usize,
     /// Pages of a slot.
     pages: usize,
+    /// Rows the scores scratch holds, and so the most that a launch scores together.
+    score_rows: u32,
 }
 
 impl Geo {
@@ -82,12 +87,14 @@ impl Geo {
 }
 
 /// NemoChonk-Nano's: K12 on the tensor core, a scan span of 256 positions, a top-k of 2,048.
-const NANO: Geo = Geo { name: "nano", qh: 16, hd: 256, ih: 4, idim: 128, topk: 2048, d: 3072, pages: 12 };
+const NANO: Geo = Geo { name: "nano", qh: 16, hd: 256, ih: 4, idim: 128, topk: 2048, d: 3072, pages: 12, score_rows: SCORE_ROWS };
+/// The same with room for the groups of a prefill pass: from 32 rows on, K11 scores them with another kernel, one page an item.
+const PASS: Geo = Geo { name: "nano, a prefill pass", score_rows: 64, ..NANO };
 /// A head dimension of two scale groups, the second of 32: K12 without the tensor core. A top-k of more than a
 /// page, so that rows which see everything read across a page boundary too.
-const SHORT: Geo = Geo { name: "short groups", qh: 3, hd: 160, ih: 2, idim: 16, topk: 300, d: 64, pages: 6 };
+const SHORT: Geo = Geo { name: "short groups", qh: 3, hd: 160, ih: 2, idim: 16, topk: 300, d: 64, pages: 6, score_rows: SCORE_ROWS };
 /// Keys of 164 bytes: the scan takes 128 positions at a time, two items a page.
-const WIDE: Geo = Geo { name: "wide keys", qh: 2, hd: 64, ih: 2, idim: 160, topk: 200, d: 128, pages: 4 };
+const WIDE: Geo = Geo { name: "wide keys", qh: 2, hd: 64, ih: 2, idim: 160, topk: 200, d: 128, pages: 4, score_rows: SCORE_ROWS };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -252,7 +259,7 @@ impl<'a, B: Backend> Rig<'a, B> {
             head_w: put(b, &vec![0u8; all * g.ih as usize * 4], MemClass::Scratch),
             x_ln: put(b, &vec![0u8; all * d * 2], MemClass::Scratch),
             sel: put(b, &vec![0u8; all * topk * 4], MemClass::Scratch),
-            scores: put(b, &vec![0u8; SCORE_ROWS as usize * g.capacity() * 4], MemClass::Scratch),
+            scores: put(b, &vec![0u8; g.score_rows as usize * g.capacity() * 4], MemClass::Scratch),
             attn: put(b, &vec![0u8; all * g.attn_row()], MemClass::Scratch),
             attn_split: put(b, &vec![0u8; all * g.attn_row()], MemClass::Scratch),
             parts: put(b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch),
@@ -312,7 +319,7 @@ impl<'a, B: Backend> Rig<'a, B> {
             idx_dim: g.idim,
             scores: self.scores,
             scores_stride: g.capacity() as u32,
-            scores_rows: SCORE_ROWS,
+            scores_rows: g.score_rows,
             ..Default::default()
         }
     }
@@ -542,7 +549,7 @@ fn one_slot<B: Backend>(b: &mut B, g: Geo, layout: Layout) -> (Outcome, bool) {
 
 #[test]
 fn a_slot_through_a_table_stores_selects_and_attends_as_without_one() {
-    for g in [NANO, SHORT, WIDE] {
+    for g in [NANO, PASS, SHORT, WIDE] {
         let mut b = CudaBackend::new().expect("backend");
         let (flat, _) = one_slot(&mut b, g, Layout::Flat);
         let (n, rows) = (prefill_end(&g), one_slot_rows(&g));
@@ -805,8 +812,8 @@ fn a_page_that_is_not_mapped_is_neither_written_nor_read() {
 
 /// The tiny model end to end: an engine whose slot records name a table, in order and shuffled, emits the
 /// tokens of one whose records name none. Four requests side by side, prompts over a page boundary and far over
-/// the model's top-k of 16, with and without drafts. Nothing is shared between the requests: what copies rows
-/// between slots by position on the host knows no table yet.
+/// the model's top-k of 16, with and without drafts. Nothing is shared between the requests: these slots have an
+/// arena each, and rows are copied between those by position.
 #[test]
 fn an_engine_over_tabled_slots_emits_the_tokens_of_one_without() {
     const CAPACITY: u64 = 1024;
@@ -863,6 +870,77 @@ fn an_engine_over_tabled_slots_emits_the_tokens_of_one_without() {
                 let (engine, tokenizer) = open(Some(order), recipe);
                 let got = run(&engine, &tokenizer, k);
                 assert_eq!(got, want, "{} with K {k:?}, tables {order:?}", recipe.name());
+            }
+        }
+    }
+}
+
+/// The same model over one pool of pages that the slots share (`--kv-pool`): conversations that go on, requests
+/// that have a text in common and part in the middle of a page, and prompts that come again, all of it four at
+/// a time and with the prefix cache on. The tokens are those of slots with an arena each, in a pool that keeps every
+/// conversation and in one with room for two, where requests wait and the conversations of others go.
+#[test]
+fn an_engine_over_one_pool_emits_the_tokens_of_one_with_arenas() {
+    const CAPACITY: u64 = 1024;
+    let open = |pages: Option<u64>, recipe: RecipeId| -> (Engine, Tekken) {
+        let mut backend: Box<dyn Backend> = Box::new(CudaBackend::new().expect("backend"));
+        let store = Arc::new(MemStore::from_bytes(common::artifact(recipe)).unwrap());
+        let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
+        let arch = arch_with_window(store.as_ref(), &RouterConfig::default(), WindowLimits::V1).unwrap();
+        let (geom, cfg) = (arch.state_geometry(), PoolConfig { slots: 4, capacity_tokens: CAPACITY, checkpoint_budget: 64 << 20, turn_keep: 8 });
+        let pool = match pages {
+            None => HostStatePool::new(geom, cfg, backend.as_mut()),
+            Some(pages) => HostStatePool::shared(geom, cfg, KvPoolConfig::of(pages * KvPoolConfig::PAGE), backend.as_mut()),
+        };
+        let cfg = EngineConfig { max_context: CAPACITY as _, queue_capacity: 8, ..Default::default() };
+        (Engine::open(cfg, EngineParts { arch, weights: store, backend, pool: Box::new(pool.unwrap()) }).unwrap(), tokenizer)
+    };
+    let run = |engine: &Engine, tokenizer: &Tekken, k: Option<u8>| -> Vec<Vec<TokenId>> {
+        let text = |text: &str, n: usize| {
+            let mut prompt = vec![1];
+            tokenizer.encode(&text.repeat(80), &mut prompt);
+            prompt.truncate(n);
+            assert_eq!(prompt.len(), n);
+            prompt
+        };
+        let at_once = |prompts: &[Vec<TokenId>]| -> Vec<Vec<TokenId>> {
+            let ask = |p: &Vec<TokenId>| engine.submit(GenerateRequest { k, ignore_eos: true, ..GenerateRequest::greedy(p.clone(), 60) }).unwrap();
+            let streams: Vec<_> = prompts.iter().map(ask).collect();
+            let answer = |events: Vec<Event>| {
+                assert!(matches!(finish_reason(&events), Some(FinishReason::Length)), "{events:?}");
+                emitted_tokens(&events)
+            };
+            streams.into_iter().map(|s| answer(s.collect_blocking())).collect()
+        };
+        let first = [
+            text("The quick brown fox jumps over the lazy dog. ", 230),
+            text("A tiny model reads the text and writes it back. ", 300),
+            text("Pages of two hundred and fifty-six positions. ", 517),
+            text("One pool for all slots, and a table for each. ", 40),
+        ];
+        let said = at_once(&first);
+        // One goes on where it was; three have the longest text in common and part from it in the middle of its
+        // third page.
+        let next = |of: usize, more: &str| [&first[of][..], &said[of][..], &text(more, 30)[1..]].concat();
+        let about = |more: &str| [&first[2][..], &text(more, 20)[1..]].concat();
+        let second = [next(1, "And then? "), about("Who wrote it? "), about("What is it for? "), about("Why so many? ")];
+        let then = at_once(&second);
+        [said, then, at_once(&first), at_once(&second)].concat()
+    };
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        for k in [Some(0), None] {
+            let (flat, tokenizer) = open(None, recipe);
+            let want = run(&flat, &tokenizer, k);
+            assert!(want.iter().all(|t| t.len() == 60));
+            drop(flat);
+            for pages in [64, 9] {
+                let (engine, tokenizer) = open(Some(pages), recipe);
+                let got = run(&engine, &tokenizer, k);
+                let (st, what) = (engine.stats(), format!("{} with K {k:?}, a pool of {pages} pages", recipe.name()));
+                assert_eq!(got, want, "{what}");
+                assert!(st.kv_pages.copies > 0, "{what}: nobody parted in the middle of a page: {st:?}");
+                let tight = pages == 9;
+                assert_eq!((st.waited_for_pages > 0, st.kv_pages.evicted > 0, st.ended_for_pages), (tight, tight, 0), "{what}: {st:?}");
             }
         }
     }

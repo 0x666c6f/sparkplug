@@ -330,6 +330,28 @@ async fn a_request_that_the_verdict_overtakes_hears_of_it() {
     }
 }
 
+/// A request that waits for pages of the pool that the slots share waits like one in the queue, and is told at once as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_also_ends_a_request_that_waits_for_pages() {
+    // The first conversation is promised all pages there are.
+    let rig = real(server_config(), EngineOptions { kv_pool: 1024, pause_on: Some(decode_start()), ..Default::default() });
+    let way = ("/v1/completions", false);
+    let works = post(&rig, way, "a", 8);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let waits = post(&rig, way, "b", 8);
+    until("it is in the queue", || rig.engine.stats().queued == 1).await;
+    rig.gate.release();
+    until("there are no pages for it", || rig.engine.stats().waited_for_pages == 1).await;
+
+    rig.state.guard().close();
+    let (status, body) = waits.await.unwrap();
+    ended_with("shutting_down", way, status, &body);
+    assert!(!works.is_finished());
+    rig.gate.open();
+    assert_eq!(works.await.unwrap().0, StatusCode::OK, "it has its slot, and time");
+}
+
 /// A server that shuts down tells those who wait at once, lets the others finish, and ends them when it has waited
 /// long enough. The engine is not stopped with them: it still has something to save, and an answer to give.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
