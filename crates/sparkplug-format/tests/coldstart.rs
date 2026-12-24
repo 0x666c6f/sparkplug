@@ -10,7 +10,7 @@ use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorRole, Weigh
 use sparkplug_core::{RecipeId, Tokenizer};
 use sparkplug_format::checksum::{blake3, crc32c};
 use sparkplug_format::fixture::{self, Scale};
-use sparkplug_format::reader::{MlockPolicy, OpenOptions, Validation};
+use sparkplug_format::reader::{MlockPolicy, OpenOptions, Validation, ROOM_BESIDE};
 use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{verify, Artifact, FormatError, MemStore, MmapStore, ResidencyPolicy, Tekken};
 
@@ -110,6 +110,19 @@ fn resident(addr: u64, bytes: u64) -> (usize, usize) {
     (vec.iter().filter(|&&v| v & 1 == 1).count(), pages)
 }
 
+/// Whether a page of `[addr, addr + bytes)` is in a part of a mapping that is locked in memory (`lo` of its `VmFlags`).
+fn locked(addr: u64, bytes: u64) -> bool {
+    let mut inside = false;
+    std::fs::read_to_string("/proc/self/smaps").unwrap().lines().any(|line| {
+        let first = line.split_whitespace().next().unwrap_or("");
+        let ends = first.split_once('-').and_then(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)));
+        if let Some((from, to)) = ends {
+            inside = from < addr + bytes && to > addr;
+        }
+        inside && first == "VmFlags:" && line.split_whitespace().any(|f| f == "lo")
+    })
+}
+
 /// The host tier's load: every stage is timed, the payload is populated from a shared queue of
 /// chunks, and the report is consistent with itself.
 #[test]
@@ -179,6 +192,18 @@ struct FlakyDevice {
     inner: ReferenceBackend,
     damaged: usize,
     copies: usize,
+    /// The copy, counted from 0, that the device refuses.
+    refuses: Option<usize>,
+    /// Another mapping of the file: address and bytes. Of each copy, `launches` has its bytes and the pages of the
+    /// file in memory when it began, and whether its own pages were locked.
+    watch: Option<(u64, u64)>,
+    launches: Vec<(u64, usize, bool)>,
+}
+
+impl FlakyDevice {
+    fn new(damaged: usize) -> FlakyDevice {
+        FlakyDevice { inner: ReferenceBackend::new(), damaged, copies: 0, refuses: None, watch: None, launches: vec![] }
+    }
 }
 
 impl Backend for FlakyDevice {
@@ -188,6 +213,12 @@ impl Backend for FlakyDevice {
         Some(SpkDeviceInfo { pageable_memory_access: 1, pageable_uses_host_page_tables: 1, ..info })
     }
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        if let Some((addr, len)) = self.watch {
+            self.launches.push((bytes, resident(addr, len).0, locked(src, bytes)));
+        }
+        if self.refuses == Some(self.copies) {
+            return Err(BackendError::Device("refused".into()));
+        }
         // SAFETY: the loader passes a range of its own mapping.
         let mut data = unsafe { std::slice::from_raw_parts(src as *const u8, bytes as usize) }.to_vec();
         if self.copies < self.damaged {
@@ -249,7 +280,7 @@ fn a_damaged_device_copy_is_repeated_and_then_refused() {
     let path = tiny(dir.path());
     let opts = OpenOptions { residency: ResidencyPolicy::Device, ..OpenOptions::default() };
     let sections = |damaged: usize| {
-        let mut device = FlakyDevice { inner: ReferenceBackend::new(), damaged, copies: 0 };
+        let mut device = FlakyDevice::new(damaged);
         let opened = MmapStore::open_on(&path, opts, &mut device);
         (opened, device)
     };
@@ -369,4 +400,131 @@ fn inflate_writes_a_conforming_scaled_artifact() {
         assert_eq!(a.tensor(TensorRole::HeadInt4, None).unwrap().host, b.tensor(TensorRole::HeadInt4, None).unwrap().host);
         assert_eq!(Tekken::from_store(&b).unwrap().vocab_size(), fixture::VOCAB as u32);
     }
+}
+
+/// An artifact with two sections of 70 MiB more, which are holes: no page of them is in memory before somebody reads it.
+fn with_holes(dir: &Path) -> std::path::PathBuf {
+    let scaled = dir.join("scaled.splug");
+    fixture::inflate(&tiny(dir), &scaled, Scale { index_bytes: 4 << 20, extra_sections: 2, extra_section_bytes: 70 << 20, materialize: false }).unwrap();
+    scaled
+}
+
+/// A file and its copy do not always fit into memory side by side. So the pages are read in only a little ahead of their
+/// copy, 64 MiB in a launch, and not all at first: then they were gone again, and the copies waited for the drive.
+#[test]
+fn the_file_is_read_in_only_a_little_ahead_of_its_copy() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    let file = std::fs::File::open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    // SAFETY: a new read-only mapping of a file that nobody changes; it stays until the process ends.
+    let addr = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&file), 0) };
+    assert_ne!(addr, libc::MAP_FAILED);
+    let before = resident(addr as u64, len).0;
+    assert!((before as u64) < 16 * MIB / 4096, "{before} pages of the holes were in memory before the load");
+    for threads in [8, 1] {
+        assert!(sparkplug_format::pagecache::drop_file(&file));
+        let mut device = FlakyDevice { watch: Some((addr as u64, len)), ..FlakyDevice::new(0) };
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, populate_threads: threads, populate_ahead: 0, ..OpenOptions::default() };
+        let (store, rep) = MmapStore::open_on(&path, opts, &mut device).unwrap();
+        // The last bytes of a section, fewer than 16, are written.
+        let rest = rep.device_bytes - device.launches.iter().map(|l| l.0).sum::<u64>();
+        assert!(rest < 16 * device.launches.len() as u64, "{threads} threads: {rest} bytes were not copied");
+        let mut copied = 0;
+        for (k, &(bytes, pages, _)) in device.launches.iter().enumerate() {
+            assert!(bytes <= 64 * MIB, "{threads} threads: launch {k} reads {bytes} bytes");
+            // What was copied, this chunk, and the index region with the small sections.
+            let most = copied + bytes + 16 * MIB;
+            assert!(
+                pages as u64 * 4096 <= most,
+                "{threads} threads: {pages} pages in memory at launch {k}, which is {} bytes ahead",
+                pages as u64 * 4096 - copied
+            );
+            copied += bytes;
+        }
+        assert!(device.launches.len() > 4);
+        drop(store);
+    }
+}
+
+/// Where memory is short, what a launch reads stays in it until it was copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids
+/// that. A GPU that waits for a page from the drive cannot turn to another program, and the driver ends a load that keeps it
+/// waiting for 4 s.
+#[test]
+fn what_is_about_to_be_copied_is_locked_until_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    // SAFETY: a record of two integers, which the call fills.
+    let limit = unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l), 0);
+        l.rlim_cur
+    };
+    for (mlock, available, damaged) in [(MlockPolicy::Auto, 0, 0), (MlockPolicy::Auto, 0, 1), (MlockPolicy::Off, 0, 0), (MlockPolicy::Auto, u64::MAX, 0)] {
+        let mut device = FlakyDevice { watch: Some((0, 0)), ..FlakyDevice::new(damaged) };
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, mlock, available: Some(available), populate_ahead: 0, ..OpenOptions::default() };
+        let (store, _) = MmapStore::open_on(&path, opts, &mut device).unwrap();
+        let wanted = mlock != MlockPolicy::Off && available == 0;
+        for (k, &(bytes, _, held)) in device.launches.iter().enumerate() {
+            // One chunk is read in while the one before it is copied. A lower limit has room for small chunks only, and how many
+            // of them depends on what is locked at that moment.
+            let right = if !wanted || bytes > limit { !held } else { held || limit < 256 << 20 };
+            assert!(right, "launch {k} of {bytes} bytes, locked: {held}, {mlock:?}, limit {limit}, {available} bytes available, {damaged} damaged copies");
+        }
+        assert!(!locked(store.bytes().as_ptr() as u64, store.bytes().len() as u64), "{mlock:?}: something is still locked");
+    }
+}
+
+/// Where memory has no room for the file beside its copy, the loader gives back what it has copied, and no more than is
+/// missing. The kernel would take the pages that were used longest ago, and those are copied next.
+#[test]
+fn what_was_copied_makes_room_for_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    let load = |available: u64, drop_page_cache: bool| {
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, available: Some(available), drop_page_cache, ..OpenOptions::default() };
+        let (store, rep) = MmapStore::open_on(&path, opts, &mut FlakyDevice::new(0)).unwrap();
+        let base = store.bytes().as_ptr() as u64;
+        let sections = store.artifact().sections.iter().filter(|s| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta()));
+        let there: Vec<(u64, (usize, usize))> = sections.map(|s| (s.bytes, resident(base + s.offset, s.bytes))).collect();
+        (there, rep.device_bytes)
+    };
+    // The kernel gives a piece of 2 MiB back as a whole or not at all, so only the two sections of 70 MiB say something.
+    let large = |bytes: u64| bytes > 64 << 20;
+    let (all, bytes) = load(u64::MAX, false);
+    assert_eq!(all.iter().filter(|s| large(s.0)).count(), 2);
+    let small: u64 = all.iter().take_while(|s| !large(s.0)).map(|s| s.0).sum();
+    for (missing, drop_page_cache) in [(0, false), (small, false), (small + 1, false), (bytes, false), (0, true)] {
+        let (there, _) = load(2 * bytes + ROOM_BESIDE - missing, drop_page_cache);
+        let mut to_go = if drop_page_cache { bytes } else { missing };
+        for (k, &(bytes, (pages, of))) in there.iter().enumerate() {
+            let as_it_should = if to_go > 0 { pages < of / 10 } else { pages == of };
+            assert!(as_it_should || !large(bytes), "{missing} bytes are missing, {to_go} of them before section {k}: {pages} of its {of} pages are there");
+            to_go = to_go.saturating_sub(bytes);
+        }
+    }
+}
+
+/// A load that fails while threads still wait to read on ends, with the reason.
+#[test]
+fn a_load_that_fails_with_the_file_half_read_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    let opts = OpenOptions { residency: ResidencyPolicy::Device, populate_ahead: 0, ..OpenOptions::default() };
+    let mut device = FlakyDevice { refuses: Some(1), ..FlakyDevice::new(0) };
+    let refused = MmapStore::open_on(&path, opts, &mut device).map(|_| ());
+    assert!(matches!(&refused, Err(FormatError::Device(m)) if m.contains("refused")), "{refused:?}");
+    assert_eq!(device.inner.mem().allocated_bytes(), 0);
+
+    // The file gets shorter behind the reader's back: an error of the file, not a signal.
+    let (prepared, rep) = MmapStore::prepare(&path, &opts).unwrap();
+    let sections = prepared.section_ranges();
+    let cut = sections.iter().map(|(_, addr, _)| addr - prepared.bytes().as_ptr() as u64).max().unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
+    let mut device = FlakyDevice::new(0);
+    let short = prepared.place_on(opts, &mut device, rep).map(|_| ());
+    assert!(matches!(&short, Err(FormatError::Io(m)) if m.contains("MADV_POPULATE_READ")), "{short:?}");
+    assert!(device.copies > 2, "it had taken memory for several sections");
+    assert_eq!(device.inner.mem().allocated_bytes(), 0);
 }

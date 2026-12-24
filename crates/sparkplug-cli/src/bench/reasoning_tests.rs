@@ -13,7 +13,7 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::scripted_generation;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
+use sparkplug_core::{CachePolicy, HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{fixture, MemStore, Tekken};
 use sparkplug_server::{AppState, ServerConfig, TokenSource};
 
@@ -126,8 +126,9 @@ impl TokenSource for Reasoner {
             self.cut(&ids, separator, limit);
         }
         // Only in answers that are held against others from their first token to their last, which one with a stop string
-        // is not: the sampled ones and those in one piece. And only once the client knows the answer.
-        if limit == 24 {
+        // is not: the sampled ones and those in one piece. And only once the client knows the answer. What the client asks
+        // again without the cache, to look a difference up, is held against nothing.
+        if limit == 24 && req.cache != CachePolicy::Bypass {
             let mut given = self.given.lock().unwrap();
             let given = given.entry(key).or_default();
             *given += 1;

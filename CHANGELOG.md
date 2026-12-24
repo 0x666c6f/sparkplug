@@ -653,6 +653,16 @@ All notable changes to this project are documented in this file. The format is b
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 - With `--vision`, a long conversation that was read anew had every picture encoded again once its pictures took more than
   `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
+- A start with the 4-bit artifact took up to a minute, and now and then one failed with `spk_rt_stream_read: … an illegal
+  memory access`, most likely for the same reason. The whole file was read into memory beside the device's copy. A DGX Spark
+  does not have room for both, so pages were gone again before they were copied, and the GPU waited for the drive. It
+  cannot turn to another program meanwhile, such as the remote desktop, and the driver ends a load that keeps one waiting
+  for 4 s (Xid 109). The file is now read in at most 2 GiB ahead of its copy. Where memory is short those pages are locked
+  until they are copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it, and what was copied first makes room.
+- `sparkplug bench --suite soak` no longer fails a healthy server because two tokens were as good as equally likely. What the
+  prefix cache had of a prompt can decide between those (invariant I8), and with the 4-bit artifact three of the suite's
+  own prompts have such a place: 47 of 6,337 answers were called violations. A difference is now looked up without the
+  cache, and counted as `answers_undecided` if the model does not decide it. Any other is a violation as before.
 - The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
   `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
 

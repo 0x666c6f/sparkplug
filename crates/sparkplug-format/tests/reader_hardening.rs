@@ -696,7 +696,7 @@ fn a_load_that_fails_for_another_reason_gives_back_all_it_took() {
         let mut device = Device::new(true);
         let e = store.place_on(tier(policy), &mut device, report).map(|_| ()).expect_err("most of the file is gone");
         assert!(matches!(&e, FormatError::Io(m) if m.contains(says)), "{e}");
-        assert_eq!(device.calls.borrow()[&Call::Alloc], 5, "{policy:?}: it had taken memory for all sections");
+        assert!(device.calls.borrow()[&Call::Alloc] > 0, "{policy:?}: it had taken memory");
         assert!(device.holds_nothing(), "{policy:?}: {} buffers are lost", device.buffers.len());
     }
 }

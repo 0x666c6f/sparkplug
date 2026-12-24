@@ -5,9 +5,9 @@ Both clients work with a Sparkplug server as their only model. Claude Code speak
 
 What this page says was run with Claude Code 2.1.354 and codex-cli 0.178.0 in their non-interactive modes (`claude -p`,
 `codex exec`), against the real server code with scripted answers in the place of the model (see the end of this page). Both
-read two files, repaired one, ran a check and said what it printed. **Neither has been tried with the real model yet**: how
-well it uses their tools, and how fast, is not known. All numbers here are `[MEASURED-CPU]` from these runs. The tokens were
-counted with another vocabulary of the same kind (`tekken`), so the model's own counts differ somewhat.
+read two files, repaired one, ran a check and said what it printed. All numbers here are `[MEASURED-CPU]` from these runs,
+but for those of [the runs with the model](#with-the-model). The tokens were counted with another vocabulary of the same
+kind (`tekken`), so the model's own counts differ somewhat.
 
 ## The server
 
@@ -85,6 +85,27 @@ plugins = false
 ```
 
 It warns that it has no "model metadata" for the name and takes its defaults. The runs were not hurt by that.
+
+## With the model
+
+Both clients repaired the same two small Python programs with the experts at 4 bits (recipe `mxfp4`), one client at a
+time, with the settings above: in the first one line was wrong, the second was a package with four faults, and a file with
+notes was to be written. Both solved both, at the first try. Every tool call was well formed, none was repeated for nothing,
+and each client said at the end what the check had printed. That is four sessions, too few to say how often it goes well.
+`[MEASURED]`
+
+| | Claude Code, one line | Claude Code, package | Codex CLI, one line | Codex CLI, package |
+|---|---|---|---|---|
+| requests | 4 | 8 | 5 | 5 |
+| the whole session | 16.4 s | 31.8 s | 10.0 s | 25.5 s |
+| tokens of the first prompt | 11,510 | 11,551 | 8,595 | 8,636 |
+| time to its first token | 11.8 s | 3.3 s | 2.5 s | 2.3 s |
+| the same of later requests, median | 0.12 s | 0.17 s | 0.18 s | 0.26 s |
+| prompt tokens of later requests that were in the cache | 99.4 % | 97.0 % | 98.8 % | 96.5 % |
+| tokens a second within an answer | 118 | 106 | 115 | 101 |
+
+The 11.8 s were the first prompt after the server had started, and one step of 8,192 tokens in it took more than 10 s where
+the same step otherwise takes about 2.5 s. It happened once, and I do not know why.
 
 ## When a conversation gets long, or breaks off
 
