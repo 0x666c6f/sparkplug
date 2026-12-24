@@ -229,6 +229,9 @@ impl Backend for SharedBackend {
     fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
         self.0.lock().unwrap().prefill_fp8(scratch, bytes)
     }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.0.lock().unwrap().pages_named(arrays, names)
+    }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.0.lock().unwrap().copy(dst, src)
     }
@@ -315,6 +318,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         self.inner.demand_memory_stats()
+    }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.inner.pages_named(arrays, names)
     }
     fn max_window_rows(&self) -> u32 {
         self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
@@ -638,6 +644,9 @@ impl<B: Backend> Backend for DemandBackend<B> {
     }
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         self.memory.stats()
+    }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.inner.pages_named(arrays, names)
     }
     fn free(&mut self, buf: Buf) {
         let mut books = self.memory.0.lock().unwrap();

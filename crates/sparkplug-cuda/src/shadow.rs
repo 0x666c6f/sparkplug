@@ -282,6 +282,24 @@ impl ShadowBackend {
         }
     }
 
+    /// Where positions `[from, from + count)` of a slot lie in its arrays, as runs of records: one, or one for
+    /// each page that its page table names for them.
+    fn places(&self, sv: &SpkSlotView, from: u64, count: u64) -> Result<Vec<(u64, u64)>, BackendError> {
+        if sv.page_table == 0 {
+            return Ok(vec![(from, count)]);
+        }
+        let (page, end, mut at, mut runs) = (1u64 << SPK_KV_PAGE_SHIFT, from + count, from, vec![]);
+        while at < end {
+            let n = (page - at % page).min(end - at);
+            let entry = self.mem().u32s(sv.page_table + at / page * 4, 1)?[0];
+            if entry != SPK_KV_PAGE_UNMAPPED {
+                runs.push((entry as u64 * page + at % page, n));
+            }
+            at += n;
+        }
+        Ok(runs)
+    }
+
     /// Every range `call` writes, with its requirement (CUDA_KERNELS.md §6.1). `None`: the
     /// family has no parity description yet, which is an error once its kernel exists.
     fn outputs(&self, call: &KernelCall<'_>) -> Result<Option<Vec<Out>>, BackendError> {
@@ -456,8 +474,10 @@ impl ShadowBackend {
                     // State is bit-exact; x_ln is scratch whose LayerNorm sums are trees on the
                     // device (stored BF16, hence the same bound as the mixer outputs).
                     let (kvb, ikb, d) = (kv_row_bytes(a.head_dim) as u64, index_key_bytes(a.idx_dim) as u64, a.wk_wp.k as u64);
-                    o.push(Out { label: "kv_rows", dev: sv.kv_rows[l] + (base + first) * kvb, bytes: count * kvb, check: Check::Exact });
-                    o.push(Out { label: "index_keys", dev: sv.index_keys[l] + (base + first) * ikb, bytes: count * ikb, check: Check::Exact });
+                    for (at, count) in self.places(&sv, base + first, count)? {
+                        o.push(Out { label: "kv_rows", dev: sv.kv_rows[l] + at * kvb, bytes: count * kvb, check: Check::Exact });
+                        o.push(Out { label: "index_keys", dev: sv.index_keys[l] + at * ikb, bytes: count * ikb, check: Check::Exact });
+                    }
                     o.push(Out { label: "head_w", dev: a.head_w + first * a.idx_heads as u64 * 4, bytes: count * a.idx_heads as u64 * 4, check: Check::Exact });
                     o.push(Out { label: "x_ln", dev: a.x_ln + first * d * 2, bytes: count * d * 2, check: GDP_OUT });
                 }
@@ -781,6 +801,9 @@ impl Backend for ShadowBackend {
     fn free(&mut self, buf: Buf) {
         self.refb.mem_mut().free(buf.dev);
         self.cuda.free(buf);
+    }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.refb.pages_named(arrays, names);
     }
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         let dev = self.cuda.adopt(region, read_only)?;

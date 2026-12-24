@@ -141,6 +141,7 @@ impl SharedKv {
 
     /// Tells the kernels what a slot's table says now: the entries that changed since the last time.
     pub fn publish_table(&mut self, slot: SlotId, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        backend.pages_named(self.rows.layers.as_flattened(), self.pages.refcounts());
         let (stride, table) = (self.pages.table_stride() as usize, self.table(slot));
         let at = slot as usize * stride;
         let (Ok(row), Some(written)) = (self.pages.page_table_row(slot), self.written.get_mut(at..at + stride)) else { return Ok(()) };

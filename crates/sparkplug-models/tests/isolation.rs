@@ -491,6 +491,9 @@ impl Backend for Watched {
     fn sync(&mut self) -> Result<(), BackendError> {
         self.inner.sync()
     }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.inner.pages_named(arrays, names)
+    }
     fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(dst, data)
     }
