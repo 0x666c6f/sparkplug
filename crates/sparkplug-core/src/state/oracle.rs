@@ -29,8 +29,14 @@
 //! the pool holds it has to know that one of those had part in it, and after the last of them has faulted
 //! nobody resumes from a wrong byte.
 //!
+//! A second round of histories runs in shared pools of pages (ADR-017), from hardly one conversation to more than
+//! all slots can fill. There a conversation that lost its slot may still be there without one, and a request may
+//! have to wait for its pages or end for want of one. Then it has to be true that there are none, and nothing may
+//! have changed. After every call each page is free or named, as often as its count says; and a request writes, by
+//! its page table, only into pages that nobody else names.
+//!
 //! `SPARKPLUG_TREE_HISTORIES` sets the number of histories, `SPARKPLUG_TREE_SEED` the first one.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::reference::ReferenceBackend;
@@ -98,6 +104,11 @@ impl Model {
         out
     }
 
+    /// Bytes of a KV row (0) or an indexer key (1) of one position.
+    fn width(&self, part: usize) -> u64 {
+        [self.0.kv_row_bytes, self.0.index_key_bytes][part] as u64
+    }
+
     fn is_drafters(&self, layer: usize) -> bool {
         layer > 0 && layer + 1 == self.0.kv_layers as usize
     }
@@ -123,7 +134,6 @@ impl Model {
 /// A request between `acquire` and `release`.
 struct Request {
     lease: SlotLease,
-    view: SpkSlotView,
     prompt: Vec<TokenId>,
     stores: bool,
     drafts: bool,
@@ -160,6 +170,13 @@ struct Covered {
     doubted: u64,
     /// Restore points of the RAM tier that went with a fault.
     emptied: u64,
+    /// Of a shared pool: requests that did not get their pages, answers that ended for want of one, conversations
+    /// that were taken up again without having had a slot, pages copied, and conversations given up.
+    waited: u64,
+    starved: u64,
+    from_published: u64,
+    copies: u64,
+    given_up: u64,
     bytes: u64,
 }
 
@@ -182,6 +199,8 @@ struct World {
     prompts: Vec<Vec<TokenId>>,
     /// Every restore point a slot has lost, and how much of it the RAM tier got the drafter's rows of.
     lost: HashMap<Vec<TokenId>, Position>,
+    /// In a shared pool, all that was there and may have been lost: more than `lost`.
+    gone: HashSet<Vec<TokenId>>,
     /// Stores the pool had to refuse.
     refused_states: u64,
     covered: Covered,
@@ -196,7 +215,7 @@ struct Holds {
 }
 
 impl World {
-    fn new(seed: u64) -> World {
+    fn new(seed: u64, shared: bool) -> World {
         let mut rng = Rng(mix(seed));
         let kv_layers = 1 + rng.below(3) as u16;
         let (row, key) = (rng.pick(&[8, 12, 24]), rng.pick(&[0, 4, 8]));
@@ -221,11 +240,19 @@ impl World {
             5 | 6 => 4 * least + rng.below(12 * least),
             _ => 4_000 * least,
         };
-        let p = HostStatePool::new(g, cfg, &mut b).unwrap().with_policy(rng.pick(&[0, 64, 128, 256]), rng.pick(&[0.0, 0.2, 0.5, 1.0]));
+        let p = if shared {
+            let most = cfg.slots as u64 * CAPACITY / PAGE;
+            let pages = rng.pick(&[2, 3, 1 + most / 2, most, 2 * most + 1]);
+            let pool = KvPoolConfig { positions: pages * PAGE, published: rng.pick(&[0, 1, 3, u32::MAX]), quantum: rng.pick(&[0, 1, 16]) };
+            HostStatePool::shared(g, cfg, pool, &mut b)
+        } else {
+            HostStatePool::new(g, cfg, &mut b)
+        };
+        let p = p.unwrap().with_policy(rng.pick(&[0, 64, 128, 256]), rng.pick(&[0.0, 0.2, 0.5, 1.0]));
         let p = p.with_ram_tier(frames * (strip + 256), &mut b).unwrap();
         let max_rows = rng.pick(&[50, 200, 1024]);
         // Most of the traffic is short answers: they bring more turns, and more to evict.
-        let most_steps = rng.pick(&[2, 8, 60]);
+        let most_steps = rng.pick(&[2, 8, if shared { 200 } else { 60 }]);
         let factors = !rng.one_in(3);
         let faulty = rng.one_in(2);
         World {
@@ -242,6 +269,7 @@ impl World {
             texts: vec![],
             prompts: vec![],
             lost: HashMap::new(),
+            gone: HashSet::new(),
             refused_states: 0,
             covered: Covered::default(),
         }
@@ -325,6 +353,71 @@ impl World {
         (self.covered.evicted, self.covered.refused) = (s.tier.evicted - self.covered.emptied, s.tier.refused);
         self.covered.never_full = (s.tier.budget_bytes > 0 && s.tier.evicted + s.tier.refused == 0) as u64;
         self.covered.refused_states = s.checkpoints_refused;
+        (self.covered.copies, self.covered.given_up) = (s.pages.copies, s.pages.evicted);
+    }
+
+    /// Every page of a shared pool is free or named as often as its count says, conversations have the pages of
+    /// their tokens, and running requests what they need besides.
+    fn check_pages(&self) {
+        let Some(kv) = &self.p.pages else { return };
+        kv.pages.check();
+        let mut promised = 0;
+        for (i, s) in self.p.slots.iter().enumerate() {
+            let slot = i as SlotId;
+            let (len, reserved) = (kv.pages.slot_len(slot).unwrap(), kv.pages.slot_reserved(slot).unwrap());
+            assert_eq!(len, s.history.len() as Position, "slot {i}: its pages end where its history does");
+            assert!(s.leased || reserved == 0 && kv.pages.slot_pages(slot).unwrap() == SharedKv::pages_of(len), "slot {i} holds pages for nothing");
+            promised += reserved;
+            if s.leased {
+                assert!(len % PAGE == 0 || !kv.pages.is_shared(slot, (len / PAGE) as u32).unwrap(), "slot {i}: others name the page it writes into");
+                let table = self.b.mem().u32s(kv.table(slot), kv.pages.table_stride() as usize).unwrap();
+                assert_eq!(table, kv.pages.page_table_row(slot).unwrap(), "slot {i}: what the kernels read");
+            }
+        }
+        let s = self.p.stats().pages;
+        assert_eq!((s.free + kv.pages.used_pages(), s.reserved), (s.total, promised));
+        assert!(s.published as usize <= self.p.published && s.idle <= s.total - s.free, "{s:?}");
+    }
+
+    /// The pages a prompt lacks if everything idle is given up, counted from the page tables; 0 if it can start.
+    fn lacks(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool) -> u32 {
+        let found = if policy == CachePolicy::Bypass { Lookup::default() } else { self.p.lookup(prompt, drafts) };
+        let from = match found.tier.filter(|hit| found.slot.is_none_or(|m| hit.at > m.restore)) {
+            Some(hit) => self.p.own(hit, &found, drafts).map(|own| (own.slot, own.at)),
+            None => found.slot.map(|m| (m.slot, m.restore)),
+        };
+        let kv = self.p.pages.as_ref().unwrap();
+        let named = |slot: usize| kv.pages.page_table_slice(slot as SlotId).unwrap();
+        let running: HashSet<u32> = (0..self.p.slots.len()).filter(|&i| self.p.slots[i].leased).flat_map(|i| named(i).iter().copied()).collect();
+        // What it takes over costs a page only if a running request does not have it anyway.
+        let taken = from.map_or(0, |(slot, at)| named(slot as usize)[..(at / PAGE) as usize].iter().filter(|p| running.contains(p)).count());
+        let left = kv.pages.total_pages() - running.len() as u32 - kv.pages.reserved_pages();
+        (self.p.pages_to_start(prompt.len() as Position) - taken as u32).saturating_sub(left)
+    }
+
+    /// Notes what was there `before` a request got its slot in a shared pool, and is nowhere now. The request goes on
+    /// from `restored`: a restore point before its end may go because its turn is long past, and is not saved.
+    fn note_gone(&mut self, before: &[Holds], restored: &[TokenId], sure: bool) {
+        let now = self.holds();
+        for was in before {
+            let still =
+                |at: Position| now.iter().any(|n| n.history.starts_with(&was.history[..at as usize]) && (!self.p.grid() || n.points.iter().any(|p| p.0 == at)));
+            let ends: Vec<(Position, u8)> = if self.p.grid() { was.points.clone() } else { vec![(was.stored, TURN)] };
+            // What the RAM tier is given first is the deepest of all that goes, whether another one has it too.
+            let deepest = ends.iter().map(|p| p.0).filter(|&at| !restored.starts_with(&was.history[..at as usize])).max();
+            let gone: Vec<_> = ends.into_iter().filter(|p| p.0 > 0 && !still(p.0)).collect();
+            for (at, roles) in gone {
+                let tokens = was.history[..at as usize].to_vec();
+                self.gone.insert(tokens.clone());
+                if sure && !restored.starts_with(&tokens) && (roles & (TURN | ANCHOR) != 0 || Some(at) == deepest) {
+                    let drafted = if was.drafted < at { floor64(was.drafted) } else { at };
+                    let most = self.lost.entry(tokens).or_default();
+                    *most = drafted.max(*most);
+                }
+            }
+            // One that is still there may have been lost all the same, where two had it.
+            self.gone.extend(was.points.iter().map(|p| was.history[..p.0 as usize].to_vec()));
+        }
     }
 
     // ---- the oracle ----------------------------------------------------------------------------
@@ -332,6 +425,44 @@ impl World {
     fn read(&mut self, dev: Dev, bytes: usize) -> Vec<u8> {
         self.covered.bytes += bytes as u64;
         self.b.mem().read(dev, bytes).unwrap()
+    }
+
+    /// The first `bytes` bytes of a slot's KV rows (`part` 0) or indexer keys (1) in one layer, by position.
+    fn read_rows(&mut self, slot: SlotId, layer: usize, part: usize, bytes: usize) -> Vec<u8> {
+        self.covered.bytes += bytes as u64;
+        let (rows, width) = (self.p.rows(slot), self.model.width(part));
+        let read = |&(_, place, n): &(Position, Position, u64)| {
+            let at = rows.arena.layers[layer][part].dev + place * width;
+            self.b.mem().read(at, (n * width) as usize).unwrap()
+        };
+        let Some(positions) = (bytes as u64).checked_div(width) else { return vec![] };
+        rows.runs(0, positions).iter().flat_map(read).collect()
+    }
+
+    /// Writes rows of a slot from position `from` on, as a kernel does: by the slot record, and through its page
+    /// table if it names one.
+    fn write_at(&mut self, slot: usize, layer: usize, part: usize, from: Position, rows: &[u8]) {
+        let width = self.model.width(part);
+        if width == 0 {
+            return;
+        }
+        let view = self.p.slot_view(&self.running[slot].lease);
+        let base = [view.kv_rows[layer], view.index_keys[layer]][part];
+        for (row, at) in rows.chunks_exact(width as usize).zip(from..) {
+            let place = match view.page_table {
+                0 => at,
+                table => self.b.mem().u32s(table + at / PAGE * 4, 1).unwrap()[0] as u64 * PAGE + at % PAGE,
+            };
+            self.b.write(base + place * width, row).unwrap();
+        }
+    }
+
+    /// Where a request can write from position `from` on: anywhere in its arena, or in the pages it has to itself.
+    fn may_write(&self, slot: SlotId, from: Position) -> Vec<(Position, u64)> {
+        let Some(kv) = &self.p.pages else { return vec![(from, CAPACITY - from)] };
+        let pages = kv.pages.page_table_slice(slot).unwrap();
+        let own = pages.iter().zip(0..).filter(|(&page, _)| kv.pages.refcount(page) == 1);
+        own.map(|(_, i)| (from.max(i * PAGE), (i + 1) * PAGE)).filter(|(at, end)| at < end).map(|(at, end)| (at, end - at)).collect()
     }
 
     fn holds(&self) -> Vec<Holds> {
@@ -418,9 +549,8 @@ impl World {
             let prefixes = Model::prefixes(&history);
             for l in 0..self.model.0.kv_layers as usize {
                 for part in 0..2 {
-                    let dev = self.p.slots[slot].arena.layers[l][part].dev;
                     let want = self.model.rows(self.model.there(&prefixes, drafted, l), 0, l, part);
-                    let right = self.read(dev, want.len()) == want;
+                    let right = self.read_rows(slot as SlotId, l, part, want.len()) == want;
                     assert!(right || self.may_be_wrong(slot as SlotId), "slot {slot}: layer {l}, part {part} of {} tokens", history.len());
                 }
             }
@@ -439,12 +569,17 @@ impl World {
         if let Some(tier) = &self.p.tier {
             tier.check(&self.p.tree);
         }
+        self.check_pages();
         let held = self.tier_holds();
         let s = self.p.stats();
         assert!(s.checkpoints <= s.checkpoint_capacity, "{s:?}");
         if self.p.grid() {
-            assert!(held.iter().all(|(t, _)| self.lost.contains_key(t)), "the RAM tier holds what no slot has lost");
-            if s.tier.evicted + s.tier.refused == 0 && self.p.tier.is_some() {
+            let shared = self.p.pages.is_some();
+            assert!(held.iter().all(|(t, _)| self.lost.contains_key(t) || self.gone.contains(t)), "the RAM tier holds what no slot has lost");
+            if shared && s.tier.evicted + s.tier.refused == 0 && self.p.tier.is_some() {
+                let there = |(t, most): (&Vec<TokenId>, &Position)| held.iter().any(|(h, drafted)| h == t && drafted >= most);
+                assert!(self.lost.iter().all(there), "the RAM tier never gave anything up, and something is missing");
+            } else if s.tier.evicted + s.tier.refused == 0 && self.p.tier.is_some() {
                 assert_eq!(held.len(), self.lost.len(), "the RAM tier never gave anything up, and something is missing");
                 assert!(held.iter().all(|(t, drafted)| *drafted >= self.lost[t]), "the RAM tier lacks rows of the drafter that a slot had");
             }
@@ -499,7 +634,21 @@ impl World {
             self.covered.held_back += (any.0.max(any.1) > slots.max(tier)) as u64;
         }
         let was = self.p.stats();
-        let lease = self.p.acquire_for(&prompt, policy, drafts, &mut self.b).unwrap();
+        let lacks = if self.p.pages.is_some() { self.lacks(&prompt, policy, drafts) } else { 0 };
+        let lease = match self.p.acquire_for(&prompt, policy, drafts, &mut self.b) {
+            Err(StateError::NoPages { .. }) if lacks > 0 => {
+                // It waits, and nobody notices.
+                let same = |a: &Holds, b: &Holds| (&a.history, &a.points, a.stored, a.drafted) == (&b.history, &b.points, b.stored, b.drafted);
+                assert!(before.iter().zip(&self.holds()).all(|(a, b)| same(a, b)), "seed {}: a refusal changed something", self.seed);
+                assert_eq!(self.p.stats(), was, "seed {}", self.seed);
+                assert!(!self.running.is_empty() || SharedKv::pages_of(prompt.len() as Position + 1) > was.pages.total, "seed {}: nobody runs", self.seed);
+                self.covered.waited += 1;
+                self.check_everything();
+                return;
+            }
+            lease => lease.unwrap_or_else(|e| panic!("seed {}: {e:?} for {} tokens, {was:?}", self.seed, prompt.len())),
+        };
+        assert_eq!(lacks, 0, "seed {}: a request without its pages", self.seed);
         let what = format!("seed {}: {} tokens, {policy:?}, drafts: {drafts}, slots offer {slots}, the RAM tier {tier}", self.seed, prompt.len());
 
         // The longest prefix anybody has, and exactly the bytes of a cold run.
@@ -507,16 +656,15 @@ impl World {
         assert_eq!(at, slots.max(tier), "{what}: the restore point");
         assert!(at < prompt.len() as Position && at <= lease.shared_prefix && lease.shared_prefix <= prompt.len() as Position, "{what}: {lease:?}");
         assert_eq!(self.p.history(lease.slot), prompt[..at as usize], "{what}: the slot holds the restored prefix and nothing else");
-        let view = self.p.slot_view(&lease);
         let prefixes = Model::prefixes(&prompt[..at as usize]);
         let drafted = self.p.drafted(lease.slot);
         assert!(drafted == at || !drafts && drafted < at, "{what}: the drafter's rows of {drafted} tokens");
         let may_be_wrong = self.may_be_wrong(lease.slot);
         let mut resumed_wrong = false;
         for l in 0..self.model.0.kv_layers as usize {
-            for (part, dev) in [view.kv_rows[l], view.index_keys[l]].into_iter().enumerate() {
+            for part in 0..2 {
                 let want = self.model.rows(self.model.there(&prefixes, drafted, l), 0, l, part);
-                let right = self.read(dev, want.len()) == want;
+                let right = self.read_rows(lease.slot, l, part, want.len()) == want;
                 assert!(right || may_be_wrong, "{what}: layer {l}, part {part}");
                 resumed_wrong |= !right;
             }
@@ -535,10 +683,17 @@ impl World {
         assert_eq!(now.tier.restored_tokens - was.tier.restored_tokens, tier.saturating_sub(slots), "{what}");
         assert_eq!(now.restored_tokens - was.restored_tokens, at);
         let mine = &before[lease.slot as usize];
+        if self.p.pages.is_some() {
+            self.note_gone(&before, &prompt[..at as usize], was.checkpoints < was.checkpoint_capacity);
+            assert!(now.pages.copies - was.pages.copies <= 1, "{what}: more than one page copied");
+            self.covered.from_published += (from_tier == 0 && at > 0 && !self.offered(&before[..now.slots as usize], &prompt, drafts, at)) as u64;
+        }
         let own_slot = now.slots_evicted == was.slots_evicted && !mine.history.is_empty() || now.in_place > was.in_place;
         let keep = if own_slot { mine.history.iter().zip(&prompt).take_while(|(a, b)| a == b).count() as Position } else { 0 };
         let keep = if drafts { keep.min(mine.drafted) } else { keep };
-        self.note_lost(lease.slot, mine, keep.min(at));
+        if self.p.pages.is_none() {
+            self.note_lost(lease.slot, mine, keep.min(at));
+        }
         self.covered.requests += 1;
         self.covered.from_slots += (at > 0 && from_tier == 0) as u64;
         self.covered.from_tier += from_tier;
@@ -550,7 +705,7 @@ impl World {
         let base = lease.ring_base;
         let stores = policy == CachePolicy::UseAndStore;
         self.prompts.push(prompt.clone());
-        self.running.push(Request { lease, view, prompt, stores, drafts, text, base, next: 0, steps: self.rng.below(self.most_steps), wrong: false });
+        self.running.push(Request { lease, prompt, stores, drafts, text, base, next: 0, steps: self.rng.below(self.most_steps), wrong: false });
         self.check_everything();
         if self.rng.one_in(8) {
             self.restored_further();
@@ -561,18 +716,23 @@ impl World {
         }
     }
 
+    /// Whether one of `slots` could have been resumed from at `at`.
+    fn offered(&self, slots: &[Holds], prompt: &[TokenId], drafts: bool, at: Position) -> bool {
+        self.brute_force(prompt, drafts, slots, &[]).0 >= at
+    }
+
     /// Writes the KV rows of the positions after `r.text` as if `tokens` were fed there.
     fn write_rows(&mut self, i: usize, tokens: &[TokenId]) {
-        let r = &self.running[i];
-        let from = r.text.len();
-        let prefixes = Model::prefixes(&[&r.text[..], tokens].concat());
+        let (from, drafts) = (self.running[i].text.len(), self.running[i].drafts);
+        let prefixes = Model::prefixes(&[&self.running[i].text[..], tokens].concat());
+        self.p.ensure_kv(&self.running[i].lease, (from + tokens.len()) as Position, &mut self.b).unwrap();
         for l in 0..self.model.0.kv_layers as usize {
-            for (part, dev) in [r.view.kv_rows[l], r.view.index_keys[l]].into_iter().enumerate() {
+            for part in 0..2 {
                 let mut rows = self.computed(i, self.model.rows(&prefixes, from, l, part));
-                if self.model.is_drafters(l) && !r.drafts {
+                if self.model.is_drafters(l) && !drafts {
                     rows.fill(RUBBISH);
                 }
-                self.b.write(dev + (from * (rows.len() / tokens.len())) as u64, &rows).unwrap();
+                self.write_at(i, l, part, from as Position, &rows);
             }
         }
     }
@@ -676,6 +836,14 @@ impl World {
         let r = &self.running[i];
         let window: Vec<TokenId> = std::iter::once(r.next).chain(drafts).collect();
         let (from, base) = (r.text.len(), r.base);
+        if let Err(e) = self.p.ensure_kv(&self.running[i].lease, (from + window.len()) as Position, &mut self.b) {
+            // No page for the window, whatever the idle ones gave: the answer ends here.
+            assert!(matches!(e, StateError::NoPages { .. }), "{e}");
+            let s = self.p.stats().pages;
+            assert_eq!((s.free - s.reserved, s.idle), (0, 0), "seed {}: there was a page left", self.seed);
+            self.covered.starved += 1;
+            return self.close(i, Outcome::Ok);
+        }
         let kept = 1 + self.rng.below(k as u64 + 1) as usize;
         self.write_rows(i, &window);
         for row in 0..window.len() {
@@ -720,16 +888,16 @@ impl World {
     }
 
     fn close(&mut self, i: usize, outcome: Outcome) {
-        let r = self.running.swap_remove(i);
         // Now at the latest the engine finds out.
-        let outcome = if r.wrong { Outcome::Faulted } else { outcome };
-        let from = if outcome == Outcome::Faulted { 0 } else { r.text.len() as u64 };
+        let outcome = if self.running[i].wrong { Outcome::Faulted } else { outcome };
         // A step that was still running when the request ended, or whatever a fault leaves.
-        for l in 0..self.model.0.kv_layers as usize {
-            for (dev, width) in [(r.view.kv_rows[l], self.model.0.kv_row_bytes), (r.view.index_keys[l], self.model.0.index_key_bytes)] {
-                self.b.write(dev + from * width as u64, &vec![RUBBISH; ((CAPACITY - from) * width as u64) as usize]).unwrap();
+        let from = if outcome == Outcome::Faulted { 0 } else { self.running[i].text.len() as u64 };
+        for (at, positions) in self.may_write(self.running[i].lease.slot, from) {
+            for (l, part) in (0..self.model.0.kv_layers as usize).flat_map(|l| [(l, 0), (l, 1)]) {
+                self.write_at(i, l, part, at, &vec![RUBBISH; (positions * self.model.width(part)) as usize]);
             }
         }
+        let r = self.running.swap_remove(i);
         let ring = vec![RUBBISH; self.model.0.recurrent_bytes as usize];
         if self.p.grid() {
             (0..4).for_each(|e| self.b.write(self.p.ring_entry(r.lease.slot, e).dev, &ring).unwrap());
@@ -763,12 +931,22 @@ impl Drop for Named {
 /// resumes from a byte that a cold run would not have computed.
 #[test]
 fn every_restore_is_the_longest_prefix_there_is_and_byte_for_byte_a_cold_run() {
+    histories(false);
+}
+
+/// The same of a shared pool (ADR-017), with conversations that lost their slot and not their pages.
+#[test]
+fn every_restore_from_a_shared_pool_is_the_longest_prefix_too_and_no_page_is_lost() {
+    histories(true);
+}
+
+fn histories(shared: bool) {
     let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (first, histories) = (env("SPARKPLUG_TREE_SEED", 0), env("SPARKPLUG_TREE_HISTORIES", 300));
     let mut all = Covered::default();
     for seed in first..first + histories {
         let _name = Named(seed);
-        let mut w = World::new(seed);
+        let mut w = World::new(seed, shared);
         let steps = 60 + w.rng.below(400);
         w.run(steps);
         let c = w.covered;
@@ -786,11 +964,18 @@ fn every_restore_is_the_longest_prefix_there_is_and_byte_for_byte_a_cold_run() {
         all.doubted += c.doubted;
         all.emptied += c.emptied;
         all.bytes += c.bytes;
+        all.waited += c.waited;
+        all.starved += c.starved;
+        all.from_published += c.from_published;
+        all.copies += c.copies;
+        all.given_up += c.given_up;
     }
     println!("prefix cache oracle: {histories} histories, {all:?}");
     if histories >= 100 {
         let c = &all;
         let every = [c.from_slots, c.from_tier, c.into_own_slot, c.at_prompt_end, c.held_back, c.evicted, c.refused, c.never_full, c.refused_states];
+        let pages = [c.waited, c.starved, c.from_published, c.copies, c.given_up];
+        assert!(!shared || pages.iter().all(|&n| n > 0), "some case never came up: {all:?}");
         let faults = [c.resumed_wrong, c.doubted, c.emptied];
         assert!(every.iter().chain(&faults).all(|&n| n > 0), "some case never came up: {all:?}");
     }

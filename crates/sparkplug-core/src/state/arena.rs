@@ -7,6 +7,8 @@ use crate::backend::{Backend, Buf, MemClass};
 use crate::error::BackendError;
 use crate::ids::Position;
 
+use super::shared::PAGE;
+
 /// The KV rows and indexer keys of consecutive positions, for every KV layer. A slot has one, and
 /// kernels address it by position. The RAM tier's has the same layout, so a run of positions is two
 /// copies per KV layer from one to the other, however long it is.
@@ -110,6 +112,11 @@ impl Arena {
         first
     }
 
+    /// The arena of a slot whose rows lie in the pages of a pool ([`super::shared`]): it has none of its own.
+    pub fn none() -> Arena {
+        Arena { layers: vec![], width: [0; 2], positions: 0, demand: false, committed: 0 }
+    }
+
     /// Copies `positions` positions of `src` from `from` on to the positions from `at` on.
     pub fn copy(&self, at: Position, src: &Arena, from: Position, positions: u64, sink: &mut dyn Backend) -> Result<(), BackendError> {
         debug_assert!(positions == 0 || (at + positions <= self.committed && from + positions <= src.committed), "a copy of positions without memory");
@@ -121,6 +128,41 @@ impl Arena {
             }
         }
         Ok(())
+    }
+}
+
+/// The KV rows of a slot, by position: its arena as it lies there, or the pages of a pool that its table names.
+#[derive(Clone, Copy)]
+pub(super) struct Rows<'a> {
+    pub arena: &'a Arena,
+    /// Entry `i` is the page of positions `[i · PAGE, (i + 1) · PAGE)`.
+    pages: Option<&'a [u32]>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn flat(arena: &'a Arena) -> Rows<'a> {
+        Rows { arena, pages: None }
+    }
+
+    pub fn paged(arena: &'a Arena, pages: &'a [u32]) -> Rows<'a> {
+        Rows { arena, pages: Some(pages) }
+    }
+
+    /// Positions `[from, from + positions)` as runs of neighbours in the arena: `(first position, place, positions)`.
+    pub fn runs(&self, from: Position, positions: u64) -> Vec<(Position, Position, u64)> {
+        let Some(pages) = self.pages else { return vec![(from, from, positions)] };
+        let mut out: Vec<(Position, Position, u64)> = vec![];
+        let (mut at, end) = (from, from + positions);
+        while at < end {
+            let there = pages[(at / PAGE) as usize] as Position * PAGE + at % PAGE;
+            let n = (PAGE - at % PAGE).min(end - at);
+            match out.last_mut() {
+                Some(last) if last.1 + last.2 == there => last.2 += n,
+                _ => out.push((at, there, n)),
+            }
+            at += n;
+        }
+        out
     }
 }
 
