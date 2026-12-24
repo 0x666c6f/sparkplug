@@ -9,14 +9,14 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::ptr::null_mut;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use common::{
     bin, bin_under, code, dense_fixture, fixture, free_port, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s,
-    signalled_while_it_writes, stderr, stdout, three_tap_artifact, Server,
+    signalled_while_it_writes, stderr, stdout, three_tap_artifact, write_end, Running, Server,
 };
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
@@ -188,9 +188,9 @@ fn nobody_gets_through_to_a_server_that_is_not_ready() {
     // SAFETY: the path is a string that lives until the call returns.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
-    let server = bin().args(["serve", s(&pipe), "--port", &addr.port().to_string()]).stderr(Stdio::piped()).spawn().unwrap();
+    let mut server = bin().args(["serve", s(&pipe), "--port", &addr.port().to_string()]).stderr(Stdio::piped()).spawn().unwrap();
     // Opens once the server opens the other end, so the server is at its artifact.
-    let artifact = std::fs::File::options().write(true).open(&pipe).unwrap();
+    let artifact = write_end(&pipe, &mut server);
     assert_eq!(std::net::TcpStream::connect(addr).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
     let other = tokio::net::TcpSocket::new_v4().unwrap();
     assert_eq!(other.bind(addr).unwrap_err().kind(), std::io::ErrorKind::AddrInUse, "the port is the server's already");
@@ -661,7 +661,7 @@ fn a_chat_whose_input_breaks_is_an_io_error() {
 /// `run -i` with a person at the terminal, who is the test. The terminal is stdin alone, and a Ctrl-C is
 /// the signal that the terminal of a foreground job would send.
 struct Person {
-    chat: Child,
+    chat: Running,
     keyboard: File,
     stdout: Receiver<String>,
     stderr: Receiver<String>,
@@ -691,7 +691,7 @@ impl Person {
             rx
         }
         let (stdout, stderr) = (texts(chat.stdout.take().unwrap()), texts(chat.stderr.take().unwrap()));
-        Person { chat, keyboard, stdout, stderr, unread: String::new() }
+        Person { chat: Running(chat), keyboard, stdout, stderr, unread: String::new() }
     }
 
     fn types(&mut self, keys: &str) {
@@ -700,7 +700,7 @@ impl Person {
 
     fn presses_ctrl_c(&self) {
         // SAFETY: the process is our own child and not waited for yet.
-        assert_eq!(unsafe { libc::kill(self.chat.id() as libc::pid_t, libc::SIGINT) }, 0);
+        assert_eq!(unsafe { libc::kill(self.chat.0.id() as libc::pid_t, libc::SIGINT) }, 0);
     }
 
     /// Waits for `what` on stderr, and returns what stood before it.
@@ -716,13 +716,6 @@ impl Person {
                 Err(e) => panic!("{e}: no {what:?} in {:?}", self.unread),
             }
         }
-    }
-}
-
-impl Drop for Person {
-    fn drop(&mut self) {
-        let _ = self.chat.kill();
-        let _ = self.chat.wait();
     }
 }
 
@@ -751,7 +744,7 @@ fn ctrl_c_stops_an_answer_and_twice_at_the_prompt_the_chat() {
     p.reads("Ctrl-C again leaves");
     p.reads("> ");
     p.presses_ctrl_c();
-    assert_eq!(p.chat.wait().unwrap().code(), Some(0));
+    assert_eq!(p.chat.wait(Duration::from_secs(60)), Some(0));
 }
 
 #[test]
@@ -786,12 +779,14 @@ fn artifacts_that_cannot_run_here_map_to_their_exit_codes() {
 #[test]
 fn serve_answers_health_and_models_over_tcp() {
     let f = fixture();
-    let mut child = bin()
-        .args(["serve", s(&f.artifact), "--port", "0", "--served-model-name", "spark", "nemochonk-nano", "--max-context", "1024"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut child = Running(
+        bin()
+            .args(["serve", s(&f.artifact), "--port", "0", "--served-model-name", "spark", "nemochonk-nano", "--max-context", "1024"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(child.0.stderr.take().unwrap()).lines();
     let addr = loop {
         let l = lines.next().expect("serve exited before listening").unwrap();
         if let Some(a) = l.strip_prefix("listening on ") {
@@ -800,8 +795,7 @@ fn serve_answers_health_and_models_over_tcp() {
     };
     let (st, body) = http_get(&addr, "/healthz");
     let (mst, models) = http_get(&addr, "/v1/models");
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
     assert_eq!(st, 200, "{body}");
     assert!(body.contains("\"status\":\"ready\""), "{body}");
     assert_eq!(mst, 200);
@@ -985,8 +979,9 @@ fn bench_decode_reports_the_runtime_profile() {
 #[test]
 fn serve_reports_the_runtime_profile_over_tcp() {
     let f = fixture();
-    let mut child = bin().args(["serve", s(&f.artifact), "--port", "0", "--max-context", "1024", "--profile", "moe"]).stderr(Stdio::piped()).spawn().unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut child =
+        Running(bin().args(["serve", s(&f.artifact), "--port", "0", "--max-context", "1024", "--profile", "moe"]).stderr(Stdio::piped()).spawn().unwrap());
+    let mut lines = BufReader::new(child.0.stderr.take().unwrap()).lines();
     let addr = loop {
         let l = lines.next().expect("serve exited before listening").unwrap();
         if let Some(a) = l.strip_prefix("listening on ") {
@@ -995,8 +990,7 @@ fn serve_reports_the_runtime_profile_over_tcp() {
     };
     let (mst, models) = http_get(&addr, "/v1/models");
     let (pst, metrics) = http_get(&addr, "/metrics");
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
     assert_eq!((mst, pst), (200, 200));
     assert!(models.contains("\"runtime_profile\":\"moe\"") && models.contains("\"runtime_profile_requested\":\"moe\""), "{models}");
     assert!(metrics.contains("sparkplug_runtime_profile{runtime_profile=\"moe\",requested=\"moe\"} 1"), "{metrics}");

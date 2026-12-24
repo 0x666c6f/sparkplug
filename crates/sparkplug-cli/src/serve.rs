@@ -553,6 +553,7 @@ mod tests {
         let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
         s.write_all(b"GET /metrics HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").ok()?;
         let mut page = String::new();
+        s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
         s.read_to_string(&mut page).ok()?;
         page.starts_with("HTTP/1.1 200").then_some(page)
     }
@@ -637,6 +638,11 @@ mod tests {
 
         // SAFETY: the server has its handler for this signal since before it listened, so nothing else happens to the process.
         assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        let ends = Instant::now() + Duration::from_secs(120);
+        while !server.is_finished() {
+            assert!(Instant::now() < ends, "the server does not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(server.join().unwrap().map_err(|f| f.message), Ok(OK));
         // The runtime leaves its handlers in the process, and nobody would listen to them: a ^C is to end these tests again.
         for (signal, old) in dispositions {

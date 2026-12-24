@@ -474,7 +474,7 @@ mod tests {
                 assert!(!closing.is_finished(), "the rest of {what}: the client is still there");
             }
             let mut answer = String::new();
-            client.read_to_string(&mut answer).await.unwrap();
+            tokio::time::timeout(STUCK, client.read_to_string(&mut answer)).await.expect("the connection is still open").unwrap();
             assert_eq!(answer, "the answer", "the rest of {what}");
             // Only one that owes nothing may stay.
             let _stays = (!owes).then_some(client);

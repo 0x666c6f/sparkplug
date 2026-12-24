@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     chat, chat_with, code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, revision, run, s, says_close, spoil,
-    status, stderr, Server, HANGS,
+    status, stderr, Running, Server, HANGS,
 };
 use serde_json::{json, Value};
 #[cfg(target_os = "linux")]
@@ -851,11 +851,11 @@ fn a_log_that_cannot_be_written_is_no_reason_to_stop() {
         c.env("SPARKPLUG_LOG_LEVEL", "info").stdin(std::process::Stdio::null()).stderr(full());
         c
     };
-    let mut server = command(&fixture().artifact).spawn().unwrap();
+    let mut server = Running(command(&fixture().artifact).spawn().unwrap());
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(60);
     while TcpStream::connect(&addr).is_err() {
-        assert!(server.try_wait().unwrap().is_none() && Instant::now() < deadline, "it does not start");
+        assert!(server.0.try_wait().unwrap().is_none() && Instant::now() < deadline, "it does not start");
         std::thread::sleep(Duration::from_millis(20));
     }
     let (address, answer) = (addr.clone(), request("POST", "/v1/chat/completions", &long_answer(900, true)));
@@ -864,10 +864,10 @@ fn a_log_that_cannot_be_written_is_no_reason_to_stop() {
         assert!(Instant::now() < deadline, "the request never ran");
     }
     // SAFETY: `kill` takes a pid and a signal number; the pid is our own child's, not yet waited for.
-    unsafe { libc::kill(server.id() as libc::pid_t, SIGTERM) };
+    unsafe { libc::kill(server.0.id() as libc::pid_t, SIGTERM) };
     let raw = open.join().unwrap();
     assert!(raw.contains("\"finish_reason\":\"length\"") && raw.contains("[DONE]"), "the drain cut it off: {raw}");
-    assert_eq!(server.wait().unwrap().code(), Some(0));
+    assert_eq!(server.wait(Duration::from_secs(60)), Some(0));
     // A failure keeps its exit code, which tells the supervisor what to do.
     let missing = command(Path::new("/no/such.splug")).status().unwrap();
     assert_eq!(missing.code(), Some(6));

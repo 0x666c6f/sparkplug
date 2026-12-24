@@ -6,6 +6,7 @@ pub mod stub;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -344,6 +345,45 @@ pub fn chat_with(srv: &Server, mut request: Value) -> (Value, u64, u64) {
 /// The value of one series of a Prometheus exposition, named with its labels.
 pub fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())
+}
+
+/// A process that is killed when dropped. One that a failed test leaves behind has the output of the tests open, and CI
+/// reads that to its end.
+pub struct Running(pub Child);
+
+impl Running {
+    /// The exit code; `None` if it is still running after `timeout`, or was ended by a signal.
+    pub fn wait(&mut self, timeout: Duration) -> Option<i32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.0.try_wait().unwrap() {
+                Some(status) => return status.code(),
+                None if Instant::now() > deadline => return None,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Opens a pipe that `reader` reads, to write to it. To open it just so would wait for a reader, also for one that has
+/// ended before it came to that.
+pub fn write_end(pipe: &Path, reader: &mut Child) -> File {
+    let deadline = Instant::now() + HANGS;
+    loop {
+        match File::options().write(true).custom_flags(libc::O_NONBLOCK).open(pipe) {
+            Ok(end) => return end,
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENXIO), "{e}"),
+        }
+        assert!(reader.try_wait().unwrap().is_none() && Instant::now() < deadline, "nobody reads the pipe");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A running `sparkplug serve`; killed when dropped.

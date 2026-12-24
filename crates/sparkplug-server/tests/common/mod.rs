@@ -653,11 +653,11 @@ impl<T: Tokenizer> Rig<T> {
 }
 
 pub async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<(String, String)>, String) {
-    let r = app.clone().oneshot(req).await.unwrap();
+    let r = tokio::time::timeout(STUCK, app.clone().oneshot(req)).await.expect("nobody answers").unwrap();
     let status = r.status();
     let headers = r.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    let body = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    (status, headers, body)
+    let body = tokio::time::timeout(STUCK, r.into_body().collect()).await.expect("the answer does not end").unwrap();
+    (status, headers, String::from_utf8(body.to_bytes().to_vec()).unwrap())
 }
 
 /// Sends a request for a stream and comes back once the stream is open. The task reads it to its end.
@@ -693,9 +693,22 @@ pub async fn serve_rig(rig: &Rig) -> (std::net::SocketAddr, tokio::sync::oneshot
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(sparkplug_server::serve(listener, rig.state.clone(), async move {
+    let (told, stops) = tokio::sync::oneshot::channel::<()>();
+    let serving = sparkplug_server::serve(listener, rig.state.clone(), async move {
         let _ = rx.await;
-    }));
+        let _ = told.send(());
+    });
+    let server = tokio::spawn(async move {
+        // Whoever waits for a server that does not end would wait for ever.
+        let too_long = async {
+            let _ = stops.await;
+            tokio::time::sleep(STUCK).await;
+        };
+        tokio::select! {
+            ended = serving => ended,
+            () = too_long => panic!("the server has not ended in {STUCK:?}"),
+        }
+    });
     (addr, tx, server)
 }
 

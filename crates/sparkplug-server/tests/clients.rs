@@ -637,7 +637,7 @@ async fn whoever_waits_for_an_answer_is_not_given_up() {
     let _ = stop.send(());
     let answer = last.await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("at last"), "while the server stops: {answer:?}");
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(STUCK, server).await.expect("the server does not end").unwrap().unwrap();
 }
 
 /// A page beside the API: a client that does not read its answer, and one whose answer is still being worked out, hold up a
