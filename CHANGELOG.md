@@ -506,6 +506,8 @@ All notable changes to this project are documented in this file. The format is b
   end with exit code 9.
 - `export-taps --streams-out` that fails before the first row leaves no file behind. The same command then exited 6, since
   its own empty files were there.
+- `run --backend shadow --ssd-cache` that ends with a comparison out of tolerance deletes what it has saved in the SSD
+  prefix cache. The engine saves whenever it is idle, so a chat had left most of its state there.
 
 ## [0.1.0] - 2026-12-22
 
