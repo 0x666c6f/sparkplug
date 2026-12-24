@@ -718,6 +718,8 @@ impl Restore {
         let mut i = 0;
         // The records before this one are read one at a time.
         let mut singly = 0;
+        // Counted where the drive is asked: nobody may look at what was read ahead.
+        let read_run = |run: &[Planned], buf: &mut [u8]| read_run(run, buf).inspect_err(|_| add(&sh.counters.read_errors, 1));
         // The run at `i` was read ahead, into `buf`: where it ends, and what the drive said.
         let mut ahead: Option<(usize, std::io::Result<()>)> = None;
         while i < self.plan.len() {
@@ -727,7 +729,6 @@ impl Restore {
                 (j, read_run(&self.plan[i..j], buf))
             });
             if let Err(error) = read {
-                add(&sh.counters.read_errors, 1);
                 if i >= singly {
                     // Which of the records the drive could not return it does not say, and the first of
                     // them may be one that every conversation begins with. Nor is it known to fail again.

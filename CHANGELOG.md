@@ -500,6 +500,7 @@ All notable changes to this project are documented in this file. The format is b
   millions.
 - `/v1/messages` refuses `output_format`, the earlier name of `output_config.format`, with 400. It was ignored, and
   nothing held the answer to the schema.
+- SSD prefix cache: a read ahead that fails is counted in `read_errors` also where the restore ends before it needs it.
 
 ## [0.1.0] - 2026-12-22
 
