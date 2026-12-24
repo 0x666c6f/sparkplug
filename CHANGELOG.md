@@ -230,6 +230,10 @@ All notable changes to this project are documented in this file. The format is b
   slot goes to another one, until its pages are needed. A request waits while the pool has no room for it, `doctor`
   counts the pool, and `/metrics` says what is in it (`kv_pool_*`). The tokens are the same either way
   ([ADR-017](docs/ADRs/ADR-017-shared-paged-kv-pool.md) §14).
+- `tools/speed_bench`: a runner for NVIDIA's SPEED-Bench against a running server. For each task category it reports the
+  acceptance rate of every draft position, the acceptance length and the decode rate, and `compare_outputs.py` says whether
+  two runs gave the same answers. The dataset is downloaded at a pinned revision when a run needs it; none of it is in the
+  repository ([tools/speed_bench/README.md](tools/speed_bench/README.md)).
 
 ### Changed
 
