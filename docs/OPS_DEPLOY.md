@@ -399,7 +399,9 @@ From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
   show. The alerts `SparkplugMemoryGrows` and `SparkplugLowMemory` watch them.
 - **mlock.** `--mlock auto` (the default) locks the pages the device reads from the page cache,
   but only where nothing else pins them and only if `RLIMIT_MEMLOCK` allows it. The unit sets
-  `LimitMEMLOCK=infinity`.
+  `LimitMEMLOCK=infinity`. With the weights in device memory, the default on the GPU, these are the pages that a start is
+  about to copy, 2 GiB at a time. If they leave memory before, the start is slow, and beside a busy drive and another
+  program on the GPU it can fail with `an illegal memory access` and Xid 109 in the kernel log (WEIGHT_FORMAT.md §7.6).
 - **Page cache.** The cold-start gate (< 3 s, SPEC G-C3) is defined with the artifact in the page
   cache. Large file copies, other big models and `drop_caches` evict it. The next start then reads
   from disk.
