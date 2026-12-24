@@ -84,7 +84,7 @@ word that went to the wrong client would show. All of it goes over real sockets,
 
 | Test | What it does | [MEASURED-CPU] |
 |---|---|---|
-| `everybody_gets_their_own_answer` | 160 kinds of requests: the three endpoints, streamed and not, `n` up to 3, lists of prompts, tool calls in pieces, reasoning, budgets that end inside a character or a call, stop strings across steps, inside others, half begun | c4 and c8 320 answers in 4 to 6 s, c16 512 in 7 s |
+| `everybody_gets_their_own_answer` | 160 kinds of requests (2026-12-24: 170, with answers that are held to a `strict` tool or to JSON of a schema): the three endpoints, streamed and not, `n` up to 3, lists of prompts, tool calls in pieces, reasoning, budgets that end inside a character or a call, stop strings across steps, inside others, half begun | c4 and c8 320 answers in 4 to 6 s, c16 512 in 7 s |
 | `those_who_leave_take_nothing_along` | half of the clients leave: before the answer, in its head, in words, thoughts, arguments, or with choices still waiting; by closing, by a reset, by hanging up, and with half a request behind | 92 leave, 60 of them amid an answer, beside 56 to 84 answers, in 1.4 to 2.4 s |
 | `who_leaves_is_noticed_at_once` | the engine stands still with a stream in every slot and six requests in the queue. The six leave in every way there is, six others after them, and at last the streams: each is counted, and its place in the queue there for the next, before the engine moves again | 1 to 3 s |
 | `a_drain_lets_every_stream_finish` | every slot has a stream in the middle of its answer, six requests wait, more come over new and old connections | c4 1 s, c16 4 s |

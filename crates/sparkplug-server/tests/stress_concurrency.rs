@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
-use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Generation};
+use sparkplug_core::engine::{Constraint, Dictation, Engine, Event, FinishReason, GenerateRequest, Generation};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::{scripted_generation, ScriptedGeneration};
 use sparkplug_core::{EngineError, Health, Rejected, Tokenizer};
@@ -61,8 +61,11 @@ impl TokenSource for Dubbed {
         let whole = ends && len <= req.max_new_tokens;
         (req.max_new_tokens, req.ignore_eos) = (req.max_new_tokens.min(len), true);
         req.stop_token_ids.clear();
-        // The words are the script's: the engine has nobody to hold to a call that is required.
-        req.constraint = None;
+        // An answer that is held to something says the script under what holds it, which has to allow every token.
+        if let Some(held) = req.constraint.take() {
+            req.dictated = len;
+            req.constraint = Some(Box::new(HeldScript { held, script: Dictation::of(&steps.concat()) }));
+        }
         let own = self.engine.submit(req)?;
         let (generation, feed) = scripted_generation(own.id.0, 4096);
         let (cached, mark) = (self.cached.clone(), mark.to_owned());
@@ -75,6 +78,36 @@ impl TokenSource for Dubbed {
 
     fn ends_what_is_cancelled(&self) -> bool {
         true
+    }
+}
+
+/// Allows the tokens of a script, as far as `held` does: what the server holds the answer to.
+#[derive(Debug, Clone)]
+struct HeldScript {
+    held: Box<dyn Constraint>,
+    script: Dictation,
+}
+
+impl Constraint for HeldScript {
+    fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]) {
+        let mut said = vec![0; masks.len()];
+        self.script.masks(drafts, &mut said);
+        self.held.masks(drafts, masks);
+        masks.iter_mut().zip(said).for_each(|(mask, said)| *mask &= said);
+    }
+
+    fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize {
+        let n = self.script.draft(drafts, len);
+        self.held.allowed(&drafts[..n])
+    }
+
+    fn commit(&mut self, emitted: &[TokenId]) {
+        self.script.commit(emitted);
+        self.held.commit(emitted);
+    }
+
+    fn boxed(&self) -> Box<dyn Constraint> {
+        Box::new(self.clone())
     }
 }
 
@@ -540,6 +573,19 @@ fn tools(more: Value) -> Value {
     with(json!({"tools": functions.map(|function| json!({"type": "function", "function": function}))}), more)
 }
 
+/// The same, and the first one is `strict`.
+fn strict(more: Value) -> Value {
+    let mut fields = tools(more);
+    fields["tools"][0]["function"]["strict"] = json!(true);
+    fields
+}
+
+/// A chat whose answer is JSON of a schema, and more fields.
+fn formatted(more: Value) -> Value {
+    let schema = json!({"type": "object", "properties": {"city": {"type": "string"}, "size": {"enum": ["S", "L"]}}, "required": ["city", "size"]});
+    with(json!({"response_format": {"type": "json_schema", "json_schema": {"name": "place", "schema": schema}}}), more)
+}
+
 fn scenes() -> Vec<Scene> {
     let cut = || json!({"max_tokens": "^"});
     vec![
@@ -597,6 +643,28 @@ fn scenes() -> Vec<Scene> {
             CONVERSATIONS,
             tools(json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}})),
             [("{\"city\": |\"~\"}</s>", said("", "tool_calls").calling("get_weather", "{\"city\": \"~\"}"))],
+        ),
+        // Answers that are held to something else than names: a call of a `strict` tool, which the budget may cut, and JSON.
+        scene(
+            CONVERSATIONS,
+            strict(json!({})),
+            [(
+                "[THINK]~?[/THINK]I look. |[TOOL_CALLS]get_|weather[ARGS]{\"city\": |\"~, {C3}|{89}vry\"}|[TOOL_CALLS]now[ARGS]{}</s>",
+                said("I look. ", "tool_calls").thinking("~?").calling("get_weather", "{\"city\": \"~, Évry\"}").calling("now", "{}"),
+            )],
+        ),
+        scene(
+            CONVERSATIONS,
+            with(strict(cut()), json!({"tool_choice": "required"})),
+            [("get_weather[ARGS]{\"city\": |\"~^ or|\"}</s>", said("", "length").calling("get_weather", "{\"city\": \"~"))],
+        ),
+        scene(
+            &[Chat],
+            formatted(json!({"n": 2})),
+            [
+                ("{\"city\": \"~|\", \"size\"|: \"S\"}|</s>", said("{\"city\": \"~\", \"size\": \"S\"}", "stop")),
+                ("[THINK]No |JSON: ~[/THINK]{\"city\"|: \"\", \"size\": \"L\"}</s>", said("{\"city\": \"\", \"size\": \"L\"}", "stop").thinking("No JSON: ~")),
+            ],
         ),
         // Stop strings. One in three steps, one that a longer one hides, one that ends with another, one that
         // begins twice, one that never comes, and one of four.
@@ -820,7 +888,9 @@ async fn everybody_gets_their_own_answer(slots: u32) {
     println!("c{slots}: {} answers of {} scenes in {:?}", played.len(), takes.len(), since.elapsed());
     let (outcomes, prompt_tokens): (Vec<_>, Vec<_>) = played.into_iter().unzip();
     stage.has_counted(&outcomes);
-    assert_eq!(stage.rig.engine.stats().prompt_tokens, prompt_tokens.iter().sum::<u64>());
+    let st = stage.rig.engine.stats();
+    assert_eq!(st.prompt_tokens, prompt_tokens.iter().sum::<u64>());
+    assert!(st.redrawn > 0, "some answers were held to something, and the model would have said something else");
     let _ = stop.send(());
     Arc::into_inner(stage).unwrap().leaves_nothing_behind(server).await;
 }
