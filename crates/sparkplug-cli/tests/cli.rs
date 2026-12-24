@@ -621,6 +621,23 @@ fn a_chat_resumes_from_the_chat_before() {
     assert!(cached[0] == 0 && cached[1] >= 128, "{cached:?}");
 }
 
+/// The flags that change what a prompt leaves in its slot are in the name under which the SSD prefix cache keeps it: a
+/// chat with others reads the prompt again, and one with the same resumes.
+#[test]
+fn a_chat_finds_only_what_its_own_flags_have_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let cached = |flags: &[&str]| {
+        let o = chat(&[&["--max-context", "1024", "--max-tokens", "8", "--ssd-cache", s(dir.path())], flags].concat(), &text);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        token_counts(&stderr(&o))[0].1
+    };
+    let settings: [&[&str]; 4] = [&[], &["--prefill-fp8", "all"], &["--prefill-fp8", "copy-free"], &["--router-min-k", "8"]];
+    assert_eq!(settings.map(cached), [0; 4], "each finds nothing of those before it");
+    let again = settings.map(cached);
+    assert!(again.iter().all(|&n| n >= 128), "each finds its own: {again:?}");
+}
+
 /// Without --max-tokens an answer has what the context leaves; a conversation that has filled it takes
 /// no more messages.
 #[test]

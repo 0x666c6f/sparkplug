@@ -5,12 +5,12 @@ use std::{fs, io};
 
 use clap::Parser;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_DSA_APPEND, SPK_HEAD_FULL, SPK_RN_TAP};
+use sparkplug_core::backend::{Backend, KernelCall, MemClass, SpkStepCtl, SPK_DSA_APPEND, SPK_HEAD_FULL, SPK_RN_TAP};
 use sparkplug_core::engine::{emitted_tokens, Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, KPolicy, RouterConfig};
 use sparkplug_core::numerics::{bf16_to_f32, f32_slice, f32_to_bf16, f32_to_f16};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, InterposedBackend, SharedBackend};
+use sparkplug_core::testing::{AfterLaunch, CallFilter, DemandBackend, InterposedBackend, SharedBackend};
 use sparkplug_core::weights::{TensorFormat, TensorRole};
-use sparkplug_core::{ByteTokenizer, HostStatePool, PoolConfig, RecipeId};
+use sparkplug_core::{ByteTokenizer, HostStatePool, PoolConfig, RecipeId, StatePool};
 use sparkplug_eagle3::forward::{rms_norm, unit_rms_bf16};
 use sparkplug_eagle3::{extract_top_k_logits, LogitDtype, TapRowSink, TapSequence, TapShardReader};
 use sparkplug_format::fixture::parts::Parts;
@@ -327,6 +327,34 @@ fn the_taps_of_a_row_are_three_layers_in_their_order() {
     let ids = &capped[0].1[0].top_k_ids[..VOCAB];
     assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), VOCAB, "every token once");
     assert_eq!(ids[..4], all[0].1[0].top_k_ids[..4]);
+}
+
+/// `--on-demand-kv`: the slots of an export are what they are in `serve`, on the backend that the capture is around. The
+/// memory plan of the start counts on that.
+#[test]
+fn a_capture_leaves_memory_on_demand_to_the_backend_inside() {
+    const CHUNK: u64 = 4096;
+    let store = MemStore::from_bytes(&trunk()).unwrap();
+    let inner = DemandBackend::new(SharedBackend::new(), CHUNK, 64 << 20);
+    let memory = inner.memory();
+    let (mut tapped, _) = trunk::tap(Box::new(inner), &store, LAYERS, None).unwrap();
+
+    let arch = model_with_window(&store, &RouterConfig::default(), WindowLimits::V1).unwrap();
+    let pool = PoolConfig { slots: 1, capacity_tokens: 256, checkpoint_budget: 1 << 20, turn_keep: 8 };
+    let pool = HostStatePool::new(arch.state_geometry(), pool, &mut tapped).unwrap();
+    assert_eq!((pool.stats().kv_bytes_committed, memory.stats().committed_bytes), (0, 0), "a start takes nothing for the slots");
+    assert!(pool.stats().kv_bytes_reserved > 0 && memory.stats().reserved_bytes == pool.stats().kv_bytes_reserved);
+
+    let buf = tapped.alloc_demand(4 * CHUNK, MemClass::State).unwrap();
+    tapped.commit_range(buf, 0, 2 * CHUNK).unwrap();
+    assert_eq!((tapped.demand_memory_stats().committed_bytes, memory.committed(buf.dev)), (2 * CHUNK, vec![0..2 * CHUNK]));
+    tapped.write(buf.dev, &[7; 2 * CHUNK as usize]).unwrap();
+    tapped.zero_range(buf, 1, CHUNK).unwrap();
+    let mut held = [0; 2 * CHUNK as usize];
+    tapped.read(buf.dev, &mut held).unwrap();
+    assert!(held.iter().enumerate().all(|(i, &b)| b == if (1..=CHUNK as usize).contains(&i) { 0 } else { 7 }));
+    tapped.release_range(buf, CHUNK, 3 * CHUNK).unwrap();
+    assert_eq!(memory.committed(buf.dev), [0..CHUNK]);
 }
 
 /// `--streams-after`: the three streams behind a layer, a row for each token in the order of the input, whatever the

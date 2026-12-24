@@ -594,6 +594,8 @@ All notable changes to this project are documented in this file. The format is b
   also where its last records were lost. It was `failed` there.
 - `serve` says why its engine failed also where the device does not shut down within 10 seconds of the fault. The log had
   only that it did not.
+- `sparkplug export-taps --on-demand-kv` gives the slots their memory on demand, as the other commands do. It allocated them
+  whole, while its memory plan said that the start takes nothing for them.
 
 ## [0.1.0] - 2026-12-22
 

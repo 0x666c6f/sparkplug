@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkplug_core::backend::{
-    Backend, Buf, BufSlice, DenseCall, Dev, DeviceCaps, ExpertRing, GraphId, KernelCall, MemClass, SpkColumnsStats, SpkDeviceInfo, SpkHeadArgs,
-    SpkResidNormArgs, SpkS2Stats, SpkWeight, StreamRead, EXACT_WINDOW_ROWS, SPK_HEAD_FULL, SPK_RN_READ_A, SPK_ROWS_ALL,
+    Backend, Buf, BufSlice, DemandMemoryStats, DenseCall, Dev, DeviceCaps, ExpertRing, GraphId, KernelCall, MemClass, SpkColumnsStats, SpkDeviceInfo,
+    SpkHeadArgs, SpkResidNormArgs, SpkS2Stats, SpkWeight, StreamRead, EXACT_WINDOW_ROWS, SPK_HEAD_FULL, SPK_RN_READ_A, SPK_ROWS_ALL,
 };
 use sparkplug_core::backend_v3::{V3Call, V3Op};
 use sparkplug_core::engine::{Engine, Event, GenerateRequest, Generation};
@@ -204,6 +204,22 @@ impl Backend for TapBackend {
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> std::result::Result<Buf, BackendError> {
         self.inner.alloc(bytes, class)
+    }
+    // Without these five the slots of `--on-demand-kv` would be allocated whole, whatever the memory plan says.
+    fn alloc_demand(&mut self, bytes: u64, class: MemClass) -> std::result::Result<Buf, BackendError> {
+        self.inner.alloc_demand(bytes, class)
+    }
+    fn commit_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> std::result::Result<(), BackendError> {
+        self.inner.commit_range(buf, offset, bytes)
+    }
+    fn release_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> std::result::Result<(), BackendError> {
+        self.inner.release_range(buf, offset, bytes)
+    }
+    fn zero_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> std::result::Result<(), BackendError> {
+        self.inner.zero_range(buf, offset, bytes)
+    }
+    fn demand_memory_stats(&self) -> DemandMemoryStats {
+        self.inner.demand_memory_stats()
     }
     fn free(&mut self, buf: Buf) {
         self.inner.free(buf)
