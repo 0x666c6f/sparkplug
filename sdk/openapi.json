@@ -1972,7 +1972,7 @@
             }
           }
         ],
-        "description": "A PNG or JPEG file in base64, for a server that runs with `--vision`: 10 MiB at most, and 8 pictures in a request. The server fetches nothing, so any other URL is refused with `unsupported_content`."
+        "description": "A PNG or JPEG file in base64, for a server that runs with `--vision`: 10 MiB at most, and as many in a request as the context has room for. The server fetches nothing, so any other URL is refused with `unsupported_content`."
       },
       "ThinkingPart": {
         "type": "object",
@@ -3410,7 +3410,7 @@
             "description": "No effect."
           }
         },
-        "description": "A PNG or JPEG file in base64, for a server that runs with `--vision`: 10 MiB at most, and 8 pictures in a request. The server fetches nothing and keeps no files, so any other URL and a `file_id` are refused with `unsupported_content`."
+        "description": "A PNG or JPEG file in base64, for a server that runs with `--vision`: 10 MiB at most, and as many in a request as the context has room for. The server fetches nothing and keeps no files, so any other URL and a `file_id` are refused with `unsupported_content`."
       },
       "InputContent": {
         "anyOf": [
