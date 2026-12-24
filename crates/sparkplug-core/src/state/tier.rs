@@ -404,7 +404,7 @@ impl Tier {
             let had = tree[n].point.as_ref().and_then(|p| p.kept);
             if standing(slot.kept.as_ref(), plan.now) > standing(had.as_ref(), plan.now) {
                 let frames = self.own_frames(tree, n);
-                let kept = self.within_share(tree, slot.kept, frames, plan);
+                let kept = self.within_share(tree, slot.kept, frames, Some(n), plan);
                 if let (Some(p), Some(_)) = (&mut tree[n].point, kept) {
                     p.kept = kept;
                 }
@@ -419,7 +419,7 @@ impl Tier {
         let node = *way.last().expect("a restore point is not the empty prefix");
         let held = way.partition_point(|&n| tree[n].frame.is_some());
         let new = (way.len() - held) as u32;
-        let kept = self.within_share(tree, slot.kept, new as u64 + self.state_frames as u64, plan);
+        let kept = self.within_share(tree, slot.kept, new as u64 + self.state_frames as u64, None, plan);
         if new as u64 + self.state_frames as u64 > self.frames.total() as u64 || !self.make_room(tree, &way, held, kept, plan) {
             self.counts.refused.fetch_add(1, Relaxed);
             tree.prune(node);
@@ -462,8 +462,9 @@ impl Tier {
     /// The hint a restore point of `frames` frames comes in with: its slot's, while that lives. Its group holds
     /// no more than half of the tier by its hints: if these frames are more than its share has left, others of its
     /// restore points lose their hints, the lowest priority first and then the one used longest ago. One that is
-    /// too large for the share by itself comes in without, and so does one that only higher ones could make room for.
-    fn within_share(&self, tree: &mut Tree, kept: Option<Kept>, frames: u64, plan: &mut Plan) -> Option<Kept> {
+    /// too large for the share by itself comes in without, and so does one that only higher ones could make room for:
+    /// then nobody loses a hint. `renewed` is the restore point itself, if it is there already: its frames count once.
+    fn within_share(&self, tree: &mut Tree, kept: Option<Kept>, frames: u64, renewed: Option<NodeId>, plan: &mut Plan) -> Option<Kept> {
         let kept = kept.filter(|kept| kept.lives(plan.now))?;
         if !kept.holds(plan.now) {
             return Some(kept);
@@ -472,17 +473,18 @@ impl Tier {
         if frames > share {
             return None;
         }
-        let lives = |n: &NodeId| tree[*n].point.as_ref().is_some_and(|p| p.kept.is_some_and(|k| k.key == kept.key && k.holds(plan.now)));
+        let lives = |n: &NodeId| Some(*n) != renewed && tree[*n].point.as_ref().is_some_and(|p| p.kept.is_some_and(|k| k.key == kept.key && k.holds(plan.now)));
         let place = |n: NodeId| tree[n].point.as_ref().map(|p| (p.kept.map(|k| k.priority), p.used));
         let mut held: Vec<_> = tree.restore_points().filter(lives).map(|n| (place(n), n, self.own_frames(tree, n))).collect();
         held.sort_unstable();
+        let higher = held.iter().filter(|h| h.0.is_some_and(|(priority, _)| priority > Some(kept.priority)));
+        if higher.map(|h| h.2).sum::<u64>() + frames > share {
+            return None;
+        }
         let mut sum: u64 = held.iter().map(|h| h.2).sum();
-        for (place, n, own) in held {
+        for (_, n, own) in held {
             if sum + frames <= share {
                 break;
-            }
-            if place.is_some_and(|(priority, _)| priority > Some(kept.priority)) {
-                return None;
             }
             if let Some(p) = &mut tree[n].point {
                 p.kept = None;

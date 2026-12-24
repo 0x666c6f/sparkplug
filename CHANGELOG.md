@@ -485,6 +485,8 @@ All notable changes to this project are documented in this file. The format is b
 - A request whose client left before a row of its prompt was computed no longer holds its slot against conversations, and
   neither does one with `x_cache: "use_only"` that started cold. The next cold start takes that slot, as it does after
   `bypass`. A conversation went first, and with a hint of the cache the slot stayed for as long as the hint lived.
+- RAM tier: a restore point whose hint is renewed counts once against the share of its `prompt_cache_key`, and one that
+  gets no share takes no hint from the others. In both cases restore points lost their hints though there was room.
 
 ## [0.1.0] - 2026-12-22
 

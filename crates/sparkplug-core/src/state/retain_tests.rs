@@ -676,3 +676,53 @@ fn a_request_that_stored_nothing_keeps_no_slot() {
         assert!(r.holds(1), "{hinted:?}");
     }
 }
+
+/// The hints that live on the restore points of the RAM tier, by the stream of the conversation and the position.
+fn tier_hints(r: &Rig) -> Vec<(u32, usize, Option<CachePriority>)> {
+    let points = r.p.tree.restore_points().map(|n| (r.p.tree.prefix(n), r.p.tree[n].point.as_ref().and_then(|p| p.kept)));
+    let mut hints: Vec<_> = points.map(|(prefix, kept)| (prefix[0] / 1_000_000, prefix.len(), kept.map(|k| k.priority))).collect();
+    hints.sort_unstable();
+    hints
+}
+
+/// A restore point that only higher ones could make room for comes into the RAM tier without its hint. Then nobody
+/// else of the group loses one for it.
+#[test]
+fn a_newcomer_that_gets_no_share_of_the_ram_tier_takes_nobody_elses() {
+    let normal = keyed("agent", CachePriority::Normal, 3_600);
+    // Half of the tier is twelve frames: the small one has 3, the higher one 8, and the newcomer would need 8.
+    let mut r = tiered(24);
+    r.turn(&seq(1, 129), &seq(51, 1), &normal);
+    r.turn(&seq(2, 449), &seq(52, 1), &keyed("agent", HIGH, 3_600));
+    r.turn(&seq(3, 449), &seq(53, 1), &normal);
+    let before = tier_hints(&r);
+    assert!(before.contains(&(1, 128, Some(CachePriority::Normal))) && before.contains(&(2, 448, Some(HIGH))), "{before:?}");
+    // Now the third one leaves the slot.
+    r.turn(&seq(4, 65), &seq(54, 1), &NONE);
+    let after = tier_hints(&r);
+    assert!(after.contains(&(3, 448, None)), "it is there, without a hint: {after:?}");
+    assert!(after.contains(&(2, 448, Some(HIGH))), "{after:?}");
+    assert!(after.contains(&(1, 128, Some(CachePriority::Normal))), "nothing was gained by taking this one's hint: {after:?}");
+    r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
+
+/// A conversation goes on from the RAM tier and leaves the slot again: the restore points it had there have their
+/// hints renewed. They take no more of the share than they had.
+#[test]
+fn a_hint_that_is_renewed_in_the_ram_tier_is_not_counted_twice() {
+    let normal = keyed("agent", CachePriority::Normal, 3_600);
+    let mut r = tiered(24);
+    r.turn(&seq(1, 129), &seq(51, 1), &normal);
+    r.turn(&seq(2, 449), &seq(52, 1), &normal);
+    r.turn(&seq(4, 65), &seq(54, 1), &NONE);
+    let before = tier_hints(&r);
+    assert!(before.contains(&(1, 128, Some(CachePriority::Normal))) && before.contains(&(2, 448, Some(CachePriority::Normal))), "{before:?}");
+    r.wait(60);
+    // The same prompt again: it resumes, and what it leaves is what is there already, with a hint that ends later.
+    assert_eq!(r.turn(&seq(2, 449), &seq(52, 1), &normal).restored, 448);
+    r.turn(&seq(5, 65), &seq(55, 1), &NONE);
+    let after = tier_hints(&r);
+    assert!(after.contains(&(2, 448, Some(CachePriority::Normal))), "{after:?}");
+    assert!(after.contains(&(1, 128, Some(CachePriority::Normal))), "the share has room for both, as before: {after:?}");
+    r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
