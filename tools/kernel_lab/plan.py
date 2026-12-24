@@ -69,6 +69,10 @@ HISTORY = {
         "by route",  # bbb05c4: k_expert_line for any number of rows
         "by route, dealt out",  # 2c9914d: its blocks had their items from the start and not from a queue, in K08 too
     ),
+    "k08": (
+        "batch",  # W1 of the drafter's experts: from two rows on, up to eight routes of an expert share one read of it
+        "by route",  # before k08_batch.cu: k_expert_line for any number of rows
+    ),
     "k11": (
         "one to four rows a copy",  # of the keys, in the scan
         "one, three or four rows a copy",  # 6562d82: and the head weights were not beside the queries
@@ -98,6 +102,7 @@ class Build:
     k09: str = "step"
     k05: str = "in flight"
     k06: str = "batch"
+    k08: str = "batch"
     k11: str = "one to four rows a copy"
     k03: str = "once"
     heads: str = "once"
@@ -105,7 +110,7 @@ class Build:
 
     def __str__(self):
         flags = {"dual": "one lane", "draft_screen": "whole draft head"}
-        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k11": "DSA scan with ", "k03": "K03 ", "heads": "heads "}
+        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k08": "K08 ", "k11": "DSA scan with ", "k03": "K03 ", "heads": "heads "}
         said = [flags.get(name) or names[name] + getattr(self, name) for name, ways in HISTORY.items() if getattr(self, name) != ways[0]]
         return "; ".join(said) or "today's source"
 
@@ -397,6 +402,8 @@ class Step(Program):
         read = different
         if ran.startswith("k_expert_line"):
             read = (groups_of(3, *picks, copies) + rows * routes_per_row) / 2
+        elif ran == "k_expert_batch_mxfp4":  # W1 alone
+            read = (groups_of(limits.BATCH_ROUTES, *picks, copies) + rows * routes_per_row) / 2
         elif ran.startswith("k_expert_batch"):
             read = groups_of(limits.BATCH_ROUTES, *picks, copies)
         self.call("experts", launches, different * expert, read * expert, guess=True)
@@ -484,7 +491,7 @@ class Step(Program):
     def mtp_experts(self):
         self.router(self.streams, 1)
         self.linear("mtp_latent_down", self.streams)
-        self.experts(limits.k08(self.g, self.streams, self.expert_queue), self.streams, self.g.top_k, MXFP4_EXPERT)
+        self.experts(limits.k08(self.g, self.streams, self.expert_queue, batch=self.build.k08 == "batch"), self.streams, self.g.top_k, MXFP4_EXPERT)
 
     def draft_head(self):
         if self.build.draft_screen:

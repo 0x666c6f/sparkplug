@@ -8,8 +8,9 @@
 k_expert_line (crates/sparkplug-cuda/kernels/k06_experts.cu) reads W2 once per route and W1 once per three
 routes. From five rows on, W25 experts run through k_expert_batch_w1 and _w2 (k06_batch.cu, commit bbb05c4),
 called R4 here after the ideation backlog: they read an expert once for up to eight of the routes that picked
-it, eight to an MMA. A slot's tokens must not depend on the company it decodes in, so R4 has to give every row
-and route the bits the line kernel gives it.
+it, eight to an MMA. W1 of MXFP4 experts has a kernel of the kind too, k_expert_batch_mxfp4 (k08_batch.cu). A slot's
+tokens must not depend on the company it decodes in, so R4 has to give every row and route the bits the line kernel
+gives it.
 
 This is a model of both on the CPU. `line_kernel` does what k_expert_line's 32 lanes do: it walks the code
 lines in pairs, loads by address, fills the MMA fragments, shuffles. `batch_kernel` is R4. Either yields an

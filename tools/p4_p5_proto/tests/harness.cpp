@@ -20,6 +20,9 @@ SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
 SpkStatus spk_launched(SpkRt*, const char*) { return SPK_OK; }
 /* k08_columns.cu's one, which no tree has: k06_experts.cu calls it for experts whose W2 is stored by column. */
 SpkStatus spk_columns_w2(SpkRt* rt, const SpkExpertArgs*, bool, bool) { return spk_fail(rt, SPK_E_UNSUPPORTED, "no kernels for W2 by column here"); }
+/* k08_batch.cu's, which no tree has either: a step's W1 stays with k_expert_line. */
+bool spk_mxfp4_batch_takes(const SpkExpertArgs*) { return false; }
+SpkStatus spk_mxfp4_batch_w1(SpkRt* rt, const SpkExpertArgs*) { return spk_fail(rt, SPK_E_UNSUPPORTED, "no k08_batch.cu here"); }
 
 void ok(const char* fmt, ...) {
   char line[512];

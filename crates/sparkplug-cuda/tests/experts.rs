@@ -6,7 +6,8 @@
 //! the drafter's experts at the same geometry) is held to the same checks, and so is K08 over records
 //! of format 22, whose scales are packed (`k08_s2.cu`; off a line boundary, the general kernel again).
 //! The rows of a step program take the line kernel up to four, the batch kernel (`k06_batch.cu`: one
-//! read of an expert for eight routes) from five on: bit for bit the same row either way.
+//! read of an expert for eight routes) from five on: bit for bit the same row either way. W1 of K08 has such a
+//! kernel from two rows on (`k08_batch.cu`).
 //! A window of many tokens (K07) takes the blocked GEMM (`k_expert_gemm`) and is held to the
 //! reference the same way, with experts of 1 to more than 96 routes and pruned slots; K08's
 //! (`k_expert_mxfp4_gemm`, k08_prefill.cu) is held to the bits of the general kernel as well.
@@ -355,8 +356,13 @@ fn window_rows_have_their_bits_alone(fmt: Fmt) {
     let (one, _) = setup_rows(fmt, &mut b, 1);
     for rows in 1..=most {
         let routes = shared_routes(rows);
-        for wide in [false, true] {
-            let x = activations(rows, wide);
+        for (wide, odd) in [(false, false), (true, false), (true, true)] {
+            let mut x = activations(rows, wide);
+            if odd {
+                // A row with a NaN among the others, and a last row of zeros.
+                x[(rows as usize - 1) / 2 * K_LAT + 100] = f32::NAN;
+                x[(rows as usize - 1) * K_LAT..].fill(0.0);
+            }
             let [wh, wy, wo] = step_bits(fmt, &mut b, &window, n, &x, &routes);
             for t in 0..rows as usize {
                 let mine: Vec<_> = routes.iter().filter(|q| q.0 as usize == t).map(|&(_, e, s, w)| (0, e, s, w)).collect();

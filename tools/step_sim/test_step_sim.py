@@ -144,7 +144,7 @@ class Measured(unittest.TestCase):
 
     def test_the_newest_kernels_are_todays(self):
         self.assertEqual(list(BUILDS)[-1], step_sim.KERNELS)
-        self.assertEqual(BUILDS[step_sim.KERNELS], Build())
+        self.assertEqual(BUILDS[step_sim.KERNELS], Build(k08="by route"))  # what plan.py knows of later kernels, which no step here was timed with
         ages = [b.age for b in BUILDS.values()]
         self.assertEqual(ages, sorted(ages, reverse=True))
 

@@ -117,13 +117,13 @@ HINTED = {
     r"k_router_gate<[13],12>": ({EARLY, LINE}, 1, 12),
     r"k_router_gate<8,6>": ({EARLY, LINE}, 1, 6),
     r"k_router_gate_rows": ({LINE}, 0, 0),
-    r"k_expert_(line<.*>|batch_w[12])": ({WORD}, 1, 0),
+    r"k_expert_(line<.*>|batch_(w[12]|mxfp4))": ({WORD}, 1, 0),
     r"k_s2_line<.*>": ({WORD}, 1, 0),
     r"k_smqa_tc": ({SECTORS}, 1, 0),
     r"k_head_screen<.>": ({EARLY, LINE}, 1, 3),
     r"k_head_screen_rows<8,.*>": ({EARLY, LINE}, 1, 6),
 }
-SOURCES = ("k03_linear", "k03_batch", "k05_router", "k06_experts", "k06_batch", "k08_s2", "k11_dsa", "k13_screen")
+SOURCES = ("k03_linear", "k03_batch", "k05_router", "k06_experts", "k06_batch", "k08_batch", "k08_s2", "k11_dsa", "k13_screen")
 
 
 class MachineCode(unittest.TestCase):
