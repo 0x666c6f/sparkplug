@@ -866,6 +866,19 @@ the 768 codes of a column are three lines that are read only if its `h` is not z
   of them, and each route read apart would cost more than the zeros save. It has the shape of `k_expert_mxfp4_gemm`: one
   block an SM, items from the stage's queue, a record's lines read once for up to 64 routes. An item is 256 outputs, so
   that it reads whole lines, and its columns pass through a window of 256. It reads 25 KB of scales a record, not 98.
+- **Fewer blocks of W2 were tried and not kept.** An SM has room for two blocks of `k_w2_columns<0, …>`, 96 on the device, and
+  most kernels of the main lane, which run beside the experts, want an SM for themselves. The trial had 48 blocks in a step of 5
+  to 16 rows and 64 in one of 17 to 32. W1, W2 and the sum alone took 0.0 to 0.6 % less time at 8 to 32 rows. With W1 by the
+  line kernel, whose 480 blocks hold every SM, four streams decoded 1.4 % faster and eight 0.45 %. `k_expert_batch_mxfp4` has
+  192 blocks and lets the main lane in by itself. With it nothing was gained: medians of four pairs of servers in turn were
+  +0.03 % for one stream at K = 2, and −0.3, −0.2 and −0.6 % for three, four and eight streams at the engine's K. A step of 24 rows
+  took 1.2 % longer (+1.1 to +1.3 % by pair) `[MEASURED]`.
+- **One stream is near the memory's limit.** Before `k_expert_batch_mxfp4`, a step of three rows (one stream, two drafts) took
+  18.5 ms, and 18.0 with 2.25-bit experts `[MEASURED: one trace each]`. By the launch plan and recorded routes they read
+  3,807 and 3,729 MB. Both are 206 GB/s, 89 % of the 233 GB/s of a streaming read, at which the 4-bit step would still
+  take 16.3 ms `[ESTIMATE]`. W1 is 85 to 90 % of what the 4-bit experts read. Other forms of `k_w2_columns` gained nothing in such a step, or
+  were slower: two sets of warps a block, fewer registers, sums by shuffles, whole lines through shared memory, prefetches of a
+  line, a dependent launch `[MEASURED]`.
 - `h`, `y` and `out` have the bits of the kernels by row at every number of rows (`tests/columns.rs`: 1 to 4,096 rows, both
   kinds of tensors), because the sums are taken in the same tree.
 - The drafter's experts are reordered too, but only with the trunk's: recipe `w25` is computed as before.
