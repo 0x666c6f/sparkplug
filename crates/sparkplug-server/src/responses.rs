@@ -16,7 +16,7 @@ use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
 use crate::prompt::Prompt;
 use crate::response_format::{hold, is_held};
-use crate::schema::{article, conversation, Common, Fields, NATIVE_FIELDS};
+use crate::schema::{article, conversation, unanswered, Common, Fields, NATIVE_FIELDS};
 use crate::template::is_media;
 use crate::template::pyjson::Value;
 use crate::AppState;
@@ -441,6 +441,11 @@ impl Messages {
         self.done.push(object([("role", string(role)), ("content", content)]));
     }
 
+    /// Whether the last items are what the assistant thought or said, with no call among them.
+    fn ends_in_its_words(&self) -> bool {
+        self.turn.calls.is_empty() && (self.turn.reasoning.is_some() || self.turn.content.is_some())
+    }
+
     /// Makes the assistant's last items a message. `goes_on`: the answer is to be the rest of it.
     fn end_turn(&mut self, goes_on: bool) {
         let AssistantTurn { reasoning, content, calls } = std::mem::take(&mut self.turn);
@@ -450,7 +455,7 @@ impl Messages {
         let mut message = vec![("role", string("assistant"))];
         match (reasoning, content) {
             // The budget was over, the reasoning is not.
-            (Some(text), None) if goes_on => {
+            (Some(text), None) if goes_on && self.unfinished => {
                 let open = object([("type", string("thinking")), ("thinking", Value::Str(text)), ("closed", Value::Bool(false))]);
                 message.push(("content", Value::Array(vec![open])));
             }
@@ -806,7 +811,13 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
         let message = "the last item is not complete, and the chat format of this model has no message that the model continues";
         return Err(ApiError::unsupported_parameter("input", message));
     }
-    messages.end_turn(messages.unfinished);
+    // Codex keeps the items of an answer that it has whole. If the stream broke off behind them it asks for the rest, with
+    // them at the end.
+    let goes_on = messages.unfinished || limits.grammar.is_none() && messages.ends_in_its_words();
+    messages.end_turn(goes_on);
+    if let Some(id) = unanswered(&messages.done).first().filter(|_| limits.grammar.is_none()) {
+        return invalid(format!("No tool output found for function call {id}."));
+    }
     fields.push(("messages", Value::Array(messages.done)));
     let (functions, sent, spaced) = tools(&mut body)?;
     for (name, (of_a_chat, repeated)) in [("tools", (functions, sent)), ("tool_choice", tool_choice(&mut body)?)] {

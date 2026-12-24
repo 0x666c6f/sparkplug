@@ -421,6 +421,9 @@ impl ChatRequest {
         let include_usage = body.include_usage()?;
         let parallel_tool_calls = body.boolean("parallel_tool_calls")?.unwrap_or(true);
         let prediction = prediction(body.get("prediction"))?;
+        if limits.grammar.is_none() {
+            answered(body.get("messages").and_then(Value::as_array).unwrap_or_default())?;
+        }
         let prompt = conversation(&mut body, limits)?;
         Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, logprobs, prediction })
     }
@@ -608,6 +611,46 @@ pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Con
         None => mistral(messages, format, body),
         Some(grammar) => native(grammar, messages, format, body),
     }
+}
+
+/// The calls in the messages of a chat that have no result: the ids of the first turn that has such calls. A turn is all
+/// that the assistant says in a row, and its results are what comes before it speaks again.
+///
+/// The template lets them be missing for as long as the assistant has not spoken again. A server that did the same would
+/// answer such a conversation once and refuse it from then on, with nothing that its client could still do about it.
+pub(crate) fn unanswered(messages: &[Value]) -> Vec<&str> {
+    let (mut open, mut spoken): (Vec<&str>, bool) = (vec![], false);
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str);
+        if role == Some("assistant") {
+            if spoken && !open.is_empty() {
+                break;
+            }
+            spoken = false;
+            let calls = message.get("tool_calls").and_then(Value::as_array).unwrap_or_default();
+            open.extend(calls.iter().filter_map(|call| call.get("id")?.as_str()));
+            continue;
+        }
+        spoken = true;
+        if role == Some("tool") {
+            let of = message.get("tool_call_id").and_then(Value::as_str);
+            open.retain(|id| of != Some(*id));
+        }
+    }
+    open
+}
+
+/// Refuses a chat with such calls, as OpenAI does and in the words of its error. One that ends with the assistant is told
+/// something else. `/tokenize` answers nothing, and lays out whatever the template takes.
+fn answered(messages: &[Value]) -> Result<(), ApiError> {
+    let missing = unanswered(messages);
+    let last = messages.last().and_then(|message| message.get("role")?.as_str());
+    if missing.is_empty() || last == Some("assistant") {
+        return Ok(());
+    }
+    let rule = "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.";
+    let message = format!("{rule} The following tool_call_ids did not have response messages: {}", missing.join(", "));
+    Err(ApiError::invalid_value("messages", message))
 }
 
 /// `tools`, if there are any to speak of.
