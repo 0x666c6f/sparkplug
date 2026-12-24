@@ -862,7 +862,7 @@ impl Grammar {
 
     /// Whether the text, if it ends here, is one that the state tells from others.
     pub(crate) fn is_known(&self, heap: &[u32], c: &Cursor, text: &Text) -> bool {
-        self.strings.rank(text.node) != NONE || matches!(c.at, At::InName(_)) && self.seen(heap, self.level(heap, c.level).last, text)
+        self.strings.rank(text.node) != NONE || matches!(c.at, At::InName(_) | At::InTagName(_)) && self.seen(heap, self.level(heap, c.level).last, text)
     }
 
     /// Whether it may be one, by what [`sort_names`](Self::sort_names) has made of the names of the object.
@@ -886,7 +886,7 @@ impl Grammar {
     /// the state does not tell from others.
     pub(crate) fn unknown(&self, c: &Cursor, text: &Text, more: u32) -> Text {
         // No name has so many characters, so this one is not one of those before it.
-        let count = if let At::InName(_) = c.at { u32::MAX } else { text.count.saturating_add(more) };
+        let count = if let At::InName(_) | At::InTagName(_) = c.at { u32::MAX } else { text.count.saturating_add(more) };
         Text { chars: Chars::default(), node: NONE, count, hash: 0, ..*text }
     }
 

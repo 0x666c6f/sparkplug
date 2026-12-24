@@ -286,7 +286,10 @@ fn analyze_expert(job: &LayerJob, expert: u32, buf: &mut Vec<u8>) -> Result<Expe
 /// A pool of `threads` worker threads, so that a census does not take every core of a machine
 /// that is also serving.
 pub fn pool(threads: usize) -> Result<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| PruneError::Io(format!("thread pool: {e}")))
+    if threads == 0 {
+        return Err(PruneError::invalid("0 threads do no work"));
+    }
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| PruneError::Io(format!("thread pool: {e}")))
 }
 
 /// What `work` makes of every item, in the order of the items, on the threads of `workers` with a buffer

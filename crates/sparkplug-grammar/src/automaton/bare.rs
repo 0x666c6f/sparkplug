@@ -114,7 +114,7 @@ impl Bare {
 
 impl Text {
     /// Takes one byte of a name that stands in a tag as it is.
-    fn step_bare(&mut self, b: u8, strings: &Strings) -> Turn {
+    pub fn step_bare(&mut self, b: u8, strings: &Strings) -> Turn {
         let turn = self.chars.step_bare(b);
         if let Turn::Char { char, .. } = turn {
             self.take(char, strings);

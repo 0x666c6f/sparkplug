@@ -840,9 +840,9 @@ priced for it.
 
 A run that would do less than it was asked for is an error too (exit status 1): an id in `--layers` that
 the source does not have, a parity check with `--inputs 0`, `analyze --per-layer 0`. (For `verify` and
-`prove`, `--per-layer 0` is every expert.) So is a number that means nothing: an `--epsilon` below 0 or not
-finite, `--dead` outside 0 to 1, `--routed-share` outside 0 to 100, a `--step-mb` that is not finite and
-above 0.
+`prove`, `--per-layer 0` is every expert.) So is a number that means nothing: `--threads 0`, an `--epsilon`
+below 0 or not finite, `--dead` outside 0 to 1, `--routed-share` outside 0 to 100, a `--step-mb` that is not
+finite and above 0.
 
 ### 8.2 Sources
 
@@ -913,7 +913,7 @@ A repack scans each record once. On one thread, 16 experts of the reference shap
 
 ## 9. Evidence
 
-`cargo test -p sparkplug-prune`: 143 unit tests and five integration suites, 192 tests in all.
+`cargo test -p sparkplug-prune`: 144 unit tests and five integration suites, 193 tests in all.
 
 | Suite | Tests | What it pins |
 |---|---:|---|

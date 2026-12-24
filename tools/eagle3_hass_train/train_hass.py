@@ -55,6 +55,10 @@ BEFORE_THE_SETTING = {"long_sequences": "truncate", "count_prompt_rows": True}
 MAX_BAD_STEPS = 10  # in a row, before a run gives up
 
 
+class StateError(ValueError):
+    """The state of an unfinished run is not there, is none, or is in the way."""
+
+
 def _are_weights(values: Sequence[float]) -> bool:
     return all(0.0 <= v < math.inf for v in values) and sum(values) > 0.0
 
@@ -521,8 +525,6 @@ if HAS_TORCH:
 
     def _load_state(path: Path, run: Dict[str, object], model: Eagle3ThreeTapDrafter, optimizer: torch.optim.Optimizer, device: torch.device) -> int:
         """Goes on where _save_state was, and returns the steps that are done."""
-        if not path.exists():
-            raise ValueError(f"nothing to resume: there is no {path}")
         try:
             with zipfile.ZipFile(path) as archive:
                 damaged = archive.testzip()  # torch.load does not compare the checksums that torch.save writes
@@ -530,11 +532,12 @@ if HAS_TORCH:
                 raise ValueError(f"{damaged} in it is damaged")
             state = torch.load(path, map_location="cpu", weights_only=True)
             before = {**BEFORE_THE_SETTING, **state["run"]}
+            state = {name: state[name] for name in ("opt_step", "model", "optimizer", "rng", "cuda_rng")}
         except Exception as exc:  # torch has no one error for a file that it cannot read
-            raise ValueError(f"{path} is not the state of a run: {exc}") from exc
+            raise StateError(f"{path} is not the state of a run: {exc!r}") from exc
         changed = [name for name in run if before.get(name) != run[name]]
         if changed:
-            raise ValueError(f"{path} is from a run with other {', '.join(changed)}: only the same run can go on")
+            raise StateError(f"{path} is from a run with other {', '.join(changed)}: only the same run can go on")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         torch.set_rng_state(state["rng"])
@@ -570,11 +573,13 @@ if HAS_TORCH:
         if synthetic_steps == 0 and train_dir is None:
             raise ValueError("train_dir is required unless synthetic_steps > 0")
         if synthetic_steps > 0 and resume:
-            raise ValueError("a synthetic run saves no state to resume from")
+            raise StateError("a synthetic run saves no state to resume from")
         output_dir = Path(output_dir)
         state_path, run = output_dir / STATE_FILE, {}
         if state_path.exists() and not resume:
-            raise ValueError(f"{state_path} is from an unfinished run: resume it, or delete the file to start again")
+            raise StateError(f"{state_path} is from an unfinished run: resume it, or delete the file to start again")
+        if resume and not state_path.exists():
+            raise StateError(f"nothing to resume: there is no {state_path}")
 
         arch = ARCHS[cfg.arch]()
         torch.manual_seed(cfg.seed)
@@ -848,16 +853,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             hooks = load_trunk_hooks(args.trunk, ARCHS[cfg.arch](), device_of(cfg.device), verify=not args.trunk_unchecked, log=print)
         except (OSError, ValueError) as exc:  # a SplugError is a ValueError
             ap.error(f"--trunk: {exc}")
-    out = train(
-        cfg=cfg,
-        train_dir=args.train_dir,
-        val_dir=args.val_dir,
-        output_dir=args.output_dir,
-        init_checkpoint=args.init_from_checkpoint,
-        synthetic_steps=args.synthetic_steps,
-        hooks=hooks,
-        resume=args.resume,
-    )
+    try:
+        out = train(
+            cfg=cfg,
+            train_dir=args.train_dir,
+            val_dir=args.val_dir,
+            output_dir=args.output_dir,
+            init_checkpoint=args.init_from_checkpoint,
+            synthetic_steps=args.synthetic_steps,
+            hooks=hooks,
+            resume=args.resume,
+        )
+    except StateError as exc:
+        ap.error(str(exc))
     print(f"Exported drafter overlay: {out}")
     return 0
 

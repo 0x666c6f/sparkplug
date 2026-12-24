@@ -435,6 +435,15 @@ All notable changes to this project are documented in this file. The format is b
   something, and the time that took.
 - `--memory-reserve`: a prompt whose tokens are listed (`echo` with `logprobs`) counts in full. Of a longer one only 4,096
   tokens were counted.
+- With hundreds of tools or types whose arguments may have names that the schema does not list, the mask at a parameter tag
+  of Qwen4 and Muse-Glimmer is made about as fast as with one type. It grew with their number: 5.7 ms with 400 types.
+- An artifact is refused when it loads if its `params.json` has sizes that leave 32 bits for a part that the model does not
+  have (`n_heads` 0 beside a `head_dim` of 2^32 − 1), or more experts or routes for a token than a pass can count. The
+  first panicked in a build with overflow checks.
+- `sparkplug-prune` refuses `--threads 0` (exit status 1). It ran on one thread without a word, and 0 stands for all cores
+  in other tools.
+- `train_hass.py --resume` says in one line that there is no state to resume, or that the file is not one of this run, and
+  exits 2 before it opens a shard if there is none. It was a traceback.
 
 ## [0.1.0] - 2026-12-22
 
