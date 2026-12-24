@@ -103,8 +103,24 @@ fn part_json(turn: &Turn, at: usize, empty: bool) -> Option<Json> {
     }
 }
 
+/// A function of a `namespace`: what the model calls it, and what the client does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Spaced {
+    flat: String,
+    namespace: String,
+    name: String,
+}
+
+impl Spaced {
+    /// A chat has no namespaces, so there the name has both parts, whatever the other tools are called: which name a
+    /// tool has does not change when another one comes. Clients name the tools of their MCP servers in this way.
+    fn new(namespace: &str, name: &str) -> Spaced {
+        Spaced { flat: format!("{namespace}__{name}"), namespace: namespace.to_owned(), name: name.to_owned() }
+    }
+}
+
 /// An item with all that is in it. One in progress has just begun, and is empty.
-fn item_json(id: &str, turn: &Turn, at: usize, status: Status) -> Json {
+fn item_json(id: &str, turn: &Turn, at: usize, status: Status, spaced: &[Spaced]) -> Json {
     let empty = status == Status::InProgress;
     let content = || Json::Array(if empty { vec![] } else { part_json(turn, at, false).into_iter().collect() });
     let mut json = Json::object([("id", id.into())]);
@@ -126,7 +142,13 @@ fn item_json(id: &str, turn: &Turn, at: usize, status: Status) -> Json {
             say("type", "function_call".into());
             say("status", status.name().into());
             say("call_id", call.id.as_str().into());
-            say("name", call.name.as_str().into());
+            match spaced.iter().find(|tool| tool.flat == call.name) {
+                None => say("name", call.name.as_str().into()),
+                Some(tool) => {
+                    say("name", tool.name.as_str().into());
+                    say("namespace", tool.namespace.as_str().into());
+                }
+            }
             say("arguments", if empty { "" } else { call.arguments.as_str() }.into());
         }
     }
@@ -147,6 +169,8 @@ fn usage_json(usage: &UsageOut) -> Json {
 struct Responses {
     /// What the response repeats of the request.
     echo: Vec<(&'static str, Json)>,
+    /// The functions that the client has in namespaces.
+    spaced: Vec<Spaced>,
     /// The ids of the items that have begun, in the order of the answer.
     ids: Vec<String>,
     /// What the next id is drawn from.
@@ -184,7 +208,7 @@ impl Responses {
     /// The items that have begun. All but the last are complete; that has `status`.
     fn output(&self, turn: &Turn, status: Status) -> Vec<Json> {
         let last = self.ids.len().saturating_sub(1);
-        let item = |(at, id): (usize, &String)| item_json(id, turn, at, if at == last { status } else { Status::Completed });
+        let item = |(at, id): (usize, &String)| item_json(id, turn, at, if at == last { status } else { Status::Completed }, &self.spaced);
         self.ids.iter().enumerate().map(item).collect()
     }
 
@@ -218,7 +242,7 @@ impl Responses {
     fn open_item(&mut self, turn: &Turn, out: &mut Vec<Bytes>) {
         let at = self.ids.len();
         self.begin_item(&turn.items[at]);
-        let item = item_json(&self.ids[at], turn, at, Status::InProgress);
+        let item = item_json(&self.ids[at], turn, at, Status::InProgress, &self.spaced);
         self.event("response.output_item.added", [("output_index", at.into()), ("item", item)], out);
         if let Some(part) = part_json(turn, at, true) {
             self.item_event("response.content_part.added", turn, [("part", part)], out);
@@ -234,14 +258,15 @@ impl Responses {
             }
             Item::Reasoning(text) => self.item_event("response.reasoning_text.done", turn, [("text", text.as_str().into())], out),
             Item::Call(call) => {
-                let fields = [("name", call.name.as_str().into()), ("arguments", call.arguments.as_str().into())];
+                let name = self.spaced.iter().find(|tool| tool.flat == call.name).map_or(&call.name, |tool| &tool.name);
+                let fields = [("name", name.as_str().into()), ("arguments", call.arguments.as_str().into())];
                 self.item_event("response.function_call_arguments.done", turn, fields, out);
             }
         }
         if let Some(part) = part_json(turn, at, false) {
             self.item_event("response.content_part.done", turn, [("part", part)], out);
         }
-        let item = item_json(&self.ids[at], turn, at, status);
+        let item = item_json(&self.ids[at], turn, at, status, &self.spaced);
         self.event("response.output_item.done", [("output_index", at.into()), ("item", item)], out);
     }
 }
@@ -370,6 +395,14 @@ fn required(item: &Fields, name: &str) -> Result<Value, ApiError> {
     item.string(name)?.map_or_else(|| invalid(format!("`{name}` is required")), |text| Ok(string(text)))
 }
 
+/// What a chat calls the function of an item.
+fn called(item: &Fields) -> Result<Value, ApiError> {
+    Ok(match (required(item, "name")?, item.string("namespace")?) {
+        (Value::Str(name), Some(namespace)) => string(&Spaced::new(namespace, &name).flat),
+        (name, _) => name,
+    })
+}
+
 /// The text of a reasoning item: what was thought, or what others give for it.
 fn reasoning(item: &mut Fields) -> Result<String, ApiError> {
     for name in ["content", "summary"] {
@@ -465,11 +498,23 @@ impl Messages {
                 }
             }
             Some("function_call") => {
-                let function = object([("name", required(&item, "name")?), ("arguments", required(&item, "arguments")?)]);
+                let function = object([("name", called(&item)?), ("arguments", required(&item, "arguments")?)]);
                 self.turn.calls.push(object([("id", required(&item, "call_id")?), ("type", string("function")), ("function", function)]));
             }
             Some("function_call_output") => {
-                let (id, output) = (required(&item, "call_id")?, content(&mut item, "output")?);
+                let id = match item.string("call_id")? {
+                    Some(id) => string(id),
+                    // The client ran a function that nobody called, and names it. A chat has results of calls only, so
+                    // there is one, without arguments: what a function says is not to look like the user's words.
+                    None if item.get("name").is_some() => {
+                        let function = object([("name", called(&item)?), ("arguments", string("{}"))]);
+                        let id = string(&format!("uncalled-{}", self.done.len()));
+                        self.turn.calls.push(object([("id", id.clone()), ("type", string("function")), ("function", function)]));
+                        id
+                    }
+                    None => return invalid("`call_id` is required, or the `name` of a function that ran without a call"),
+                };
+                let output = content(&mut item, "output")?;
                 self.end_turn(false);
                 self.done.push(object([("role", string("tool")), ("tool_call_id", id), ("content", output)]));
             }
@@ -508,23 +553,23 @@ fn messages(body: &mut Fields) -> Result<Messages, ApiError> {
 // The rest of the request.
 // ---------------------------------------------------------------------------------------------
 
-/// A function of `tools`, as a chat has it and as the response repeats it.
-fn tool(i: usize, tool: &Value) -> Result<(Value, Json), ApiError> {
+/// A function at `at` in `tools`, as a chat has it and as the response repeats it.
+fn tool(at: &str, tool: &Value) -> Result<(Value, Json), ApiError> {
     let invalid = |message: String| Err(ApiError::invalid_value("tools", message));
     match tool.get("type").and_then(Value::as_str) {
         Some("function") => {}
         Some(other) => {
-            let message = format!("`tools[{i}]` is of type {other:?}: the server runs no tools itself, and the client's are of type \"function\"");
+            let message = format!("`{at}` is of type {other:?}: the server runs no tools itself, and the client's are of type \"function\"");
             return Err(ApiError::unsupported_parameter("tools", message));
         }
-        None => return invalid(format!("`tools[{i}]` must be an object with a `type`")),
+        None => return invalid(format!("`{at}` must be an object with a `type`")),
     }
     let member = |name: &str| tool.get(name).filter(|value| !value.is_null());
     if member("name").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty()) {
-        return invalid(format!("`tools[{i}].name` must be a string that is not empty"));
+        return invalid(format!("`{at}.name` must be a string that is not empty"));
     }
     if member("strict").is_some_and(|strict| !matches!(strict, Value::Bool(_))) {
-        return invalid(format!("`tools[{i}].strict` must be a boolean"));
+        return invalid(format!("`{at}.strict` must be a boolean"));
     }
     let members = ["name", "description", "parameters", "strict"];
     let function = members.into_iter().filter_map(|name| Some((name.to_owned(), member(name)?.clone())));
@@ -534,14 +579,65 @@ fn tool(i: usize, tool: &Value) -> Result<(Value, Json), ApiError> {
     Ok((of_a_chat, echo))
 }
 
-/// `tools`: how a chat has them, and how the response repeats them.
-fn tools(body: &mut Fields) -> Result<(Value, Json), ApiError> {
-    let (list, echo): (Vec<Value>, Vec<Json>) = match body.take("tools") {
-        None => return Ok((Value::Null, Json::Array(vec![]))),
-        Some(Value::Array(list)) => list.iter().enumerate().map(|(i, t)| tool(i, t)).collect::<Result<Vec<_>, _>>()?.into_iter().unzip(),
+/// The functions of a `namespace` at `at` in `tools`, each as a chat has it and what it is called there, and how the
+/// response repeats the namespace. A chat has no place for what is said of all of them, so the first has it in front of
+/// its own description.
+fn namespace(at: &str, space: &Value) -> Result<(Vec<(Value, Spaced)>, Json), ApiError> {
+    let invalid = |name: &str, what: &str| ApiError::invalid_value("tools", format!("`{at}.{name}` must be {what}"));
+    let own = space.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty());
+    let own = own.ok_or_else(|| invalid("name", "a string that is not empty"))?;
+    let mut of_all = match space.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(text)) => Some(text.as_str()).filter(|text| !text.is_empty()),
+        Some(_) => return Err(invalid("description", "a string")),
+    };
+    let list = space.get("tools").and_then(Value::as_array).ok_or_else(|| invalid("tools", "an array of functions"))?;
+    let mut echo = vec![];
+    let function = |(j, function): (usize, &Value)| {
+        echo.push(tool(&format!("{at}.tools[{j}]"), function)?.1); // It is one, or this says where it is not.
+        let spaced = Spaced::new(own, function.get("name").and_then(Value::as_str).unwrap_or_default());
+        let mut function = function.clone();
+        if let Value::Object(members) = &mut function {
+            members.iter_mut().filter(|(name, _)| name == "name").for_each(|(_, name)| *name = string(&spaced.flat));
+            if let Some(of_all) = of_all.take() {
+                match members.iter_mut().find(|(name, _)| name == "description") {
+                    Some((_, Value::Str(text))) => *text = format!("{of_all}\n\n{text}"),
+                    Some((_, none @ Value::Null)) => *none = string(of_all),
+                    Some(_) => {} // Not a text: the chat refuses it.
+                    None => members.push(("description".to_owned(), string(of_all))),
+                }
+            }
+        }
+        Ok((tool(at, &function)?.0, spaced))
+    };
+    let functions = list.iter().enumerate().map(function).collect::<Result<_, ApiError>>()?;
+    let members = [("type", "namespace".into()), ("name", own.into()), ("description", space.get("description").into()), ("tools", Json::Array(echo))];
+    Ok((functions, Json::object(members)))
+}
+
+/// `tools`: how a chat has them, how the response repeats them, and those that are in a namespace.
+fn tools(body: &mut Fields) -> Result<(Value, Json, Vec<Spaced>), ApiError> {
+    let list = match body.take("tools") {
+        None => return Ok((Value::Null, Json::Array(vec![]), vec![])),
+        Some(Value::Array(list)) => list,
         Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
     };
-    Ok((Value::Array(list), Json::Array(echo)))
+    let (mut of_a_chat, mut echo, mut spaced) = (vec![], vec![], vec![]);
+    for (i, t) in list.iter().enumerate() {
+        let at = format!("tools[{i}]");
+        if t.get("type").and_then(Value::as_str) == Some("namespace") {
+            let (functions, repeated) = namespace(&at, t)?;
+            let (functions, names): (Vec<_>, Vec<_>) = functions.into_iter().unzip();
+            of_a_chat.extend(functions);
+            spaced.extend(names);
+            echo.push(repeated);
+        } else {
+            let (function, repeated) = tool(&at, t)?;
+            of_a_chat.push(function);
+            echo.push(repeated);
+        }
+    }
+    Ok((Value::Array(of_a_chat), Json::Array(echo), spaced))
 }
 
 /// `tool_choice`, in the same two forms. Which words and names there are is for the chat to say.
@@ -712,7 +808,8 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     }
     messages.end_turn(messages.unfinished);
     fields.push(("messages", Value::Array(messages.done)));
-    for (name, (of_a_chat, repeated)) in [("tools", tools(&mut body)?), ("tool_choice", tool_choice(&mut body)?)] {
+    let (functions, sent, spaced) = tools(&mut body)?;
+    for (name, (of_a_chat, repeated)) in [("tools", (functions, sent)), ("tool_choice", tool_choice(&mut body)?)] {
         fields.push((name, of_a_chat));
         echo.push((name, repeated));
     }
@@ -733,7 +830,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     {
         echo.push((name, shortest(value)));
     }
-    let shape = Responses { echo, ids: vec![], seed: fresh_seed(), events: 0 };
+    let shape = Responses { echo, spaced, ids: vec![], seed: fresh_seed(), events: 0 };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Texts) };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })

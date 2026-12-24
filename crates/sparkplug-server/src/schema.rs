@@ -1175,7 +1175,7 @@ mod tests {
         let declared = asked(&r).tools.as_deref().unwrap();
         assert_eq!((declared[0].name.as_str(), declared[0].description.as_str()), ("get_weather", "Weather"));
         assert_eq!(pyjson::dumps(&declared[0].parameters), r#"{"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}"#);
-        assert_eq!(declared[1], Tool { name: "now".into(), description: String::new(), parameters: Value::Object(vec![]), strict: false });
+        assert_eq!(declared[1], Tool { name: "now".into(), description: String::new(), parameters: Value::Object(vec![]), strict: false, deferred: false });
         for (choice, want) in [
             (r#""auto""#, ToolChoice::Auto),
             (r#""none""#, ToolChoice::None),

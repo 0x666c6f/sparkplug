@@ -168,6 +168,15 @@ All notable changes to this project are documented in this file. The format is b
 - The image encoder of the published checkpoint runs on the GPU, in FP32 over its BF16 weights, and is checked on the
   published weights. Nothing in the engine calls it yet, so a server neither loads it nor reserves memory for it
   ([docs/P6_VISION_GPU.md](docs/P6_VISION_GPU.md)).
+- `/v1/messages` takes tools with `defer_loading: true` and the `tool_reference` blocks that name them in a `tool_result`.
+  The model reads the definition of such a tool where it was found, so the prompt before it stays as the cache has it. Claude
+  Code finds its tools that way; it needs no `ENABLE_TOOL_SEARCH=false` any more ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
+- `/v1/responses` takes `namespace` tools, in which Codex CLI has the functions of its features and of MCP servers. The model
+  knows the function `f` of the namespace `ns` as `ns__f`, and the client gets `name` and `namespace` apart. Every request of
+  Codex CLI 0.178.0 was refused without them ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.11).
+- [docs/CODING_AGENTS.md](docs/CODING_AGENTS.md): how to use Claude Code and Codex CLI with a Sparkplug server.
+- `cargo run -p sparkplug-server --example scripted`: a server whose answers come from a file, for trying a client without a
+  model. No program that is built for use has any of it.
 
 ### Changed
 
@@ -467,6 +476,12 @@ All notable changes to this project are documented in this file. The format is b
   than a longer one. Two cold prompts that left such a pass between them, or a prompt with so few tokens behind its
   cached prefix, could take another token at temperature 0 than the prompt alone and cold. A short tail behind a cached
   prefix is read up to 1.6 ms slower for it.
+- `/v1/messages` says `prompt is too long: N tokens > M maximum` when a prompt does not fit, as Anthropic does. Claude Code
+  reads these words: it sums the conversation up and goes on. With the server's own words it stopped.
+- `/v1/responses` takes a `function_call_output` without `call_id` that has the `name` of its function, as OpenAI's API does.
+  Codex CLI sends one after a goal was made, and every later request of that conversation was refused.
+- The name of a tool may have 128 characters, as in the APIs of Anthropic and OpenAI. It was 64, and one MCP server with a
+  longer name was enough for every request of Claude Code or Codex CLI to be refused.
 
 ## [0.1.0] - 2026-12-22
 

@@ -1,0 +1,350 @@
+//! What coding agents send. Each request has the shape of one that Claude Code 2.1.354 (`/v1/messages`) or Codex CLI
+//! 0.178.0 (`/v1/responses`) made to this server: its headers, its fields, and the kinds of its blocks and items. The
+//! texts are not theirs.
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::*;
+use serde_json::{json, Value};
+
+const MESSAGES: &str = "/v1/messages?beta=true";
+const COUNT: &str = "/v1/messages/count_tokens?beta=true";
+const RESPONSES: &str = "/v1/responses";
+
+/// Room for the definitions of some tools, with a tokenizer that needs many tokens for them.
+fn rig() -> Rig {
+    scripted_over(server_config(), EngineOptions { max_context: 4096, ..Default::default() })
+}
+
+async fn send(rig: &Rig, path: &str, body: &Value) -> (StatusCode, String) {
+    let mut request = Request::post(path).header("content-type", "application/json").header("authorization", "Bearer local-test-key");
+    let headers: &[(&str, &str)] = if path == RESPONSES {
+        &[
+            ("accept", "text/event-stream"),
+            ("originator", "codex_exec"),
+            ("session-id", "s"),
+            ("thread-id", "s"),
+            ("x-codex-beta-features", "remote_compaction_v2"),
+            ("x-codex-exclude", "tools"),
+            ("x-codex-exclude-stream-fields", "delta.sequence_number,reasoning.added.encrypted_content"),
+            ("x-codex-turn-metadata", "{\"session_id\":\"s\"}"),
+        ]
+    } else {
+        &[
+            (
+                "anthropic-beta",
+                "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,advanced-tool-use-2025-11-20,effort-2025-11-24",
+            ),
+            ("anthropic-dangerous-direct-browser-access", "true"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-app", "cli"),
+            ("x-claude-code-session-id", "s"),
+            ("x-stainless-retry-count", "0"),
+        ]
+    };
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let (status, _, text) = call(&rig.app, request.body(Body::from(body.to_string())).unwrap()).await;
+    (status, text)
+}
+
+/// The prompt of a request that has to be answered.
+async fn prompt_of(rig: &Rig, path: &str, body: &Value) -> String {
+    let (status, text) = send(rig, path, body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    rig.show(&rig.source.last().prompt)
+}
+
+/// The message of a request that is refused.
+async fn refused(rig: &Rig, path: &str, body: &Value) -> String {
+    let (status, text) = send(rig, path, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    serde_json::from_str::<Value>(&text).unwrap()["error"]["message"].as_str().unwrap().to_owned()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude Code.
+// ---------------------------------------------------------------------------------------------
+
+fn claude_tool(name: &str, more: Value) -> Value {
+    let mut tool = json!({"name": name, "description": format!("Is {name}."), "input_schema": {"$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": false}});
+    tool.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    tool
+}
+
+fn claude_code(messages: Value, tools: Value) -> Value {
+    json!({
+        "model": "spark", "messages": messages,
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=sdk-cli;"},
+            {"type": "text", "text": "You are an agent.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "\nBe exact.", "cache_control": {"type": "ephemeral"}},
+        ],
+        "tools": tools, "metadata": {"user_id": "{\"device_id\":\"d\",\"account_uuid\":\"\",\"session_id\":\"s\"}"}, "max_tokens": 32000,
+        "thinking": {"type": "adaptive", "display": "updates"}, "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        "output_config": {"effort": "high"}, "stream": true,
+    })
+}
+
+/// The conversation up to the result of a search for tools, which is `found`.
+fn searched(found: Value) -> Value {
+    json!([
+        {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nx\n</system-reminder>\n"}, {"type": "text", "text": "Use the notebook."}]},
+        {"role": "system", "content": "# Environment"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "It is not here.", "signature": "sparkplug-unsigned"},
+            {"type": "tool_use", "id": "a1B2c3D4e", "name": "ToolSearch", "input": {"query": "select:NotebookEdit"}},
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a1B2c3D4e", "content": found, "cache_control": {"type": "ephemeral"}}]},
+    ])
+}
+
+/// Claude Code sends the definition of a tool once its `ToolSearch` has found it, and marks it `defer_loading`. The model
+/// reads it where it was found, so all of the prompt before that is the one that the cache has.
+#[tokio::test]
+async fn claude_code_finds_a_tool_and_the_prompt_goes_on_from_where_it_was() {
+    let rig = rig();
+    let (deferred, search) = (json!({"defer_loading": true}), claude_tool("ToolSearch", json!({})));
+    let placeholder = claude_tool("DeferredToolPlaceholder", deferred.clone());
+    let first = json!([
+        {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nx\n</system-reminder>\n"}, {"type": "text", "text": "Use the notebook."}]},
+        {"role": "system", "content": [{"type": "text", "text": "# Environment", "cache_control": {"type": "ephemeral"}}]},
+    ]);
+    rig.say(&[&["[THINK]", "It is not here.", "[/THINK]", "[TOOL_CALLS]", "ToolSearch", "[ARGS]", "{\"query\": \"select:NotebookEdit\"}", "</s>"]]);
+    let before = prompt_of(&rig, MESSAGES, &claude_code(first, json!([search, placeholder]))).await;
+    assert!(before.contains("\"ToolSearch\"") && !before.contains("DeferredToolPlaceholder"), "{before}");
+
+    let tools = json!([claude_tool("NotebookEdit", deferred), search, placeholder]);
+    let found = searched(json!([{"type": "tool_reference", "tool_name": "NotebookEdit"}]));
+    let ask = claude_code(found, tools.clone());
+    rig.say(&[&["[TOOL_CALLS]", "NotebookEdit", "[ARGS]", "{\"query\": \"x\"}", "</s>"]]);
+    let (status, stream) = send(&rig, MESSAGES, &ask).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    assert!(stream.contains("\"name\":\"NotebookEdit\"") && stream.contains("\"stop_reason\":\"tool_use\""), "{stream}");
+    let sent = rig.source.last().prompt;
+    let definition = "{\"type\": \"function\", \"function\": {\"name\": \"NotebookEdit\", \"description\": \"Is NotebookEdit.\", \"parameters\": \
+        {\"$schema\": \"https://json-schema.org/draft/2020-12/schema\", \"additionalProperties\": false, \"properties\": {\"query\": {\"type\": \"string\"}}, \
+        \"required\": [\"query\"], \"type\": \"object\"}}}";
+    let called = "[THINK]It is not here.[/THINK][TOOL_CALLS]ToolSearch[ARGS]{\"query\": \"select:NotebookEdit\"}</s>";
+    assert_eq!(rig.show(&sent), format!("{before}{called}[TOOL_RESULTS]{definition}[/TOOL_RESULTS]"));
+
+    let (status, count) = send(&rig, COUNT, &ask).await;
+    assert_eq!((status, serde_json::from_str::<Value>(&count).unwrap()), (StatusCode::OK, json!({"input_tokens": sent.len()})));
+
+    // Several, with a text among them.
+    let many = json!([{"type": "text", "text": "Found:\n"}, {"type": "tool_reference", "tool_name": "NotebookEdit"}, {"type": "tool_reference", "tool_name": "DeferredToolPlaceholder"}]);
+    let prompt = prompt_of(&rig, MESSAGES, &claude_code(searched(many), tools.clone())).await;
+    assert!(
+        prompt.contains(&format!("[TOOL_RESULTS]Found:\n{definition}\n{{\"type\": \"function\", \"function\": {{\"name\": \"DeferredToolPlaceholder\"")),
+        "{prompt}"
+    );
+
+    // As Anthropic refuses them.
+    let nothing = searched(json!([{"type": "tool_reference", "tool_name": "Nothing"}]));
+    let says = "`messages[3].content[0].content[0]`: Tool reference 'Nothing' not found in available tools";
+    assert_eq!(refused(&rig, MESSAGES, &claude_code(nothing.clone(), tools.clone())).await, says);
+    assert_eq!(refused(&rig, COUNT, &claude_code(nothing, tools)).await, says);
+    let all = claude_code(json!([{"role": "user", "content": "q"}]), json!([placeholder]));
+    assert_eq!(refused(&rig, MESSAGES, &all).await, "at least one tool must have defer_loading=false: all tools cannot be deferred");
+}
+
+/// Claude Code looks for these words, sums its conversation up and goes on with that. With others it gives up.
+#[tokio::test]
+async fn claude_code_is_told_that_its_prompt_is_too_long_in_the_words_it_knows() {
+    let rig = scripted(server_config());
+    let ask = |words: usize| claude_code(json!([{"role": "user", "content": "x ".repeat(words)}]), json!([]));
+    let long = ask(2_000);
+    let (_, count) = send(&rig, COUNT, &long).await;
+    let tokens = serde_json::from_str::<Value>(&count).unwrap()["input_tokens"].as_u64().unwrap();
+    assert_eq!(refused(&rig, MESSAGES, &long).await, format!("prompt is too long: {tokens} tokens > 1024 maximum"));
+    // So long that nobody counts to the end.
+    let says = refused(&rig, MESSAGES, &ask(100_000)).await;
+    assert!(says.starts_with("prompt is too long: at least ") && says.ends_with(" tokens > 1024 maximum"), "{says}");
+}
+
+/// The name of an MCP server comes before that of its tool.
+#[tokio::test]
+async fn a_tool_of_an_mcp_server_can_have_a_long_name() {
+    let rig = rig();
+    let (longest, longer) = (format!("mcp__play__{}", "n".repeat(117)), format!("mcp__play__{}", "n".repeat(118)));
+    assert_eq!(longest.len(), 128);
+    let rule = "Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 128.";
+
+    let question = json!([{"role": "user", "content": "q"}]);
+    rig.say(&[&["[TOOL_CALLS]", &longest, "[ARGS]", "{\"query\": \"x\"}", "</s>"]]);
+    let (status, stream) = send(&rig, MESSAGES, &claude_code(question.clone(), json!([claude_tool(&longest, json!({}))]))).await;
+    assert!(status == StatusCode::OK && stream.contains(&format!("\"name\":\"{longest}\"")), "{stream}");
+    let says = refused(&rig, MESSAGES, &claude_code(question.clone(), json!([claude_tool(&longer, json!({}))]))).await;
+    assert!(says.contains(rule), "{says}");
+
+    let space =
+        |name: &str| json!([{"type": "namespace", "name": "mcp__play", "description": "Tools in the mcp__play namespace.", "tools": [codex_tool(name)]}]);
+    rig.say(&[&["[TOOL_CALLS]", &longest, "[ARGS]", "{\"query\": \"x\"}", "</s>"]]);
+    let (status, stream) = send(&rig, RESPONSES, &codex(question.clone(), space(&longest[11..]))).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let item = &assembled_items(&response_events(&stream))[0];
+    assert_eq!((&item["namespace"], &item["name"]), (&json!("mcp__play"), &json!(longest[11..])));
+    let says = refused(&rig, RESPONSES, &codex(question, space(&longer[11..]))).await;
+    assert!(says.contains(rule), "{says}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex CLI.
+// ---------------------------------------------------------------------------------------------
+
+fn codex_tool(name: &str) -> Value {
+    json!({"type": "function", "name": name, "description": format!("Is {name}."), "strict": false,
+           "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": false}})
+}
+
+fn codex_tools() -> Value {
+    json!([
+        codex_tool("exec_command"),
+        {"type": "namespace", "name": "message_user", "description": "Ask the user.", "tools": [codex_tool("request_user_input")]},
+        codex_tool("view_image"),
+        {"type": "namespace", "name": "goals", "description": "Tools in the goals namespace.", "tools": [codex_tool("create_goal"), codex_tool("get_goal")]},
+    ])
+}
+
+fn codex(input: Value, tools: Value) -> Value {
+    json!({
+        "model": "spark", "stream": true, "input": input, "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true,
+        "reasoning": {"summary": "auto"}, "store": false, "include": ["reasoning.encrypted_content"], "prompt_cache_key": "s",
+        "client_metadata": {"session_id": "s", "thread_id": "s", "turn_id": "t"},
+    })
+}
+
+/// The items that Codex begins with.
+fn beginning() -> Vec<Value> {
+    let item = |role: &str, texts: &[&str]| {
+        let content: Vec<Value> = texts.iter().map(|text| json!({"type": "input_text", "text": text})).collect();
+        json!({"type": "message", "id": "msg_1", "role": role, "content": content})
+    };
+    vec![
+        item("developer", &["You are an agent."]),
+        item("developer", &["<skills_instructions>\n</skills_instructions>", "<permissions instructions>\n</permissions instructions>"]),
+        item("user", &["<environment_context>\n</environment_context>"]),
+        item("user", &["Make a goal."]),
+    ]
+}
+
+/// Codex has the functions of its features and of MCP servers in namespaces. The model knows them by both names, and
+/// Codex gets the two back apart. What it was answered it sends back, and that is the same prompt again.
+#[tokio::test]
+async fn codex_calls_a_function_in_a_namespace_and_sends_the_call_back() {
+    let rig = rig();
+    let call = "[THINK]Hm.[/THINK][TOOL_CALLS]goals__create_goal[ARGS]{\"query\": \"Say hello.\"}</s>";
+    rig.say(&[&["[THINK]", "Hm.", "[/THINK]", "[TOOL_CALLS]", "goals__create"], &["_goal", "[ARGS]", "{\"query\":"], &[" \"Say hello.\"}", "</s>"]]);
+    let (status, stream) = send(&rig, RESPONSES, &codex(json!(beginning()), codex_tools())).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let before = rig.show(&rig.source.last().prompt);
+    for (name, description) in [
+        ("exec_command", "Is exec_command."),
+        ("message_user__request_user_input", "Ask the user.\\n\\nIs request_user_input."),
+        ("view_image", "Is view_image."),
+        ("goals__create_goal", "Tools in the goals namespace.\\n\\nIs create_goal."),
+        ("goals__get_goal", "Is get_goal."),
+    ] {
+        assert!(before.contains(&format!("{{\"name\": \"{name}\", \"description\": \"{description}\", \"parameters\"")), "{name}: {before}");
+    }
+
+    let events = response_events(&stream);
+    let items = assembled_items(&events);
+    let response = &events.last().unwrap()["response"];
+    assert_eq!((&response["output"], &response["tools"]), (&json!(items), &codex_tools()));
+    let [thought, called] = &items[..] else { panic!("{items:?}") };
+    assert_eq!((&called["type"], &called["name"], &called["namespace"]), (&json!("function_call"), &json!("create_goal"), &json!("goals")));
+    let done = events.iter().find(|e| e["type"] == "response.function_call_arguments.done").unwrap();
+    assert_eq!(done["name"], "create_goal");
+
+    // In the form in which Codex keeps them. It adds what one of its functions says that nobody called.
+    let mut input = beginning();
+    input.push(json!({"type": "reasoning", "id": thought["id"], "summary": [], "content": thought["content"], "encrypted_content": null}));
+    input.push(json!({"type": "function_call", "status": "completed", "id": called["id"], "name": "create_goal", "namespace": "goals",
+                      "arguments": called["arguments"], "call_id": called["call_id"]}));
+    input.push(json!({"type": "function_call_output", "id": "fco_1", "call_id": called["call_id"], "output": "{\"goal\":{}}"}));
+    let result = format!("{before}{call}[TOOL_RESULTS]{{\"goal\":{{}}}}[/TOOL_RESULTS]");
+    assert_eq!(prompt_of(&rig, RESPONSES, &codex(json!(input), codex_tools())).await, result);
+    input.push(json!({"type": "function_call_output", "id": "fco_2", "name": "goal_objective", "namespace": "agent", "output": "Say hello."}));
+    let uncalled = "[TOOL_CALLS]agent__goal_objective[ARGS]{}</s>[TOOL_RESULTS]Say hello.[/TOOL_RESULTS]";
+    assert_eq!(prompt_of(&rig, RESPONSES, &codex(json!(input), codex_tools())).await, format!("{result}{uncalled}"));
+
+    // Not in a stream it is the same.
+    rig.say(&[&["[TOOL_CALLS]", "goals__get_goal", "[ARGS]", "{}", "[TOOL_CALLS]", "exec_command", "[ARGS]", "{}", "</s>"]]);
+    let mut whole = codex(json!(beginning()), codex_tools());
+    whole["stream"] = json!(false);
+    let answer = rig.answer(RESPONSES, &whole.to_string()).await;
+    let names = answer["output"].as_array().unwrap().iter().map(|item| (item["name"].clone(), item.get("namespace").cloned())).collect::<Vec<_>>();
+    assert_eq!(names, [(json!("get_goal"), Some(json!("goals"))), (json!("exec_command"), None)]);
+}
+
+#[tokio::test]
+async fn an_output_without_a_call_says_which_function_it_is_of() {
+    let rig = rig();
+    let call = json!({"type": "function_call", "call_id": "c", "name": "exec_command", "arguments": "{}"});
+    let output = json!({"type": "function_call_output", "call_id": "c", "output": "r"});
+    let uncalled = json!({"type": "function_call_output", "call_id": null, "name": "clock", "output": "noon"});
+    let user = json!({"role": "user", "content": "q"});
+    for (input, end) in [
+        (json!([user, uncalled]), "[INST]q[/INST][TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS]"),
+        // While another one runs.
+        (
+            json!([user, call, uncalled, output]),
+            "[TOOL_CALLS]exec_command[ARGS]{}[TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][TOOL_RESULTS]noon[/TOOL_RESULTS]",
+        ),
+        // Again and again.
+        (
+            json!([user, uncalled, uncalled]),
+            "[TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS][TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS]",
+        ),
+    ] {
+        let prompt = prompt_of(&rig, RESPONSES, &codex(input, codex_tools())).await;
+        assert!(prompt.ends_with(end), "{prompt}");
+    }
+    let nobody = json!({"type": "function_call_output", "output": "r"});
+    let says = refused(&rig, RESPONSES, &codex(json!([user, nobody]), codex_tools())).await;
+    assert_eq!(says, "`input[1]`: `call_id` is required, or the `name` of a function that ran without a call");
+}
+
+#[tokio::test]
+async fn a_namespace_that_is_wrong_says_where() {
+    let rig = rig();
+    let space = |more: Value| {
+        let mut space = json!({"type": "namespace", "name": "goals", "description": "x", "tools": [codex_tool("f")]});
+        space.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!([codex_tool("f"), space])
+    };
+    for (tools, says) in [
+        (space(json!({"name": ""})), "`tools[1].name` must be a string that is not empty"),
+        (space(json!({"description": 7})), "`tools[1].description` must be a string"),
+        (space(json!({"tools": null})), "`tools[1].tools` must be an array of functions"),
+        (space(json!({"tools": [codex_tool("f"), {"type": "function"}]})), "`tools[1].tools[1].name` must be a string that is not empty"),
+        (
+            space(json!({"tools": [{"type": "custom", "name": "f"}]})),
+            "`tools[1].tools[0]` is of type \"custom\": the server runs no tools itself, and the client's are of type \"function\"",
+        ),
+        // Codex has this one unless its configuration says `web_search = "disabled"`.
+        (
+            json!([codex_tool("f"), {"type": "web_search", "external_web_access": false}]),
+            "`tools[1]` is of type \"web_search\": the server runs no tools itself, and the client's are of type \"function\"",
+        ),
+    ] {
+        assert_eq!(refused(&rig, RESPONSES, &codex(json!([{"role": "user", "content": "q"}]), tools)).await, says);
+    }
+    // One without functions, and one that says nothing of them.
+    let prompt = prompt_of(&rig, RESPONSES, &codex(json!("q"), space(json!({"tools": []})))).await;
+    assert!(!prompt.contains("goals"), "{prompt}");
+    let prompt = prompt_of(&rig, RESPONSES, &codex(json!("q"), space(json!({"description": null})))).await;
+    assert!(prompt.contains("{\"name\": \"goals__f\", \"description\": \"Is f.\""), "{prompt}");
+    // The response repeats of one what the server knows, as it does of a function.
+    let function = json!({"type": "function", "name": "f", "unknown": 1});
+    let mut request = codex(json!("q"), space(json!({"unknown": 1, "tools": [function]})));
+    request["stream"] = json!(false);
+    rig.say(&[&["Hi.", "</s>"]]);
+    let function = json!({"type": "function", "name": "f", "description": null, "parameters": null, "strict": null});
+    let repeated = json!({"type": "namespace", "name": "goals", "description": "x", "tools": [function]});
+    assert_eq!(rig.answer(RESPONSES, &request.to_string()).await["tools"], json!([codex_tool("f"), repeated]));
+}

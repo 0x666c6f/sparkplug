@@ -973,7 +973,7 @@ async fn content_that_is_not_served_is_refused_by_its_type() {
     let says = invalid(&rig, PATH, &message(json!({"messages": result(image), "tools": [weather()]}))).await;
     assert_eq!(says, format!("`messages[2].content[0].content[1]` is of type \"image\": {text_only}"));
     let says = invalid(&rig, PATH, &message(json!({"messages": result(json!([{"type": "tool_reference", "tool_name": "x"}])), "tools": [weather()]}))).await;
-    assert_eq!(says, "`messages[2].content[0].content[0]` is of type \"tool_reference\": the result of a tool is text");
+    assert_eq!(says, "`messages[2].content[0].content[0]`: Tool reference 'x' not found in available tools");
     // A block of the other one, and one that nobody has.
     let says =
         invalid(&rig, PATH, &message(json!({"messages": [{"role": "user", "content": [{"type": "tool_use", "id": "a", "name": "f", "input": {}}]}]}))).await;
@@ -1164,7 +1164,7 @@ async fn every_error_is_in_the_envelope_of_the_api() {
     assert_eq!((status, kind.as_str(), says.as_str()), (529, "overloaded_error", "the server is shutting down"));
     rig.source.reject_next(Rejected::TooLong { prompt: 9_000, max_context: 1_024 });
     let (status, kind, says) = refusal(&rig, PATH, &ask).await;
-    assert_eq!((status, kind.as_str(), says.as_str()), (400, "invalid_request_error", "prompt is 9000 tokens; the context limit is 1024"));
+    assert_eq!((status, kind.as_str(), says.as_str()), (400, "invalid_request_error", "prompt is too long: 9000 tokens > 1024 maximum"));
     // The method, for both paths.
     for path in [PATH, COUNT] {
         for method in ["GET", "PUT", "DELETE"] {
@@ -1592,7 +1592,7 @@ async fn a_count_is_the_length_of_the_prompt_and_asks_the_engine_for_nothing() {
     assert!(counted > 4096, "{counted}");
     let (status, kind, says) = refusal(&rig, PATH, &message(long)).await;
     assert_eq!((status, kind.as_str()), (400, "invalid_request_error"), "{says}");
-    assert!(says.contains(&counted.to_string()) || says.contains("context"), "{says}");
+    assert!(says.starts_with("prompt is too long: ") && says.ends_with(" tokens > 1024 maximum"), "{says}");
     // What is wrong with the request is wrong with its count.
     assert_eq!(invalid(&rig, COUNT, &body(json!({}))).await, "`messages` is required");
     assert_eq!(invalid(&rig, COUNT, &json!({"messages": user("q")}).to_string()).await, "`model` is required");

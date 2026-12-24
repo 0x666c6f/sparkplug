@@ -2162,7 +2162,7 @@
             "properties": {
               "name": {
                 "type": "string",
-                "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                "pattern": "^[a-zA-Z0-9_-]{1,128}$"
               },
               "description": {
                 "type": [
@@ -3412,6 +3412,13 @@
             "type": "string",
             "minLength": 1
           },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That of the function, if it is in one."
+          },
           "arguments": {
             "type": "string"
           },
@@ -3460,6 +3467,47 @@
         },
         "description": "What a function returned."
       },
+      "InputUncalledOutput": {
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "output"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "function_call_output"
+          },
+          "call_id": {
+            "type": "null"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "$ref": "#/components/schemas/InputContent"
+          },
+          "id": {
+            "description": "Not looked at."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+          }
+        },
+        "description": "What a function returned that the client ran without a call. The model reads it as the result of a call without arguments."
+      },
       "InputItem": {
         "oneOf": [
           {
@@ -3473,6 +3521,9 @@
           },
           {
             "$ref": "#/components/schemas/InputFunctionCallOutput"
+          },
+          {
+            "$ref": "#/components/schemas/InputUncalledOutput"
           }
         ],
         "description": "An item of `output` of an earlier response is one as it is."
@@ -3490,7 +3541,7 @@
           },
           "name": {
             "type": "string",
-            "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
           },
           "description": {
             "type": [
@@ -3515,6 +3566,39 @@
           }
         },
         "description": "A function the model may call. Tools that the server would have to run are refused."
+      },
+      "ResponseNamespace": {
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "tools"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "namespace"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The model reads it before the name of each function: `NAMESPACE__NAME`, which has 128 characters at most."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model reads it before the description of the first function."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseTool"
+            }
+          }
+        },
+        "description": "Functions that belong together, such as those of an MCP server. A call has the `namespace` beside the `name`."
       },
       "ResponseTextFormat": {
         "anyOf": [
@@ -3639,7 +3723,14 @@
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "#/components/schemas/ResponseTool"
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/ResponseTool"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ResponseNamespace"
+                        }
+                      ]
                     }
                   },
                   {
@@ -4080,6 +4171,10 @@
           "name": {
             "type": "string"
           },
+          "namespace": {
+            "type": "string",
+            "description": "Only if the function is in one."
+          },
           "arguments": {
             "type": "string",
             "description": "JSON as the model wrote it: it may be wrong, and is cut short if the budget was."
@@ -4418,42 +4513,49 @@
           "tools": {
             "type": "array",
             "items": {
-              "type": "object",
-              "required": [
-                "type",
-                "name",
-                "description",
-                "parameters",
-                "strict"
-              ],
-              "properties": {
-                "type": {
-                  "type": "string",
-                  "const": "function"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "description": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "parameters": {
-                  "type": [
-                    "object",
-                    "null"
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "name",
+                    "description",
+                    "parameters",
+                    "strict"
                   ],
-                  "additionalProperties": true
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "const": "function"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "parameters": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "strict": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  }
                 },
-                "strict": {
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                {
+                  "$ref": "#/components/schemas/ResponseNamespace"
                 }
-              }
+              ]
             }
           },
           "tool_choice": {
@@ -5678,6 +5780,35 @@
         },
         "description": "A call that the model made."
       },
+      "MessagesToolReference": {
+        "type": "object",
+        "required": [
+          "type",
+          "tool_name"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_reference"
+          },
+          "tool_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "That of a tool in `tools`."
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "A tool that another one has found: the model reads its definition here."
+      },
       "MessagesToolResult": {
         "type": "object",
         "required": [
@@ -5702,7 +5833,14 @@
               {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/MessagesText"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesToolReference"
+                    }
+                  ]
                 }
               },
               {
@@ -5847,7 +5985,7 @@
           },
           "name": {
             "type": "string",
-            "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
           },
           "description": {
             "type": [
@@ -5866,6 +6004,13 @@
               "null"
             ],
             "description": "`true`: the `input` of a call conforms to `input_schema`. If that cannot be enforced, the request is refused, and the error names the keyword. Default: `false`."
+          },
+          "defer_loading": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: the model does not see the tool before a `tool_reference` names it. One tool at least is there from the beginning. In other chat formats than Mistral's all are."
           },
           "cache_control": {
             "anyOf": [

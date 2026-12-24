@@ -244,7 +244,7 @@ Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`).
 | `--otlp-endpoint` | `SPARKPLUG_OTLP_ENDPOINT` | — | OpenTelemetry OTLP trace export endpoint |
 | `--warmup` | `SPARKPLUG_WARMUP` | `false` | Run one decode step before reporting ready |
 
-Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python client guide: [docs/SDK.md](docs/SDK.md).
+Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python client guide: [docs/SDK.md](docs/SDK.md) · Claude Code and Codex CLI: [docs/CODING_AGENTS.md](docs/CODING_AGENTS.md).
 
 ### Exporting Training Data for a Drafter (`export-taps`)
 

@@ -244,8 +244,8 @@ pub struct MistralV15 {
     /// sparkplug's extension (API_AND_CLI.md §6.4): what the server answered is taken back as
     /// history, whatever the client kept of it. An assistant message with neither content nor tool
     /// calls is an empty turn, the name of a call may be anything but blank, and arguments nested
-    /// too deeply to be read are rendered as text, like arguments that are not JSON.
-    /// `mistral_common` refuses all three.
+    /// too deeply to be read are rendered as text, like arguments that are not JSON. And the name of a
+    /// tool may have up to 128 characters. `mistral_common` refuses all four.
     pub own_answers: bool,
 }
 
@@ -291,12 +291,12 @@ impl MistralV15 {
     pub fn render(&self, request: &ChatRequest) -> Result<Rendered> {
         let declared: &[Tool] = request.tools.as_deref().unwrap_or(&[]);
         // `tool_choice: "none"`: the tools are checked like any others but the model is not shown them.
-        let shown: &[Tool] = if request.tool_choice == ToolChoice::None { &[] } else { declared };
+        let shown: Vec<&Tool> = declared.iter().filter(|tool| request.tool_choice != ToolChoice::None && !tool.deferred).collect();
 
         let messages = normalize::aggregate(&request.messages, self.own_answers)?;
         let settings = self.settings_json(request)?;
         normalize::validate(&messages, self.own_answers)?;
-        normalize::validate_tools(declared)?;
+        normalize::validate_tools(declared, self.own_answers)?;
 
         let first_user = messages.iter().position(|m| matches!(m, Agg::User { .. }));
         let mut out = Rendered::default();
@@ -312,7 +312,7 @@ impl MistralV15 {
                     // Tools and settings are said once, in front of the first user message.
                     if first_user == Some(at) {
                         if !shown.is_empty() {
-                            out.wrapped("[AVAILABLE_TOOLS]", tools_json(shown), "[/AVAILABLE_TOOLS]");
+                            out.wrapped("[AVAILABLE_TOOLS]", tools_json(&shown), "[/AVAILABLE_TOOLS]");
                         }
                         if let Some(settings) = &settings {
                             out.wrapped("[MODEL_SETTINGS]", settings.as_str(), "[/MODEL_SETTINGS]");
@@ -388,7 +388,7 @@ fn content_segments(out: &mut Rendered, content: &Content, prefix: bool) {
 }
 
 /// `json.dumps([tool.model_dump(exclude strict) …], ensure_ascii=False)`.
-fn tools_json(tools: &[Tool]) -> String {
+fn tools_json(tools: &[&Tool]) -> String {
     let field = |k: &str, v: Value| (k.to_owned(), v);
     let dumped = tools.iter().map(|tool| {
         let function = vec![

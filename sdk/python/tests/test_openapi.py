@@ -297,6 +297,8 @@ RULES = (
     "`thinking.budget_tokens` must be less than `max_tokens`",
     r"what a conversation begins with is the `system` of the request",
     "the schema of `output_config.format` cannot be enforced",
+    "at least one tool must have defer_loading=false",
+    "Tool reference '.*' not found in available tools",
 )
 
 
@@ -408,6 +410,9 @@ RESULT_BLOCKS = {**QUESTION_BLOCKS, "cache_control": {"type": "ephemeral"}, "mes
     {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "get_weather", "input": {"city": "Paris"}}]},
     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "18"}]},
 ]}
+# The same function in a namespace, whose name is a part of what the model calls it.
+SPACED = {"user": ["[TOOL_CALLS]", "home__get_weather", "[ARGS]", '{"city": "Paris"}'], "tool": ["It is 18 °C."]}
+SPACE = {"type": "namespace", "name": "home", "description": "What the house knows.", "tools": [{"type": "function", **GET_WEATHER}]}
 # The letter `a` again and again, until the budget is used up.
 LONG = {"temperature": 0, "logit_bias": {"113": 100}}
 
@@ -526,6 +531,9 @@ class Replies(unittest.TestCase):
                 self.both_ways(weather, MESSAGES, {**body, "max_tokens": budget})
             weather.ask(COUNT, body)
         weather.send("GET", "/v1/models")
+        spaced = self.serve(scripted_model(**SPACED))
+        for reply in self.both_ways(spaced, RESPONSES, {"input": "x", "tools": [SPACE]}):
+            self.assertIn(b'"namespace":"home"', reply.body.replace(b'": ', b'":'))
 
         tiny = self.serve(tiny_fixture())
         self.both_ways(tiny, CHAT, {"messages": [USER], **LONG, "max_tokens": 3, "n": 2, **likely})
@@ -544,6 +552,7 @@ class Replies(unittest.TestCase):
         more = {"max_tool_calls": 1, "metadata": {"x": "y"}, "tools": [tool, {"type": "function", **GET_WEATHER, "strict": True}], "parallel_tool_calls": False}
         for body in [
             {**texts, **more, "tool_choice": tool},
+            {"tools": [SPACE, {"type": "namespace", "name": "y", "description": None, "tools": more["tools"] + [{**tool, "description": None, "parameters": None, "strict": None}]}]},
             *({"tools": [tool], "tool_choice": choice} for choice in ("auto", "none", "required", "any")),
             *({"reasoning": {"effort": effort}} for effort in ("none", "low", "high", "max")),
             *({"reasoning": {"summary": summary}} for summary in ("auto", "concise", "detailed")),

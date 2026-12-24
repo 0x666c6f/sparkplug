@@ -29,7 +29,7 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::panics::caught;
 use crate::parser::Piece;
-use crate::prompt::Prompt;
+use crate::prompt::{Conversation, Prompt};
 use crate::response_format::hold;
 use crate::schema::{article, conversation, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::{self, Value};
@@ -133,10 +133,19 @@ fn said(status: StatusCode) -> (StatusCode, &'static str) {
     }
 }
 
+/// A prompt that is too long, in the words of Anthropic's error. The code of an error has no place in this API, so
+/// clients read the message: Claude Code knows this one, sums its conversation up and asks again.
+fn too_long(error: &ApiError) -> Option<String> {
+    let lengths = (error.code == "context_length_exceeded").then_some(&error.message)?;
+    let (prompt, limit) = lengths.strip_prefix("prompt is ")?.split_once(" tokens; the context limit is ")?;
+    Some(format!("prompt is too long: {prompt} tokens > {limit} maximum"))
+}
+
 /// `{"type": "error", "error": {"type", "message"}}`: the body of an error, and the data of an `error` event.
 fn error_json(error: &ApiError) -> Json {
     let (_, kind) = said(error.status);
-    Json::object([("type", "error".into()), ("error", Json::object([("type", kind.into()), ("message", error.message.as_str().into())]))])
+    let message = too_long(error).unwrap_or_else(|| error.message.clone());
+    Json::object([("type", "error".into()), ("error", Json::object([("type", kind.into()), ("message", message.into())]))])
 }
 
 /// An answer as it is, unless it is an error of the server: that keeps its headers and gets the body of this API.
@@ -369,11 +378,34 @@ struct Said {
     calls: Vec<Value>,
 }
 
+/// A tool of the request, as a chat has it.
+struct Declared {
+    name: String,
+    tool: Value,
+    /// `defer_loading`: the model is not shown it before the conversation refers to it.
+    deferred: bool,
+    /// The conversation does (`tool_reference`).
+    loaded: bool,
+}
+
+impl Declared {
+    /// Its definition as Mistral's template writes those at the top of the prompt.
+    fn definition(&self) -> String {
+        let function = self.tool.get("function");
+        let member = |name: &str| function.and_then(|function| function.get(name)).cloned();
+        let description = member("description").unwrap_or_else(|| string(""));
+        let parameters = member("parameters").unwrap_or(Value::Object(vec![]));
+        let function = object([("name", string(&self.name)), ("description", description), ("parameters", parameters)]);
+        pyjson::dumps(&object([("type", string("function")), ("function", function)]))
+    }
+}
+
 /// The messages of a chat that `system` and `messages` are, and what their blocks say about the cache.
 #[derive(Default)]
 struct History {
     done: Vec<Value>,
     cache: CacheControlHints,
+    tools: Vec<Declared>,
 }
 
 impl History {
@@ -409,6 +441,27 @@ impl History {
         Ok(texts)
     }
 
+    /// The blocks of a result with the definition of a tool in the place of each `tool_reference` to it. That is how a
+    /// client with a tool that searches for tools gives the model those it has found, and why the top of the prompt,
+    /// with all that the cache has of it, stays as it was.
+    fn looked_up(&mut self, at: &str, mut blocks: Vec<Value>) -> Result<Vec<Value>, ApiError> {
+        let count = blocks.len();
+        for (j, block) in blocks.iter_mut().enumerate() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_reference") {
+                continue;
+            }
+            let mut part = Part::of(format!("{at}[{j}]"), std::mem::replace(block, Value::Null))?;
+            self.cache.note(&part)?;
+            let name = part.text("tool_name")?;
+            // In the words of Anthropic's error, which a client may know.
+            let missing = || ApiError::invalid_value("messages", format!("`{}`: Tool reference '{name}' not found in available tools", part.at));
+            let tool = self.tools.iter_mut().find(|tool| tool.name == name).ok_or_else(missing)?;
+            tool.loaded = true;
+            *block = text_part(tool.definition() + if j + 1 < count { "\n" } else { "" });
+        }
+        Ok(blocks)
+    }
+
     /// What a tool gave back, as one text. A result that is an error says so: a chat has no other place for that.
     fn result(&mut self, part: &mut Part) -> Result<String, ApiError> {
         let failed = part.boolean("is_error")?.unwrap_or(false);
@@ -416,7 +469,9 @@ impl History {
             None => String::new(),
             Some(Value::Str(text)) => text,
             Some(Value::Array(blocks)) => {
-                let texts = self.texts(&format!("{}.content", part.at), blocks, "the result of a tool is text")?;
+                let at = format!("{}.content", part.at);
+                let blocks = self.looked_up(&at, blocks)?;
+                let texts = self.texts(&at, blocks, "the result of a tool is text")?;
                 texts.iter().filter_map(|part| part.get("text")?.as_str()).collect()
             }
             Some(other) => return Err(part.wrong("content", format!("must be a string or an array of text blocks, not {}", article(&other)))),
@@ -589,7 +644,7 @@ impl History {
 // ---------------------------------------------------------------------------------------------
 
 /// A tool of the client, as a chat has it. One that Anthropic defines, or runs, is refused by its type.
-fn tool(i: usize, tool: Value, cache: &mut CacheControlHints) -> Result<Value, ApiError> {
+fn tool(i: usize, tool: Value, cache: &mut CacheControlHints) -> Result<Declared, ApiError> {
     let mut part = Part::of(format!("tools[{i}]"), tool)?;
     match part.string("type")? {
         None | Some("custom") => {}
@@ -605,7 +660,8 @@ fn tool(i: usize, tool: Value, cache: &mut CacheControlHints) -> Result<Value, A
     if name.trim().is_empty() {
         return Err(part.wrong("name", "must not be empty"));
     }
-    let mut function = vec![("name".to_owned(), Value::Str(name))];
+    let deferred = part.boolean("defer_loading")?.unwrap_or(false);
+    let mut function = vec![("name".to_owned(), string(&name))];
     part.string("description")?;
     function.extend(part.fields.take("description").map(|description| ("description".to_owned(), description)));
     match part.fields.take("input_schema") {
@@ -614,7 +670,21 @@ fn tool(i: usize, tool: Value, cache: &mut CacheControlHints) -> Result<Value, A
         None => return Err(part.wrong("input_schema", "is required")),
     }
     function.extend(part.boolean("strict")?.map(|strict| ("strict".to_owned(), Value::Bool(strict))));
-    Ok(object([("type", string("function")), ("function", Value::Object(function))]))
+    Ok(Declared { name, tool: object([("type", string("function")), ("function", Value::Object(function))]), deferred, loaded: false })
+}
+
+/// `tools`, all of them. One at least is there from the beginning, as at Anthropic: the one that finds the others.
+fn tools(body: &mut Fields, cache: &mut CacheControlHints) -> Result<Option<Vec<Declared>>, ApiError> {
+    let list = match body.take("tools") {
+        None => return Ok(None),
+        Some(Value::Array(list)) => list,
+        Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
+    };
+    let tools = list.into_iter().enumerate().map(|(i, t)| tool(i, t, cache)).collect::<Result<Vec<_>, _>>()?;
+    if !tools.is_empty() && tools.iter().all(|tool| tool.deferred) {
+        return Err(ApiError::invalid_value("tools", "at least one tool must have defer_loading=false: all tools cannot be deferred"));
+    }
+    Ok(Some(tools))
 }
 
 /// `tool_choice` as a chat has it, and whether the answer may have several calls.
@@ -780,6 +850,19 @@ struct Chat {
     /// Whether the answer may have several calls.
     parallel: bool,
     cache: CacheControlHints,
+    /// The tools whose definition is in the conversation and not at the top of the prompt.
+    inline: Vec<String>,
+}
+
+impl Chat {
+    /// The conversation, as the renderer takes it.
+    fn conversation(&mut self, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
+        let mut conversation = conversation(&mut self.fields, limits).map_err(renamed)?;
+        if let Conversation::Mistral { request, .. } = &mut conversation {
+            request.tools.iter_mut().flatten().for_each(|tool| tool.deferred = self.inline.contains(&tool.name));
+        }
+        Ok(conversation)
+    }
 }
 
 /// Reads all of a request that decides its prompt. `budget` is its `max_tokens`, if it has to have one.
@@ -791,6 +874,10 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
         fields: Fields::of(body.get("cache_control").map(|control| ("cache_control".to_owned(), control.clone())).into_iter().collect()),
     };
     history.cache.note(&top)?;
+    // Before the conversation, which can refer to them.
+    let declared = tools(body, &mut history.cache)?;
+    let has_tools = declared.is_some();
+    history.tools = declared.unwrap_or_default();
     if let Some(system) = body.take("system") {
         history.system(system)?;
     }
@@ -804,15 +891,15 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
     for (i, message) in messages.into_iter().enumerate() {
         history.message(i, message, i + 1 == count, native)?;
     }
-    let History { done, mut cache } = history;
+    let History { done, cache, mut tools } = history;
     let mut fields = vec![("messages", Value::Array(done))];
-    match body.take("tools") {
-        None => {}
-        Some(Value::Array(list)) => {
-            let tools = list.into_iter().enumerate().map(|(i, t)| tool(i, t, &mut cache)).collect::<Result<Vec<_>, _>>()?;
-            fields.push(("tools", Value::Array(tools)));
-        }
-        Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
+    // The other formats read a call by what is declared, all of it at the top.
+    if !native {
+        tools.retain(|tool| !tool.deferred || tool.loaded);
+    }
+    let inline = tools.iter().filter(|tool| tool.deferred && !native).map(|tool| tool.name.clone()).collect();
+    if has_tools {
+        fields.push(("tools", Value::Array(tools.into_iter().map(|tool| tool.tool).collect())));
     }
     let (choice, parallel) = tool_choice(body)?;
     fields.extend(choice.map(|choice| ("tool_choice", choice)));
@@ -822,7 +909,7 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
         fields.extend(body.take("chat_template_kwargs").map(|kwargs| ("chat_template_kwargs", kwargs)));
     }
     let fields = Fields::of(fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
-    Ok(Chat { fields, parallel, cache })
+    Ok(Chat { fields, parallel, cache, inline })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1010,10 +1097,11 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let budget = body.budget("max_tokens")?.ok_or_else(|| ApiError::invalid_value("max_tokens", "`max_tokens` is required"))?;
     common.stop = stop_sequences(&body)?;
     let user_id = metadata(&body)?;
-    let Chat { mut fields, parallel, cache } = chat(&mut body, Some(budget), &limits)?;
+    let mut chat = chat(&mut body, Some(budget), &limits)?;
 
     // The chat.
-    let mut prompt = conversation(&mut fields, &limits).map_err(renamed)?;
+    let mut prompt = chat.conversation(&limits)?;
+    let Chat { parallel, cache, .. } = chat;
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
@@ -1045,8 +1133,7 @@ fn count(s: &AppState, body: &[u8]) -> Result<Json, ApiError> {
     body.model(&limits)?.ok_or_else(|| ApiError::invalid_value("model", "`model` is required"))?;
     // A request for an answer may be sent here as it is.
     body.only(&limits, &[MESSAGE_FIELDS, COMMON_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
-    let mut fields = chat(&mut body, None, &limits)?.fields;
-    let mut prompt = conversation(&mut fields, &limits).map_err(renamed)?;
+    let mut prompt = chat(&mut body, None, &limits)?.conversation(&limits)?;
     let tokens = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, u32::MAX).map_err(renamed)?.tokens;
     Ok(Json::object([("input_tokens", tokens.len().into())]))
 }

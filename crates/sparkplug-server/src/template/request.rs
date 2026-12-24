@@ -93,6 +93,9 @@ pub struct Tool {
     pub parameters: Value,
     /// The arguments of a call always conform to `parameters`. Not part of the prompt.
     pub strict: bool,
+    /// It is not shown with the others: the conversation has its definition where it was looked up. No field of a
+    /// request says so by itself.
+    pub deferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -404,7 +407,7 @@ fn tool(t: &Value) -> Result<Tool> {
     };
     let strict = strict(function)?;
     function_type(t, "tool")?;
-    Ok(Tool { name: name.clone(), description, parameters, strict })
+    Ok(Tool { name: name.clone(), description, parameters, strict, deferred: false })
 }
 
 /// Whether the function of a tool is `strict`.
@@ -521,7 +524,10 @@ mod tests {
         assert_eq!(calls[1], ToolCall { id: "c2".into(), name: "g".into(), arguments: "{\"k\": 1.0}".into() });
         assert!(!prefix);
         assert_eq!(r.messages[3], Message::Tool { content: Content::Text("r".into()), tool_call_id: Some("c2".into()), name: Some("g".into()) });
-        assert_eq!(r.tools, Some(vec![Tool { name: "f".into(), description: String::new(), parameters: Value::Object(Vec::new()), strict: false }]));
+        assert_eq!(
+            r.tools,
+            Some(vec![Tool { name: "f".into(), description: String::new(), parameters: Value::Object(Vec::new()), strict: false, deferred: false }])
+        );
         assert_eq!((r.reasoning_effort.as_deref(), &r.tool_choice, &r.response_format), (Some("low"), &ToolChoice::Required, &ResponseFormat::JsonObject));
     }
 
