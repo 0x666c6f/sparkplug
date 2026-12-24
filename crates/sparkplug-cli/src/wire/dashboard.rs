@@ -462,6 +462,15 @@ mod tests {
         }
     }
 
+    /// Whoever goes on until it is over ends also when an assertion has failed.
+    struct Over<'a>(&'a AtomicBool);
+
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
     /// Looks at the page as a browser does: the stream, and every two seconds what keeps the server from being faster. Returns the
     /// frames and the bytes it got.
     fn look(addr: SocketAddr, over: &AtomicBool) -> (u64, u64) {
@@ -479,7 +488,9 @@ mod tests {
             if Instant::now() >= next {
                 next += Duration::from_secs(2);
                 let mut all = vec![];
-                ask("/v1/telemetry/bottlenecks").read_to_end(&mut all).unwrap();
+                let mut s = ask("/v1/telemetry/bottlenecks");
+                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                s.read_to_end(&mut all).unwrap();
                 assert!(all.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&all));
             }
             let Ok(n) = stream.read(&mut buf) else { continue };
@@ -526,6 +537,7 @@ mod tests {
             rt.spawn(sparkplug_server::serve_with(listener, r.state.clone(), beside, std::future::pending()));
             let (over, steps) = (AtomicBool::new(false), AtomicU64::new(0));
             let (used, looked, rss) = std::thread::scope(|s| {
+                let _over = Over(&over);
                 let engine = std::thread::Builder::new().name("made-up".into()).spawn_scoped(s, || {
                     let (start, period) = (Instant::now(), Duration::from_secs(1) / rate as u32);
                     let mut first = 1_000;

@@ -53,6 +53,7 @@ fn until(what: &str, mut holds: impl FnMut() -> bool) {
 /// The body of an answer, whatever bytes it has.
 fn bytes_of(srv: &Server, path: &str) -> Vec<u8> {
     let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.set_read_timeout(Some(STUCK)).unwrap();
     write!(s, "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", srv.addr).unwrap();
     let mut raw = vec![];
     s.read_to_end(&mut raw).unwrap();
@@ -340,6 +341,7 @@ fn the_bundle_of_the_page_is_one_that_the_doctor_reads() {
     let srv = Server::start(&["--dashboard", "--api-key", KEY]);
     let authorized = format!("GET /debug/bundle HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {KEY}\r\nConnection: close\r\n\r\n", srv.addr);
     let mut asked = TcpStream::connect(&srv.addr).unwrap();
+    asked.set_read_timeout(Some(STUCK)).unwrap();
     asked.write_all(authorized.as_bytes()).unwrap();
     let mut raw = vec![];
     asked.read_to_end(&mut raw).unwrap();
@@ -390,6 +392,7 @@ fn viewers_that_do_not_read_hold_up_neither_a_request_nor_the_end() {
             let mut reader = None;
             until("a place for one that reads", || {
                 let mut s = TcpStream::connect(&srv.addr).unwrap();
+                s.set_read_timeout(Some(STUCK)).unwrap();
                 write!(s, "GET {STREAM} HTTP/1.1\r\nHost: {}\r\n\r\n", srv.addr).unwrap();
                 let mut head = [0; 12];
                 s.read_exact(&mut head).unwrap();
