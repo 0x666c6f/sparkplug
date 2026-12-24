@@ -184,7 +184,7 @@ fn read_string(chars: &[char], at: &mut usize) -> Option<String> {
 }
 
 /// A number as sign, integer of any length, and power of ten.
-fn parts(number: &str) -> (bool, String, i64) {
+pub fn parts(number: &str) -> (bool, String, i64) {
     let (negative, number) = match number.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, number),
@@ -671,7 +671,9 @@ pub fn mutate(rng: &mut Rng, doc: &mut Doc) {
         }
         Doc::String(s) if rng.one_in(2) => s.push(*rng.pick(&['a', '😀', '"'])),
         Doc::String(s) if rng.one_in(2) => drop(s.pop()),
-        Doc::Number(n) if rng.one_in(2) => *n = format!("{}", n.parse::<f64>().unwrap() + *rng.pick(&[0.001, -0.001, 1.0, -1.0, 10.0])),
+        Doc::Number(n) if n.parse::<f64>().unwrap().is_finite() && rng.one_in(2) => {
+            *n = format!("{}", n.parse::<f64>().unwrap() + *rng.pick(&[0.001, -0.001, 1.0, -1.0, 10.0]))
+        }
         _ => *doc = Doc::from_schema(&constant(rng, 1)),
     }
 }

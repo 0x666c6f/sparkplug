@@ -556,7 +556,7 @@ Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 ## 6. How it was tested
 
-The crate has 219 tests, four examples in its documentation, and six more tests with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
+The crate has 223 tests, four examples in its documentation, and six more tests with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
 about 20 seconds. The judge in the random tests is
 a JSON reader and a validator in `tests/common` that share no code with the crate. The schemas are random
 too: nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes,
@@ -613,6 +613,14 @@ two, which turned out to change nothing, and some only since a test was added.
 number of cases all passing. It showed five mistakes, all in tools that few people write: a panic, two kinds of text
 that the reader took for something else, calls refused that conform, and a place without a way out. Each has a test of
 its own now. So a change to this crate is worth a long run.
+
+**Schemas as a stranger writes them.** Those above are made of values, so they have one spelling for each number and no
+name twice. `schema_texts.rs` writes its schemas as text: repeated keywords, references with escapes into odd places,
+numbers of thirty digits, and now and then something that is no schema at all. Each has to get a grammar or a reason
+that holds, and the judge of the values is one of its own. The masks are asked for with tokens of any bytes, up to
+64 KB long. `schema_growth.rs` writes 34 kinds of long schemas and seven kinds of long answers, and fails where time or
+memory grow faster than the length. One cost does by design: a name that no property declares is held against all those
+that the object already has. `GRAMMAR_FUZZ` and `GRAMMAR_SEED` are for these too.
 
 **Through the server.** `response_format_fuzz.rs` asks over HTTP, with the real engine and scheduler on the reference
 backend, for answers held to random schemas: as `response_format`, or as the arguments of strict tools. The samplers are
