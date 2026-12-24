@@ -85,6 +85,7 @@
 //! - a request has the pages of its prompt and the first of its answer before it starts, or it does not
 //!   start ([`StateError::NoPages`]). For its pages, idle and published conversations are given up in the order
 //!   above, but for those that would free none, and the RAM tier takes over what it can.
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::arch::{GridBitmap, StateGeometry};
@@ -691,11 +692,14 @@ impl HostStatePool {
             self.slots[i].kept = None;
         }
         let Some(kv) = &self.pages else { return };
-        let (share, mut sum) = (kv.pages.total_pages() / 2, 0);
+        // A page that several of them have counts once.
+        let (share, mut pages) = (kv.pages.total_pages() as usize / 2, HashSet::<u32>::new());
         for i in held {
-            let pages = kv.pages.slot_pages(i as SlotId).unwrap_or(0);
-            sum += if pages > share { 0 } else { pages };
-            if pages > share || sum > share {
+            let has = kv.pages.page_table_slice(i as SlotId).unwrap_or_default();
+            if has.len() <= share {
+                pages.extend(has);
+            }
+            if has.len() > share || pages.len() > share {
                 self.slots[i].kept = None;
             }
         }

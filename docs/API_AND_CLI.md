@@ -688,7 +688,8 @@ with a time that has not run out, then `high`; what runs out first goes first, a
 This holds for slots, their GDP checkpoints, `--ram-tier` and the conversations of `--kv-pool`; what is on `--ssd-cache` goes by its last use. The time
 begins when the request ends, and the next request that uses the slot replaces what the last one said. It is a
 preference and no reservation: a request gets its slot also when everything idle is kept. All requests of one
-`prompt_cache_key` keep half of the slots and half of the RAM tier at most, and so do all requests without a key
+`prompt_cache_key` keep half of the slots, half of the pages of `--kv-pool` (one that several conversations have
+counts once) and half of the RAM tier at most, and so do all requests without a key
 together; of more, the lowest priority loses its preference, and of one priority what was used longest ago. What is
 `low` is not counted. The bound is per key, not per client: the server does not know which keys belong to one client.
 A request with none of these fields is treated as if they did not exist.

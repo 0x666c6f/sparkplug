@@ -657,6 +657,9 @@ All notable changes to this project are documented in this file. The format is b
   prompt took, and the live page never named the pool as the reason of a queue.
 - With `--kv-pool`, an answer goes on to the last row that the pool has for it, as one does at the end of the context. It ended
   as soon as the pool had no room for a whole window of drafts behind it: up to six tokens early with two drafts a step.
+- With `--kv-pool`, the pages that several conversations of one `prompt_cache_key` have in common count once in the half of the
+  pool that the key may keep. They counted once for each, so agents with the same long instructions lost what they had asked
+  to keep while they held much less than half.
 
 ## [0.1.0] - 2026-12-22
 

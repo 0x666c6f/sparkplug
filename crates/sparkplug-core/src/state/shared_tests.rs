@@ -319,6 +319,38 @@ fn a_group_holds_half_of_the_pages_and_no_more() {
     assert_eq!(p.stats().pages.evicted, 2);
 }
 
+/// Pages that several conversations of a group have in common are one time in its half: agents with the same instructions
+/// all keep what they asked for.
+#[test]
+fn what_a_group_has_in_common_counts_once() {
+    let mut b = ReferenceBackend::new();
+    let mut p = HostStatePool::shared(geom(), cfg(1, 4_096), KvPoolConfig { quantum: 0, ..KvPoolConfig::of(16 * PAGE) }, &mut b).unwrap();
+    let hint = CacheRetention { key: Some(CacheKey(1)), priority: CachePriority::High, ttl: None };
+    let mut turn = |p: &mut HostStatePool, prompt: &[TokenId], hint: Option<&CacheRetention>| {
+        let mut lease = p.acquire(prompt, CachePolicy::UseAndStore, &mut b).unwrap();
+        hint.into_iter().for_each(|hint| p.retain(&lease, hint));
+        let from = lease.restored_to;
+        p.ensure_kv(&lease, prompt.len() as Position, &mut b).unwrap();
+        p.commit(&mut lease, &prompt[from as usize..], prompt.len() as Position);
+        p.release(lease, Outcome::Ok);
+        from
+    };
+    let text = |id: u32, pages: u64| (0..(pages * PAGE) as u32).map(|i| id * 10_000 + i).collect::<Vec<TokenId>>();
+    // Three agents, each with a page of its own behind the same four: seven pages, and not fifteen.
+    let agents = [2, 3, 4].map(|id| [text(1, 4), text(id, 1)].concat());
+    for agent in &agents {
+        turn(&mut p, agent, Some(&hint));
+    }
+    assert_eq!(p.stats().pages.total - p.stats().pages.free, 7);
+    // Others without a hint need more than there is, one after the other.
+    for id in 5..9 {
+        turn(&mut p, &text(id, 5), None);
+    }
+    for agent in agents {
+        assert_eq!(turn(&mut p, &agent, Some(&hint)), 5 * PAGE - 1, "it goes on where it was");
+    }
+}
+
 /// What an engine is told before a request gets its slot is where it then resumes, also from a conversation that has
 /// none, and that costs no copy.
 #[test]
