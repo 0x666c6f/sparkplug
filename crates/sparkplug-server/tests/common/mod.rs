@@ -21,7 +21,7 @@ use sparkplug_core::engine::{
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::{scripted_generation, AfterLaunch, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
-use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
+use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, RetentionLimits, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::template::{Rendered, Segment};
 use sparkplug_server::{router, AppState, ChatFormat, Grammar, Guard, ServerConfig, TokenSource};
@@ -51,6 +51,8 @@ pub struct EngineOptions {
     /// The K of a request that names none, and who picks another for its steps.
     pub k: u8,
     pub k_policy: KPolicy,
+    /// What the pool grants of the hints of requests.
+    pub retention: RetentionLimits,
 }
 
 impl Default for EngineOptions {
@@ -66,6 +68,7 @@ impl Default for EngineOptions {
             host: None,
             k: 0,
             k_policy: KPolicy::default(),
+            retention: RetentionLimits::default(),
         }
     }
 }
@@ -105,7 +108,7 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
     let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let mut reference = ReferenceBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: 8 << 20, turn_keep: 4 };
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference).unwrap();
+    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference).unwrap().with_retention(o.retention);
     let mut backend = InterposedBackend::new(reference);
     if let Some(f) = o.pause_on {
         backend = backend.pause_on(f);

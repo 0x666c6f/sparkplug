@@ -137,7 +137,7 @@ All notable changes to this project are documented in this file. The format is b
   `tool_result`), tools of the client with every `tool_choice`, `thinking` as a reasoning effort, the API's named SSE
   events and its error envelope, `anthropic-version`, and the key as `x-api-key` or as a bearer token. The usage reports
   the prefix cache (`cache_read_input_tokens`, `cache_creation_input_tokens`). `cache_control` is checked and changes what
-  the usage says, not yet what is kept. Images, documents and Anthropic's own tools are refused by their type
+  the usage says. Images, documents and Anthropic's own tools are refused by their type
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
 - `sparkplug export-taps --streams-after L[,L…] --streams-out DIR` also writes the wide residual behind those layers, for
   measuring a drafter that reads other taps than a shard has ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1). The
@@ -145,6 +145,15 @@ All notable changes to this project are documented in this file. The format is b
 - [docs/V2_MTP_DRAFTER.md](docs/V2_MTP_DRAFTER.md): how the built-in MTP drafter could be improved, and three drafters
   measured on the same model. The MTP block stays the drafter, and training an EAGLE-3 drafter is set aside
   ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §12).
+- A request can say how long its cached state is worth keeping once it has ended, and how much it matters beside that of
+  others: `prompt_cache_key`, `prompt_cache_retention`, `x_cache_ttl_s` and `x_cache_priority` on the chat, completions
+  and responses endpoints. It is a preference: no request waits for it, and one key keeps half of the slots at most.
+  `serve --cache-retention-max` bounds the time (an hour); 0 ignores the hints. On a DGX Spark the next turn of an agent's
+  conversation of 11,000 tokens has its first token after 0.21 s instead of 2.7 s when ten sub-agents ran in between
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.1).
+- `cache_control` on `/v1/messages` asks for the same, for five minutes or an hour. The marks of Claude Code's
+  sub-agents, which name themselves in a header, keep nothing: so the conversation that waits for them stays
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
 
 ### Changed
 
@@ -237,6 +246,8 @@ All notable changes to this project are documented in this file. The format is b
 - The CUDA ABI is version 2: a slot record (`SpkSlotView`, 296 bytes) can name a page table, and K11 and K12 then find a
   position's KV row and indexer key through it. The engine names none, so its slots, its memory and its bits are what
   they were; only tests give a table ([docs/ADRs/ADR-017-shared-paged-kv-pool.md](docs/ADRs/ADR-017-shared-paged-kv-pool.md), stage 1).
+- `prompt_cache_retention` has to be `in_memory` or a time such as `24h`, and `prompt_cache_key` a string. Anything else
+  is refused with 400; it was ignored, or on `/v1/responses` accepted without effect.
 
 ### Fixed
 

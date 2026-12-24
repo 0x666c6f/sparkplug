@@ -36,6 +36,10 @@ class SamplingOptions(TypedDict, total=False):
     store: bool
     x_mtp_k: Literal[0, 1, 2]
     x_cache: Literal["use_and_store", "use_only", "bypass"]
+    prompt_cache_key: str
+    prompt_cache_retention: str
+    x_cache_priority: Literal["low", "normal", "high"]
+    x_cache_ttl_s: int
     extra: Mapping[str, Any]
 
 
@@ -80,8 +84,6 @@ class ResponseOptions(SamplingOptions, total=False):
     truncation: str
     service_tier: str
     safety_identifier: str
-    prompt_cache_key: str
-    prompt_cache_retention: str
     chat_template_kwargs: Mapping[str, Any]
     # The server keeps nothing between two requests. It refuses these, and says what to do instead.
     previous_response_id: str

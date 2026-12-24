@@ -7,8 +7,10 @@
 //! `tools`, `tool_choice` — are converted by the template's request reader, which follows
 //! `mistral_common` and is held to the T-TOK golden corpus, or go to the renderer of the model's own
 //! chat format; everything else is the server's and is checked here.
+use std::time::Duration;
+
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::{CachePolicy, SamplingParams};
+use sparkplug_core::{CacheKey, CachePolicy, CachePriority, CacheRetention, SamplingParams};
 
 use crate::chat::fresh_seed;
 use crate::errors::ApiError;
@@ -50,8 +52,12 @@ pub(crate) const COMMON_FIELDS: &[&str] = &[
     "user",
     "metadata",
     "store",
+    "prompt_cache_key",
+    "prompt_cache_retention",
     "x_mtp_k",
     "x_cache",
+    "x_cache_priority",
+    "x_cache_ttl_s",
 ];
 
 /// The rest of the chat request table, and `continue_final_message`, which the template's reader
@@ -305,6 +311,9 @@ pub struct Common {
     pub mtp_k: Option<u8>,
     /// `x_cache`.
     pub cache: CachePolicy,
+    /// `prompt_cache_key`, `prompt_cache_retention`, `x_cache_priority` and `x_cache_ttl_s`: for how long and
+    /// beside whom the state of the request is worth keeping. The pool bounds what it grants.
+    pub retention: CacheRetention,
 }
 
 impl Common {
@@ -351,6 +360,7 @@ impl Common {
             repetition_penalty: body.ranged("repetition_penalty", &REPETITION_PENALTY)?.unwrap_or(1.0),
             mtp_k,
             cache,
+            retention: retention(body)?,
         })
     }
 
@@ -411,6 +421,45 @@ impl ChatRequest {
         let prompt = conversation(&mut body, limits)?;
         Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, logprobs, prediction })
     }
+}
+
+/// How long OpenAI keeps a prompt "in memory" after its last use: five to ten minutes. Here, the shorter.
+const IN_MEMORY: Duration = Duration::from_secs(300);
+
+/// What the request says about keeping its state in the prefix cache. `x_cache_ttl_s` is the more exact one and
+/// wins over `prompt_cache_retention`, which is checked all the same.
+fn retention(body: &Fields) -> Result<CacheRetention, ApiError> {
+    let key = body.string("prompt_cache_key")?.map(|name| CacheKey::of(name.as_bytes()));
+    let kept = match body.string("prompt_cache_retention")? {
+        None => None,
+        Some("in_memory" | "in-memory") => Some(IN_MEMORY),
+        Some(said) => Some(lifetime(said).ok_or_else(|| {
+            let message = "`prompt_cache_retention` must be \"in_memory\" or a time such as \"24h\", \"30m\" or \"90s\"";
+            ApiError::invalid_value("prompt_cache_retention", message)
+        })?),
+    };
+    let priority = match body.string("x_cache_priority")? {
+        None | Some("normal") => CachePriority::Normal,
+        Some("low") => CachePriority::Low,
+        Some("high") => CachePriority::High,
+        Some(_) => return Err(ApiError::invalid_value("x_cache_priority", "`x_cache_priority` must be \"low\", \"normal\" or \"high\"")),
+    };
+    let ttl = match body.int("x_cache_ttl_s")? {
+        None => kept,
+        Some(s) if s >= 0 => Some(Duration::from_secs(s.min(u32::MAX as i128) as u64)),
+        Some(_) => return Err(ApiError::invalid_value("x_cache_ttl_s", "`x_cache_ttl_s` must be an integer ≥ 0, in seconds")),
+    };
+    Ok(CacheRetention { key, priority, ttl })
+}
+
+/// "24h", "30m", "90s", "1d": a whole number and a unit. The pool cuts what is too long, so no number is.
+fn lifetime(said: &str) -> Option<Duration> {
+    let (digits, unit) = [('s', 1), ('m', 60), ('h', 3_600), ('d', 86_400)].into_iter().find_map(|(u, secs)| Some((said.strip_suffix(u)?, secs)))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Digits only, so what does not parse is too large.
+    Some(Duration::from_secs(digits.parse::<u32>().unwrap_or(u32::MAX) as u64 * unit))
 }
 
 /// The most choices a prompt can be given, as at OpenAI.
@@ -726,11 +775,35 @@ mod tests {
         assert!(c.stop.is_empty() && !c.stream && c.logit_bias.is_empty());
         assert_eq!((c.presence_penalty, c.frequency_penalty, c.repetition_penalty), (0.0, 0.0, 1.0));
         assert_eq!((c.mtp_k, c.cache, r.prediction.as_str()), (None, CachePolicy::UseAndStore, ""));
+        assert_eq!(c.retention, CacheRetention::default());
         // JSON null is an unset field.
         let nulls = r#""max_tokens": null, "temperature": null, "stop": null, "tools": null, "tool_choice": null, "seed": null, "stream": null,
                        "stream_options": null, "logit_bias": null, "reasoning_effort": null, "n": null, "response_format": null,
-                       "continue_final_message": null, "x_cache": null, "prediction": null"#;
+                       "continue_final_message": null, "x_cache": null, "prediction": null, "prompt_cache_key": null,
+                       "prompt_cache_retention": null, "x_cache_priority": null, "x_cache_ttl_s": null"#;
         assert_eq!(with(nulls).unwrap(), with(r#""user": "u""#).unwrap());
+    }
+
+    #[test]
+    fn what_a_request_says_about_keeping_its_state() {
+        let said = |fields: &str| with(fields).unwrap().common.retention;
+        let ttl = |fields: &str| said(fields).ttl.map(|t| t.as_secs());
+        let key = said(r#""prompt_cache_key": "agent-1""#);
+        assert_eq!(key, CacheRetention { key: Some(CacheKey::of(b"agent-1")), ..Default::default() });
+        assert!(!key.asks(), "a key alone names a group and asks for nothing");
+        // OpenAI's two values, and other times. What the server grants of them is the pool's to say.
+        assert_eq!(ttl(r#""prompt_cache_retention": "in_memory""#), Some(300));
+        assert_eq!(ttl(r#""prompt_cache_retention": "in-memory""#), Some(300));
+        let times = ["90s", "30m", "24h", "1d", "0s"].map(|t| ttl(&format!(r#""prompt_cache_retention": "{t}""#)));
+        assert_eq!(times, [Some(90), Some(1_800), Some(86_400), Some(86_400), Some(0)]);
+        assert_eq!(ttl(r#""prompt_cache_retention": "99999999999999999999d""#), Some(u32::MAX as u64 * 86_400), "no number is too long");
+        assert_eq!(ttl(r#""x_cache_ttl_s": 99999999999999999999999999"#), Some(u32::MAX as u64));
+        // The server's own field is the more exact one.
+        assert_eq!(ttl(r#""prompt_cache_retention": "24h", "x_cache_ttl_s": 60"#), Some(60));
+        let priority = |p: &str| said(&format!(r#""x_cache_priority": "{p}""#)).priority;
+        assert_eq!(["low", "normal", "high"].map(priority), [CachePriority::Low, CachePriority::Normal, CachePriority::High]);
+        assert!(!said(r#""x_cache_priority": "normal""#).asks() && said(r#""x_cache_priority": "low""#).asks());
+        assert!(!said(r#""x_cache_ttl_s": 0"#).asks());
     }
 
     #[test]
@@ -873,6 +946,20 @@ mod tests {
             (r#""x_mtp_k": 3"#, "x_mtp_k"),
             (r#""x_mtp_k": "2""#, "x_mtp_k"),
             (r#""x_cache": "off""#, "x_cache"),
+            (r#""prompt_cache_key": 7"#, "prompt_cache_key"),
+            (r#""prompt_cache_retention": 24"#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": """#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": "h""#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": "for ever""#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": "-1h""#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": "1.5h""#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": "24é""#, "prompt_cache_retention"),
+            (r#""prompt_cache_retention": "24H", "x_cache_ttl_s": 5"#, "prompt_cache_retention"),
+            (r#""x_cache_priority": "urgent""#, "x_cache_priority"),
+            (r#""x_cache_priority": 1"#, "x_cache_priority"),
+            (r#""x_cache_ttl_s": -1"#, "x_cache_ttl_s"),
+            (r#""x_cache_ttl_s": 0.5"#, "x_cache_ttl_s"),
+            (r#""x_cache_ttl_s": "60""#, "x_cache_ttl_s"),
         ] {
             assert_eq!(rejected(with(bad)), invalid(param), "{bad}");
         }

@@ -14,7 +14,7 @@ use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::StatePool;
 use sparkplug_core::testing::{PageOrder, PageTabledPool};
-use sparkplug_core::{EngineError, HostStatePool, ModelArch, PoolConfig, ProfileResolution, RuntimeProfile, WeightStore};
+use sparkplug_core::{EngineError, HostStatePool, ModelArch, PoolConfig, ProfileResolution, RetentionLimits, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 use sparkplug_ssd_cache::SsdMonitor;
@@ -48,6 +48,8 @@ pub struct PoolArgs {
     /// `--anchor-interval`, `--fork-threshold` (ARCHITECTURE.md §8).
     pub anchor_interval: u32,
     pub fork_threshold: f32,
+    /// What is granted of the hints of requests about keeping their state (`--cache-retention-max`).
+    pub retention: RetentionLimits,
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub interleaved_prefill_rows: u32,
@@ -71,6 +73,7 @@ impl PoolArgs {
             turn_keep: 8,
             anchor_interval: 4096,
             fork_threshold: 0.5,
+            retention: RetentionLimits::default(),
             queue_capacity: 1,
             max_prefill_rows: 8192,
             interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
@@ -494,7 +497,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let geometry = arch.state_geometry();
     let t = Instant::now();
-    let slots = HostStatePool::new(geometry, pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
+    let slots = HostStatePool::new(geometry, pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold).with_retention(p.retention);
     let (pool, caches) = wire::cache::pool(slots, e, ssd, backend.as_mut())?;
     let pool = test_page_table(pool, pool_cfg.capacity_tokens, backend.as_mut())?;
     st.add("state", t.elapsed().as_secs_f64());

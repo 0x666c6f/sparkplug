@@ -160,7 +160,8 @@ class Answers(unittest.TestCase):
         nested = {"type": "function", "function": {"name": "nested"}}
         tools = {"tools": [get_weather, other, flat, nested], "tool_choice": other}
         everything = {"temperature": 0, "top_p": 1, "top_k": 1, "min_p": 0, "seed": 1, "stop": ["x"], "ignore_eos": True, "logit_bias": {2: 1}, "presence_penalty": 0,
-                      "frequency_penalty": 0, "repetition_penalty": 1, "user": "x", "metadata": {}, "store": False, "x_mtp_k": 0, "x_cache": "bypass"}
+                      "frequency_penalty": 0, "repetition_penalty": 1, "user": "x", "metadata": {}, "store": False, "x_mtp_k": 0, "x_cache": "bypass",
+                      "prompt_cache_key": "x", "prompt_cache_retention": "24h", "x_cache_priority": "high", "x_cache_ttl_s": 60}
         with Stub(forward(self.tiny)) as stub:
             for kind in CLIENTS:
                 client = kind(stub.url)
@@ -205,7 +206,7 @@ class Answers(unittest.TestCase):
                 if values(hint):
                     self.assertEqual(values(hint), listed(SCHEMAS.at(described[name])), f"{path} {name}")
                     found.add(name)
-        self.assertEqual(found, {"tool_choice", "reasoning_effort", "x_cache", "x_mtp_k"})
+        self.assertEqual(found, {"tool_choice", "reasoning_effort", "x_cache", "x_cache_priority", "x_mtp_k"})
 
     @for_each_client
     def test_half_a_character(self, kind):

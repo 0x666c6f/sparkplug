@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Timings, Usage};
-use sparkplug_core::{ByteTokenizer, EngineError, Rejected, Tokenizer};
+use sparkplug_core::{ByteTokenizer, CacheKey, CacheRetention, EngineError, Rejected, RetentionLimits, Tokenizer};
 use sparkplug_server::schema::ReasoningEffort;
 use sparkplug_server::{Grammar, ServerConfig};
 
@@ -194,9 +194,10 @@ fn comparable(message: &Value) -> Value {
     m
 }
 
-/// What the engine was asked, all of it, without the number that every constraint has for itself.
+/// What the engine was asked, all of it, without the number that every constraint has for itself, and without what
+/// is worth keeping of it: `cache_control` and `user_id` say that here, and nothing says it in the chat they are held to.
 fn asked(r: &GenerateRequest) -> String {
-    let text = format!("{r:?}");
+    let text = format!("{:?}", GenerateRequest { retention: CacheRetention::default(), ..r.clone() });
     let mut parts = text.split(", id: ");
     let first = parts.next().unwrap().to_owned();
     parts.fold(first, |all, part| all + part.trim_start_matches(|c: char| c.is_ascii_digit()))
@@ -1344,6 +1345,128 @@ async fn a_prompt_that_comes_again_is_read_from_the_real_cache() {
     assert_eq!(parts(&aside), [prompt, 0, 0], "{aside}");
 }
 
+/// The header of a sub-agent of Claude Code.
+const SUB_AGENT: (&str, &str) = ("x-claude-code-agent-id", "a93c23542b6d94548");
+
+/// What a request asks to be kept, as the engine is told it: from the marks, the header and the server's own fields.
+#[tokio::test]
+async fn a_mark_reaches_the_engine_as_a_lifetime() {
+    let rig = scripted(server_config());
+    let block = |control: Value| json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "q", "cache_control": control}]}]});
+    let (five, hour) = (json!({"type": "ephemeral"}), json!({"type": "ephemeral", "ttl": "1h"}));
+    let kept = |secs| CacheRetention { ttl: Some(Duration::from_secs(secs)), ..Default::default() };
+    let none = CacheRetention::default();
+    // Claude Code's own `user_id`, a text that happens to be JSON.
+    let id = r#"{"device_id":"d","account_uuid":"","session_id":"s"}"#;
+    let key = Some(CacheKey::of(id.as_bytes()));
+    let cases = [
+        (json!({"messages": user("q")}), none, none),
+        (block(five.clone()), kept(300), none),
+        (block(json!({"type": "ephemeral", "ttl": "5m"})), kept(300), none),
+        (block(hour.clone()), kept(3_600), none),
+        (with(&block(five.clone()), json!({"cache_control": hour})), kept(3_600), none),
+        (with(&block(five.clone()), json!({"metadata": {"user_id": id}})), CacheRetention { key, ..kept(300) }, CacheRetention { key, ..none }),
+        (json!({"messages": user("q"), "metadata": {"user_id": id}}), CacheRetention { key, ..none }, CacheRetention { key, ..none }),
+        (with(&block(hour.clone()), json!({"x_cache_ttl_s": 60})), kept(60), kept(60)),
+    ];
+    for (fields, main, sub) in cases {
+        for (headers, want) in [(&[VERSION][..], main), (&[VERSION, SUB_AGENT][..], sub)] {
+            let (status, _, text) = call(&rig.app, sent(PATH, headers, &message(fields.clone()))).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert_eq!(rig.source.last().retention, want, "{fields} {headers:?}");
+        }
+    }
+    // A large body is read on another thread, and the header goes along.
+    let large = with(&block(five.clone()), json!({"metadata": {"user_id": "u".repeat(20_000)}}));
+    for (headers, ttl) in [(&[VERSION][..], Some(Duration::from_secs(300))), (&[VERSION, SUB_AGENT][..], None)] {
+        let (status, _, text) = call(&rig.app, sent(PATH, headers, &message(large.clone()))).await;
+        assert_eq!((status, rig.source.last().retention.ttl), (StatusCode::OK, ttl), "{text}");
+    }
+    // The header counts by its name: one sent empty still names a sub-agent.
+    let (status, _, text) = call(&rig.app, sent(PATH, &[VERSION, (SUB_AGENT.0, "")], &message(block(five.clone())))).await;
+    assert_eq!((status, rig.source.last().retention), (StatusCode::OK, none), "{text}");
+    // A count is that of the prompt, whatever is marked and whoever asks, and the engine hears nothing of it.
+    let before = rig.source.requests.lock().unwrap().len();
+    let mut counts = vec![];
+    for fields in [json!({"messages": user("q")}), block(five), large] {
+        for headers in [&[VERSION][..], &[VERSION, SUB_AGENT][..]] {
+            counts.push(call(&rig.app, sent(COUNT, headers, &message(fields.clone()))).await.2);
+        }
+    }
+    assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
+    assert_eq!(rig.source.requests.lock().unwrap().len(), before);
+}
+
+/// An agent on `/v1/messages`, over the real engine: a conversation that starts sub-agents, waits for them and
+/// goes on, turn after turn. Returns the prompt tokens of its later turns, those read from the cache, and its texts.
+async fn an_agent(retention: RetentionLimits, marks: bool, named: bool) -> (u64, u64, Vec<Value>) {
+    let rig = real(server_config(), EngineOptions { slots: 4, retention, ..Default::default() });
+    let ask = |messages: Value, headers: Vec<(&'static str, &'static str)>| {
+        // As Claude Code marks them: the system prompt and the last block of the conversation, sub-agents or not.
+        let mut messages = messages;
+        let mut system = json!([{"type": "text", "text": "You are an agent. Use your tools."}]);
+        if marks {
+            let mark = json!({"type": "ephemeral"});
+            system[0]["cache_control"] = mark.clone();
+            messages.as_array_mut().unwrap().last_mut().unwrap()["content"][0]["cache_control"] = mark;
+        }
+        let fields = json!({"system": system, "messages": messages, "max_tokens": 4, "temperature": 0, "metadata": {"user_id": "session"}});
+        let request = sent(PATH, &headers, &message(fields));
+        let app = rig.app.clone();
+        async move {
+            let (status, _, text) = call(&app, request).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let says = |role: &str, text: &str| json!({"role": role, "content": [{"type": "text", "text": text}]});
+    let of_a_sub_agent = if named { vec![VERSION, SUB_AGENT] } else { vec![VERSION] };
+    let mut messages = vec![says("user", &"The quick brown fox jumps over the lazy dog. ".repeat(8))];
+    let (mut prompt, mut read, mut texts) = (0, 0, vec![]);
+    for turn in 0..4 {
+        let v = ask(json!(messages), vec![VERSION]).await;
+        if turn > 0 {
+            let usage = |name: &str| v["usage"][name].as_u64().unwrap();
+            read += usage("cache_read_input_tokens");
+            prompt += usage("cache_read_input_tokens") + usage("cache_creation_input_tokens") + usage("input_tokens");
+        }
+        texts.push(v["content"].clone());
+        messages.push(says("assistant", "I start six sub-agents."));
+        for sub in 0..6 {
+            let mut own = vec![says("user", &format!("Part {turn}.{sub}. ").repeat(20))];
+            ask(json!(own), of_a_sub_agent.clone()).await;
+            own.extend([says("assistant", "I read a file."), says("user", "It is empty.")]);
+            ask(json!(own), of_a_sub_agent.clone()).await;
+        }
+        messages.push(says("user", "They are done. Go on."));
+    }
+    (prompt, read, texts)
+}
+
+/// Every request is marked, as Claude Code does it. If all marks counted alike the waiting conversation would be the
+/// first to go, as it is without marks; the header of the sub-agents tells whose marks are worth something. Run it
+/// with `--nocapture` for the table.
+#[tokio::test]
+async fn an_agent_that_marks_every_request_keeps_its_conversation_if_its_sub_agents_are_named() {
+    let limits = RetentionLimits::default();
+    let off = RetentionLimits { max_ttl: Duration::ZERO, ..limits };
+    let cases = [
+        ("nothing marked", limits, false, true, false),
+        ("all marked, no header on the sub-agents", limits, true, false, false),
+        ("all marked, the sub-agents named", limits, true, true, true),
+        ("the same with --cache-retention-max 0", off, true, true, false),
+    ];
+    let mut all = vec![];
+    for (name, limits, marks, named, kept) in cases {
+        let (prompt, read, texts) = an_agent(limits, marks, named).await;
+        println!("{name:<42} {read:>5} of {prompt} prompt tokens read from the cache");
+        // What the sub-agents share with it is its system prompt, which is short.
+        assert!(if kept { read * 10 > prompt * 8 } else { read * 10 < prompt * 2 }, "{name}: {read} of {prompt}");
+        all.push((prompt, texts));
+    }
+    assert!(all.windows(2).all(|pair| pair[0] == pair[1]), "the same prompts and answers, wherever they came from");
+}
+
 #[tokio::test]
 async fn cache_control_is_checked_wherever_it_stands() {
     let rig = scripted(server_config());
@@ -1409,7 +1532,7 @@ async fn cache_control_is_checked_wherever_it_stands() {
             }
         }
     }
-    // Asking for the cache changes what is said of the prompt, never the prompt.
+    // Asking for the cache changes what is said of the prompt and how long it is kept, never the prompt.
     answer(&rig, json!({"seed": 1, "messages": [{"role": "user", "content": [{"type": "text", "text": "q", "cache_control": {"type": "ephemeral"}}]}], "cache_control": {"type": "ephemeral"}})).await;
     let marked = asked(&rig.source.last());
     answer(&rig, json!({"seed": 1, "messages": user("q")})).await;

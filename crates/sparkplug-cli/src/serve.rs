@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use sparkplug_core::engine::{Event, GenerateRequest};
 use sparkplug_core::telemetry::{MemInfo, PanicSite, Telemetry};
 use sparkplug_core::tokenizer::Tokenizer;
-use sparkplug_core::EngineError;
+use sparkplug_core::{EngineError, RetentionLimits};
 use sparkplug_diag::Where;
 use sparkplug_server::{Checked, Guard, KnownAnswer, Memory, ReasoningEffort, ReasoningField, ServerConfig, StreamGranularity};
 use tokio::net::TcpSocket;
@@ -184,6 +184,7 @@ pub fn pool_args(a: &ServeArgs) -> PoolArgs {
         turn_keep: a.turn_keep,
         anchor_interval: a.anchor_interval,
         fork_threshold: a.fork_threshold,
+        retention: RetentionLimits { max_ttl: Duration::from_secs(a.cache_retention_max), ..RetentionLimits::default() },
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
         interleaved_prefill_rows: a.interleaved_prefill_rows,

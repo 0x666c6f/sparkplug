@@ -30,6 +30,7 @@ use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Gener
 use sparkplug_core::error::Rejected;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
+use sparkplug_core::RetentionLimits;
 
 use super::http::{HttpError, SseEnd};
 use super::k::{self, K};
@@ -801,6 +802,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration, room: &mut Room) ->
         turn_keep: 8,
         anchor_interval: 4096,
         fork_threshold: 0.5,
+        retention: RetentionLimits::default(),
         queue_capacity: QUEUE_CAPACITY,
         max_prefill_rows: 8192,
         interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,

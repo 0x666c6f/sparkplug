@@ -1,0 +1,640 @@
+//! Hints of requests ([`super::retain`]) in a pool: who gives way to whom, for how long, and that nobody is
+//! refused for them.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use super::*;
+use crate::reference::ReferenceBackend;
+
+const RB: u64 = 256;
+
+fn geom() -> StateGeometry {
+    StateGeometry { kv_layers: 1, kv_row_bytes: 72, index_key_bytes: 20, recurrent_bytes: RB, checkpoint_grid: 64, ring_entries: 4 }
+}
+
+/// `n` tokens of stream `id`: streams share no token.
+fn seq(id: u32, n: usize) -> Vec<u32> {
+    (0..n as u32).map(|i| id * 1_000_000 + i).collect()
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn hint(priority: CachePriority, ttl: u64) -> CacheRetention {
+    CacheRetention { key: None, priority, ttl: (ttl > 0).then(|| secs(ttl)) }
+}
+
+fn keyed(name: &str, priority: CachePriority, ttl: u64) -> CacheRetention {
+    CacheRetention { key: Some(CacheKey::of(name.as_bytes())), ..hint(priority, ttl) }
+}
+
+const NONE: CacheRetention = CacheRetention { key: None, priority: CachePriority::Normal, ttl: None };
+const HIGH: CachePriority = CachePriority::High;
+const LOW: CachePriority = CachePriority::Low;
+
+/// A pool with a clock that the test moves, driven the way the engine drives one.
+struct Rig {
+    b: ReferenceBackend,
+    p: HostStatePool,
+    clock: Arc<AtomicU64>,
+}
+
+/// What a request found in the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ran {
+    slot: SlotId,
+    restored: Position,
+    prompt: Position,
+}
+
+impl Rig {
+    fn new(slots: u32, records: u64) -> Rig {
+        Rig::of(PoolConfig { slots, capacity_tokens: 16_384, checkpoint_budget: records * RB, turn_keep: 8 }, RetentionLimits::default(), 0)
+    }
+
+    fn of(cfg: PoolConfig, limits: RetentionLimits, ram_tier: u64) -> Rig {
+        let mut b = ReferenceBackend::new();
+        let clock = Arc::new(AtomicU64::new(0));
+        let time = clock.clone();
+        let p = HostStatePool::new(geom(), cfg, &mut b).unwrap().with_retention(limits);
+        let p = p.with_retention_clock(RetentionClock::from_fn(move || Duration::from_millis(time.load(Ordering::Relaxed))));
+        let p = p.with_ram_tier(ram_tier, &mut b).unwrap();
+        Rig { b, p, clock }
+    }
+
+    /// With anchor checkpoints every `interval` tokens.
+    fn anchors(mut self, interval: u32) -> Rig {
+        self.p = self.p.with_policy(interval, DEFAULT_FORK_THRESHOLD);
+        self
+    }
+
+    /// Time passes.
+    fn wait(&self, s: u64) {
+        self.clock.fetch_add(s * 1_000, Ordering::Relaxed);
+    }
+
+    /// Restoring and Prefilling: the lease of a request that has read its prompt.
+    fn open(&mut self, prompt: &[u32], hint: &CacheRetention) -> (SlotLease, Ran) {
+        self.open_with(prompt, hint, CachePolicy::UseAndStore).unwrap()
+    }
+
+    fn open_with(&mut self, prompt: &[u32], hint: &CacheRetention, policy: CachePolicy) -> Result<(SlotLease, Ran), StateError> {
+        let mut lease = self.p.acquire_for(prompt, policy, true, &mut self.b)?;
+        // As the engine does: the pool hears of a hint only if it asks for something.
+        if hint.asks() {
+            self.p.retain(&lease, hint);
+        }
+        let (restored, l) = (lease.restored_to, prompt.len() as Position);
+        let mut s = restored;
+        while s < l {
+            let len = self.p.prefill_pass_rows(&lease, s, 8_192);
+            let positions = self.p.wanted_checkpoints(&lease, s, len).positions(s);
+            self.p.absorb_checkpoints(&mut lease, &positions, &mut self.b).unwrap();
+            self.p.commit(&mut lease, &prompt[s as usize..(s + len as Position) as usize], s + len as Position);
+            s += len as Position;
+        }
+        let ran = Ran { slot: lease.slot, restored, prompt: l };
+        Ok((lease, ran))
+    }
+
+    /// Decoding and Finalizing: every token of the answer but the last is fed back and committed.
+    fn close(&mut self, mut lease: SlotLease, prompt: &[u32], answer: &[u32]) {
+        let mut n = prompt.len() as Position;
+        for &t in &answer[..answer.len().saturating_sub(1)] {
+            n += 1;
+            self.p.commit(&mut lease, &[t], n);
+            if n % 64 == 0 {
+                self.p.store_checkpoint(&mut lease, n, CheckpointKind::Tail, 0, &mut self.b).unwrap();
+            }
+        }
+        self.p.release(lease, Outcome::Ok);
+    }
+
+    /// One request from its prompt to its end.
+    fn turn(&mut self, prompt: &[u32], answer: &[u32], hint: &CacheRetention) -> Ran {
+        let (lease, ran) = self.open(prompt, hint);
+        self.close(lease, prompt, answer);
+        ran
+    }
+
+    /// A conversation of one turn, of stream `id`: 200 tokens of prompt and 40 of answer.
+    fn short(&mut self, id: u32, hint: &CacheRetention) -> Ran {
+        self.turn(&seq(id, 200), &seq(id + 500, 40), hint)
+    }
+
+    /// Whether a slot still has a prefix of the conversation of stream `id`.
+    fn holds(&self, id: u32) -> bool {
+        (0..self.p.stats().slots).any(|slot| self.p.history(slot).first() == Some(&(id * 1_000_000)))
+    }
+
+    fn kept(&self, slot: SlotId) -> Option<(CachePriority, u64)> {
+        self.p.retention(slot).map(|(_, priority, left)| (priority, left.as_secs()))
+    }
+}
+
+#[test]
+fn without_a_hint_the_conversation_that_waits_is_the_first_to_go_and_with_one_the_last() {
+    for kept in [false, true] {
+        let mut r = Rig::new(3, 64);
+        let main = if kept { hint(HIGH, 600) } else { NONE };
+        let first = r.short(1, &main);
+        // Sub-agents come and go while the conversation waits for its tool: more of them than there are slots.
+        for sub in 2..=6 {
+            r.wait(1);
+            let ran = r.short(sub, &NONE);
+            assert_eq!(ran.restored, 0);
+            assert_eq!(ran.slot == first.slot, !kept && [4].contains(&sub), "sub-agent {sub} in slot {}", ran.slot);
+        }
+        assert_eq!(r.holds(1), kept);
+        // The conversation goes on: all it had is there, or nothing.
+        let next = [seq(1, 200), seq(501, 40), seq(1, 100)].concat();
+        let ran = r.turn(&next, &seq(502, 40), &main);
+        assert_eq!(ran.restored, if kept { 192 } else { 0 });
+        assert!(ran.slot == first.slot || !kept);
+        // The sub-agents gave way to each other in the order they were used, as they do without hints.
+        assert_eq!([2, 3, 4, 5, 6].map(|sub| r.holds(sub)), [false, false, false, true, true]);
+    }
+}
+
+#[test]
+fn a_low_priority_goes_before_what_was_used_longer_ago() {
+    let mut r = Rig::new(3, 64);
+    r.short(1, &NONE);
+    r.short(2, &NONE);
+    let sub = r.short(3, &hint(LOW, 0));
+    assert_eq!(r.kept(sub.slot), Some((LOW, 300)), "a priority without a lifetime has the pool's");
+    // The most recently used slot is the one that goes.
+    assert_eq!(r.short(4, &NONE).slot, sub.slot);
+    assert_eq!([1, 2, 3, 4].map(|id| r.holds(id)), [true, true, false, true]);
+    // And among those of low priority, the one that runs out first. An empty slot comes before either.
+    let mut r = Rig::new(3, 64);
+    let (a, b) = (r.short(1, &hint(LOW, 60)), r.short(2, &hint(LOW, 30)));
+    assert_eq!((a.slot, b.slot, r.short(3, &NONE).slot), (0, 1, 2));
+    assert_eq!(r.short(4, &NONE).slot, b.slot);
+    assert_eq!(r.short(5, &NONE).slot, a.slot);
+}
+
+#[test]
+fn a_hint_that_has_run_out_leaves_its_slot_in_the_order_of_use() {
+    let mut r = Rig::new(3, 64);
+    let main = r.short(1, &hint(HIGH, 60));
+    let (a, b) = (r.short(2, &NONE), r.short(3, &NONE));
+    assert_eq!(r.kept(main.slot), Some((HIGH, 60)));
+    r.wait(59);
+    assert_eq!(r.kept(main.slot), Some((HIGH, 1)));
+    // While it lives the others give way, the least recently used first.
+    assert_eq!(r.short(4, &NONE).slot, a.slot);
+    r.wait(1);
+    assert_eq!(r.kept(main.slot), None, "sixty seconds after its request ended");
+    // Now it is the least recently used of all, and goes as it would have without a hint.
+    assert_eq!(r.short(5, &NONE).slot, main.slot);
+    assert_eq!(r.short(6, &NONE).slot, b.slot);
+}
+
+#[test]
+fn a_lifetime_begins_when_the_request_ends_and_is_never_longer_than_the_pool_allows() {
+    let limits = RetentionLimits { max_ttl: secs(120), default_ttl: secs(45), max_slots_per_key: 0 };
+    let mut r = Rig::of(PoolConfig { slots: 2, capacity_tokens: 4_096, checkpoint_budget: 32 * RB, turn_keep: 8 }, limits, 0);
+    let (prompt, answer) = (seq(1, 200), seq(2, 40));
+    let (lease, ran) = r.open(&prompt, &hint(HIGH, 86_400));
+    assert_eq!(r.kept(ran.slot), Some((HIGH, 120)), "a day is clamped to two minutes");
+    r.wait(1_000);
+    assert_eq!(r.kept(ran.slot), Some((HIGH, 120)), "a request that runs uses none of it up");
+    r.close(lease, &prompt, &answer);
+    r.wait(119);
+    assert_eq!(r.kept(ran.slot), Some((HIGH, 1)));
+    r.wait(1);
+    assert_eq!(r.kept(ran.slot), None);
+    assert_eq!(r.short(3, &hint(LOW, 0)).slot, 1);
+    assert_eq!(r.kept(1), Some((LOW, 45)));
+    // The next request of the conversation says nothing, and the slot has no hint.
+    let again = r.turn(&[seq(1, 200), seq(2, 40), seq(1, 10)].concat(), &seq(2, 10), &NONE);
+    assert_eq!((again.slot, again.restored, r.kept(again.slot)), (ran.slot, 192, None));
+}
+
+#[test]
+fn a_pool_with_hints_turned_off_treats_every_request_alike() {
+    let limits = RetentionLimits { max_ttl: Duration::ZERO, ..RetentionLimits::default() };
+    let mut r = Rig::of(PoolConfig { slots: 2, capacity_tokens: 4_096, checkpoint_budget: 32 * RB, turn_keep: 8 }, limits, 0);
+    let main = r.short(1, &hint(HIGH, 600));
+    assert_eq!(r.kept(main.slot), None);
+    r.short(2, &NONE);
+    assert_eq!(r.short(3, &NONE).slot, main.slot, "the least recently used");
+}
+
+#[test]
+fn a_request_gets_its_slot_when_every_idle_one_is_kept() {
+    // Each conversation has a key of its own, so each may keep its slot.
+    let mut r = Rig::new(4, 64);
+    let ttls = [600, 300, 900, 450];
+    let slots: Vec<SlotId> = (0..4).map(|i| r.short(i + 1, &keyed(&format!("conversation {i}"), HIGH, ttls[i as usize])).slot).collect();
+    assert!(slots.iter().all(|&slot| r.kept(slot).is_some()));
+    // The fifth is not refused: the hint that runs out first gives way, whenever it was used.
+    let fifth = r.short(9, &NONE);
+    assert_eq!((fifth.slot, fifth.restored), (slots[1], 0));
+    // What has no hint goes before what has one, also for a request that brings a hint of its own.
+    assert_eq!(r.short(10, &keyed("another", HIGH, 5)).slot, slots[1]);
+    // Every slot is kept again, and again the next request has the one whose hint runs out first.
+    assert_eq!(r.short(11, &NONE).slot, slots[1]);
+    r.wait(450);
+    // A hint has run out since: its slot is one without, and older than the slot of the last request.
+    assert_eq!(r.kept(slots[3]), None);
+    assert_eq!(r.short(12, &NONE).slot, slots[3]);
+    assert_eq!(r.short(13, &NONE).slot, slots[1]);
+    assert_eq!((r.kept(slots[0]), r.kept(slots[2])), (Some((HIGH, 150)), Some((HIGH, 450))));
+    assert_eq!(r.p.stats().slots_leased, 0);
+}
+
+#[test]
+fn every_slot_can_be_in_use_at_once_whatever_the_hints() {
+    let mut r = Rig::new(3, 64);
+    for id in 1..=3 {
+        r.short(id, &keyed(&format!("k{id}"), HIGH, 600));
+    }
+    // Three requests at a time take the three kept slots; a fourth waits for a slot as it always did.
+    let prompts: Vec<Vec<u32>> = (10..13).map(|id| seq(id, 150)).collect();
+    let leases: Vec<(SlotLease, Ran)> = prompts.iter().map(|p| r.open(p, &NONE)).collect();
+    assert_eq!(r.p.stats().slots_leased, 3);
+    assert!(matches!(r.open_with(&seq(20, 100), &hint(HIGH, 600), CachePolicy::UseAndStore), Err(StateError::Exhausted(_))));
+    for ((lease, _), prompt) in leases.into_iter().zip(&prompts) {
+        r.close(lease, prompt, &seq(30, 20));
+    }
+    assert_eq!(r.p.stats().slots_leased, 0);
+}
+
+#[test]
+fn one_group_keeps_no_more_than_its_share_of_the_slots() {
+    let mut r = Rig::new(4, 64);
+    // One client asks for everything, under one key: half of the slots are its to keep.
+    let greedy: Vec<SlotId> = (1..=4).map(|id| r.short(id, &keyed("greedy", HIGH, 3_600)).slot).collect();
+    assert_eq!(greedy.iter().map(|&slot| r.kept(slot).is_some()).collect::<Vec<_>>(), [false, false, true, true], "the two used last");
+    // So two conversations of others find room without touching what it keeps, and stay.
+    let (a, b) = (r.short(5, &NONE), r.short(6, &NONE));
+    assert_eq!((a.slot, b.slot), (greedy[0], greedy[1]));
+    // It comes again with more: its own oldest loses the hint, nobody else's slot is taken for long.
+    let more = r.short(7, &keyed("greedy", HIGH, 3_600));
+    assert_eq!(more.slot, a.slot, "the least recently used slot without a hint");
+    assert_eq!([greedy[2], greedy[3], more.slot].map(|slot| r.kept(slot).is_some()), [false, true, true]);
+    // Requests without a key are one group too.
+    let mut r = Rig::new(4, 64);
+    let anonymous: Vec<SlotId> = (1..=4).map(|id| r.short(id, &hint(HIGH, 3_600)).slot).collect();
+    assert_eq!(anonymous.iter().filter(|&&slot| r.kept(slot).is_some()).count(), 2);
+    // And a pool can be told another share.
+    let limits = RetentionLimits { max_slots_per_key: 3, ..RetentionLimits::default() };
+    let mut r = Rig::of(PoolConfig { slots: 4, capacity_tokens: 4_096, checkpoint_budget: 64 * RB, turn_keep: 8 }, limits, 0);
+    let slots: Vec<SlotId> = (1..=4).map(|id| r.short(id, &keyed("greedy", HIGH, 3_600)).slot).collect();
+    assert_eq!(slots.iter().filter(|&&slot| r.kept(slot).is_some()).count(), 3);
+}
+
+/// A client that names no key and calls its sub-agents low gives something up. That is not counted against the
+/// conversation it wants kept, which was used longer ago than any of them.
+#[test]
+fn what_a_group_calls_low_takes_nothing_of_its_share() {
+    let mut r = Rig::new(4, 64);
+    let main = r.short(1, &hint(HIGH, 3_600));
+    let subs: Vec<SlotId> = (10..16).map(|id| r.short(id, &hint(LOW, 3_600)).slot).collect();
+    assert!(!subs.contains(&main.slot) && r.kept(main.slot).is_some());
+    assert_eq!((0..4).filter(|&slot| r.kept(slot).is_some_and(|kept| kept.0 == LOW)).count(), 3, "all of them stay low");
+    for id in 20..26 {
+        r.short(id, &NONE);
+    }
+    assert!(r.holds(1));
+    // The same in the RAM tier.
+    let mut r = tiered(40);
+    r.turn(&seq(1, 500), &seq(51, 20), &hint(HIGH, 3_600));
+    for id in 10..14 {
+        r.turn(&seq(id, 500), &seq(id + 50, 20), &hint(LOW, 3_600));
+    }
+    for id in 20..24 {
+        r.turn(&seq(id, 500), &seq(id + 50, 20), &NONE);
+    }
+    let held: Vec<u32> = r.p.ram_tier_prefixes(false).iter().map(|p| p[0] / 1_000_000).collect();
+    assert!(held.contains(&1) && !held.iter().any(|id| (10..14).contains(id)), "{held:?}");
+    r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
+
+/// One key for all of an agent's requests, and every one of them asks to be kept: what stands higher is not what the
+/// group gives up for being used longer ago.
+#[test]
+fn a_group_gives_up_its_lower_hints_before_its_higher_ones() {
+    let normal = keyed("agent", CachePriority::Normal, 3_600);
+    let mut r = Rig::new(4, 64);
+    let main = r.short(1, &keyed("agent", HIGH, 3_600));
+    for id in 10..16 {
+        r.short(id, &normal);
+    }
+    let kept: Vec<CachePriority> = (0..4).filter_map(|slot| r.kept(slot)).map(|kept| kept.0).collect();
+    assert_eq!((r.kept(main.slot).map(|kept| kept.0), kept.len()), (Some(HIGH), 2), "{kept:?}");
+    for id in 20..26 {
+        r.short(id, &NONE);
+    }
+    assert!(r.holds(1));
+    // The same in the RAM tier, whose half holds two of these and no third.
+    let mut r = tiered(40);
+    r.turn(&seq(1, 500), &seq(51, 20), &keyed("agent", HIGH, 3_600));
+    for id in 10..14 {
+        r.turn(&seq(id, 500), &seq(id + 50, 20), &normal);
+    }
+    for id in 20..24 {
+        r.turn(&seq(id, 500), &seq(id + 50, 20), &NONE);
+    }
+    assert!(r.p.ram_tier_prefixes(false).iter().any(|p| p[0] == 1_000_000));
+    r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
+
+#[test]
+fn a_request_that_bypasses_the_cache_keeps_nothing() {
+    let mut r = Rig::new(2, 32);
+    let prompt = seq(1, 200);
+    let (lease, ran) = r.open_with(&prompt, &hint(HIGH, 600), CachePolicy::Bypass).unwrap();
+    assert_eq!(r.kept(ran.slot), None);
+    r.close(lease, &prompt, &seq(2, 10));
+    // Its slot is the first to be used again, before one that was never used.
+    assert_eq!((ran.slot, r.short(3, &NONE).slot), (0, 0));
+}
+
+#[test]
+fn a_sub_agent_that_shares_the_instructions_does_not_rewind_the_conversation_that_is_kept() {
+    for kept in [false, true] {
+        let mut r = Rig::new(2, 64).anchors(256);
+        let system = seq(1, 320);
+        let main = [system.clone(), seq(2, 400)].concat();
+        let first = r.turn(&main, &seq(3, 100), &if kept { hint(HIGH, 600) } else { NONE });
+        let other = r.short(8, &NONE);
+        // It begins like the conversation and is no turn of it. The conversation's slot is the least recently used
+        // one, so without a hint the prefix is used where it lies, and the conversation ends there. With one the
+        // prefix is copied into the slot that gives way first.
+        let sub = r.turn(&[system.clone(), seq(4, 200)].concat(), &seq(5, 30), &NONE);
+        assert_eq!(sub.restored, 256);
+        assert_eq!(sub.slot, if kept { other.slot } else { first.slot });
+        // What is left of the conversation without a hint is what the sub-agent kept where it parted from it.
+        let next = [main.clone(), seq(3, 100), seq(6, 50)].concat();
+        assert_eq!(r.turn(&next, &seq(7, 20), &NONE).restored, if kept { 768 } else { 320 });
+    }
+}
+
+#[test]
+fn checkpoints_of_a_kept_conversation_go_after_those_of_others() {
+    for kept in [false, true] {
+        // Twelve records: enough for two long conversations and no third.
+        let mut r = Rig::of(PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 12 * RB, turn_keep: 8 }, RetentionLimits::default(), 0);
+        let hinted = if kept { hint(HIGH, 600) } else { NONE };
+        // Three turns each: turn checkpoints at the end of every prompt and every answer.
+        let turns = |r: &mut Rig, id: u32, hint: &CacheRetention| {
+            let mut all = seq(id, 130);
+            let mut slot = 0;
+            for turn in 0..3 {
+                let answer = seq(id + 100 + turn, 70);
+                slot = r.turn(&all, &answer, hint).slot;
+                all = [all, answer, seq(id + 200 + turn, 70)].concat();
+            }
+            slot
+        };
+        let main = turns(&mut r, 1, &hinted);
+        let other = turns(&mut r, 2, &NONE);
+        let before = (r.p.checkpoints(main).len(), r.p.checkpoints(other).len());
+        assert_eq!(before.0 + before.1, 12, "the budget is used up: {before:?}");
+        // A third conversation needs records. They come from the slot that gives way first.
+        r.turn(&seq(3, 500), &seq(4, 100), &NONE);
+        let after = (r.p.checkpoints(main).len(), r.p.checkpoints(other).len());
+        if kept {
+            assert_eq!(after.0, before.0, "the kept conversation lost none: {before:?} → {after:?}");
+            assert!(after.1 < before.1);
+        } else {
+            assert!(after.0 < before.0 && after.1 == before.1, "the least recently used lost them: {before:?} → {after:?}");
+        }
+    }
+}
+
+/// A pool of one slot and a RAM tier of `frames` strips: every conversation pushes the one before it out of the slot.
+fn tiered(frames: u64) -> Rig {
+    // A frame holds the KV rows of 64 tokens and their ids; a GDP state of 256 B takes one.
+    let frame = 64 * (72 + 20) + 4 * 64;
+    Rig::of(PoolConfig { slots: 1, capacity_tokens: 4_096, checkpoint_budget: 16 * RB, turn_keep: 8 }, RetentionLimits::default(), frames * frame)
+}
+
+#[test]
+fn the_ram_tier_gives_up_what_has_no_hint_before_what_is_kept() {
+    for kept in [false, true] {
+        let mut r = tiered(24);
+        let main = if kept { keyed("main", HIGH, 600) } else { NONE };
+        r.turn(&seq(1, 400), &seq(2, 60), &main);
+        // Sub-agents after it, each longer than the conversation: by worth alone they are kept and it goes.
+        for sub in 10..14 {
+            r.wait(1);
+            r.turn(&seq(sub, 500), &seq(sub + 50, 60), &NONE);
+        }
+        let tier = r.p.stats().tier;
+        assert!(tier.evicted > 0, "the tier had to choose: {tier:?}");
+        let held = |r: &Rig, id: u32| r.p.ram_tier_prefixes(false).iter().any(|p| p[0] == id * 1_000_000);
+        assert_eq!(held(&r, 1), kept, "{:?}", r.p.stats().tier);
+        // The conversation goes on from the tier, or from nothing.
+        let next = [seq(1, 400), seq(2, 60), seq(3, 40)].concat();
+        let ran = r.turn(&next, &seq(4, 20), &main);
+        assert_eq!(ran.restored, if kept { 448 } else { 0 });
+        r.p.tier.as_ref().unwrap().check(&r.p.tree);
+    }
+}
+
+#[test]
+fn in_the_ram_tier_a_hint_that_has_run_out_counts_for_nothing() {
+    let mut r = tiered(24);
+    r.turn(&seq(1, 400), &seq(2, 60), &keyed("main", HIGH, 60));
+    let held = |r: &Rig, id: u32| r.p.ram_tier_prefixes(false).iter().any(|p| p[0] == id * 1_000_000);
+    r.turn(&seq(10, 500), &seq(60, 60), &NONE);
+    r.turn(&seq(11, 500), &seq(61, 60), &NONE);
+    r.turn(&seq(12, 500), &seq(62, 60), &NONE);
+    assert!(held(&r, 1), "kept while its minute runs");
+    r.wait(61);
+    // Now it is worth what its tokens are worth, which is less than the longer ones that came after it.
+    r.turn(&seq(13, 500), &seq(63, 60), &NONE);
+    r.turn(&seq(14, 500), &seq(64, 60), &NONE);
+    assert!(!held(&r, 1), "{:?}", r.p.stats().tier);
+    r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
+
+#[test]
+fn one_group_holds_no_more_than_half_of_the_ram_tier_by_its_hints() {
+    let mut r = tiered(40);
+    // One key brings conversation after conversation, each of nine frames with its state.
+    for id in 1..=4 {
+        r.turn(&seq(id, 500), &seq(id + 50, 20), &keyed("greedy", HIGH, 3_600));
+    }
+    // And then somebody without a hint, three times: they find room, at the cost of what was beyond the share.
+    for id in 20..23 {
+        r.turn(&seq(id, 500), &seq(id + 50, 20), &NONE);
+    }
+    r.turn(&seq(30, 100), &seq(31, 20), &NONE);
+    let mut held: Vec<u32> = r.p.ram_tier_prefixes(false).iter().map(|p| p[0] / 1_000_000).collect();
+    held.dedup();
+    // Had all four kept their hints, nobody else would have found room beside them.
+    assert!(held.contains(&4) && !held.contains(&1) && !held.contains(&2), "its share is what it used last: {held:?}");
+    assert!(held.iter().filter(|&&id| id >= 20).count() >= 2, "the others are there: {held:?}");
+    r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
+
+/// A pool that is never told a hint and one that is told hints that ask for nothing do the same, request by
+/// request: the same slots, the same restore points, the same checkpoints, the same counters.
+#[test]
+fn hints_that_ask_for_nothing_change_nothing() {
+    let cfg = PoolConfig { slots: 3, capacity_tokens: 8_192, checkpoint_budget: 9 * RB, turn_keep: 4 };
+    let frame = 64 * (72 + 20) + 4 * 64;
+    let mut plain = Rig::of(cfg, RetentionLimits::default(), 48 * frame);
+    let mut told = Rig::of(cfg, RetentionLimits::default(), 48 * frame);
+    // And one whose hints do ask, in a pool that grants none.
+    let mut off = Rig::of(cfg, RetentionLimits { max_ttl: Duration::ZERO, ..RetentionLimits::default() }, 48 * frame);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut conversations: Vec<Vec<u32>> = (0..7).map(|id| [seq(99, 64 * (id as usize % 3)), seq(id + 1, 90)].concat()).collect();
+    for step in 0..400 {
+        let c = next(7) as usize;
+        if conversations[c].len() > 6_000 {
+            conversations[c].truncate(150);
+        }
+        // Mostly the next turn; sometimes a look back into the conversation.
+        let cut = if next(5) == 0 { conversations[c].len() / 2 } else { conversations[c].len() };
+        let prompt = [&conversations[c][..cut], &seq(1_000 + step, 1 + next(120) as usize)].concat();
+        let answer = seq(2_000 + step, 1 + next(150) as usize);
+        let hints = [NONE, keyed("a key and nothing else", CachePriority::Normal, 0), hint(HIGH, 600)];
+        let ran = [&mut plain, &mut told, &mut off].into_iter().zip(&hints).map(|(r, hint)| r.turn(&prompt, &answer, hint)).collect::<Vec<_>>();
+        assert!(ran[0] == ran[1] && ran[0] == ran[2], "step {step}: {ran:?}");
+        conversations[c] = [prompt, answer].concat();
+        plain.wait(1);
+        told.wait(7);
+    }
+    let seen = |r: &Rig| {
+        let slots = r.p.stats().slots;
+        let checkpoints: Vec<Vec<(Position, CheckpointKind)>> = (0..slots).map(|s| r.p.checkpoints(s).iter().map(|c| (c.0, c.1)).collect()).collect();
+        ((0..slots).map(|s| r.p.history(s)).collect::<Vec<_>>(), checkpoints, r.p.stats(), r.p.ram_tier_prefixes(false))
+    };
+    assert_eq!(seen(&plain), seen(&told));
+    assert_eq!(seen(&plain), seen(&off));
+    let stats = plain.p.stats();
+    assert!(
+        stats.slots_evicted > 20 && stats.checkpoints_evicted > 20 && stats.tier.evicted > 5 && stats.tier.restores > 5,
+        "the run met every kind of eviction: {stats:?}"
+    );
+}
+
+/// What an agent does to a pool, replayed with and without hints: one conversation that calls a tool at the end
+/// of every turn and comes back when the tool has answered, and sub-agents that run and end while it waits.
+struct Replay {
+    /// Slots of the pool.
+    slots: u32,
+    /// Sub-agents per wait, how many of them run at a time, and the turns each takes.
+    sub_agents: u32,
+    at_a_time: usize,
+    sub_turns: u32,
+    /// Whether the sub-agents begin with the conversation's instructions.
+    shared_instructions: bool,
+}
+
+/// What the conversation found in the cache, over the turns after its first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Found {
+    turns: u32,
+    prompt_tokens: u64,
+    restored_tokens: u64,
+    /// Turns that resumed within 64 tokens of the end of what the conversation had before.
+    hits: u32,
+}
+
+impl Found {
+    fn again(&self) -> u64 {
+        self.prompt_tokens - self.restored_tokens
+    }
+}
+
+impl Replay {
+    fn run(&self, main: &CacheRetention, sub: &CacheRetention) -> Found {
+        let cfg = PoolConfig { slots: self.slots, capacity_tokens: 32_768, checkpoint_budget: 512 * RB, turn_keep: 8 };
+        let mut r = Rig::of(cfg, RetentionLimits::default(), 0);
+        let instructions = seq(1, 1_200);
+        let mut conversation = [instructions.clone(), seq(2, 2_800)].concat();
+        let mut found = Found { turns: 0, prompt_tokens: 0, restored_tokens: 0, hits: 0 };
+        let mut stream = 100;
+        let mut fresh = |n: usize| {
+            stream += 1;
+            seq(stream, n)
+        };
+        for turn in 0..8 {
+            // The conversation's turn ends with a tool call.
+            let call = fresh(120);
+            let had = conversation.len() as Position;
+            let ran = r.turn(&conversation, &call, main);
+            if turn > 0 {
+                found.turns += 1;
+                found.prompt_tokens += ran.prompt;
+                found.restored_tokens += ran.restored;
+                // Its last turn left it resumable up to the grid position before the end of its answer.
+                found.hits += (ran.restored + 64 + 700 >= had) as u32;
+            }
+            conversation.extend(call);
+            // The tool runs: sub-agents, some of them side by side, each with a prompt of its own.
+            let mut waiting: Vec<Vec<u32>> =
+                (0..self.sub_agents).map(|_| if self.shared_instructions { [instructions.clone(), fresh(600)].concat() } else { fresh(1_800) }).collect();
+            while !waiting.is_empty() {
+                let batch: Vec<Vec<u32>> = waiting.drain(..self.at_a_time.min(waiting.len())).collect();
+                let mut running: Vec<Vec<u32>> = batch;
+                for _ in 0..self.sub_turns {
+                    r.wait(2);
+                    let leases: Vec<SlotLease> = running.iter().map(|prompt| r.open(prompt, sub).0).collect();
+                    for (lease, prompt) in leases.into_iter().zip(running.iter_mut()) {
+                        let answer = fresh(150);
+                        r.close(lease, prompt, &answer);
+                        prompt.extend(answer);
+                        prompt.extend(fresh(200));
+                    }
+                }
+            }
+            r.wait(1);
+            // The tool's answer goes into the conversation.
+            conversation.extend(fresh(700));
+        }
+        found
+    }
+}
+
+/// Run it with `--nocapture` for the table.
+#[test]
+fn an_agents_conversation_is_resumed_instead_of_read_again() {
+    let high = keyed("main", HIGH, 600);
+    let cases = [
+        ("8 slots, 10 sub-agents a wait, 4 at a time", Replay { slots: 8, sub_agents: 10, at_a_time: 4, sub_turns: 2, shared_instructions: false }),
+        ("8 slots, 10 sub-agents with the same instructions", Replay { slots: 8, sub_agents: 10, at_a_time: 4, sub_turns: 2, shared_instructions: true }),
+        ("4 slots, 6 sub-agents a wait, 3 at a time", Replay { slots: 4, sub_agents: 6, at_a_time: 3, sub_turns: 2, shared_instructions: false }),
+        ("8 slots, 5 sub-agents a wait: fewer than the slots", Replay { slots: 8, sub_agents: 5, at_a_time: 4, sub_turns: 2, shared_instructions: false }),
+    ];
+    println!("{:<52} {:>24} {:>24} {:>24}", "replay", "no hints", "main high, 600 s", "and sub-agents low");
+    for (name, replay) in &cases {
+        let before = replay.run(&NONE, &NONE);
+        let after = replay.run(&high, &NONE);
+        let low = replay.run(&high, &hint(LOW, 600));
+        let cell = |f: &Found| format!("{}/{} hits, {} again", f.hits, f.turns, f.again());
+        println!("{:<52} {:>24} {:>24} {:>24}", name, cell(&before), cell(&after), cell(&low));
+        println!("{:<52} {:>23.1}% {:>23.1}% {:>23.1}%", "  prompt tokens found in the cache", pct(&before), pct(&after), pct(&low));
+        assert_eq!((before.turns, before.prompt_tokens), (after.turns, after.prompt_tokens), "the same prompts");
+        // With the hint every turn goes on from where the last one ended: what is read again is the tool's
+        // answer, the call before it, and less than a strip.
+        assert_eq!(after.hits, after.turns, "{name}: {after:?}");
+        assert!(after.again() <= after.turns as u64 * (700 + 120 + 64), "{name}: {after:?}");
+        assert!(after.again() <= before.again(), "{name}: {before:?} → {after:?}");
+        assert_eq!(low, after, "{name}: the conversation gains nothing more from what the sub-agents say of themselves");
+    }
+    // Where the sub-agents outnumber the slots, the conversation without a hint is read again from its first token, or
+    // from the instructions it shares with them.
+    let before = cases[0].1.run(&NONE, &NONE);
+    assert_eq!((before.hits, before.restored_tokens), (0, 0), "{before:?}");
+    let shared = cases[1].1.run(&NONE, &NONE);
+    assert!(shared.hits == 0 && shared.restored_tokens <= 7 * 1_216, "{shared:?}");
+}
+
+fn pct(f: &Found) -> f64 {
+    100.0 * f.restored_tokens as f64 / f.prompt_tokens as f64
+}

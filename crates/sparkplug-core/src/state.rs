@@ -58,6 +58,12 @@
 //! from. Tails go only with their slot: when nothing else is left, the tail of an active request evicts
 //! the least recently used idle slot whole.
 //!
+//! **Hints.** A request can say how long its state is worth keeping and how much it matters beside that of
+//! others ([`CacheRetention`]). Wherever these rules say "least recently used", in the choice of an idle slot, of
+//! the memory to take back and of the slot whose checkpoints go first, a slot whose hint stands higher goes
+//! later, and among slots that stand alike the least recently used goes first, as ever. The hint of a slot is
+//! that of the request that last used it. It is a preference: no request waits or fails for another one's.
+//!
 //! **Memory on demand.** Where the backend has it ([`Backend::alloc_demand`]), the KV rows and indexer keys
 //! of a slot are addresses without memory until a request gets there ([`StatePool::ensure_kv`]), and no more
 //! than those: rings, checkpoints and the RAM tier are taken whole, as ever. A slot always has memory for its
@@ -75,6 +81,8 @@ use crate::error::{BackendError, StateError};
 use crate::ids::{floor64, Position, SlotId, TokenId};
 
 use arena::Arena;
+use retain::{standing, Kept, Standing, NOTHING_TO_LOSE};
+pub use retain::{CacheKey, CachePriority, CacheRetention, RetentionClock, RetentionLimits};
 use tier::{Hit, Losing, Tier};
 pub use tier::{TierMonitor, TierStats};
 use tree::{common, NodeId, Tree, STRIP};
@@ -85,6 +93,9 @@ mod demand_tests;
 #[cfg(test)]
 mod oracle;
 pub mod paged;
+mod retain;
+#[cfg(test)]
+mod retain_tests;
 mod tier;
 mod tree;
 
@@ -238,6 +249,11 @@ pub trait StatePool: Send {
     /// Absorb only this segment's records, starting at `record` in the shared staging buffer.
     fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// What the request of `lease` says about keeping its state once it has ended ([`CacheRetention`]): called
+    /// once, after the slot was acquired, for a request whose hint asks for something. A slot has the hint of
+    /// the request that last used it, so one that is not told has none. A pool that keeps no order by hints has
+    /// nothing to do.
+    fn retain(&mut self, _lease: &SlotLease, _hint: &CacheRetention) {}
     /// Gives positions `[0, upto)` of the leased slot their memory, before a pass or a step writes them. A pool
     /// whose slots have all of theirs from the start has nothing to do. [`BackendError::OutOfMemory`], inside
     /// [`StateError::Backend`], if the machine has none left, even with what idle slots could give: the slot is
@@ -323,6 +339,8 @@ struct Slot {
     /// Length of the prompt of its last request that stores: the next prompt that begins like it parts from
     /// it before here, and not in the answer.
     last_prompt: Position,
+    /// The hint of the request that last used the slot, as far as it was granted ([`StatePool::retain`]).
+    kept: Option<Kept>,
 }
 
 /// What a checkpoint record holds.
@@ -377,6 +395,12 @@ pub struct HostStatePool {
     stats: PoolStats,
     /// The device refused to take memory back when a lease ended. The next call with a backend says so.
     memory_fault: Option<BackendError>,
+    /// What is granted of the hints of requests ([`CacheRetention`]).
+    limits: RetentionLimits,
+    time: RetentionClock,
+    /// Whether any request has been granted a hint yet. Until then nobody reads the clock, and every order is
+    /// the one of a pool without hints.
+    hinted: bool,
 }
 
 /// Positions a slot gets memory for at a time: a step asks before it runs, and is mostly answered without a call.
@@ -408,6 +432,7 @@ impl HostStatePool {
                 turn: 0,
                 first_prompt: 0,
                 last_prompt: 0,
+                kept: None,
             });
         }
         let mut records = vec![];
@@ -437,7 +462,31 @@ impl HostStatePool {
             clock: 0,
             stats,
             memory_fault: None,
+            limits: RetentionLimits::default(),
+            time: RetentionClock::monotonic(),
+            hinted: false,
         })
+    }
+
+    /// Sets what the pool grants of the hints of its requests (`--cache-retention-max`): the defaults are an
+    /// hour at most, five minutes for a priority without a lifetime, and half of the slots for one group.
+    pub fn with_retention(mut self, limits: RetentionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Measures the lifetime of hints by `clock` instead of the machine's: for tests, which cannot wait.
+    pub fn with_retention_clock(mut self, clock: RetentionClock) -> Self {
+        self.time = clock;
+        self
+    }
+
+    /// The hint an idle or leased slot has, while it lives (observability and tests): its group, its priority,
+    /// and how long it has left, which is the whole lifetime while its request runs.
+    pub fn retention(&self, slot: SlotId) -> Option<(Option<CacheKey>, CachePriority, Duration)> {
+        let now = self.now();
+        let kept = self.slots.get(slot as usize)?.kept.filter(|kept| kept.lives(now))?;
+        Some((kept.key, kept.priority, if kept.until == Duration::MAX { kept.ttl } else { kept.until - now }))
     }
 
     /// Sets the anchor spacing (`--anchor-interval`, rounded up to the 64-token grid; 0 keeps no
@@ -479,9 +528,40 @@ impl HostStatePool {
         self.slots[slot as usize].ring.slice(e as u64 * self.geom.recurrent_bytes, self.geom.recurrent_bytes)
     }
 
-    /// The least recently used slot no request holds, other than `except`.
+    /// The time hints are measured by. Not read before a request has given one.
+    fn now(&self) -> Duration {
+        if self.hinted {
+            self.time.now()
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Where a slot stands in the order of eviction at `now`: by its hint first, if it has one that lives,
+    /// and then by when it was last used. Without hints that is the least recently used first. A slot with
+    /// nothing to resume from comes before all that have something, whatever their hints.
+    fn order(&self, slot: usize, now: Duration) -> (Standing, u64) {
+        let s = &self.slots[slot];
+        let standing = if s.last_used == 0 { NOTHING_TO_LOSE } else { standing(s.kept.as_ref(), now) };
+        (standing, s.last_used)
+    }
+
+    /// The slot no request holds that gives way first, other than `except`: the least recently used of those
+    /// whose hints, if any, stand lowest.
     fn idle_slot(&self, except: Option<SlotId>) -> Option<SlotId> {
-        (0..self.slots.len()).filter(|&i| !self.slots[i].leased && except != Some(i as SlotId)).min_by_key(|&i| self.slots[i].last_used).map(|i| i as SlotId)
+        let now = self.now();
+        (0..self.slots.len()).filter(|&i| !self.slots[i].leased && except != Some(i as SlotId)).min_by_key(|&i| self.order(i, now)).map(|i| i as SlotId)
+    }
+
+    /// Holds a group to the slots it may keep by its hints: of more, those of the lowest priority lose theirs, and of
+    /// one priority those used longest ago.
+    fn hold_to_its_share(&mut self, key: Option<CacheKey>) {
+        let now = self.now();
+        let mut held: Vec<usize> = (0..self.slots.len()).filter(|&i| self.slots[i].kept.is_some_and(|kept| kept.key == key && kept.holds(now))).collect();
+        held.sort_by_key(|&i| std::cmp::Reverse((self.slots[i].kept.map(|kept| kept.priority), self.slots[i].last_used)));
+        for &i in held.iter().skip(self.limits.slots_per_key(self.slots.len())) {
+            self.slots[i].kept = None;
+        }
     }
 
     fn exhausted(&self) -> StateError {
@@ -527,6 +607,7 @@ impl HostStatePool {
         s.turn = 0;
         s.first_prompt = 0;
         s.last_prompt = 0;
+        s.kept = None;
     }
 
     /// Those of `leases` that still run, each once. Of the others nobody will learn any more that they faulted.
@@ -635,9 +716,10 @@ impl HostStatePool {
         if let Some(i) = self.records.iter().position(|r| r.owner.is_none()) {
             return Some(i);
         }
-        // Slot by slot from the least recently used, the requesting slot last.
+        // Slot by slot from the one that gives way first ([`HostStatePool::order`]), the requesting slot last.
+        let now = self.now();
         let mut order: Vec<SlotId> = (0..self.slots.len() as SlotId).collect();
-        order.sort_by_key(|&s| (s == slot, self.slots[s as usize].last_used));
+        order.sort_by_key(|&s| (s == slot, self.order(s as usize, now)));
         for &s in &order {
             // An anchor does not displace the other checkpoints of its own conversation.
             if s == slot && roles & (TAIL | TURN) == 0 {
@@ -657,8 +739,8 @@ impl HostStatePool {
                 self.stats.checkpoints_evicted += 1;
                 return Some(i);
             }
-            // Tails go only with their slot: so that an active request stays resumable, the least
-            // recently used idle slot is evicted whole.
+            // Tails go only with their slot: so that an active request stays resumable, the idle slot
+            // that gives way first is evicted whole, whatever its hint.
             let victim = order.iter().copied().find(|&s| s != slot && !self.slots[s as usize].leased && self.owned(s).next().is_some())?;
             self.stats.slots_evicted += 1;
             self.clear_slot(victim);
@@ -805,7 +887,8 @@ impl HostStatePool {
         }
         let limit = (prompt.len() as Position).saturating_sub(1);
         let path = self.tree.walk(prompt);
-        let mut found = Lookup::default();
+        let now = self.now();
+        let mut found = Lookup { now, ..Lookup::default() };
         // Leased slots are looked at too: their committed prefix is shared by forking.
         for (i, s) in self.slots.iter().enumerate() {
             let strips = self.tree.shared_strips(i as SlotId, &path) * STRIP;
@@ -815,7 +898,7 @@ impl HostStatePool {
             let limit = shared.min(limit).min(if drafts { s.drafted } else { shared });
             let restore = if self.grid() { self.owned(i as SlotId).map(|(_, o)| o.at).filter(|&p| p <= limit).max() } else { Some(limit).filter(|&r| r > 0) };
             if let Some(restore) = restore.filter(|_| !s.doubtful) {
-                let m = Match { slot: i as SlotId, shared, restore, leased: s.leased, last_used: s.last_used };
+                let m = Match { slot: i as SlotId, shared, restore, leased: s.leased, order: self.order(i, now) };
                 if found.slot.is_none_or(|b| m.rank() > b.rank()) {
                     found.slot = Some(m);
                 }
@@ -901,12 +984,14 @@ impl HostStatePool {
             let stored = self.slots[slot as usize].stored;
             lost.extend((stored > keep).then_some((stored, None)));
         }
+        let now = self.now();
         let (Some(tier), false) = (&mut self.tier, lost.is_empty()) else { return Ok(()) };
         let s = &self.slots[slot as usize];
         debug_assert!(lost.iter().all(|l| l.0 <= s.history.len() as Position), "a checkpoint of tokens the slot does not have");
         self.tree.sync(slot, &s.history);
         let path = self.tree.path(slot).to_vec();
-        tier.save(&mut self.tree, &Losing { path: &path, history: &s.history, drafted: s.drafted, arena: &s.arena }, &lost, pin, sink)?;
+        let losing = Losing { path: &path, history: &s.history, drafted: s.drafted, arena: &s.arena, kept: s.kept, now };
+        tier.save(&mut self.tree, &losing, &lost, pin, sink)?;
         // Also if the tier had all of these: for the drafter's rows it may have copied its strips of them once more.
         self.in_tier = self.running(self.in_tier.iter().copied().chain(self.computed_by(slot)));
         Ok(())
@@ -956,12 +1041,13 @@ impl HostStatePool {
         }
     }
 
-    /// Takes the memory of the least recently used idle slot that has any, but for `except`, and with it what
-    /// the slot cached: the RAM tier keeps its restore points, if there is one. Returns whether there was such
-    /// a slot.
+    /// Takes the memory of the idle slot that has any and gives way first ([`HostStatePool::order`]), but for
+    /// `except`, and with it what the slot cached: the RAM tier keeps its restore points, if there is one.
+    /// Returns whether there was such a slot. A hint does not hold memory back from a request that needs it.
     fn reclaim(&mut self, except: &[Option<SlotId>], sink: &mut dyn Backend) -> Result<bool, StateError> {
         let idle = |&i: &usize| !self.slots[i].leased && self.slots[i].arena.committed() > 0 && !except.contains(&Some(i as SlotId));
-        let Some(victim) = (0..self.slots.len()).filter(idle).min_by_key(|&i| self.slots[i].last_used) else { return Ok(false) };
+        let now = self.now();
+        let Some(victim) = (0..self.slots.len()).filter(idle).min_by_key(|&i| self.order(i, now)) else { return Ok(false) };
         self.save(victim as SlotId, 0, None, sink)?;
         self.recycle(victim as SlotId);
         self.slots[victim].arena.release_from(0, sink)?;
@@ -997,6 +1083,8 @@ struct Lookup {
     /// goes on after that, where the prompt goes its own way.
     longest: Position,
     parts: bool,
+    /// The time by the pool's clock at which the slots stood as their matches say.
+    now: Duration,
 }
 
 /// A slot whose history shares a resumable prefix with the prompt.
@@ -1007,14 +1095,15 @@ struct Match {
     shared: Position,
     restore: Position,
     leased: bool,
-    last_used: u64,
+    /// Where it stands in the order of eviction ([`HostStatePool::order`]).
+    order: (Standing, u64),
 }
 
 impl Match {
-    /// The largest restore point wins; then an idle slot, the longer shared prefix, and the
-    /// least recently used slot (the one in-place reuse costs least).
-    fn rank(&self) -> (Position, bool, Position, std::cmp::Reverse<u64>) {
-        (self.restore, !self.leased, self.shared, std::cmp::Reverse(self.last_used))
+    /// The largest restore point wins; then an idle slot, the longer shared prefix, and the slot
+    /// that gives way first: the least recently used one (the one in-place reuse costs least).
+    fn rank(&self) -> (Position, bool, Position, std::cmp::Reverse<(Standing, u64)>) {
+        (self.restore, !self.leased, self.shared, std::cmp::Reverse(self.order))
     }
 }
 
@@ -1038,7 +1127,7 @@ impl StatePool for HostStatePool {
                 // In place: the prompt continues this slot's conversation, or the slot is the one a
                 // new conversation would evict anyway — nothing is gained by copying out of it.
                 let continues = self.continues(m.slot, m.shared);
-                let evicted_anyway = other.is_none_or(|o| self.slots[o as usize].last_used >= m.last_used);
+                let evicted_anyway = other.is_none_or(|o| self.order(o as usize, found.now) >= m.order);
                 if !m.leased && (continues || evicted_anyway) {
                     self.rewind(m.slot, m.restore, sink)?;
                     if !continues {
@@ -1085,6 +1174,8 @@ impl StatePool for HostStatePool {
         s.last_used = self.clock;
         // The clock moves with every lease.
         (s.leased, s.lease) = (true, self.clock);
+        // A slot has the hint of the request that last used it: this one's, once the pool is told.
+        s.kept = None;
         if stores {
             s.turn += 1;
             s.last_prompt = l;
@@ -1226,6 +1317,21 @@ impl StatePool for HostStatePool {
         if lease.policy == CachePolicy::Bypass {
             // Nothing here can be resumed: the next cold start takes this slot.
             self.slots[slot as usize].last_used = 0;
+        }
+        // The lifetime of a hint begins when its request has ended.
+        let now = self.now();
+        if let Some(kept) = &mut self.slots[slot as usize].kept {
+            kept.ended(now);
+        }
+    }
+
+    fn retain(&mut self, lease: &SlotLease, hint: &CacheRetention) {
+        // A request that leaves nothing to resume from has nothing to keep.
+        let kept = self.limits.grant(hint).filter(|_| lease.policy != CachePolicy::Bypass);
+        self.hinted |= kept.is_some();
+        self.slots[lease.slot as usize].kept = kept;
+        if let Some(kept) = kept.filter(|kept| kept.priority != CachePriority::Low) {
+            self.hold_to_its_share(kept.key);
         }
     }
 

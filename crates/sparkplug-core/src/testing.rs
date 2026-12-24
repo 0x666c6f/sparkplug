@@ -790,6 +790,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.lock().unwrap().release(lease, outcome)
     }
+    fn retain(&mut self, lease: &SlotLease, hint: &crate::state::CacheRetention) {
+        self.inner.lock().unwrap().retain(lease, hint)
+    }
     fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
         self.inner.lock().unwrap().ensure_kv(lease, upto, backend)
     }
@@ -928,6 +931,9 @@ impl StatePool for PageTabledPool {
     }
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.release(lease, outcome)
+    }
+    fn retain(&mut self, lease: &SlotLease, hint: &crate::state::CacheRetention) {
+        self.inner.retain(lease, hint)
     }
     fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
         self.inner.ensure_kv(lease, upto, backend)
