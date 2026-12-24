@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::*;
 use crate::backend_v3::{V3Call, V3Op};
-use crate::engine::{Event, Generation};
+use crate::engine::{Engine, Event, Generation};
 use crate::error::{BackendError, StateError};
 use crate::ids::{Position, RequestId, SlotId, TokenId};
 use crate::picture::{PictureDigest, PictureInput, PictureSpec};
@@ -39,6 +39,9 @@ impl Default for SharedBackend {
 /// A predicate deciding, for each launch, whether to pause (gate) or fail (fault) on it.
 pub type CallFilter = Box<dyn FnMut(&KernelCall<'_>) -> bool + Send>;
 
+/// Far more than an engine takes to its next launch, or a test to open its gate: what has not come by then never will.
+const STUCK: Duration = Duration::from_secs(60);
+
 /// A gate the test opens to let a paused backend continue.
 #[derive(Clone, Default)]
 pub struct Gate {
@@ -54,12 +57,11 @@ struct GateState {
 
 impl Gate {
     /// Blocks until the backend is paused at the gate.
+    #[track_caller]
     pub fn wait_paused(&self) {
         let (m, cv) = &*self.inner;
-        let mut g = m.lock().unwrap();
-        while !g.paused {
-            g = cv.wait(g).unwrap();
-        }
+        let waited = cv.wait_timeout_while(m.lock().unwrap(), STUCK, |g| !g.paused).unwrap().1;
+        assert!(!waited.timed_out(), "the engine has not come to the gate in {STUCK:?}");
     }
     /// Lets the paused backend continue.
     pub fn release(&self) {
@@ -84,19 +86,45 @@ impl Gate {
         let ticket = g.hits;
         g.paused = true;
         cv.notify_all();
-        while g.released < ticket {
-            g = cv.wait(g).unwrap();
-        }
+        let waited = cv.wait_timeout_while(g, STUCK, |g| g.released < ticket).unwrap().1;
+        assert!(!waited.timed_out(), "nobody has opened the gate in {STUCK:?}");
     }
 }
 
-/// Opens the gate when dropped. Held in front of the engine it guards, it lets a test that fails
-/// while the engine is paused fail, instead of waiting for the engine thread for ever.
+/// Opens the gate when dropped. As a field in front of the engine it guards, it lets a test that fails
+/// while the engine is paused fail, instead of waiting for the engine thread. Variables are dropped the
+/// other way round, the last one first: for those there is [`GatedEngine`].
 pub struct OpenOnDrop(pub Gate);
 
 impl Drop for OpenOnDrop {
     fn drop(&mut self) {
         self.0.open();
+    }
+}
+
+/// An engine that pauses at a gate, and opens it before it waits for its thread. A test that fails while
+/// the engine is paused then fails, in whatever order its variables are dropped.
+pub struct GatedEngine {
+    gate: Gate,
+    engine: Engine,
+}
+
+impl GatedEngine {
+    pub fn new(gate: &Gate, engine: Engine) -> Self {
+        GatedEngine { gate: gate.clone(), engine }
+    }
+}
+
+impl std::ops::Deref for GatedEngine {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        &self.engine
+    }
+}
+
+impl Drop for GatedEngine {
+    fn drop(&mut self) {
+        self.gate.open();
     }
 }
 

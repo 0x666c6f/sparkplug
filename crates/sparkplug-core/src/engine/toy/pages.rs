@@ -8,7 +8,7 @@ const LONG: u32 = 16 * PAGE;
 
 /// An engine with `slots` slots and a pool of `pages` pages, whose requests get one page beyond their prompt at a time.
 /// It stops at its gate in front of every program that samples.
-fn paged(pages: u32, slots: u32) -> (OpenOnDrop, Gate, Engine) {
+pub(super) fn paged(pages: u32, slots: u32) -> (Gate, GatedEngine) {
     let mut backend = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(|c| c.family() == "K14"));
     let gate = backend.gate.clone();
     let arch = Arc::new(Counting::new(LONG));
@@ -17,7 +17,7 @@ fn paged(pages: u32, slots: u32) -> (OpenOnDrop, Gate, Engine) {
     let pool = Box::new(HostStatePool::shared(arch.state_geometry(), cfg, kv, &mut backend).unwrap());
     let cfg = EngineConfig { max_context: LONG, max_concurrency: slots, max_prefill_rows: 512, ..config() };
     let e = Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool }).unwrap();
-    (OpenOnDrop(gate.clone()), gate, e)
+    (gate.clone(), GatedEngine::new(&gate, e))
 }
 
 /// `n` tokens that no other `id` begins with.
@@ -55,7 +55,7 @@ fn settled(e: &Engine) {
 /// two that are left. It waits all the same, for it came after the second.
 #[test]
 fn a_request_without_pages_waits_and_keeps_its_turn() {
-    let (_opens, gate, e) = paged(5, 4);
+    let (gate, e) = paged(5, 4);
     let prompts = [text(1, 300), text(2, 300), text(3, 10)];
     let runs = e.submit(ask(prompts[0].clone(), 40)).unwrap();
     gate.wait_paused();
@@ -91,7 +91,7 @@ fn a_request_without_pages_waits_and_keeps_its_turn() {
 #[test]
 fn the_wait_for_pages_is_a_wait_in_the_queue() {
     const PAUSE: Duration = Duration::from_millis(200);
-    let (_opens, gate, e) = paged(5, 4);
+    let (gate, e) = paged(5, 4);
     let runs = e.submit(ask(text(1, 300), 40)).unwrap();
     gate.wait_paused();
     let waits = [e.submit(ask(text(2, 300), 3)).unwrap(), e.submit(ask(text(3, 10), 3)).unwrap(), e.submit(ask(text(4, 10), 3)).unwrap()];
@@ -127,7 +127,7 @@ fn the_wait_for_pages_is_a_wait_in_the_queue() {
 /// A client that leaves takes its turn with it.
 #[test]
 fn a_request_that_is_cancelled_while_it_waits_lets_the_next_one_begin() {
-    let (_opens, gate, e) = paged(5, 4);
+    let (gate, e) = paged(5, 4);
     let runs = e.submit(ask(text(1, 300), 400)).unwrap();
     gate.wait_paused();
     let waits = e.submit(ask(text(2, 700), 3)).unwrap();
@@ -147,7 +147,7 @@ fn a_request_that_is_cancelled_while_it_waits_lets_the_next_one_begin() {
 /// has said and as an answer that reached the end of the context does. The one that goes on has the pool to itself.
 #[test]
 fn an_answer_ends_where_the_pool_does() {
-    let (_opens, gate, e) = paged(4, 2);
+    let (gate, e) = paged(4, 2);
     assert_eq!(e.info().max_context, 4 * PAGE, "no conversation is longer than the pool");
     let prompts = [text(1, 10), text(2, 10)];
     let runs = prompts.clone().map(|p| e.submit(ask(p, LONG)).unwrap());
@@ -170,7 +170,7 @@ fn an_answer_ends_where_the_pool_does() {
 /// Each of two answers has the pages for all it may say, and says it, though there is none for a window behind its last rows.
 #[test]
 fn an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
-    let (_opens, gate, e) = paged(4, 2);
+    let (gate, e) = paged(4, 2);
     let prompts = [text(1, 10), text(2, 10)];
     // The last token has no row.
     let all = 2 * PAGE - 10 + 1;
@@ -188,7 +188,7 @@ fn an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
 /// What the pool could not hold if it were empty is refused at once, as what is longer than the context is.
 #[test]
 fn a_prompt_longer_than_the_pool_is_refused() {
-    let (_opens, gate, e) = paged(2, 2);
+    let (gate, e) = paged(2, 2);
     gate.open();
     let refused = e.submit(ask(text(1, 2 * PAGE as usize), 1)).map(|_| ());
     assert_eq!(refused, Err(Rejected::TooLong { prompt: 2 * PAGE as usize, max_context: 2 * PAGE }));
@@ -264,7 +264,7 @@ impl Rng {
 #[test]
 fn whoever_asks_a_small_pool_for_much_gets_an_answer() {
     for (seed, pages, slots) in [(1, 6, 4), (2, 9, 8), (3, 3, 2), (4, 16, 16)] {
-        let (_opens, gate, e) = paged(pages, slots);
+        let (gate, e) = paged(pages, slots);
         gate.open();
         let e = &e;
         let run = |client: u32| {

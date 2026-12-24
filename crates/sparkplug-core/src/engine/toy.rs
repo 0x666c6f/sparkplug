@@ -9,7 +9,7 @@ use crate::backend::*;
 use crate::error::{ArchError, WeightError};
 use crate::ids::{Position, TokenId};
 use crate::state::{HostStatePool, PoolConfig};
-use crate::testing::{DemandBackend, DemandMemory, Gate, InterposedBackend, OpenOnDrop, SharedBackend};
+use crate::testing::{DemandBackend, DemandMemory, Gate, GatedEngine, InterposedBackend, OpenOnDrop, SharedBackend};
 use crate::weights::{HostRegion, MetaKind, Residency, TensorFormat, TensorRole, TensorView};
 
 mod pages;
@@ -168,10 +168,11 @@ fn open(cfg: EngineConfig, capacity: Position) -> Result<Engine, EngineError> {
 }
 
 /// An engine that stops at its gate in front of every launch of `family`, until the test lets it go on.
-fn held_at(family: &'static str, max_concurrency: u32) -> (OpenOnDrop, Gate, Engine) {
+fn held_at(family: &'static str, max_concurrency: u32) -> (Gate, GatedEngine) {
     let backend = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(move |c| c.family() == family));
     let gate = backend.gate.clone();
-    (OpenOnDrop(gate.clone()), gate, open_on(EngineConfig { max_concurrency, ..config() }, CONTEXT as Position, Box::new(backend)).unwrap())
+    let e = open_on(EngineConfig { max_concurrency, ..config() }, CONTEXT as Position, Box::new(backend)).unwrap();
+    (gate.clone(), GatedEngine::new(&gate, e))
 }
 
 fn timings(ev: &[Event]) -> Timings {
@@ -251,7 +252,7 @@ fn only_behind_a_dictated_text_an_answer_goes_on_past_its_end() {
 /// Such a request takes one row of the windows it shares with another, whose drafts go on.
 #[test]
 fn a_request_with_many_stop_tokens_leaves_the_others_their_windows() {
-    let (_opens, gate, e) = held_at("K14", 2);
+    let (gate, e) = held_at("K14", 2);
     let text: Vec<TokenId> = (2..60).collect();
     let certain = |n: u32| GenerateRequest { constraint: Some(Box::new(Dictation::of(&text))), ..GenerateRequest::greedy(vec![1], n) };
     let windows = e.submit(certain(58)).unwrap();
@@ -265,11 +266,39 @@ fn a_request_with_many_stop_tokens_leaves_the_others_their_windows() {
     assert!(steps(&windows)[1] > 1, "{:?}", steps(&windows));
 }
 
+/// A test that fails while its engine is paused ends all the same, and says why.
+#[test]
+fn a_test_that_fails_at_the_gate_does_not_hang() {
+    let fails = |helper: &'static str, test: fn()| {
+        let (tx, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(std::panic::catch_unwind(test).map_err(|why| why.downcast_ref::<&str>() == Some(&"it is wrong"))));
+        let ended = ended.recv_timeout(Duration::from_secs(30));
+        assert!(matches!(ended, Ok(Err(true))), "{helper}: {ended:?}");
+    };
+    fn fail_at(gate: &Gate, e: &Engine) {
+        let _runs = e.submit(GenerateRequest::greedy(vec![1], 4)).unwrap();
+        gate.wait_paused();
+        panic!("it is wrong");
+    }
+    fails("held_at", || {
+        let (gate, e) = held_at("K14", 1);
+        fail_at(&gate, &e)
+    });
+    fails("on_demand", || {
+        let (gate, _memory, e) = on_demand(16, 1, "K14");
+        fail_at(&gate, &e)
+    });
+    fails("paged", || {
+        let (gate, e) = pages::paged(4, 2);
+        fail_at(&gate, &e)
+    });
+}
+
 /// The time behind the first token is what is left of a request when it has waited in the queue and for its
 /// prompt, and there is none of it without that token.
 #[test]
 fn a_request_decodes_from_its_first_token_on_however_long_it_waited() {
-    let (_opens, gate, e) = held_at("K14", 1);
+    let (gate, e) = held_at("K14", 1);
     let (first, waits) = (e.submit(GenerateRequest::greedy(vec![1], 1)).unwrap(), e.submit(GenerateRequest::greedy(vec![1], 4)).unwrap());
     gate.wait_paused();
     std::thread::sleep(Duration::from_millis(100));
@@ -285,7 +314,7 @@ fn a_request_decodes_from_its_first_token_on_however_long_it_waited() {
 
 #[test]
 fn a_request_cancelled_before_its_first_token_has_not_decoded() {
-    let (_opens, gate, e) = held_at("K01", 1);
+    let (gate, e) = held_at("K01", 1);
     let r = e.submit(GenerateRequest::greedy(vec![1; 40], 4)).unwrap();
     gate.wait_paused();
     r.cancel();
@@ -298,12 +327,16 @@ fn a_request_cancelled_before_its_first_token_has_not_decoded() {
 /// `Duration::MAX` is how one says that there is none.
 #[test]
 fn a_shutdown_without_a_deadline_lets_the_requests_finish() {
-    let (_opens, gate, e) = held_at("K14", 1);
+    let (gate, e) = held_at("K14", 1);
     let r = e.submit(GenerateRequest::greedy(vec![1], 20)).unwrap();
     gate.wait_paused();
     let drained = std::thread::scope(|s| {
+        // The scope waits for the drain, and that for the engine.
+        let _opens = OpenOnDrop(gate.clone());
         let drain = s.spawn(|| e.drain(Duration::MAX));
+        let waited = Instant::now();
         while e.health() != Health::Draining {
+            assert!(waited.elapsed() < Duration::from_secs(20), "{:?}", e.health());
             std::thread::yield_now();
         }
         gate.open();
@@ -336,13 +369,13 @@ const CHUNK: u64 = 32 * 8;
 
 /// An engine whose slots get their memory as their requests need it, of which no more than `chunks` chunks can
 /// have any at once. It stops at its gate in front of every launch of `family`.
-fn on_demand(chunks: u64, max_concurrency: u32, family: &'static str) -> (OpenOnDrop, Gate, DemandMemory, Engine) {
+fn on_demand(chunks: u64, max_concurrency: u32, family: &'static str) -> (Gate, DemandMemory, GatedEngine) {
     let inner = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(move |c| c.family() == family));
     let gate = inner.gate.clone();
     let backend = DemandBackend::new(inner, CHUNK, chunks * CHUNK);
     let memory = backend.memory();
     let e = open_on(EngineConfig { max_concurrency, ..config() }, CONTEXT as Position, Box::new(backend)).unwrap();
-    (OpenOnDrop(gate.clone()), gate, memory, e)
+    (gate.clone(), memory, GatedEngine::new(&gate, e))
 }
 
 /// What the engine says of itself once the request that just ended has left its thread.
@@ -376,7 +409,7 @@ fn starved(ev: &[Event]) -> bool {
 /// asks for nothing unusual never notices, and when it has ended its slot holds what it cached and no more.
 #[test]
 fn slots_on_demand_hold_what_their_requests_reached() {
-    let (_opens, gate, memory, e) = on_demand(16, 1, "K14");
+    let (gate, memory, e) = on_demand(16, 1, "K14");
     gate.open();
     assert_eq!((memory.stats().reserved_bytes, memory.stats().committed_bytes), (2 * 8 * CHUNK, 0));
     assert_eq!(held(&e), (2 * 8 * CHUNK, 0), "the counters have it before the first request");
@@ -402,7 +435,7 @@ fn slots_on_demand_hold_what_their_requests_reached() {
 /// does, and the next request takes the memory that the failed one left in its slot.
 #[test]
 fn a_prompt_that_finds_no_memory_fails_alone() {
-    let (_opens, gate, memory, e) = on_demand(2, 1, "K14");
+    let (gate, memory, e) = on_demand(2, 1, "K14");
     gate.open();
     let long: Vec<TokenId> = (0..100).map(|i| 1 + i % 50).collect();
     let ev = e.submit(GenerateRequest::greedy(long.clone(), 4)).unwrap().collect_blocking();
@@ -433,7 +466,7 @@ fn a_prompt_that_finds_no_memory_fails_alone() {
 /// request finds an engine that is ready.
 #[test]
 fn a_request_that_outgrows_the_memory_leaves_its_neighbour_alone() {
-    let (_opens, gate, memory, e) = on_demand(3, 2, "K14");
+    let (gate, memory, e) = on_demand(3, 2, "K14");
     // The neighbour never needs more than its first chunk.
     let neighbour = e.submit(GenerateRequest::greedy(vec![40], 14)).unwrap();
     gate.wait_paused();
@@ -465,7 +498,7 @@ fn a_request_that_outgrows_the_memory_leaves_its_neighbour_alone() {
 fn requests_that_leave_or_starve_change_nothing_for_the_others() {
     const CLIENTS: u32 = 6;
     const ROUNDS: u32 = 60;
-    let (_opens, gate, memory, e) = on_demand(9, 2, "K14");
+    let (gate, memory, e) = on_demand(9, 2, "K14");
     gate.open();
     let told = std::sync::Mutex::new([0u64; 3]);
     std::thread::scope(|s| {
