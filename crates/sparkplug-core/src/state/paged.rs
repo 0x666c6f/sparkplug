@@ -543,7 +543,7 @@ impl PagedPool {
         if tokens == 0 {
             return Ok(Prepared { mapped: have..have, cow: None });
         }
-        let pages = self.pages_for(len + tokens);
+        let pages = self.pages_for(len.saturating_add(tokens));
         if pages > self.cfg.max_pages_per_slot as u64 {
             return Err(PagedPoolError::CapacityExceeded { slot, pages, max_pages: self.cfg.max_pages_per_slot });
         }
@@ -934,6 +934,10 @@ mod tests {
         assert_eq!(p.prepare_append(1, 33), Err(PagedPoolError::OutOfPages { needed: 3, available: 2 }));
         assert_eq!(p.prepare_append(1, 32), Ok(Prepared { mapped: 0..2, cow: None }));
         assert_eq!(p.prepare_append(1, 129), Err(PagedPoolError::CapacityExceeded { slot: 1, pages: 9, max_pages: 8 }));
+        p.append(1, 1).unwrap();
+        for endless in [u64::MAX, u64::MAX - 1, u64::MAX - 64] {
+            assert!(matches!(p.prepare_append(1, endless), Err(PagedPoolError::CapacityExceeded { slot: 1, .. })), "{endless} tokens");
+        }
         p.check();
     }
 
