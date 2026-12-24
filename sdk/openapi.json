@@ -1274,7 +1274,16 @@
         }
       },
       "Unavailable": {
-        "description": "The server is starting (`not_ready`) or on its way out (`shutting_down`), or the request has waited for its turn for as long as it may (`queue_timeout`).",
+        "description": "The server is starting (`not_ready`) or on its way out (`shutting_down`), or the request has waited for its turn for as long as it may (`queue_timeout`). Send it again after `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds."
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
@@ -1524,7 +1533,16 @@
         }
       },
       "MessagesOverloaded": {
-        "description": "The server is starting or on its way out, or the request has waited for its turn for as long as it may: every 503 of the other endpoints.",
+        "description": "The server is starting or on its way out, or the request has waited for its turn for as long as it may: every 503 of the other endpoints. Send it again after `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds."
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
@@ -2003,6 +2021,7 @@
             ]
           },
           "tool_calls": {
+            "description": "In a request for an answer each of them needs its `tool` message before anything else follows, also at the end of `messages` (Mistral's format only).",
             "anyOf": [
               {
                 "type": "array",
@@ -3338,7 +3357,7 @@
               "string",
               "null"
             ],
-            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+            "description": "Of a text or reasoning of the assistant that is the last item, which the answer continues (Mistral's format only): reasoning that is `in_progress` or `incomplete` goes on itself, and any other is over. It is not looked at elsewhere."
           }
         }
       },
@@ -3387,12 +3406,13 @@
               "string",
               "null"
             ],
-            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+            "description": "Of a text or reasoning of the assistant that is the last item, which the answer continues (Mistral's format only): reasoning that is `in_progress` or `incomplete` goes on itself, and any other is over. It is not looked at elsewhere."
           }
         }
       },
       "InputFunctionCall": {
         "type": "object",
+        "description": "It needs its `function_call_output` before the assistant goes on, also at the end of `input` (Mistral's format only).",
         "required": [
           "type",
           "call_id",
@@ -3430,7 +3450,7 @@
               "string",
               "null"
             ],
-            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+            "description": "Of a text or reasoning of the assistant that is the last item, which the answer continues (Mistral's format only): reasoning that is `in_progress` or `incomplete` goes on itself, and any other is over. It is not looked at elsewhere."
           }
         }
       },
@@ -3462,7 +3482,7 @@
               "string",
               "null"
             ],
-            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+            "description": "Of a text or reasoning of the assistant that is the last item, which the answer continues (Mistral's format only): reasoning that is `in_progress` or `incomplete` goes on itself, and any other is over. It is not looked at elsewhere."
           }
         },
         "description": "What a function returned."
@@ -3503,7 +3523,7 @@
               "string",
               "null"
             ],
-            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+            "description": "Of a text or reasoning of the assistant that is the last item, which the answer continues (Mistral's format only): reasoning that is `in_progress` or `incomplete` goes on itself, and any other is over. It is not looked at elsewhere."
           }
         },
         "description": "What a function returned that the client ran without a call. The model reads it as the result of a call without arguments."
@@ -5778,7 +5798,7 @@
             ]
           }
         },
-        "description": "A call that the model made."
+        "description": "A call that the model made. In a request it needs its `tool_result` in the next message (Mistral's format only)."
       },
       "MessagesToolReference": {
         "type": "object",
@@ -6483,11 +6503,12 @@
             "enum": [
               "end_turn",
               "max_tokens",
+              "model_context_window_exceeded",
               "stop_sequence",
               "tool_use",
               null
             ],
-            "description": "`max_tokens`: the budget or the context ended the answer, and the last call may be cut short. Null in `message_start`."
+            "description": "`max_tokens`: the budget ended the answer, and the last call may be cut short. `model_context_window_exceeded`: the same, but the context ended before the budget. Null in `message_start`."
           },
           "stop_sequence": {
             "type": [
@@ -6735,6 +6756,7 @@
                 "enum": [
                   "end_turn",
                   "max_tokens",
+                  "model_context_window_exceeded",
                   "stop_sequence",
                   "tool_use"
                 ]

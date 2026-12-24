@@ -677,7 +677,6 @@ async fn a_request_that_is_wrong_says_what_is() {
         (json!({"input": after(json!({"type": "item_reference", "id": "msg_1"}))}), "unsupported_parameter", "input", "`input[1]`: an `item_reference`"),
         (json!({"input": after(json!({"type": "web_search_call", "id": "ws_1"}))}), "unsupported_parameter", "input", "web_search_call"),
         // What the template says of the chat, in the words of this endpoint.
-        (json!({"input": after(json!({"role": "assistant", "content": "a"}))}), "invalid_value", "input", "assistant"),
         (json!({"input": "x ".repeat(2_000)}), "context_length_exceeded", "input", "the context limit is 1024"),
         (json!({"input": "q", "reasoning": {"effort": "medium"}}), "invalid_value", "reasoning.effort", "`reasoning.effort` must be"),
         // The rest.

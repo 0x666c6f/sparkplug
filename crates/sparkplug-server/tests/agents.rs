@@ -7,6 +7,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
 use serde_json::{json, Value};
+use sparkplug_core::engine::{Event, FinishReason};
+use sparkplug_core::{EngineError, Rejected};
 
 const MESSAGES: &str = "/v1/messages?beta=true";
 const COUNT: &str = "/v1/messages/count_tokens?beta=true";
@@ -18,6 +20,11 @@ fn rig() -> Rig {
 }
 
 async fn send(rig: &Rig, path: &str, body: &Value) -> (StatusCode, String) {
+    let (status, _, text) = send_for_headers(rig, path, body).await;
+    (status, text)
+}
+
+async fn send_for_headers(rig: &Rig, path: &str, body: &Value) -> (StatusCode, Vec<(String, String)>, String) {
     let mut request = Request::post(path).header("content-type", "application/json").header("authorization", "Bearer local-test-key");
     let headers: &[(&str, &str)] = if path == RESPONSES {
         &[
@@ -46,8 +53,7 @@ async fn send(rig: &Rig, path: &str, body: &Value) -> (StatusCode, String) {
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let (status, _, text) = call(&rig.app, request.body(Body::from(body.to_string())).unwrap()).await;
-    (status, text)
+    call(&rig.app, request.body(Body::from(body.to_string())).unwrap()).await
 }
 
 /// The prompt of a request that has to be answered.
@@ -189,6 +195,147 @@ async fn a_tool_of_an_mcp_server_can_have_a_long_name() {
     assert_eq!((&item["namespace"], &item["name"]), (&json!("mcp__play"), &json!(longest[11..])));
     let says = refused(&rig, RESPONSES, &codex(question, space(&longer[11..]))).await;
     assert!(says.contains(rule), "{says}");
+}
+
+/// The turns of a conversation that broke off, in the form in which Claude Code sends them on with the next question. It
+/// gives every call that it keeps a result.
+#[tokio::test]
+async fn claude_code_goes_on_after_a_turn_that_broke_off() {
+    let rig = rig();
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str, input: Value| json!({"type": "tool_use", "id": id, "name": "Bash", "input": input});
+    let result = |id: &str, says: &str, failed: bool| json!({"type": "tool_result", "tool_use_id": id, "content": says, "is_error": failed});
+    let rejected = "The user doesn't want to proceed with this tool use.";
+    let unread = "<tool_use_error>InputValidationError: Bash was called with input that could not be parsed as JSON.</tool_use_error>";
+    for (what, turns, end) in [
+        // Interrupted (SIGINT) while the model spoke, or wrote a call: what it had said stays, the call does not.
+        ("a text", vec![json!([text("Half of ")]), json!([text("[Request interrupted by user]")])], "Half of </s>[INST][Request interrupted by user][/INST]"),
+        // One call was complete, and ran.
+        (
+            "the second call",
+            vec![json!([call("a1B2c3D4e", json!({"command": "echo hi"}))]), json!([result("a1B2c3D4e", "hi", false), text("[Request interrupted by user]")])],
+            "[TOOL_CALLS]Bash[ARGS]{\"command\": \"echo hi\"}</s>[TOOL_RESULTS]hi[/TOOL_RESULTS][INST][Request interrupted by user][/INST]",
+        ),
+        // Interrupted while the tool ran.
+        (
+            "a tool",
+            vec![
+                json!([text("Now."), call("a1B2c3D4e", json!({"command": "sleep 30"}))]),
+                json!([result("a1B2c3D4e", rejected, true), text("[Request interrupted by user for tool use]")]),
+            ],
+            "[/TOOL_RESULTS][INST][Request interrupted by user for tool use][/INST]",
+        ),
+        // The budget cut the arguments: it says so to the model by itself, and asks again.
+        (
+            "the arguments",
+            vec![
+                json!([text("Now."), call("a1B2c3D4e", json!({"__unparsedToolInput": {"raw": "{\"command\": \"echo hi", "len": 20}}))]),
+                json!([result("a1B2c3D4e", unread, true)]),
+            ],
+            "could not be parsed as JSON.</tool_use_error>[/TOOL_RESULTS]",
+        ),
+    ] {
+        let mut messages = vec![json!({"role": "user", "content": [text("q")]}), json!({"role": "system", "content": "# Environment"})];
+        messages.extend(turns.into_iter().zip(["assistant", "user"]).map(|(content, role)| json!({"role": role, "content": content})));
+        let tools = json!([claude_tool("Bash", json!({}))]);
+        let prompt = prompt_of(&rig, MESSAGES, &claude_code(json!(messages), tools.clone())).await;
+        assert!(prompt.ends_with(end), "{what}: {prompt}");
+        messages.push(json!({"role": "assistant", "content": [text("No response requested.")]}));
+        messages.push(json!({"role": "user", "content": [text("Go on.")]}));
+        let prompt = prompt_of(&rig, MESSAGES, &claude_code(json!(messages), tools)).await;
+        assert!(prompt.ends_with("No response requested.</s>[INST]Go on.[/INST]"), "{what}: {prompt}");
+    }
+}
+
+/// A conversation that lacks the result of a call is refused at once and not one turn later, with the words that Claude
+/// Code has a remedy for.
+#[tokio::test]
+async fn a_tool_use_without_its_result_is_refused_before_the_conversation_goes_on() {
+    let rig = rig();
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}});
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": "r"});
+    let text = json!({"type": "text", "text": "Never mind."});
+    let next = [json!({"role": "assistant", "content": "Fine."}), json!({"role": "user", "content": "Go on."})];
+    let words = "`tool_use` ids were found without `tool_result` blocks immediately after";
+    for (calls, answers, missing) in [
+        (vec![call("a1B2c3D4e")], json!([text]), Some("a1B2c3D4e")),
+        (vec![call("a1B2c3D4e")], json!("Never mind."), Some("a1B2c3D4e")),
+        (vec![call("a1B2c3D4e"), call("f5G6h7I8j")], json!([result("f5G6h7I8j")]), Some("a1B2c3D4e")),
+        (vec![call("a1B2c3D4e"), call("f5G6h7I8j")], json!([text]), Some("a1B2c3D4e, f5G6h7I8j")),
+        (vec![call("a1B2c3D4e"), call("f5G6h7I8j")], json!([result("f5G6h7I8j"), result("a1B2c3D4e"), text]), None),
+    ] {
+        let mut messages =
+            vec![json!({"role": "user", "content": "q"}), json!({"role": "assistant", "content": calls}), json!({"role": "user", "content": answers})];
+        // As it comes first, and with the next turn behind it: the verdict stays.
+        for _ in 0..2 {
+            let ask = claude_code(json!(messages), json!([claude_tool("Bash", json!({}))]));
+            for path in [MESSAGES, COUNT] {
+                match missing {
+                    None => assert_eq!(send(&rig, path, &ask).await.0, StatusCode::OK),
+                    Some(ids) => {
+                        let rule = "Each `tool_use` block must have a corresponding `tool_result` block in the next message.";
+                        assert_eq!(refused(&rig, path, &ask).await, format!("`messages[1]`: {words}: {ids}. {rule}"));
+                    }
+                }
+            }
+            messages.extend(next.clone());
+        }
+    }
+    // The other two that it knows.
+    let ask = |calls: Value, answers: Value| {
+        claude_code(json!([{"role": "user", "content": "q"}, {"role": "assistant", "content": calls}, {"role": "user", "content": answers}]), json!([]))
+    };
+    let says = refused(&rig, MESSAGES, &ask(json!("Fine."), json!([result("a1B2c3D4e")]))).await;
+    assert!(says.starts_with("unexpected `tool_use_id` found in `tool_result` blocks"), "{says}");
+    let says = refused(&rig, MESSAGES, &ask(json!([call("a1B2c3D4e"), call("a1B2c3D4e")]), json!([result("a1B2c3D4e")]))).await;
+    assert!(says.starts_with("`tool_use` ids must be unique"), "{says}");
+}
+
+/// An answer ends where the context does, whatever `max_tokens` says: the request is not refused for that, and what
+/// ended the answer is not its budget.
+#[tokio::test]
+async fn claude_code_is_told_when_the_context_ended_its_answer() {
+    let rig = scripted(server_config());
+    let question = json!([{"role": "user", "content": "x ".repeat(100)}]);
+    let mut ask = claude_code(question, json!([claude_tool("Bash", json!({}))]));
+    let (_, count) = send(&rig, COUNT, &ask).await;
+    let room = 1024 - serde_json::from_str::<Value>(&count).unwrap()["input_tokens"].as_u64().unwrap();
+    // Its own `max_tokens`, one token more than there is room for, and exactly as many.
+    for (budget, reason) in [(32_000, "model_context_window_exceeded"), (room + 1, "model_context_window_exceeded"), (room, "max_tokens"), (12, "max_tokens")] {
+        ask["max_tokens"] = json!(budget);
+        for (says, call) in [(&["It", " is"][..], false), (&["[TOOL_CALLS]", "Bash", "[ARGS]", "{\"command\": \"ec"], true)] {
+            rig.say(&[says]);
+            ask["stream"] = json!(true);
+            let (status, stream) = send(&rig, MESSAGES, &ask).await;
+            assert_eq!(status, StatusCode::OK, "{stream}");
+            assert_eq!(u64::from(rig.source.last().max_new_tokens), room.min(budget));
+            assert!(stream.contains(&format!("\"stop_reason\":\"{reason}\"")) && stream.contains("\"tool_use\"") == call, "{budget}: {stream}");
+            rig.say(&[says]);
+            ask["stream"] = json!(false);
+            let whole: Value = serde_json::from_str(&send(&rig, MESSAGES, &ask).await.1).unwrap();
+            assert_eq!(whole["stop_reason"], reason, "{budget}");
+        }
+    }
+}
+
+/// Claude Code asks for a summary with the same tools, the same system prompt and the same messages: only the last one is
+/// longer. So all of the conversation comes from the cache.
+#[tokio::test]
+async fn the_request_of_claude_code_for_a_summary_begins_with_the_prompt_before_it() {
+    let rig = rig();
+    let tools = json!([claude_tool("Bash", json!({}))]);
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let mut messages = vec![
+        json!({"role": "user", "content": [text("<system-reminder>\nx\n</system-reminder>\n"), text("q")]}),
+        json!({"role": "system", "content": "# Environment"}),
+        json!({"role": "assistant", "content": [text("Fine.")]}),
+        json!({"role": "user", "content": [{"type": "text", "text": "Go on.", "cache_control": {"type": "ephemeral"}}]}),
+    ];
+    let before = prompt_of(&rig, MESSAGES, &claude_code(json!(messages), tools.clone())).await;
+    messages[3] = json!({"role": "user", "content": [text("Go on.\n"), text("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.")]});
+    let summary = prompt_of(&rig, MESSAGES, &claude_code(json!(messages), tools)).await;
+    let common = before.strip_suffix("[/INST]").unwrap();
+    assert!(summary.starts_with(common), "{before}\n{summary}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -347,4 +494,170 @@ async fn a_namespace_that_is_wrong_says_where() {
     let function = json!({"type": "function", "name": "f", "description": null, "parameters": null, "strict": null});
     let repeated = json!({"type": "namespace", "name": "goals", "description": "x", "tools": [function]});
     assert_eq!(rig.answer(RESPONSES, &request.to_string()).await["tools"], json!([codex_tool("f"), repeated]));
+}
+
+/// Codex keeps the items of an answer that it has whole. When the stream breaks off behind them, because the server is
+/// restarted or the engine failed, it asks again by itself, and they are the end of its request: the answer goes on from
+/// there. Refused, that is the end of the turn.
+#[tokio::test]
+async fn codex_asks_for_the_rest_of_an_answer_that_broke_off() {
+    let rig = rig();
+    rig.source.manual();
+    let tools = codex_tools();
+    let mut asked = 0;
+    for (says, kept, more, end) in [
+        // It had thought, and began to speak: the text is lost, and the thought is not.
+        (&["[THINK]", "Hm.", "[/THINK]", "Half"][..], vec!["reasoning"], &["All of it."][..], "[THINK]Hm.[/THINK]"),
+        // It had spoken, and began a call.
+        (&["Now I look.", "[TOOL_CALLS]", "exec_command", "[ARGS]", "{\"que"], vec!["message"], &[" Done."], "Now I look."),
+        (&["[THINK]", "Hm.", "[/THINK]", "So.", "[TOOL_CALLS]", "exec_command", "[ARGS]"], vec!["reasoning", "message"], &["Fine."], "[THINK]Hm.[/THINK]So."),
+        // Nothing was whole: the same request again.
+        (&["[THINK]", "Hm"], vec![], &["Fine."], "[/INST]"),
+    ] {
+        let mut input = beginning();
+        let mut prompts = vec![];
+        for (says, over) in [(says, false), (more, true)] {
+            let (app, ask) = (rig.app.clone(), codex(json!(input), tools.clone()));
+            let request = tokio::spawn(async move { call(&app, to(RESPONSES, &ask.to_string())).await });
+            let feed = rig.source.feed(asked).await;
+            asked += 1;
+            let begun = Event::Started { prompt_tokens: 9, cached_tokens: 0, queue_wait: std::time::Duration::ZERO };
+            let mut ids = rig.ids(says);
+            ids.extend(over.then(|| rig.tok_id("</s>")));
+            for event in [begun, Event::Tokens { ids: ids.into_iter().collect(), logprobs: None }] {
+                feed.send(event).await.unwrap();
+            }
+            prompts.push(rig.show(&rig.source.last().prompt));
+            if over {
+                let (reason, usage, timings) = (FinishReason::Stop, Default::default(), Default::default());
+                feed.send(Event::Finished { reason, usage, timings }).await.unwrap();
+            } else {
+                feed.send(Event::Failed(EngineError::Stopped)).await.unwrap();
+            }
+            let (status, _, stream) = request.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{stream}");
+            let events = response_events(&stream);
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], if over { "response.completed" } else { "response.failed" });
+            // What Codex has of an answer is in the events that say an item is done, and it sends that back without what
+            // it does not know.
+            let done = events.iter().filter(|event| event["type"] == "response.output_item.done").map(|event| event["item"].clone());
+            let done: Vec<Value> = done.collect();
+            if !over {
+                assert_eq!(last["response"]["error"]["code"], "server_error", "a code that it asks again after");
+                assert_eq!(done.iter().map(|item| item["type"].as_str().unwrap()).collect::<Vec<_>>(), kept);
+            }
+            input.extend(done.into_iter().map(|mut item| {
+                if item["type"] == "reasoning" {
+                    item = json!({"type": "reasoning", "id": item["id"], "summary": [], "content": item["content"], "encrypted_content": null});
+                }
+                item
+            }));
+        }
+        assert!(prompts[1].starts_with(&prompts[0]) && prompts[1].ends_with(end), "{says:?}: {}", prompts[1]);
+        // And the turn after that one.
+        input.push(json!({"type": "message", "id": "msg_2", "role": "user", "content": [{"type": "input_text", "text": "Go on."}]}));
+        let (app, ask) = (rig.app.clone(), codex(json!(input), tools.clone()));
+        let request = tokio::spawn(async move { call(&app, to(RESPONSES, &ask.to_string())).await });
+        rig.source.feed(asked).await.send(Event::Failed(EngineError::Stopped)).await.unwrap();
+        asked += 1;
+        assert_eq!(request.await.unwrap().0, StatusCode::OK);
+        assert!(rig.show(&rig.source.last().prompt).ends_with("</s>[INST]Go on.[/INST]"));
+    }
+}
+
+/// The turns of a conversation that broke off, in the form in which Codex sends them on. It gives every call that it keeps
+/// an output.
+#[tokio::test]
+async fn codex_goes_on_after_a_turn_that_broke_off() {
+    let rig = rig();
+    let text = |role: &str, kind: &str, text: &str| json!({"type": "message", "id": "msg_2", "role": role, "content": [{"type": kind, "text": text}]});
+    let call = |status: &str, arguments: &str| json!({"type": "function_call", "status": status, "id": "fc_1", "name": "exec_command", "arguments": arguments, "call_id": "c"});
+    let output = |says: &str| json!({"type": "function_call_output", "id": "fco_1", "call_id": "c", "output": says});
+    let aborted = text("user", "input_text", "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>");
+    for (what, items, end) in [
+        ("interrupted while the model spoke", vec![aborted.clone()], "</turn_aborted>\n\nGo on.[/INST]"),
+        ("while it wrote a call", vec![text("assistant", "output_text", "Now."), aborted.clone()], "Now.</s>[INST]<turn_aborted>"),
+        ("while the call ran", vec![call("completed", "{\"cmd\": \"sleep 30\"}"), output("aborted by user"), aborted], "aborted by user[/TOOL_RESULTS][INST]"),
+        (
+            "the budget cut the arguments",
+            vec![call("incomplete", "{\"cmd\": \"echo"), output("failed to parse function arguments: EOF while parsing a string at line 1 column 13")],
+            "[ARGS]\"{\\\"cmd\\\": \\\"echo\"</s>[TOOL_RESULTS]failed to parse",
+        ),
+        ("the budget cut the text", vec![text("assistant", "output_text", "Half of")], "Half of</s>[INST]Go on.[/INST]"),
+    ] {
+        let mut input = beginning();
+        input.extend(items);
+        input.push(text("user", "input_text", "Go on."));
+        let prompt = prompt_of(&rig, RESPONSES, &codex(json!(input), codex_tools())).await;
+        assert!(prompt.contains(end) && prompt.ends_with("Go on.[/INST]"), "{what}: {prompt}");
+    }
+}
+
+/// The same rule as for a `tool_use`, in the words of OpenAI's two APIs.
+#[tokio::test]
+async fn a_function_call_without_its_output_is_refused_before_the_conversation_goes_on() {
+    let rig = rig();
+    let user = json!({"role": "user", "content": "q"});
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "exec_command", "arguments": "{}"});
+    let output = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "r"});
+    let next = [json!({"role": "assistant", "content": "Fine."}), user.clone()];
+    for (mut input, missing) in [
+        (vec![user.clone(), call("c1"), user.clone()], Some("c1")),
+        (vec![user.clone(), call("c1"), call("c2"), output("c1")], Some("c2")),
+        (vec![user.clone(), call("c1")], Some("c1")),
+        (vec![user.clone(), call("c1"), call("c2"), output("c2"), output("c1")], None),
+    ] {
+        for _ in 0..2 {
+            let ask = codex(json!(input), codex_tools());
+            match missing {
+                None => assert_eq!(send(&rig, RESPONSES, &ask).await.0, StatusCode::OK),
+                Some(id) => assert_eq!(refused(&rig, RESPONSES, &ask).await, format!("No tool output found for function call {id}."), "{input:?}"),
+            }
+            input.extend(next.clone());
+        }
+    }
+
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "r"});
+    for (calls, after, missing) in [
+        (json!([call("c1")]), vec![user.clone()], Some("c1")),
+        (json!([call("c1"), call("c2")]), vec![result("c2")], Some("c1")),
+        (json!([call("c1"), call("c2")]), vec![user.clone()], Some("c1, c2")),
+        (json!([call("c1"), call("c2")]), vec![result("c2"), result("c1")], None),
+    ] {
+        let mut messages = vec![user.clone(), json!({"role": "assistant", "content": null, "tool_calls": calls})];
+        messages.extend(after);
+        for _ in 0..2 {
+            let (status, answer) = rig.post(&json!({"model": "spark", "messages": messages}).to_string()).await;
+            match missing {
+                None => assert_eq!(status, StatusCode::OK, "{answer}"),
+                Some(ids) => {
+                    let rule = "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.";
+                    let says = format!("{rule} The following tool_call_ids did not have response messages: {ids}");
+                    assert_eq!((status, &answer["error"]["message"], &answer["error"]["param"]), (StatusCode::BAD_REQUEST, &json!(says), &json!("messages")));
+                }
+            }
+            messages.extend(next.clone());
+        }
+    }
+}
+
+/// Both clients wait as long as a refusal says. Codex gives up at once after a 429 that does not say it.
+#[tokio::test]
+async fn a_server_that_cannot_answer_now_says_when_to_come_again() {
+    let rig = rig();
+    let question = json!([{"role": "user", "content": "q"}]);
+    let (of_claude, of_codex) = (claude_code(question.clone(), json!([])), codex(question, codex_tools()));
+    let after = |answer: (StatusCode, Vec<(String, String)>, String)| {
+        (answer.0.as_u16(), answer.1.into_iter().find(|(name, _)| name == "retry-after").map(|(_, seconds)| seconds))
+    };
+    for (path, ask) in [(MESSAGES, &of_claude), (RESPONSES, &of_codex)] {
+        rig.source.reject_next(Rejected::QueueFull);
+        assert_eq!(after(send_for_headers(&rig, path, ask).await), (429, Some("1".into())), "{path}");
+    }
+    rig.state.guard().close();
+    for (path, ask, status) in [(MESSAGES, &of_claude, 529), (RESPONSES, &of_codex, 503)] {
+        assert_eq!(after(send_for_headers(&rig, path, ask).await), (status, Some("5".into())), "{path}");
+    }
 }
