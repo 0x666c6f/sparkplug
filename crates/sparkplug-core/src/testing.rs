@@ -658,6 +658,9 @@ impl<B: Backend> Backend for DemandBackend<B> {
     fn expert_ring(&self) -> Option<ExpertRing> {
         self.inner.expert_ring()
     }
+    fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
+        self.inner.prefill_fp8(scratch, bytes)
+    }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.inner.copy(dst, src)
     }

@@ -678,6 +678,7 @@ class Constants(unittest.TestCase):
         (limits.RUN_CHUNK, "sparkplug-cuda/kernels/k10_prefill.cu", r" kRunChunk = (\d+)"),
         (limits.LINE_ROWS["k06"], "sparkplug-cuda/kernels/k06_experts.cu", r" kStepRows = (\d+)"),
         (limits.LINE_ROWS["k07"], "sparkplug-cuda/kernels/k06_experts.cu", r" kLineRows = (\d+)"),
+        (limits.LINE_ROWS["k08"], "sparkplug-cuda/kernels/k06_experts.cu", r" kStepRows = (\d+)"),  # kDraftRows is kStepRows
         (limits.MOST_ROUTES, "sparkplug-cuda/kernels/k06_experts.cuh", r"a->top_k <= (\d+)u"),
         (limits.MOST_LATENT, "sparkplug-cuda/kernels/k06_experts.cuh", r"kl <= (\d+)u"),
         (limits.K08_GEMM_SHAPE[0], "sparkplug-cuda/kernels/k08_prefill.cu", r" kPfMid = (\d+)"),
@@ -894,7 +895,7 @@ class Model(unittest.TestCase):
         self.assertIn("k12 attention", self.refused(16, 3))
 
     def test_wide_programs_keep_the_batch_kernels(self):
-        self.assertEqual(limits.k08(NANO, 16)[0].kernel.split("<")[0], "k_expert_line")
+        self.assertEqual({limits.k08(NANO, rows)[0].kernel.split("<")[0] for rows in (16, 17, 32)}, {"k_expert_line"})
         self.assertEqual(limits.linear(limits.matrices(NANO)["wqkv_gate"], 32, True)[0].kernel, "k_linear_u4_batch<16,8>")
         self.assertEqual([x.shared for x in limits.l1(NANO, 16, 1)[:2]], [99_328, 99_328])
         self.assertEqual([x.shared for x in limits.glue(16)], [8192, 8192])
@@ -911,7 +912,8 @@ class Model(unittest.TestCase):
         k08 = dict.fromkeys(("k08 MXFP4 experts", "k08 W2 by column", "k08 packed scales", "k08 MXFP4_S2 experts"), "drafts")
         for streams, window in [(1, 1), (1, 8), (4, 8), (8, 4), (16, 1), (16, 2)]:
             self.assertEqual(warned(NANO, streams, window), {}, (streams, window))
-        self.assertEqual(warned(NANO, 17, 1), k08)
+        self.assertEqual(warned(NANO, 17, 1), {})
+        self.assertEqual(warned(NANO, 33, 1), k08 | {"k06 W25 experts": "text"})
         self.assertEqual(warned(NANO, 8, 5), {"k06 W25 experts": "text"})
         narrow = replace(NANO, expert_hidden=512, expert_latent=128)  # no line kernel; K08 has one order for every number of rows
         self.assertEqual([warned(narrow, *step) for step in [(1, 1), (1, 8), (8, 1), (16, 1)]], [{}, {}, {}, {"k06 W25 experts": "text"}])

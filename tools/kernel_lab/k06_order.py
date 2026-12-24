@@ -40,7 +40,7 @@ from typing import NamedTuple
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 from byte_budget import LIKELY_EXPERTS, MEAN_ROUTES  # noqa: E402
 from lab import table  # noqa: E402
-from limits import MAX_ENTRIES, NANO, STEP_ROWS  # noqa: E402
+from limits import NANO, STEP_ROWS  # noqa: E402
 
 BATCH = 8  # routes an MMA serves: the columns of B
 
@@ -296,7 +296,7 @@ def rows_table(orders, counts, rng):
     """(text, whether every sum is the line kernel's: not if there was none to compare). The rows of the trunk (K06),
     and of the drafter (K08)."""
     out, good = [], True
-    for fmt, trunk, most in (("W25", True, STEP_ROWS), ("MXFP4", False, MAX_ENTRIES)):
+    for fmt, trunk, most in (("W25", True, STEP_ROWS), ("MXFP4", False, STEP_ROWS)):
         for rows in counts:
             if rows > most:
                 continue

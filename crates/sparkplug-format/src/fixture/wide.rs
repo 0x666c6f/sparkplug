@@ -67,6 +67,22 @@ pub fn nemochonk(pattern: &str) -> Value {
     })
 }
 
+/// The hybrid at the edge of K04's FP8 path (CUDA_KERNELS.md K04, "The FP8 path"): each of the matrices that
+/// `--prefill-fp8` names has 1,024 rows, the fewest that the path takes, and everything else is about as small as in the
+/// tiny fixture, of which the path takes no matrix. All nine classes are there, and a mixer comes behind them, so that
+/// each of them has a part in the state of a slot. It has the id of the model, so its router prunes.
+pub fn fp8_edge() -> Value {
+    json!({
+        "dim": 1024, "n_layers": 5, "head_dim": 32, "hidden_dim": 1024, "n_heads": 30, "n_kv_heads": 1,
+        "norm_eps": 1e-5, "vocab_size": VOCAB, "max_position_embeddings": 4096, "hybrid_layer_pattern": "M-*EM",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "dsa": {"topk": 16, "n_heads": 2, "head_dim": 16, "norm_eps": 1e-6},
+        "moe": {"num_experts": EXPERTS, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 1024, "expert_latent_dim": 64},
+        "gdp": {"n_qk_heads": 8, "n_v_heads": 8, "qk_head_dim": 16, "v_head_dim": 16, "conv_kernel_size": 4, "num_householder": 3},
+        "mtp": {"n_layers": 1},
+    })
+}
+
 /// Qwen4-35B-A3B's parameters for two blocks, one with each mixer, for the recipes `fp8`, `nvfp4` and
 /// `int4-fp8`. The first has the n-gram layer, and the draft layer is there.
 pub fn qwen4() -> Value {

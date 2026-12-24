@@ -1,6 +1,7 @@
 //! A tiny-fixture engine rig for tests at seam S1: the real artifact, `MemStore`, the reference
 //! backend and the host state pool, with the backend and pool shared so a test can observe them.
 #![allow(dead_code)]
+pub mod bits;
 pub mod chat;
 pub mod dense;
 pub mod dflash;
@@ -27,7 +28,9 @@ use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::reference::k09::{committed_state, GdpState};
 use sparkplug_core::reference::vision::{VisionEncoderConfig, VisionEncoderWeights};
 use sparkplug_core::telemetry::{DraftSource, Mode};
-use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, IdleWork, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
+use sparkplug_core::testing::{
+    AfterLaunch, CallFilter, DemandBackend, DemandMemory, Gate, IdleWork, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool,
+};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, RuntimeProfile, StatePool};
@@ -140,6 +143,12 @@ pub struct RigOptions {
     pub pictures: Option<(VisionEncoderConfig, VisionEncoderWeights, usize)>,
     /// `EngineConfig::picture_cache`.
     pub picture_cache: u64,
+    /// The router's flags, for the program and the engine. The tiny fixture's program keeps every route whatever they say.
+    pub router: RouterConfig,
+    /// The bytes of the pool's RAM tier; 0: none.
+    pub ram_tier: u64,
+    /// `--on-demand-kv`: the bytes of a chunk, and the positions of slots that can have memory at once.
+    pub on_demand: Option<(u64, u64)>,
 }
 
 impl Default for RigOptions {
@@ -188,6 +197,9 @@ impl Default for RigOptions {
             draft_rule: DraftRule::Greedy,
             pictures: None,
             picture_cache: EngineConfig::default().picture_cache,
+            router: RouterConfig::default(),
+            ram_tier: 0,
+            on_demand: None,
         }
     }
 }
@@ -201,6 +213,8 @@ pub struct Rig {
     pub gate: Gate,
     pub tokenizer: Tekken,
     pub recurrent_bytes: u64,
+    /// The books of the memory on demand, if the rig has it.
+    pub memory: Option<DemandMemory>,
 }
 
 pub fn rig() -> Rig {
@@ -228,22 +242,17 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = model_with_window(store.as_ref(), &RouterConfig::default(), o.window).unwrap();
+    let arch = model_with_window(store.as_ref(), &o.router, o.window).unwrap();
     let arch = match o.arch {
         Some(f) => f(arch),
         None => arch,
     };
     let geom = arch.state_geometry();
-    let mut shared = SharedBackend::new();
+    let shared = SharedBackend::new();
     if let Some((cfg, weights, max_patches)) = o.pictures {
         shared.0.lock().unwrap().open_pictures(cfg, weights, max_patches).unwrap();
     }
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
-    let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold));
-    let pool = match o.on_idle {
-        Some(work) => pool.on_idle(work),
-        None => pool,
-    };
     let mut ib = InterposedBackend::new(shared.clone());
     if let Some(f) = o.pause_on {
         ib = ib.pause_on(f);
@@ -273,7 +282,22 @@ pub fn rig_with(o: RigOptions) -> Rig {
         ib = ib.expert_ring(ring);
     }
     let gate = ib.gate.clone();
-    let backend: Box<dyn Backend> = Box::new(ib);
+    let (mut backend, memory): (Box<dyn Backend>, _) = match o.on_demand {
+        None => (Box::new(ib), None),
+        Some((chunk, positions)) => {
+            let position = geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64;
+            let backend = DemandBackend::new(ib, chunk, positions * position);
+            let memory = backend.memory();
+            (Box::new(backend), Some(memory))
+        }
+    };
+    // Through the backend that the engine has: its memory on demand is in the books of that one.
+    let pool = HostStatePool::new(geom, pool_cfg, backend.as_mut()).unwrap().with_policy(o.anchor_interval, o.fork_threshold);
+    let pool = SharedPool::new(if o.ram_tier > 0 { pool.with_ram_tier(o.ram_tier, backend.as_mut()).unwrap() } else { pool });
+    let pool = match o.on_idle {
+        Some(work) => pool.on_idle(work),
+        None => pool,
+    };
     let mut cfg = EngineConfig {
         max_context: o.max_context,
         max_prefill_rows: o.max_prefill_rows,
@@ -292,6 +316,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         engine_cpus: o.engine_cpus,
         draft_rule: o.draft_rule,
         picture_cache: o.picture_cache,
+        router: o.router,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {
@@ -303,7 +328,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
     let engine = Engine::open_with_drafter(cfg, parts, o.host).unwrap();
-    Rig { _gate_opens: OpenOnDrop(gate.clone()), engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes }
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes, memory }
 }
 
 impl Rig {
