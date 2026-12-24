@@ -87,6 +87,9 @@ class Fetch(unittest.TestCase):
         local = os.path.join(self.dir.name, REV, self.path)
         with open(local, "r+b") as f:
             f.write(b"XXXX")
+        # The clock of a file system can be too coarse to tell this write from the download a moment before.
+        stat = os.stat(local)
+        os.utime(local, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
         self.fetch()
         self.assertEqual(sum("/resolve/" in h for h in Hub.hits), 2)
         self.assertEqual(dataset.sha256_of(local), Hub.listed[self.path][1])
