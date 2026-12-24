@@ -4,7 +4,8 @@ Status: as built on `main` at `359a852`; what is specified and not built is in �
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Engine behaviour behind these surfaces:
 [ARCHITECTURE.md](ARCHITECTURE.md). Source tags: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
-One binary, `sparkplug`, with six subcommands: `serve`, `run`, `bench`, `convert`, `export-taps`, `doctor`. No web UI.
+One binary, `sparkplug`, with six subcommands: `serve`, `run`, `bench`, `convert`, `export-taps`, `doctor`. No web UI but the
+page of `serve --dashboard`, which shows and changes nothing (§6.15).
 
 ---
 
@@ -169,7 +170,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--expert-ring` | off | a prefill pass keeps the hidden activations of a few chunks of the experts' routes at a time instead of all of them ([CUDA_KERNELS.md](CUDA_KERNELS.md) K07): 622 MiB less scratch memory, the same tokens; W25 experts on the CUDA backend |
 | `--on-demand-kv` | off | the KV rows and indexer keys of a slot get their addresses at start-up and their memory when a request reaches them, in chunks of 2 MiB (CUDA virtual memory); a slot gives back what it does not keep for the prefix cache. The start then takes none of that memory: `doctor` and the memory plan in the log name what is reserved and what is taken, and a start may reserve more than the machine has. A request that finds no memory for its state gets 429 `memory_full` and ends alone, after idle slots have given up their cached prefixes. `/metrics` has what is reserved, what has memory now and the requests that found none (`kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes`, `kv_out_of_memory_total`). The tokens are the same either way; without effect unless the state is in device memory, and where the device has no such memory the state is allocated whole |
 | `--prefill-fp8 CLASSES` | `off` | **Lossy.** A prefill pass multiplies the named classes of matrices on the FP8 tensor core, with its activations rounded to E4M3 ([CUDA_KERNELS.md](CUDA_KERNELS.md) K04, "The FP8 path"). That is faster and it is another result: a prompt's state is no longer the one the default path computes, so the tokens may differ from a run without the flag, and a row prefilled is not the row a decode step would compute ([ARCHITECTURE.md](ARCHITECTURE.md) §7.2). `all`, `copy-free` (the three classes stored as MXFP8) or a list with commas of `gdp.wqkv_gate`, `gdp.o_proj`, `mlp.w1`, `mlp.w2`, `dsa.qkv_proj`, `dsa.o_proj`, `moe.latent_up`, `moe.shared.w1`, `moe.shared.w2`. Decode steps and every other matrix keep their code. Measured with `all` on the production artifact: a cold prefill 12.9 % shorter at 5,960 and at 8,139 tokens, the likelihood of text unchanged within 0.001 nat a token, 18 of 22 greedy answers with other tokens ([P1_P2_P3_PREP.md](P1_P2_P3_PREP.md) §2.11); the answers have not been judged by the evaluation harness. No copy of any weight; scratch of K + 16 bytes a row of the longest pass, 101 MB for `all` at 8,192 rows. `SPARKPLUG_PREFILL_FP8` sets the same. CUDA backend; the reference backend computes the same rounding |
-| `--vision` | off | take pictures in the messages of a request (§6.15): opens the image encoder of the artifact beside the model. An artifact without one is refused with exit code 3; `sparkplug convert` writes one that has it with `--vision` or `--vision-from` (§5). The memory plan counts the encoder as `vision`: 3.1 GiB of weights and, for pictures of the default size, 0.2 GiB of scratch memory. Without the flag nothing of the encoder is loaded, and a request with a picture is refused |
+| `--vision` | off | take pictures in the messages of a request (§6.16): opens the image encoder of the artifact beside the model. An artifact without one is refused with exit code 3; `sparkplug convert` writes one that has it with `--vision` or `--vision-from` (§5). The memory plan counts the encoder as `vision`: 3.1 GiB of weights and, for pictures of the default size, 0.2 GiB of scratch memory. Without the flag nothing of the encoder is loaded, and a request with a picture is refused |
 | `--vision-max-pixels N` | `1073296` | with `--vision`: the most pixels of a picture that the encoder is given, 1,036 x 1,036 unless said otherwise, which are 1,369 image tokens. A larger picture is scaled down, its proportions kept. `2371600`, 1,540 x 1,540, is all the encoder can take. The scratch memory and the time of the largest picture grow with it |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
@@ -183,6 +184,8 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
 | `--otlp-endpoint ADDR` | none | send a trace of each request to the OpenTelemetry collector at `HOST[:PORT]` or `http://HOST[:PORT][/BASE]`: OTLP over HTTP with JSON, port 4318, `POST /v1/traces`. No TLS: run a collector on the same machine and let that one use it. A collector that is slow or gone does not slow serving. Not with `--no-telemetry` |
+| `--dashboard` | off | serve a live page at `/dashboard`, and the figures behind it (§6.15): speed, pauses and their causes, requests, memory. It answers only to this machine, whatever `--host` says; with `--api-key` the figures need the key. One thread more, and nothing new in a step. Without it the server has none of these routes. Also `SPARKPLUG_DASHBOARD` |
+| `--dashboard-allow-other-machines` | off | with `--dashboard`: other machines may see the page too, as far as `--host` lets them reach the server, and whoever comes through a proxy on this one. The page goes over the network without encryption; without `--api-key`, `serve` warns that everybody sees it. Without `--dashboard` it exits 2. Also `SPARKPLUG_DASHBOARD_ALLOW_OTHER_MACHINES` |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
@@ -232,7 +235,7 @@ look at, `trace_out` and `port` first. The exit code is that of the first one th
 is the one `serve` would end with, and 0 when none does. `--json` prints one object: `ok`, `exit_code`,
 `version`, `git_sha`, and `checks`, each with `check`, `status`, `detail`, `advice` and `data`.
 
-**`--bundle FILE`** reads a diagnostic bundle instead (the crate `sparkplug-diag` writes them, no command does yet), on
+**`--bundle FILE`** reads a diagnostic bundle instead, which a server with `--dashboard` writes at `/debug/bundle` (§6.15), on
 any machine, and checks nothing of this one. It prints
 the state of the server that the bundle is from, what was wrong with it, the worst first, and how long its last
 steps took. The exit code is about the file: 0 if it can be read, whatever it says, 3 if it is damaged or no
@@ -262,7 +265,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 |---|---|---|
 | `-p`, `--prompt TEXT` | stdin if absent | the user message |
 | `--prompt-file FILE` | | read the user message from a file |
-| `--image FILE` | none | with `--vision`: a PNG or JPEG file that the message is about, in front of its text; may be given more than once. The limits of a file are those of §6.15. Not with `--raw` or `-i` |
+| `--image FILE` | none | with `--vision`: a PNG or JPEG file that the message is about, in front of its text; may be given more than once. The limits of a file are those of §6.16. Not with `--raw` or `-i` |
 | `--system TEXT` | none | system prompt |
 | `--raw` | off | no chat template: the token a text starts with (`<s>`; `<\|begin_of_text\|>` for Muse-Glimmer, `<\|endoftext\|>` for Qwen4), then the tokenised text |
 | `-i`, `--interactive` | off | multi-turn chat; each turn reuses the slot through the prefix cache (below). Not with `--raw` or `--json` |
@@ -633,14 +636,15 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | GET | `/openapi.json` | this contract as OpenAPI 3.1, the file [sdk/openapi.json](../sdk/openapi.json) |
 | POST | `/selfcheck` | the engine is asked for its known answers (§6.13) |
 
-Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
+Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` there are the routes of §6.15 besides, which are no part of
+`openapi.json`: they are for the page, and change with it.
 
 ### 6.1 `POST /v1/chat/completions` — request
 
 | Field | Type | Support | Notes |
 |---|---|---|---|
 | `model` | string | required | must be a served model name, else 404 `model_not_found` |
-| `messages` | array | required | roles `system`, `user`, `assistant`, `tool`, and `developer`, which counts as `system`; `content` is a string or an array of `{"type":"text","text":…}` parts (concatenated). With `serve --vision` a message of the user also has pictures (§6.15). Audio and file parts, and pictures without that flag → 400 `unsupported_content` |
+| `messages` | array | required | roles `system`, `user`, `assistant`, `tool`, and `developer`, which counts as `system`; `content` is a string or an array of `{"type":"text","text":…}` parts (concatenated). With `serve --vision` a message of the user also has pictures (§6.16). Audio and file parts, and pictures without that flag → 400 `unsupported_content` |
 | `max_tokens`, `max_completion_tokens` | integer | yes | default: remaining context |
 | `temperature` | number 0–2 | yes | default `--default-temperature` |
 | `top_p` | number (0, 1] | yes | |
@@ -692,6 +696,9 @@ says what is not allowed goes on from the full head.
 
 Validation happens before queueing: a prompt that renders to more than `max-context − 1` tokens is
 rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the remaining context.
+A message with `tool_calls` needs a `tool` message for each of them, also if the conversation ends there: otherwise 400
+`invalid_value`, `param` `messages` (Mistral's format only; §6.11 and §6.14 say it in the words of their APIs). `/tokenize`
+answers nothing and does not ask for them.
 
 ### 6.2 Response (non-streaming)
 
@@ -837,7 +844,7 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every
 role, tools, tool results, reasoning, settings present and absent, prefix messages and Unicode edge
-cases: `tests/golden/ttok`, 485 chat requests, of which 85 are refused, and 24 with pictures (§6.15), of which 2 are. `MistralV15` of
+cases: `tests/golden/ttok`, 485 chat requests, of which 85 are refused, and 24 with pictures (§6.16), of which 2 are. `MistralV15` of
 `sparkplug_server::template`, which lays out the prompts of `serve`, `run` and `bench`, must reproduce every
 pair exactly (test T-TOK, [SPEC.md](SPEC.md) §9). Where the server does otherwise on purpose is in
 [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.3. Two points are decided by that corpus rather than by this text: the
@@ -1181,7 +1188,7 @@ token is kept for this: a fingerprint is 28 bits of a hash that begins with a ra
 **Over the hours.** Whether the server still writes as it did at first is only to be seen at the same shape: so many streams,
 and windows with room for so many drafts (*K*). From these series, hold an hour of `decode_step_by_shape_seconds` and of
 `stream_gap_seconds` against an earlier one (`offset 1d`), as far back as Prometheus keeps its data. The live figures of
-`sparkplug-live` need no Prometheus. They divide the time since the server started into periods of ten minutes. For each shape
+`--dashboard` (§6.15) need no Prometheus. They divide the time since the server started into periods of ten minutes. For each shape
 whose steps took ten seconds of a period or more, a period has the tokens of all streams ÷ the time in these steps, and
 p50 and p99 of the gap between two pieces, right within 1 %. Steps that captured a graph are left out. `latency.stability` of a
 frame then has for each shape, from its second period on, each figure in its first period (`first`) and its latest (`now`),
@@ -1206,7 +1213,7 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 400 | `invalid_request_error` | `invalid_json` | body is not JSON, or breaks off before its end |
 | 400 | `invalid_request_error` | `invalid_value` | a field has the wrong type or range (`param` names it). Without a `param`: the model has no token for what the answer is held to, which can show in the middle of a stream |
 | 400 | `invalid_request_error` | `unsupported_parameter` | a field, or a value of one, that the server does not implement, such as a schema with a keyword it cannot enforce; unknown field with `--strict-requests` |
-| 400 | `invalid_request_error` | `unsupported_content` | audio or file content part, or a picture that the server does not take: any without `--vision`, and with it one behind a URL, in another file format or in another place (§6.15) |
+| 400 | `invalid_request_error` | `unsupported_content` | audio or file content part, or a picture that the server does not take: any without `--vision`, and with it one behind a URL, in another file format or in another place (§6.16) |
 | 400 | `invalid_request_error` | `context_length_exceeded` | rendered prompt does not fit; one whose length alone says so is not tokenised, and the message then gives the fewest tokens it can be (`prompt is at least … tokens`) |
 | 401 | `authentication_error` | `invalid_api_key` | missing or wrong bearer token |
 | 404 | `invalid_request_error` | `model_not_found` | `model` is not a served name |
@@ -1216,13 +1223,13 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed. Also a body that goes on although there is no room for more of it (`--max-body-bytes`), and needs longer than that for its rest, or than 30 s where `--client-timeout` is 0 |
 | 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes`; it is not read, and the connection is closed |
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
-| 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only), or the device has none for its KV rows (`--on-demand-kv`; the request may have begun, and ends alone), or the pictures of other requests take all the room there is for them (§6.15); `Retry-After: 5` |
+| 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only), or the device has none for its KV rows (`--on-demand-kv`; the request may have begun, and ends alone), or the pictures of other requests take all the room there is for them (§6.16); `Retry-After: 5` |
 | 500 | `server_error` | `internal_error` | bug |
 | 500 | `server_error` | `numeric_fault` | the logits of this request were not numbers. It ends alone: the server goes on, and checks its known answers at once (`--self-check`). The fourth within 5 minutes ends the server like a `device_fault` |
 | 500 | `server_error` | `device_fault` | CUDA fault, or an engine that hangs, fails or gives wrong answers; the server then exits with code 9 |
 | 500 | `server_error` | `self_check_failed` | `POST /selfcheck` found a wrong answer; the server then exits with code 9 |
-| 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining` |
-| 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than `--queue-timeout` allows |
+| 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining`; `Retry-After: 5` |
+| 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than `--queue-timeout` allows; `Retry-After: 5` |
 
 ### 6.10 `POST /v1/completions`
 
@@ -1290,8 +1297,12 @@ the function by itself. The model reads it as the result of a call without argum
 tools other than functions and namespaces of them, which it would have to run itself (`web_search`, …); `truncation: "auto"`.
 
 `status` is `completed`, or `incomplete` with `incomplete_details.reason` `max_output_tokens` when the
-budget or the context ended the answer; its last item is then `incomplete` too. An unfinished text or
-reasoning at the end of `input` is continued (Mistral's format only).
+budget or the context ended the answer; its last item is then `incomplete` too. A text or reasoning of the
+assistant at the end of `input` is continued (Mistral's format only), whatever its `status`: a client whose stream broke
+off sends back the items it has whole and asks for the rest.
+
+Every `function_call` needs its `function_call_output` before the assistant goes on, also at the end of `input` (Mistral's
+format only). Without it the answer is 400, in OpenAI's words: `No tool output found for function call c1.`
 
 A stream is events with a name and a `sequence_number`, and no `[DONE]`:
 
@@ -1351,7 +1362,7 @@ headers are ignored.
 | `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
 | `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks, and so it cannot stand between a `tool_use` and its `tool_result` there |
 | `system` | a string, or `text` blocks |
-| blocks of the user | `text`; `image` with `serve --vision` (§6.15): `"source": {"type": "base64", "media_type": …, "data": …}`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
+| blocks of the user | `text`; `image` with `serve --vision` (§6.16): `"source": {"type": "base64", "media_type": …, "data": …}`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, `is_error`), which come before the texts of their message and answer calls of the message before, all of them (Mistral's format only). An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
 | `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), `defer_loading` (see below), with or without `"type": "custom"` |
 | `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
@@ -1393,8 +1404,9 @@ at the top of the prompt, and those that a reference names are there twice.
 Blocks come in the order the model wrote them. Nothing is signed: `signature` is always the same word. The `id` of a
 `tool_use` is that of a call in §6.5, nine characters without a `toolu_` prefix. Arguments that are no JSON object come as
 `{"_invalid_json": "<what the model wrote>"}`. `stop_reason` is `stop_sequence` (with the one that matched),
-`max_tokens` (the budget or the context ended the answer; also if it has calls, of which the last may be cut short),
-`tool_use`, or `end_turn`.
+`max_tokens` or `model_context_window_exceeded` (the budget, or the context before it, ended the answer; also if it has
+calls, of which the last may be cut short), `tool_use`, or `end_turn`. A `max_tokens` for which the context has no room is
+no error: the answer can go on to the end of the context.
 
 With `"stream": true` the answer is the API's named events, and no `data: [DONE]`: `message_start` once the prompt is
 read (with the usage of the prompt), then per block `content_block_start`, `content_block_delta` (`thinking_delta` and a
@@ -1433,8 +1445,10 @@ sub-agents have it. What follows from that:
 **`count_tokens`** takes the same body and answers `{"input_tokens": N}`: the prompt laid out and tokenised as
 `/v1/messages` does it, however long, with nothing generated.
 
-**Errors** have the API's envelope on both paths, with the messages of §6.9. Only a prompt that does not fit is told so in
-Anthropic's words, `prompt is too long: 140213 tokens > 131072 maximum`: Claude Code reads them and sums its conversation up.
+**Errors** have the API's envelope on both paths, with the messages of §6.9. Four are in Anthropic's words, which Claude Code
+reads. After `prompt is too long: 140213 tokens > 131072 maximum` it sums its conversation up. For a `tool_use` without its
+`tool_result`, a `tool_result` without its `tool_use`, and an `id` that is there twice it says what is wrong with the
+conversation.
 
 ```json
 {"type": "error", "error": {"type": "invalid_request_error", "message": "`max_tokens` is required"}}
@@ -1448,13 +1462,55 @@ Anthropic's words, `prompt is too long: 140213 tokens > 131072 maximum`: Claude 
 | 413 | `request_too_large` | `request_too_large` |
 | 429 | `rate_limit_error` | `queue_full`, `memory_full`, with their `Retry-After` |
 | 500 | `api_error` | every 500 |
-| 529 | `overloaded_error` | the 503s: `not_ready`, `shutting_down`, `queue_timeout` |
+| 529 | `overloaded_error` | the 503s: `not_ready`, `shutting_down`, `queue_timeout`, with their `Retry-After` |
 
 A path below `/v1/messages` that the server does not have (`/v1/messages/batches`) is a 404 of §6.9.
 
 **Claude Code**: [CODING_AGENTS.md](CODING_AGENTS.md) has its variables, and what of it has been tried.
 
-### 6.15 Pictures
+### 6.15 The live page: `serve --dashboard`
+
+Off by default: without the flag every path here is a 404 `not_found`, and the server has no thread and no series for it. All
+routes are `GET`, and none changes anything. No answer has a prompt, an output or a token id in it; a request is a number, its
+counts and its times.
+
+| Path | Answer |
+|---|---|
+| `/dashboard` | the page, with `/dashboard/app.js`, `/dashboard/charts.js` and `/dashboard/app.css`. It needs nothing from elsewhere, and asks for the key if the server has one |
+| `/v1/telemetry/snapshot` | everything there is to know now, as JSON: load, speed, latency, pauses, requests, memory, warnings, and the series of `/metrics` |
+| `/v1/telemetry/stream` | the same as server-sent events: `hello` (a snapshot), then `frame` up to four times a second (`?hz=1` to `4`), `series`, `anomaly`, `done` for a request that has ended, and `bye` when the server ends |
+| `/v1/telemetry/history` | the last ten minutes by the second (`?res=1s`), or the last day by the minute (`?res=1m`) |
+| `/v1/telemetry/bottlenecks` | what keeps the server from being faster, worked out from its snapshot |
+| `/v1/telemetry/experts` | 404: nothing counts the experts yet |
+| `/debug/requests`, `/debug/requests/{id}` | the open requests and the last 256; one of them with what the engine did for it |
+| `/debug/memory`, `/debug/anomalies` | what the memory is for; the rules for the warnings, with their limits and values of now |
+| `/debug/config` | the settings in force. Of the key it says that there is one, and it names no path |
+| `/debug/bundle` | a diagnostic bundle for `doctor --bundle` (§2.1): the snapshot, the last ten minutes, the settings, `/metrics`, the last spans and what the kernel says of the machine. The report of `doctor` is not in it |
+| `/readyz` | 200 or 503, and why this server should get no requests |
+
+**Who may see it.** `/readyz` answers everybody, as `/healthz` does. The rest:
+
+| HTTP | `code` | Refused is |
+|---:|---|---|
+| 403 | `other_machine` | a connection that does not come from a loopback address, and a request with `Forwarded`, `Via`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`, which came through a proxy; unless `--dashboard-allow-other-machines` is given |
+| 403 | `cross_site_request` | what another website had the browser send: `Sec-Fetch-Site: cross-site`, or an `Origin` that is not the address in `Host` |
+| 403 | `host_not_allowed` | without `--api-key`: a `Host` that is a name other than `localhost`. A website can have its own name point at this machine (DNS rebinding), and would then read the figures through the browser of whoever visits it |
+| 401 | `invalid_api_key` | with `--api-key`: a request for figures without it. The four files of the page have none in them, and load without |
+
+**What viewers can cost.** At most eight streams are open at a time, and 32 other answers on their way; one more is 503
+`too_many_viewers` or `too_many_answers`, with `Retry-After`. One bundle is made at a time, the next is 429 `bundle_in_progress`. The
+figures are put together on a thread of their own, one answer at a time, not on those that serve the API. A viewer that reads too
+slowly misses frames, and `sparkplug_dashboard_frames_skipped_total` counts them; `sparkplug_dashboard_viewers` is how many streams are
+open. One that reads nothing is closed after `--client-timeout`. A server that stops says goodbye and closes what is left a quarter of a
+second later.
+
+`/metrics` has more series with the page: `sparkplug_memory_bytes`, `sparkplug_weights_component_bytes`, `sparkplug_anomaly_active`,
+`sparkplug_anomalies_total`, what the GPU reports (`sparkplug_gpu_…`), and the `process_…` series that Prometheus defines.
+
+The limits of the warnings are estimates, and none has been held against a GPU under load. The rules for a text that repeats itself
+(`output_…`) never fire: nothing gives them the tokens.
+
+### 6.16 Pictures
 
 With `serve --vision`, for NemoChonk-Nano and an artifact that has its image encoder (§5). A picture comes with the
 request. **The server never fetches one**: a URL that is not a `data:` URL is refused with 400 `unsupported_content`, and

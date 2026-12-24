@@ -124,7 +124,7 @@ impl ApiError {
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", MEMORY_FULL, message)
     }
 
-    /// 503: no slot was free for as long as the request may wait for one.
+    /// 503, with `Retry-After: 5` as the other two: no slot was free for as long as the request may wait for one.
     pub fn queue_timeout() -> ApiError {
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "queue_timeout", "the request waited too long for its turn; retry later")
     }
@@ -181,6 +181,8 @@ impl IntoResponse for ApiError {
             // Memory comes back with the end of an answer, or when somebody else lets go of it.
             StatusCode::TOO_MANY_REQUESTS if self.code == MEMORY_FULL => (header::RETRY_AFTER, "5"),
             StatusCode::TOO_MANY_REQUESTS => (header::RETRY_AFTER, "1"),
+            // Codex asks again in either case, but only for some seconds if nobody says when: too few for a restart.
+            StatusCode::SERVICE_UNAVAILABLE => (header::RETRY_AFTER, "5"),
             // What is left of the request is not read, so the connection is of no use for another.
             StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE => (header::CONNECTION, "close"),
             _ => return r,
@@ -232,7 +234,10 @@ mod tests {
         let header = |e: ApiError, name| e.into_response().headers().get(name).map(|v| v.to_str().unwrap().to_owned());
         assert_eq!(header(ApiError::queue_full(), header::RETRY_AFTER).as_deref(), Some("1"));
         assert_eq!(header(ApiError::memory_full("x"), header::RETRY_AFTER).as_deref(), Some("5"));
-        assert_eq!(header(ApiError::not_ready(), header::RETRY_AFTER), None);
+        for later in [ApiError::not_ready(), ApiError::queue_timeout(), ApiError::shutting_down()] {
+            assert_eq!(header(later, header::RETRY_AFTER).as_deref(), Some("5"));
+        }
+        assert_eq!(header(ApiError::internal("x"), header::RETRY_AFTER), None);
         assert_eq!(header(ApiError::invalid_api_key(), header::WWW_AUTHENTICATE).as_deref(), Some("Bearer realm=\"sparkplug\""));
         assert_eq!(header(ApiError::not_found(), header::WWW_AUTHENTICATE), None);
         for (e, close) in [(ApiError::request_timeout(), Some("close")), (ApiError::request_too_large(1), Some("close")), (ApiError::queue_full(), None)] {

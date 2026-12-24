@@ -50,6 +50,7 @@ is added behind them. `ENABLE_TOOL_SEARCH=false` puts all tools at the top.
 model = "nemochonk-nano"
 model_provider = "sparkplug"
 model_context_window = 131072
+model_auto_compact_token_limit = 100000
 web_search = "disabled"
 
 [model_providers.sparkplug]
@@ -57,6 +58,7 @@ name = "Sparkplug"
 base_url = "http://127.0.0.1:18001/v1"
 env_key = "SPARKPLUG_API_KEY"
 wire_api = "responses"
+stream_max_retries = 100
 ```
 
 ```bash
@@ -67,7 +69,9 @@ codex
 | Setting | What it changes |
 |---|---|
 | `web_search = "disabled"` | needed. Otherwise Codex sends OpenAI's own search tool with every request, and the server, which cannot search, refuses it |
-| `model_context_window` | needed for long work. With it Codex sums the conversation up in time; without it the turn ended with "Codex ran out of room in the model's context window" (at 40,000 tokens too) |
+| `model_context_window` | needed for long work: the context of the server. With it Codex sums the conversation up in time; without it the turn ended with "Codex ran out of room in the model's context window" (at 40,000 tokens too) |
+| `model_auto_compact_token_limit` | when Codex sums up. Without it that is at 90 % of the context, and an answer longer than the rest leaves a conversation that Codex cannot sum up by itself any more (see below) |
+| `stream_max_retries` | how often Codex asks again. Without it a full queue ended the turn after 6 requests in 5 s; with 100 it was still asking after 30 s, once a second, and then had its answer |
 | `wire_api = "responses"` | the only one that Codex has |
 
 Codex tries `chatgpt.com`, `ab.chatgpt.com`, `github.com` and `api.github.com` beside the server. With these lines it did not:
@@ -82,6 +86,30 @@ plugins = false
 
 It warns that it has no "model metadata" for the name and takes its defaults. The runs were not hurt by that.
 
+## When a conversation gets long, or breaks off
+
+Tried with both clients against the server with scripted answers, or against a stand-in that sends one error again and again:
+
+| What happens | Claude Code | Codex CLI |
+|---|---|---|
+| The prompt is longer than the context | sums the conversation up and goes on, in the same turn | the turn ends with "Codex ran out of room in the model's context window", and so does every later one. `/compact` in its terminal interface sums up, and the conversation goes on; `codex exec` has no such command |
+| The context ends before the answer does | asks for the rest, is told that the prompt is too long, sums up and goes on | the turn ends with "Incomplete response returned", and the next one as in the row above |
+| The connection breaks off within an answer | asks again | asks again. What it has whole of the answer is at the end of its request, and the server goes on from there |
+| The turn is interrupted, or the client is killed, while a tool runs | goes on with the next message | goes on with the next message |
+| The server is restarted | asks again for about 3 minutes | asks again; it had not given up after 6 minutes |
+| The queue is full | asks again for about 3 minutes, 11 times | asks again as often as `stream_max_retries` says |
+
+Codex gets out of the first two by itself only in a short conversation. After such a refusal it takes the context, less all
+the tokens of all requests so far, for the length of the conversation: soon that is nothing, and it sees no reason to sum
+up. So it has to do that in time, and the two settings above are for that.
+
+A server that was restarted has no conversation in its memory, so the first prompt of each is read anew. With
+`--ssd-cache` it is not.
+
+The request for the summary: Claude Code sends the conversation as it was, with other words at the end. 27,397 of its 28,557
+prompt tokens had been in the prompt before. Codex leaves the tools out, and they stand before the conversation: 4,623 of
+15,222. So the server reads the whole conversation once more, and that cannot be changed on its side.
+
 ## Known limits
 
 - Text only. A picture is refused, and so are the tools that Anthropic's or OpenAI's servers run.
@@ -91,6 +119,8 @@ It warns that it has no "model metadata" for the name and takes its defaults. Th
   nothing can be lost.
 - An answer that `max_tokens` cuts short: Claude Code asks for the rest by itself, Codex ends the turn with "Incomplete
   response returned, reason: max_output_tokens".
+- A request larger than `--max-body-bytes` (32 MiB) is refused with 413. Codex sends it 6 times and ends the turn, and so for
+  every later one. Claude Code sums the conversation up.
 - Within a conversation a prompt begins with what the turn before it had. In the runs of the task above only its last 8 to 118
   tokens were new with Claude Code, and its last 46 to 133 with Codex. Claude Code writes its own `Edit` calls anew in the
   history, so the rest of such a call is among them.

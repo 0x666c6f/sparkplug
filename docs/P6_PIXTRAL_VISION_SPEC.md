@@ -4,7 +4,7 @@ Status: **specification and CPU reference, checked on the published weights**
 ([§5.2](#52-on-the-published-weights)).
 The encoder also runs on the GPU, and `serve --vision` answers questions about pictures ([P6_VISION_GPU.md](P6_VISION_GPU.md)).
 [§9](#9-api-surface-proposal-unchanged-from-the-first-draft) and [§11](#11-next-stages) are the plan that was made before that;
-what was built is in [API_AND_CLI.md](API_AND_CLI.md) §6.15 and [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7.
+what was built is in [API_AND_CLI.md](API_AND_CLI.md) §6.16 and [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7.
 Priority: **below the c1 text north star**. Nothing here touches the text decode path ([§12](#12-impact-on-the-text-path)).
 Model rule: only checkpoints as their makers published them. The vision weights are unquantized BF16 and stay so.
 

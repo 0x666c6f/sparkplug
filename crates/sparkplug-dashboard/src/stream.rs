@@ -32,7 +32,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio::time::Instant;
 
 use crate::errors::ApiError;
-use crate::{header_name, Counters, Inner, Source, Subscription};
+use crate::{header_name, Counters, Inner, Subscription};
 
 /// Frames a second, at most.
 pub(crate) const FASTEST: u32 = 4;
@@ -41,19 +41,12 @@ pub(crate) const FASTEST: u32 = 4;
 const SLACK: Duration = Duration::from_millis(50);
 
 /// Opens the stream of a viewer, if there is a place for it.
-pub(crate) fn open(d: &Inner, hz: u32) -> Result<Response, ApiError> {
+pub(crate) fn open(d: &Arc<Inner>, hz: u32) -> Result<Response, ApiError> {
     let Ok(permit) = d.places.clone().try_acquire_owned() else { return Err(ApiError::too_many_viewers(d.access.viewers)) };
     d.counters.viewers.fetch_add(1, Relaxed);
     let place = Place { _permit: permit, counters: d.counters.clone() };
-    let viewer = Viewer {
-        src: d.src.clone(),
-        sub: d.src.subscribe(),
-        pace: Pace::new(hz),
-        wants_all: hz == FASTEST,
-        had: None,
-        turn: Turn::Hello { again: false },
-        place,
-    };
+    let viewer =
+        Viewer { page: d.clone(), sub: d.src.subscribe(), pace: Pace::new(hz), wants_all: hz == FASTEST, had: None, turn: Turn::Hello { again: false }, place };
     let headers = [
         (header::CONTENT_TYPE, "text/event-stream"),
         (header::CACHE_CONTROL, "no-store"),
@@ -91,7 +84,7 @@ enum Turn {
 }
 
 struct Viewer {
-    src: Arc<dyn Source>,
+    page: Arc<Inner>,
     sub: Subscription,
     pace: Pace,
     /// Whether it asked for every frame.
@@ -114,7 +107,7 @@ impl Viewer {
                     }
                     self.sub.frames.mark_unchanged();
                     // Only now: what happens in between comes twice, but nothing is missed.
-                    let snapshot = self.src.snapshot();
+                    let snapshot = self.page.ask(|src| src.snapshot()).await;
                     let frame = read::<Snapshot>(&snapshot).frame;
                     self.has_had(&frame);
                     self.turn = frame.end().map_or(Turn::News, Turn::Bye);

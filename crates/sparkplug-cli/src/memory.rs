@@ -93,25 +93,31 @@ pub fn step_size(arch: &dyn ModelArch, profile: ResolvedProfile, entries: u32, r
     (entries.min(arch.max_step_entries()).min(rows), rows)
 }
 
+/// What the engine sizes its scratch memory by, for `arch` in step programs of [`step_size`] `step`, in slots of
+/// `max_context` tokens.
+pub fn limits(arch: &dyn ModelArch, step: (u32, u32), e: &EngineArgs, p: &PoolArgs, max_context: u32) -> Limits {
+    let (entries, max_program_rows) = step;
+    let active_slots = p.max_concurrency.min(p.slots.max(1)).max(1);
+    let entries = e.step_batch.min(entries).clamp(1, active_slots);
+    // The largest window: the MTP drafter's or the host's.
+    let mut cfg = EngineConfig::default();
+    e.drafts.configure(&mut cfg, p.k_policy);
+    let k = arch.spec().max_k.max(cfg.host_drafts.max_k.min(arch.spec().max_window_k));
+    Limits { max_prefill_rows: p.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context }
+}
+
 impl Plan {
     /// Of the weights in `store`, run by `arch` in step programs of [`step_size`] `step`, in slots of
     /// `max_context` tokens, on a device whose kernels have `ring` for the experts of a prefill pass
     /// (`Backend::expert_ring`).
     pub fn new(store: &MmapStore, arch: &dyn ModelArch, step: (u32, u32), ring: Option<ExpertRing>, e: &EngineArgs, p: &PoolArgs, max_context: u32) -> Plan {
-        let (geometry, spec) = (arch.state_geometry(), arch.spec());
+        let geometry = arch.state_geometry();
         let (slots, record) = (p.slots.max(1), geometry.recurrent_bytes.max(1));
         let kv = geometry.kv_layers as u64 * max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
         // The records of the budget, those a prefill pass writes, and the empty one.
         let records = (p.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
-        let (entries, max_program_rows) = step;
-        let active_slots = p.max_concurrency.min(slots).max(1);
-        let entries = e.step_batch.min(entries).clamp(1, active_slots);
-        // The largest window: the MTP drafter's or the host's.
-        let mut cfg = EngineConfig::default();
-        e.drafts.configure(&mut cfg, p.k_policy);
-        let k = spec.max_k.max(cfg.host_drafts.max_k.min(spec.max_window_k));
-        let limits = Limits { max_prefill_rows: p.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context };
-        let control = control_bytes(active_slots, entries, p.max_prefill_rows);
+        let limits = limits(arch, step, e, p, max_context);
+        let control = control_bytes(p.max_concurrency.min(slots).max(1), limits.max_step_entries, p.max_prefill_rows);
         // As the engine plans it: with `--expert-ring` the ring stands where the hidden activations of every route of
         // a pass would.
         let mut scratch = arch.scratch_plan(&limits);

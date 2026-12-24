@@ -31,7 +31,7 @@ use crate::panics::caught;
 use crate::parser::Piece;
 use crate::prompt::{Conversation, Prompt};
 use crate::response_format::{hold, is_held};
-use crate::schema::{article, conversation, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
+use crate::schema::{article, conversation, unanswered, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::{self, Value};
 use crate::template::{is_media, Grammar};
 use crate::{guard, AppState};
@@ -422,9 +422,23 @@ struct History {
     tools: Vec<Declared>,
     /// The model is served with its image encoder.
     pictures: bool,
+    /// The `id` of each `tool_use`, and which of the messages it is in.
+    asked: Vec<(String, usize)>,
 }
 
 impl History {
+    /// Refuses a conversation in which a `tool_use` has no `tool_result`, as Anthropic does and in the words of its error:
+    /// Claude Code tells its user what to do about this one. A `tool_use` at the very end has an error of its own.
+    fn answered(&self) -> Result<(), ApiError> {
+        let missing = unanswered(&self.done);
+        let last = self.done.last().and_then(|message| message.get("role")?.as_str());
+        let Some(first) = missing.first().filter(|_| last != Some("assistant")) else { return Ok(()) };
+        let i = self.asked.iter().rev().find(|(id, _)| id == first).map_or(0, |(_, i)| *i);
+        let rule = "Each `tool_use` block must have a corresponding `tool_result` block in the next message.";
+        let message = format!("`messages[{i}]`: `tool_use` ids were found without `tool_result` blocks immediately after: {}. {rule}", missing.join(", "));
+        Err(ApiError::invalid_value("messages", message))
+    }
+
     fn push(&mut self, role: &str, content: Value) {
         self.done.push(object([("role", string(role)), ("content", content)]));
     }
@@ -648,7 +662,13 @@ impl History {
                     "the conversation ends with a message of the assistant, and the chat format of this model has no message that the model continues";
                 Err(ApiError::unsupported_parameter("messages", message))
             }
-            Some("assistant") => self.assistant(&at, content, last),
+            Some("assistant") => {
+                let before = self.done.len();
+                self.assistant(&at, content, last)?;
+                let calls = self.done[before..].iter().filter_map(|said| said.get("tool_calls")?.as_array()).flatten();
+                self.asked.extend(calls.filter_map(|call| Some((call.get("id")?.as_str()?.to_owned(), i))));
+                Ok(())
+            }
             Some("system") if i > 0 => self.instruction(&at, content, native),
             Some("system") => Err(part.wrong("role", "is \"system\": what a conversation begins with is the `system` of the request")),
             _ => Err(part.wrong("role", "must be \"user\" or \"assistant\"")),
@@ -860,6 +880,12 @@ fn renamed(mut e: ApiError) -> ApiError {
         ("`reasoning_effort`", "`thinking`"),
         ("`response_format`", "`output_config.format`"),
         ("`stop`", "`stop_sequences`"),
+        // As Anthropic says it: Claude Code knows both, and tells its user what to do.
+        (
+            "Unexpected tool call id in tool results",
+            "unexpected `tool_use_id` found in `tool_result` blocks: each `tool_result` block must have a corresponding `tool_use` block in the previous message",
+        ),
+        ("Duplicate tool call id in assistant message", "`tool_use` ids must be unique"),
     ] {
         e.message = e.message.replace(of_the_chat, own);
     }
@@ -914,6 +940,9 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
     let (count, native) = (messages.len(), limits.grammar.is_some());
     for (i, message) in messages.into_iter().enumerate() {
         history.message(i, message, i + 1 == count, native)?;
+    }
+    if !native {
+        history.answered()?;
     }
     let History { done, cache, mut tools, .. } = history;
     let mut fields = vec![("messages", Value::Array(done))];
@@ -977,11 +1006,12 @@ fn block_json(item: &Item) -> Json {
 
 /// `stop_reason` and `stop_sequence` of an answer that is over.
 ///
-/// An answer that its budget, or the context, cut short says `max_tokens` also if it has calls: the last of them
-/// may be half written, and a client runs the calls of an answer that says `tool_use`.
-fn stop_json(choice: &Choice) -> [(&'static str, Json); 2] {
+/// An answer that its budget, or the context, cut short says that also if it has calls: the last of them may be half
+/// written, and a client runs the calls of an answer that says `tool_use`. `to_the_end`: the context ends before the budget.
+fn stop_json(choice: &Choice, to_the_end: bool) -> [(&'static str, Json); 2] {
     let (reason, sequence) = match choice.turn.stop_string() {
         Some(stop) => ("stop_sequence", Some(stop)),
+        None if choice.cut_short && to_the_end => ("model_context_window_exceeded", None),
         None if choice.cut_short => ("max_tokens", None),
         None if choice.turn.tool_calls().next().is_some() => ("tool_use", None),
         None => ("end_turn", None),
@@ -1001,6 +1031,8 @@ struct Messages {
     /// Whether what the prompt has beyond the cache counts as written to it: the request asked for that
     /// ([`CacheControlHints::any`]), and leaves its prompt in the cache.
     writes: bool,
+    /// Whether `max_tokens` is more than the context has room for behind the prompt.
+    to_the_end: bool,
     /// Blocks of the stream that have begun.
     begun: usize,
     /// What the last of them is, while it is open.
@@ -1028,7 +1060,7 @@ impl Messages {
         let mut message = Json::object([("id", run.meta.id.as_str().into()), ("type", "message".into()), ("role", "assistant".into())]);
         message.insert("model", run.meta.model.as_str().into());
         message.insert("content", if whole { choice.turn.items.iter().map(block_json).collect::<Vec<_>>().into() } else { Json::Array(vec![]) });
-        let stop = if whole { stop_json(choice) } else { [("stop_reason", Json::Null), ("stop_sequence", Json::Null)] };
+        let stop = if whole { stop_json(choice, self.to_the_end) } else { [("stop_reason", Json::Null), ("stop_sequence", Json::Null)] };
         stop.into_iter().for_each(|(name, value)| message.insert(name, value));
         message.insert("usage", self.usage(&usage, if whole { usage.completion } else { 0 }));
         message
@@ -1103,7 +1135,7 @@ impl Shape for Messages {
 
     fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
         let usage = Json::object([("output_tokens", run.usage().completion.into())]);
-        event("message_delta", [("delta", Json::object(stop_json(&run.choices[0]))), ("usage", usage)], out);
+        event("message_delta", [("delta", Json::object(stop_json(&run.choices[0], self.to_the_end))), ("usage", usage)], out);
         event("message_stop", [], out);
     }
 
@@ -1134,9 +1166,10 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
     let Prompt { tokens, pictures, start, markup } = rendered;
 
+    let to_the_end = budget > s.engine().info().max_context - tokens.len() as u32;
     let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
-    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, begun: 0, open: None };
+    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, begun: 0, open: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })

@@ -130,7 +130,7 @@ sparkplug/
     ├── sparkplug-server/
     │   └── src/                     # lib.rs schema.rs template/ prompt.rs parser.rs response_format.rs stop.rs json.rs
     │                                # chat.rs completions.rs responses.rs tokenize.rs openapi.rs selfcheck.rs metrics.rs
-    │                                # conn.rs places.rs guard.rs inbox.rs outbox.rs errors.rs panics.rs pictures.rs
+    │                                # conn.rs aside.rs places.rs guard.rs inbox.rs outbox.rs errors.rs panics.rs pictures.rs
     ├── sparkplug-otlp/
     │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs headers.rs
     ├── sparkplug-cli/

@@ -198,12 +198,18 @@ All notable changes to this project are documented in this file. The format is b
   time lost by cause, the slowest stream against the median one, the time to the first token by what the cache had, and why the
   other tokens were read, in both reports and for `--compare`. The same seed sends the same requests. It judges no gate
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
+- `serve --dashboard`, off by default: a live page at `/dashboard` with the speed of the server, its pauses and their
+  causes, its requests, its memory and its warnings, and the figures behind it as JSON. It answers only to the machine it
+  runs on; `--dashboard-allow-other-machines` lets others see it, and with `--api-key` the figures need the key. No
+  prompt, output or token id is in it, and no viewer holds up a request or the end of the server. What it costs beside
+  steps on the GPU has not been measured ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
+- `/debug/bundle` of a server with `--dashboard` writes the diagnostic bundle that `sparkplug doctor --bundle` reads.
 - `serve --vision`, off by default: NemoChonk-Nano answers questions about pictures. They come with the request, in base64
   as PNG or JPEG files, in `/v1/chat/completions` and in `/v1/messages`; the server never fetches a URL. `run --vision
   --image FILE` asks about a file.
   `--vision-max-pixels` is the size above which a picture is scaled down, 1,036 x 1,036 unless said otherwise. The image
   encoder runs on the GPU between the decode steps of other requests, and the prefix cache tells pictures apart by their
-  pixels in every tier ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
+  pixels in every tier ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.16).
 - `sparkplug convert --vision` writes the image encoder into the artifact, and `--base FILE --vision-from DIR` adds it to
   an artifact that is there. Without them an artifact has the bytes it always had
   ([docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) §4.7).
@@ -311,6 +317,11 @@ All notable changes to this project are documented in this file. The format is b
   not `cold`, and has no `cold.*` metrics. Reports name this as `figures` 2, and
   `--compare` lists it as a difference to an older one ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4). The `windows` of a soak,
   in process too, count a request that was refused at first once, when it is answered.
+- Every 503 (`not_ready`, `queue_timeout`, `shutting_down`), and the 529 that `/v1/messages` makes of it, has
+  `Retry-After: 5`. Codex CLI asks again 30 times either way: that took 25 s without the header and 145 s with it
+  `[MEASURED-CPU]`.
+- `/v1/messages` ends an answer with `stop_reason: "model_context_window_exceeded"` where the context was over before
+  `max_tokens`, as Anthropic does. It said `max_tokens`.
 
 ### Fixed
 
@@ -555,6 +566,12 @@ All notable changes to this project are documented in this file. The format is b
   `max_tokens`, and another beginning in a stream that the client left.
 - `sparkplug bench --suite decode --warm-passes 0` reports no warm mean instead of 0 tok/s, and `--suite exactness` the mode
   that ran instead of always `speculative`.
+- A tool call without its result is refused at once on `/v1/messages`, `/v1/responses` and `/v1/chat/completions`
+  (Mistral's format), in the words of each API. It was answered as long as the assistant had not spoken again, and the
+  same conversation was refused from the next turn on. `/v1/messages` also says in Anthropic's words, which Claude Code
+  knows, that a `tool_result` has no `tool_use` or that an `id` is there twice.
+- `/v1/responses` goes on with a finished `message` or `reasoning` of the assistant at the end of `input` (Mistral's
+  format). Codex CLI sends it there when a stream broke off behind it, and the 400 ended its turn.
 
 ## [0.1.0] - 2026-12-22
 

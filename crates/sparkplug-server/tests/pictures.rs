@@ -1,4 +1,4 @@
-//! Pictures in requests (API_AND_CLI.md §6.15), of a model that is served with its image encoder: what they are in the
+//! Pictures in requests (API_AND_CLI.md §6.16), of a model that is served with its image encoder: what they are in the
 //! prompt in each API, what is refused, and that the answer is about the picture that was sent. The files themselves
 //! have their tests in `src/pictures.rs`.
 mod common;

@@ -296,9 +296,9 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · e
 | `crates/sparkplug-grammar` | Constrained decoding for JSON and JSON Schema: `response_format` and strict tools |
 | `crates/sparkplug-spec` | Speculative decoding policies and hybrid host drafter |
 | `crates/sparkplug-ssd-cache` | Optional SSD-backed prefix cache |
-| `crates/sparkplug-dashboard` | Live telemetry web dashboard (library; not mounted by `serve` yet) |
+| `crates/sparkplug-dashboard`, `sparkplug-live` | The live page of `serve --dashboard` and the figures behind it |
 | `crates/sparkplug-otlp` | OTLP trace export |
-| `crates/sparkplug-diag`, `sparkplug-live` | Diagnostic bundles, which `doctor --bundle FILE.tar.gz` reads, and live metrics (libraries; not used by `serve` yet) |
+| `crates/sparkplug-diag` | Diagnostic bundles: the page's `/debug/bundle` writes one, `doctor --bundle FILE.tar.gz` reads it |
 | `crates/sparkplug-eagle3` | EAGLE-3 drafter: grafting one onto an artifact (`convert --eagle3`), training shards (`export-taps`) |
 | `crates/sparkplug-tp`, `sparkplug-exl3`, `sparkplug-mxfp4s2`, `sparkplug-prune`, `sparkplug-shortlist`, `sparkplug-dualstream` | Version-2 / experimental tracks (TP2 RDMA, quantization, pruning, a two-stage LM head, dual-stream steps) |
 | `sdk/python` | Zero-dependency Python client (`sparkplug-client`) |
@@ -338,10 +338,10 @@ Measured numbers, each with its commit and the load of the machine: [docs/PERF_L
 
 - **Hardware target:** GPU kernels are built and tuned for **NVIDIA DGX Spark (GB10, `sm_121a`)**. Other CUDA architectures are not tested.
 - **Model scope:** End-to-end GPU inference is currently verified on `NemoChonk-Nano-95B-A7B` only. Additional architectures (dense GQA for Muse-Glimmer, Qwen4 MoE) are in CPU/spec stages.
-- **Pictures:** `serve --vision` takes PNG and JPEG pictures in base64, for an artifact that has the image encoder ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15). It is off by default, and how well the model answers about pictures has not been measured against anything.
+- **Pictures:** `serve --vision` takes PNG and JPEG pictures in base64, for an artifact that has the image encoder ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.16). It is off by default, and how well the model answers about pictures has not been measured against anything.
 - **Concurrency:** Up to 16 concurrent requests per instance (`--max-concurrency 1..=16`).
 - **Structured output:** `response_format` and tools with `strict: true` hold the answer to JSON Schema (Draft 7). A schema with a keyword that cannot be enforced, such as `pattern`, is refused with an error that names it ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.5). It has been tested on the CPU reference backend, not yet with a real model on the GPU.
-- **Libraries only:** The dashboard, live metrics, and diagnostic bundles are not wired into the server yet. `sparkplug doctor --bundle` reads a bundle; nothing in the program writes one.
+- **Live page:** `serve --dashboard` shows the server's speed, pauses, requests and memory at `/dashboard`, on the machine it runs on. It is off by default: what it costs beside GPU steps has not been measured yet. A server whose engine fails does not write a diagnostic bundle by itself.
 - **Weights not included:** Model weights are not distributed with this repository.
 
 ---

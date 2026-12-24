@@ -710,7 +710,7 @@ G-Q1 and G-Q2 still pass with it.
 | W25 calibration (Hessians, LDLQ) inside the converter | the W25 file is an input |
 | Quality-changing byte reductions (L6–L8) as defaults | available only behind the quality gates |
 | LoRA, fine-tuning, training | |
-| A web UI | by decision. `sparkplug-dashboard` is a page with the server's telemetry, a library that `serve` does not mount |
+| A web UI | by decision: nothing to chat with or to change the server by. `serve --dashboard` mounts a page that shows the server's telemetry, off by default ([API_AND_CLI.md](API_AND_CLI.md) §6.15) |
 | Windows, macOS, x86 hosts | |
 | Encrypted, compressed, streamed or partially downloaded artifacts | |
 | Decode throughput gates at contexts beyond the bench prompt | reported (§4.6) |

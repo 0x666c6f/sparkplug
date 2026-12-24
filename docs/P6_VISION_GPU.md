@@ -139,7 +139,7 @@ vision_encoder --weights <DIR> --time 532x532,1036x1036,1540x1540 --runs 3
 
 ## 6. A picture in a prompt
 
-What a user can send, the limits and the errors are in [API_AND_CLI.md](API_AND_CLI.md) §6.15. This is how it works inside.
+What a user can send, the limits and the errors are in [API_AND_CLI.md](API_AND_CLI.md) §6.16. This is how it works inside.
 A server without `--vision` runs none of it.
 
 ```

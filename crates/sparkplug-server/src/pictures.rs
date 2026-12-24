@@ -1,4 +1,4 @@
-//! Pictures in a request (API_AND_CLI.md §6.15): from the base64 of a file to what the image encoder reads. Only for
+//! Pictures in a request (API_AND_CLI.md §6.16): from the base64 of a file to what the image encoder reads. Only for
 //! an engine that has one open.
 //!
 //! A picture comes with the request. The server never fetches one: what a URL points to is the client's to read.

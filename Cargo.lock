@@ -859,14 +859,17 @@ dependencies = [
 name = "sparkplug-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "libc",
  "serde_json",
  "sparkplug-core",
  "sparkplug-cuda",
+ "sparkplug-dashboard",
  "sparkplug-diag",
  "sparkplug-eagle3",
  "sparkplug-format",
+ "sparkplug-live",
  "sparkplug-models",
  "sparkplug-otlp",
  "sparkplug-server",
