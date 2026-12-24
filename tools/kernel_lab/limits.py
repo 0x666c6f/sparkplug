@@ -528,15 +528,39 @@ def expert_batch(g, rows):
     return out
 
 
-def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
+K08_COLUMNS_ROWS = 600  # kPassRows of k08_columns.cu: beyond them W2 by column has its GEMM
+
+
+def w2_columns(g, rows, line, maxg, crowded, behind):
+    """`launch_columns` of k08_columns.cu: W2 by column, in items of 256 outputs of a route (`line`) or of two. crowded: the
+    kernel for a tensor that has tiles with many far rows. A long pass whose W1 (`behind`) is the GEMM of
+    k08_prefill.cu has `launch_columns_gemm`: items of 256 outputs of 64 routes, in windows of 256 columns, and one kernel
+    for any tensor."""
+    if rows > K08_COLUMNS_ROWS and behind.kernel == "k_expert_mxfp4_gemm<1>":
+        routes, columns, warps = 64, 256, 16
+        words = max(columns * 32 + routes * columns // 2, warps * 8 * 68) + columns // 32 * 64 + routes + K08_GEMM_CTL + 2 * (maxg + 1)
+        worst = (maxg + rows * g.top_k // routes) * (g.expert_latent // 256)
+        return launch("k_w2_columns_gemm", min(worst, g.sm_count), warps * 32, 4 * words, 4 * words)
+    steps, routes = (16, 1) if line else (32, 2)
+    kernel = f"k_w2_columns<{'0,4' if line else '1,2'},{int(crowded)}>"
+    smem = 4 * (2 * steps * 8 * 17 + 4 * 8 * 64 + maxg + 2) + routes * 8192 + 128 * steps * 2 + 2 * steps
+    held = g.sm_count * max(blocks_per_sm(compiled(kernel)["registers"], 128, smem), 1)
+    return launch(kernel, min(ceil_div(rows * g.top_k, routes) * (g.expert_latent // 256), held), 128, smem, smem)
+
+
+def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False, columns=0):
     """queue: k_expert_line's blocks take their items from a queue and hold the next one in a word of shared
     memory. Before 2c9914d each block had its items from the start. batch: k06_batch.cu may take the call.
+    columns: 1 or 2 (SPK_AUX_W2_*) for MXFP4 experts whose W2 is by column, which k08_columns.cu has kernels for, in the
+    same one shape.
     packed: MXFP4 experts with S2 planes (--packed-scales), whose kernels k08_s2.cu has for one shape. Records of
     MXFP4_S2 have them in every shape, and in another one the kernels for MXFP4 read the scales they kept."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
     check_experts("K06/K07" if fmt == W25 else "K08", g, 64 if fmt == W25 else 32)
     if packed and (n_mid, k_lat) != S2_SHAPE:
         raise DoesNotFit(f"K08 S2: experts [{n_mid}, {k_lat}] have no S2 planes")
+    if columns and (n_mid, k_lat) != S2_SHAPE:
+        raise DoesNotFit(f"K08: experts [{n_mid}, {k_lat}] have no W2 by column")
     s2 = packed or fmt == MXFP4_S2 and (n_mid, k_lat) == S2_SHAPE
     general = W25 if fmt == W25 else MXFP4
     maxg = min(g.experts, routes)
@@ -572,6 +596,8 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
             smem = 4 * (256 + 4 * 32 * nb * 4 + 8 * nb * 16 * tiles + groups)
             kernel = f"k_s2_wide<{fmt if stage == 1 else MXFP4},{stage}>" if s2 else f"k_expert<{general},{stage},{nb}>"
             out.append(launch(kernel, min(worst, g.sm_count * 8), 128, smem))
+    if columns:
+        out[1] = w2_columns(g, rows, lines, maxg, columns == 2, out[0])
     out.append(launch("k_expert_reduce", rows, 256, 4 * (k_lat + 8)))
     return out
 
@@ -585,8 +611,8 @@ def k07(g, rows):
     return experts(g, W25, rows, LINE_ROWS["k07"])
 
 
-def k08(g, rows, queue=True, packed=False, fmt=MXFP4):
-    return experts(g, fmt, rows, LINE_ROWS["k08"], queue, packed=packed)
+def k08(g, rows, queue=True, packed=False, fmt=MXFP4, columns=0):
+    return experts(g, fmt, rows, LINE_ROWS["k08"], queue, packed=packed, columns=columns)
 
 
 # ---- K09, K10 ---------------------------------------------------------------------------------------
@@ -919,6 +945,7 @@ STEP = (
         "k05 router": ("step", lambda g, n, w: k05(g, n * w, _each(n, w))),
         "k06 W25 experts": ("step", lambda g, n, w: k06(g, n * w)),
         "k08 MXFP4 experts": ("entries", lambda g, n, w: k08(g, n)),
+        "k08 W2 by column": ("entries", lambda g, n, w: k08(g, n, columns=1)),
         "k08 packed scales": ("entries", lambda g, n, w: k08(g, n, packed=True)),
         "k08 MXFP4_S2 experts": ("entries", lambda g, n, w: k08(g, n, fmt=MXFP4_S2)),
         "k09 gdp": ("window", lambda g, n, w: k09(g, w, n)),
@@ -945,6 +972,7 @@ PASS = {
     "k07 W25 experts, prefill": k07,
     "k07 through the ring": expert_ring,
     "k08 experts, prefill": k08,
+    "k08 W2 by column, prefill": lambda g, r: k08(g, r, columns=1),
     "k10 gdp, prefill": k10,
     "k11 append, prefill": lambda g, r: k11_append(g, r, from_ctl=False),
     "k11 top-k, prefill": lambda g, r: k11_topk(g, r, start=0),
@@ -1084,16 +1112,18 @@ def k09_table(g, rows):
 
 
 # The kernels of the experts add up a row's output in one of three orders (k06_experts.cu, at the top; those of k06_batch.cu,
-# k08_s2.cu and k08_prefill.cu keep the order of the kernel that they stand for). Beyond the rows of one, a launcher takes the next.
+# k08_s2.cu, k08_prefill.cu and k08_columns.cu keep the order of the kernel that they stand for). Beyond the rows of one, a launcher takes the next.
 SUMS = {
     **dict.fromkeys(("k_expert_line", "k_expert_batch_w1", "k_expert_batch_w2", "k_s2_line"), "line"),
     **dict.fromkeys(("k_expert", "k_s2_wide", "k_expert_mxfp4_gemm"), "tile"),
+    **dict.fromkeys(("k_w2_columns<0,4,0>", "k_w2_columns<0,4,1>"), "line"),
+    **dict.fromkeys(("k_w2_columns<1,2,0>", "k_w2_columns<1,2,1>", "k_w2_columns_gemm"), "tile"),
     "k_expert_gemm": "gemm",
 }
 
 
 def sums(launches):
-    return [SUMS[name] for x in launches if (name := x.kernel.partition("<")[0]) in SUMS]
+    return [SUMS[name] for x in launches if (name := x.kernel if x.kernel in SUMS else x.kernel.partition("<")[0]) in SUMS]
 
 
 def step_table(g, entries, window):

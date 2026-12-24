@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkplug_core::backend::{
-    Backend, Buf, BufSlice, DenseCall, Dev, DeviceCaps, ExpertRing, GraphId, KernelCall, MemClass, SpkDeviceInfo, SpkHeadArgs, SpkResidNormArgs, SpkS2Stats,
-    SpkWeight, StreamRead, EXACT_WINDOW_ROWS, SPK_HEAD_FULL, SPK_RN_READ_A, SPK_ROWS_ALL,
+    Backend, Buf, BufSlice, DenseCall, Dev, DeviceCaps, ExpertRing, GraphId, KernelCall, MemClass, SpkColumnsStats, SpkDeviceInfo, SpkHeadArgs,
+    SpkResidNormArgs, SpkS2Stats, SpkWeight, StreamRead, EXACT_WINDOW_ROWS, SPK_HEAD_FULL, SPK_RN_READ_A, SPK_ROWS_ALL,
 };
 use sparkplug_core::backend_v3::{V3Call, V3Op};
 use sparkplug_core::engine::{Engine, Event, GenerateRequest, Generation};
@@ -289,6 +289,9 @@ impl Backend for TapBackend {
     }
     fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> std::result::Result<Option<SpkS2Stats>, BackendError> {
         self.inner.s2_pack(experts, image, install)
+    }
+    fn w2_columns(&mut self, experts: &SpkWeight, image: Dev, image_bytes: u64) -> std::result::Result<Option<SpkColumnsStats>, BackendError> {
+        self.inner.w2_columns(experts, image, image_bytes)
     }
     fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> std::result::Result<bool, BackendError> {
         self.inner.prefill_fp8(scratch, bytes)

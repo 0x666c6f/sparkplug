@@ -18,8 +18,8 @@ that share operand decode share a file and templates), plus the residency probe'
 full account is [M1_NOTES.md](M1_NOTES.md).
 
 **As built (M2).** Families have grown files of their own since: K03 and K06 for the rows of several slots
-(`k03_batch.cu`, `k06_batch.cu`), K07 for its ring (`k07_ring.cu`), K08 for a prefill pass (`k08_prefill.cu`) and
-for packed scales (`k08_s2.cu`), K09 for
+(`k03_batch.cu`, `k06_batch.cu`), K07 for its ring (`k07_ring.cu`), K08 for a prefill pass (`k08_prefill.cu`),
+for W2 by column (`k08_columns.cu`) and for packed scales (`k08_s2.cu`), K09 for
 the decode step (`k09_decode.cu`, apart from the prefill kernels in `k10_prefill.cu`) and K13 for the Q2 screen
 (`k13_screen.cu`). The draft head's screen is `l1_draft_screen.cu`. `stream.cu` also
 holds the kernel that computes the CRC32C of device memory (`spk_rt_crc32c`), with which the loader checks
@@ -195,7 +195,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K05 | `spk_k_router_topk` | `k05_router.cu` | `k_router_gate`, `k_router_gate_rows`, `k_router_select`, `k_router_fill` |
 | K06 | `spk_k_w25_decode` | `k06_experts.cu`, `k06_batch.cu` | `k_expert_line`, `k_expert`, `k_expert_reduce`; from 5 rows `k_expert_batch_w1`, `k_expert_batch_w2` |
 | K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring` |
-| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_prefill.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; from 17 rows `k_expert_mxfp4_gemm`; packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
+| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_prefill.cu`, `k08_columns.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; from 17 rows `k_expert_mxfp4_gemm`; W2 by column: `k_w2_columns`, from 601 rows `k_w2_columns_gemm` (reordered by `spk_rt_w2_columns`: `k_columns_scales`, `k_columns_codes`); packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
 | K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; from 32 rows of one entry `k_dsa_scan_rows` |
@@ -794,8 +794,70 @@ shape of K07's kernel instead, one block of 24 warps an SM:
 - A layer of 5,960 rows, with a layer's real records, takes 17.8 ms against 91.0 `[MEASURED: the two kernels alone, by
   turns]`; from 17 rows on it is at least 1.59 times as fast. A decode step has more than 16 rows with many streams, and
   then runs it too.
+- These are figures of both stages over records as the artifact has them. With W2 by column, the default (below), W1 is
+  this kernel's and W2 has kernels of its own.
 - Records of another geometry, buffers that are not aligned to 16 bytes and more than 1,024 experts stay with
   `k_expert`; packed scales stay with their own kernels.
+
+**W2 by column (recipe `mxfp4`, on unless `--no-w2-columns`; `kernels/k08_columns.cu`).** W1 ends in a clamped
+ReLU², and about nine in ten of the 4,096 values it leaves in `h` are zero. A column of W2 whose `h` is zero adds
+nothing to `y`. A record holds W2 by row, 256 columns of one output to a line, so no line can be left out; by column,
+the 768 codes of a column are three lines that are read only if its `h` is not zero.
+
+- `Backend::w2_columns` reorders the experts when the engine starts, in device memory and in the place they have.
+  W1 stays, W2's codes are turned, and a part of 32,768 B of its E8M0 plane, that of a tile of 256 outputs, holds two
+  bits an exponent over a base a row, 8,704 B. A row whose exponents span more than 3 ("far") keeps them as bytes in a
+  list behind that, and a tile with more than 24 such rows ("crowded") keeps all of them as bytes. A record has the
+  size and the offsets it had, and there is no second copy: 53 MB of scratch are free again afterwards. The artifact
+  does not change. A tensor with an exponent of 0 or 255 would stay as it is.
+- `SpkWeight.aux` is then `SPK_AUX_W2_COLUMNS`, or `SPK_AUX_W2_CROWDED` for a tensor with crowded tiles. W1 is a kernel
+  above: `k_expert_line` for a step of up to 16 rows, `k_expert` for as few rows of a prefill, `k_expert_mxfp4_gemm` for
+  more. The W2 stage has two kernels:
+
+  | rows | kernel | bits of |
+  |---|---|---|
+  | a step's, up to 16 | `k_w2_columns<0, …>` | `k_expert_line` |
+  | a prefill's up to 16, and any 17 to 600 | `k_w2_columns<1, …>` | `k_expert`, `k_expert_mxfp4_gemm` |
+  | more than 600 | `k_w2_columns_gemm` | `k_expert`, `k_expert_mxfp4_gemm` |
+
+- `k_w2_columns<ORD, AH, CROWDED>` lists the active columns from `h` as W1 leaves it: nothing is predicted. The kernel that
+  also reads crowded tiles is 13 to 15 % slower on more than 16 rows `[MEASURED]`, so only the tensors that have some
+  take it.
+- The 16 K positions of its MMAs are not 16 neighbouring columns but a pack: the active columns of up to eight half
+  groups, one of each chain of sums. Column j of B is chain j's, with the `h` of its own columns and zeros elsewhere,
+  so one MMA does the work of eight. This needs an MMA to return the same bits wherever among the K positions its
+  products stand. Nothing specifies that. It held for 4,194,304 random sums, with infinities, NaN and subnormal
+  numbers among them `[MEASURED]`, and `tests/columns.rs` holds it on every device it runs on.
+- `k_w2_columns_gemm` leaves nothing out. In a long pass an expert has so many routes that hardly a column is zero in all
+  of them, and each route read apart would cost more than the zeros save. It has the shape of `k_expert_mxfp4_gemm`: one
+  block an SM, items from the stage's queue, a record's lines read once for up to 64 routes. An item is 256 outputs, so
+  that it reads whole lines, and its columns pass through a window of 256. It reads 25 KB of scales a record, not 98.
+- `h`, `y` and `out` have the bits of the kernels by row at every number of rows (`tests/columns.rs`: 1 to 4,096 rows, both
+  kinds of tensors), because the sums are taken in the same tree.
+- The drafter's experts are reordered too, but only with the trunk's: recipe `w25` is computed as before.
+- Only copies in device memory are reordered, never a mapped artifact, and they no longer have the CRC32C of the
+  artifact's sections. With `--packed-scales`, the tensors that are packed stay by row.
+- W2 of one call alone, against the kernels by row on the same experts, routes and `h` (90 % zeros), L2 flushed,
+  medians of 22, of 11 from 4,096 rows on `[MEASURED]`:
+
+  | rows | by row | by column | |
+  |---:|---:|---:|---:|
+  | 1 | 64.6 µs | 22.7 µs | −65 % |
+  | 3 | 171.9 µs | 39.1 µs | −77 % |
+  | 8 | 460.7 µs | 82.7 µs | −82 % |
+  | 16 | 912.3 µs | 147.6 µs | −84 % |
+  | 17 | 988.1 µs | 173.0 µs | −82 % |
+  | 32 | 1,522 µs | 266.4 µs | −83 % |
+  | 128 | 3,038 µs | 823.2 µs | −73 % |
+  | 512 | 4,119 µs | 3,036 µs | −26 % |
+  | 1,200 | 4,657 µs | 4,184 µs | −10 % |
+  | 4,096 | 6,456 µs | 5,706 µs | −12 % |
+  | 8,192 | 10,449 µs | 8,657 µs | −17 % |
+
+- In the model with 4-bit experts, against the build without it, medians of four pairs of servers in turn, decode tok/s
+  `[MEASURED]`: one stream 91.9 → 105.5 at K = 2 and 93.1 → 106.4 at the engine's K (+15 % and +14 %), four streams
+  173 → 221 (+27 %), eight streams 223 → 290 (+30 %; +26 to +32 % by pair). A cold prefill takes 1 to 2 % less time at
+  4,096, 8,192 and 32,768 tokens (−3.2 to +0.7 % by pair).
 
 **Packed scales (MXFP4-S2, `--packed-scales`, off; not run on the device yet).** Where the exponents
 of a row lie within 3 of the least one, a base and two bits a group say the same: 58,112 B of scales an

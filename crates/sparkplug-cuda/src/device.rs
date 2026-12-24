@@ -497,6 +497,19 @@ impl Device {
         Ok(Some(stats))
     }
 
+    /// W2 of MXFP4 experts [4096, 768] by column, the geometry its kernels are built for
+    /// (`kernels/k08_columns.cu`); `None` for any other tensor.
+    pub fn w2_columns(&mut self, experts: &SpkWeight, image: Dev, image_bytes: u64) -> Result<Option<SpkColumnsStats>, BackendError> {
+        if experts.format != TensorFormat::Mxfp4 as u32 || (experts.n, experts.k) != (4096, 768) {
+            return Ok(None);
+        }
+        let mut stats = SpkColumnsStats::default();
+        // SAFETY: the caller guarantees that the experts are its own to write and that `image` has
+        // `image_bytes`; the out pointer is valid.
+        self.check(unsafe { ffi::spk_rt_w2_columns(self.rt, experts, image as *mut c_void, image_bytes, &mut stats) }, "spk_rt_w2_columns")?;
+        Ok(Some(stats))
+    }
+
     /// The scratch of K04's FP8 path (`kernels/k04_fp8.cu`): `bytes` bytes at `scratch`, which stay the
     /// caller's. A call that carries `SPK_LINEAR_FP8` writes its activations there as operands.
     pub fn linear_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<(), BackendError> {

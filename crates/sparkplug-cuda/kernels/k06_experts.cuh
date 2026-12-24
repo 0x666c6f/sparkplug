@@ -9,6 +9,7 @@
 #ifndef SPARKPLUG_K06_EXPERTS_CUH
 #define SPARKPLUG_K06_EXPERTS_CUH
 #include "common.cuh"
+#include "sparkplug_columns.h"
 
 #ifndef SPK_L2HINT_K06
 #define SPK_L2HINT_K06 (SPK_L2_HINTS ? 2 : 0) /* spk_ld_weight: the code and scale lines of the line and batch kernels (common.cuh); G-L2, M2_NOTES.md §9 */
@@ -88,6 +89,7 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
     return spk_fail(rt, SPK_E_UNSUPPORTED, "%s: the input and h must be 4-byte aligned, y 8-byte aligned", what);
   const bool norm = (a->flags & 1u) == 0;
   SPK_REQUIRE(rt, !norm || (a->out && a->latent_norm_weight), "%s: null output or norm weight", what);
+  SPK_REQUIRE(rt, !spk_by_column(w) || (nm == 4096u && kl == 768u && ((uintptr_t)w.dev & 127u) == 0), "%s: these experts cannot have W2 by column", what);
   SPK_REQUIRE(rt, kl <= 8192u, "%s: latent width %u exceeds the reduction's shared memory", what, kl);
 
   ExpP p;

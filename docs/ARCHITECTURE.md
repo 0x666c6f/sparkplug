@@ -102,7 +102,8 @@ sparkplug/
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
     │   ├── include/                 # the whole C interface (§5): sparkplug_cuda.h, sparkplug_m2.h (the step graph),
-    │   │                            # sparkplug_s2.h (packed scales), sparkplug_vision.h (the image encoder)
+    │   │                            # sparkplug_s2.h (packed scales), sparkplug_columns.h (W2 by column),
+    │   │                            # sparkplug_vision.h (the image encoder)
     │   ├── shim/rt.cpp              # memory, registration, copies, graph capture; a kernel file only launches
     │   ├── kernels/                 # one .cu file or more for a kernel family (Kxx of CUDA_KERNELS.md); what they share
     │   │   │                        # is in .cuh files
@@ -113,6 +114,7 @@ sparkplug/
     │   │   ├── k06_experts.cu       k06_batch.cu        # K06, K07, K08
     │   │   ├── k07_ring.cu          k08_s2.cu           # --expert-ring; --packed-scales and format 22
     │   │   ├── k08_prefill.cu                           # K08 for the rows of a prefill pass
+    │   │   ├── k08_columns.cu                           # W2 of the trunk's MXFP4 experts by column
     │   │   ├── k09_decode.cu        k10_prefill.cu
     │   │   ├── k11_dsa.cu                               # K11, K12
     │   │   ├── k13_head.cu          k13_screen.cu
@@ -236,6 +238,7 @@ pub struct EngineConfig {
     pub telemetry: TelemetryConfig,// enabled: true, ring_capacity 16_384 spans (ADR-007)
     pub runtime_profile: RuntimeProfile, // Auto (default) | Moe | Dense (ADR-011)
     pub packed_scales: bool,       // default false: pack the scales of MXFP4 experts at start (ADR-013 §4)
+    pub w2_columns: bool,          // default true: recipe mxfp4, W2 of the experts by column (CUDA_KERNELS.md K08)
     pub dual_stream: bool,         // default true: routed experts beside the mixer (ADR-013 §3)
     pub engine_cpus: Option<CpuSet>, // default None: the cores of the engine thread (§4)
 }
@@ -323,6 +326,8 @@ pub trait BoundArch: Send {
     fn enable_dual_stream(&mut self) -> bool;
     /// Packs the scales of MXFP4 experts where they are (`--packed-scales`, ADR-013 §4).
     fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError>;
+    /// Stores W2 of the experts by column where they are, if the trunk's are MXFP4 (CUDA_KERNELS.md K08).
+    fn store_w2_columns(&mut self, backend: &mut dyn Backend) -> Result<W2Columns, ArchError>;
     /// Prefill calls of these classes ask for K04's FP8 path from now on (`--prefill-fp8`); returns those the program has.
     fn enable_prefill_fp8(&mut self, classes: PrefillFp8) -> PrefillFp8;
 }
@@ -507,6 +512,7 @@ pub trait Backend: Send {
     //   loading                     device_info, host_ptr, release, advise_read_mostly, stream_read, stream_copy, crc32c
     //   what the kernels take       max_window_rows, max_program_rows, expert_ring
     //   packed scales (ADR-013 §4)  s2_pack
+    //   W2 by column (K08)          w2_columns
     //   dense models (K15, K16)     has_dense_kernels, launch_dense
     //   draft trees                 has_tree_kernels, launch_tree
     //   Qwen4 MoE, Muse-Glimmer     supports_v3, launch_v3
@@ -588,7 +594,8 @@ the EAGLE-3 drafter's forms of K02 and of K03 and K04). `sparkplug_m2.h` beside 
 glue, the variants of levers L1, L2 and L4 and a test's view of K14's weights
 ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). `sparkplug_s2.h` adds one, `spk_rt_s2_pack`, which packs the
 scales of MXFP4 experts when a model is loaded
-([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4). Nothing else crosses the language line. All structs are plain
+([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4), and `sparkplug_columns.h` one, `spk_rt_w2_columns`,
+which then stores their W2 by column ([CUDA_KERNELS.md](CUDA_KERNELS.md) K08). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding. For those of `sparkplug_cuda.h`, `build.rs` emits
 `static_assert`s for every size and field offset against the Rust `#[repr(C)]` mirrors in
 `sparkplug-core::backend`. Unit tests hold the two of the step graph to theirs (`step_graph/glue.rs`), and of
@@ -632,7 +639,8 @@ typedef struct SpkWeight {
   uint64_t stride_bytes;
   uint64_t sub_offsets[4];
   uint64_t aux;                     /* by format. W25Q2: the WHT's sign mask. MXFP4_S2: byte of a record at which its
-                                     * S2 region begins. MXFP4: 0, or the address of the S2 planes of record 0 */
+                                     * S2 region begins. MXFP4: 0, or the address of the S2 planes of record 0, or
+                                     * 1: W2 is stored by column */
 } SpkWeight;
 
 /* SpkWeight.format: the TensorFormat values of WEIGHT_FORMAT.md §3.3 that kernels read. */

@@ -589,6 +589,14 @@ pub trait BoundArch: Send {
         let _ = backend;
         Ok(PackedScales::default())
     }
+    /// Stores W2 of the program's experts by column where they are (`Backend::w2_columns`), if the trunk has them in
+    /// MXFP4: K08 then leaves out what a zero multiplies, and computes the same bits. Called once, after
+    /// [`BoundArch::pack_scales`], whose tensors it leaves alone, and like that only before the first launch and
+    /// when the weights are copies of the engine's own.
+    fn store_w2_columns(&mut self, backend: &mut dyn Backend) -> Result<W2Columns, ArchError> {
+        let _ = backend;
+        Ok(W2Columns::default())
+    }
 }
 
 /// What [`BoundArch::pack_scales`] found and did.
@@ -604,6 +612,19 @@ pub struct PackedScales {
     pub w2_far: u64,
     /// The most such rows of W1 in one expert.
     pub most_w1_far: u32,
+}
+
+/// What [`BoundArch::store_w2_columns`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct W2Columns {
+    /// Tensors of MXFP4 experts the backend looked at, and those whose W2 is by column now. The others stay by row.
+    pub tensors: u32,
+    pub stored: u32,
+    /// The experts of all of them, their rows of W2 with exponents too far apart to pack, and the tiles of
+    /// 256 rows that are not packed because they have many of those.
+    pub experts: u64,
+    pub far_rows: u64,
+    pub crowded: u64,
 }
 
 #[cfg(test)]

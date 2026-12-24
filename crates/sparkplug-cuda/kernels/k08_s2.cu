@@ -579,7 +579,7 @@ SpkStatus launch_s2(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows) {
 
 bool spk_s2_takes(const SpkExpertArgs* a) {
   const SpkWeight& w = a->experts;
-  if (w.format != SPK_FMT_MXFP4_S2) return w.aux != 0; /* planes made at load: they are where `aux` says, or the call is wrong */
+  if (w.format != SPK_FMT_MXFP4_S2) return w.aux > 2u; /* planes made at load: they are where `aux` says, or the call is wrong. 1 and 2 are W2 by column (k08_columns.cu) */
   return has_shape(w) && (((uintptr_t)w.dev | w.stride_bytes | w.aux) & 127u) == 0;
 }
 

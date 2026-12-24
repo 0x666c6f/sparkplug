@@ -182,6 +182,11 @@ pub struct EngineConfig {
     /// when the engine starts (`BoundArch::pack_scales`). Without effect unless the weights are in
     /// device memory. The tokens are the same either way.
     pub packed_scales: bool,
+    /// W2 of MXFP4 experts by column (on unless `--no-w2-columns`): reordered in device memory when the
+    /// engine starts (`BoundArch::store_w2_columns`), so that K08 leaves out what a zero of W1's output
+    /// multiplies. Without effect unless the trunk's experts are MXFP4 and the weights in device memory.
+    /// The tokens are the same either way.
+    pub w2_columns: bool,
     /// Dual stream (ADR-013 §3; on unless `--no-dual-stream`): a step's MoE blocks run their
     /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
     /// either way.
@@ -225,6 +230,7 @@ impl Default for EngineConfig {
             telemetry: TelemetryConfig::default(),
             runtime_profile: RuntimeProfile::Auto,
             packed_scales: false,
+            w2_columns: true,
             dual_stream: true,
             engine_cpus: None,
             picture_cache: DEFAULT_PICTURE_CACHE,

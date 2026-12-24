@@ -246,6 +246,12 @@ fn experts(format: TensorFormat, rows: u32) -> SpkExpertArgs {
     }
 }
 
+/// MXFP4 experts whose W2 is stored by column.
+fn by_column(rows: u32) -> SpkExpertArgs {
+    let e = experts(Mxfp4, rows);
+    SpkExpertArgs { experts: SpkWeight { aux: SPK_AUX_W2_COLUMNS, ..e.experts }, ..e }
+}
+
 fn sparse_w2() -> SpkExpertArgs {
     let stride_bytes = 4096 * 768 / 2 + 4096 / 32 * 768;
     let e = experts(Mxfp4, 3);
@@ -427,6 +433,9 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_w25_prefill", words(&experts(W25Q2, 256)), vec!["k_expert_gemm", "k_expert_gemm", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 256)), vec!["k_expert_mxfp4_gemm", "k_expert_mxfp4_gemm", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&by_column(3)), vec!["k_expert_line", "k_w2_columns", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&by_column(256)), vec!["k_expert_mxfp4_gemm", "k_w2_columns", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&by_column(1024)), vec!["k_expert_mxfp4_gemm", "k_w2_columns_gemm", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4S2, 3)), vec!["k_s2_line", "k_s2_line", "k_expert_reduce"]),
         ("spk_m2_mxfp4_w2_sparse", words(&sparse_w2()), vec!["k_w2_sparse", "k_expert_reduce"]),
         ("spk_k_gdp_decode", words(&mixer()), vec!["k_gdp_step"]),
@@ -619,6 +628,10 @@ fn a_k08_pass_that_the_gemm_does_not_take_has_the_plain_kernel() {
         SpkExpertArgs { experts: small, ..e },
     ] {
         launches("spk_k_mxfp4_moe", &other, &["k_expert", "k_expert", "k_expert_reduce"]);
+    }
+    for rows in [256, 1024] {
+        let e = by_column(rows);
+        launches("spk_k_mxfp4_moe", &SpkExpertArgs { y: e.y + 8, ..e }, &["k_expert", "k_w2_columns", "k_expert_reduce"]);
     }
     let most = SPK_MAX_ENTRIES;
     launches("spk_k_mxfp4_moe", &experts(Mxfp4, most), &["k_expert_line", "k_expert_line", "k_expert_reduce"]);

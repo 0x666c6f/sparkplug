@@ -10,6 +10,8 @@
  * columns at a time, from the stage's queue. 5,960 rows of real routes, both stages and the reduction: 17.8 ms
  * against 91.0 (docs/CUDA_KERNELS.md, K08).
  *
+ * Of experts whose W2 is stored by column, W1 is computed here and W2 in k08_columns.cu, with the same bits.
+ *
  * Every sum keeps `k_expert`'s order, so a row has the same bits whichever kernel takes its pass:
  *   a scale group (32 columns) is two MMAs chained from zero, scaled into the row's sum;
  *   W1's sum runs over all groups; W2's four ranges of 1,024 columns are summed one by one, and their sums
@@ -342,7 +344,7 @@ SpkStatus spk_mxfp4_prefill(SpkRt* rt, const SpkExpertArgs* a) {
   ExpP p1, p2;
   SPK_TRY(expert_stages<X_MXFP4>(rt, a, "K08 mxfp4_moe", p1, p2));
   SpkStatus s = launch_mxfp4_gemm<1>(rt, p1);
-  if (s == SPK_OK) s = launch_mxfp4_gemm<2>(rt, p2);
+  if (s == SPK_OK) s = spk_by_column(a->experts) ? spk_columns_w2(rt, a, false, true) : launch_mxfp4_gemm<2>(rt, p2);
   if (s != SPK_OK) { /* W1's queue is W2's to set back; a capture that failed never runs */
     if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
     return s;

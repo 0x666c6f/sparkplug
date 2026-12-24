@@ -73,7 +73,8 @@ typedef struct SpkWeight {
   uint64_t sub_offsets[4];
   uint64_t aux;                     /* by format. W25Q2: the WHT's sign mask. MXFP4_S2: byte of a record at
                                      * which its S2 region begins (ADR-013 §4.2). MXFP4: 0, or the device
-                                     * address of the S2 planes of record 0 (sparkplug_s2.h) */
+                                     * address of the S2 planes of record 0 (sparkplug_s2.h), or 1 or 2:
+                                     * W2 is stored by column (sparkplug_columns.h) */
 } SpkWeight;
 
 /* SpkWeight.format: the TensorFormat values of WEIGHT_FORMAT.md §3.3 (M1). */

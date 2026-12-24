@@ -96,6 +96,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         (e.vision.vision, "--vision"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.packed_scales, "--packed-scales"),
+        (e.no_w2_columns, "--no-w2-columns"),
         (e.no_head_screen, "--no-head-screen"),
         (e.no_draft_screen, "--no-draft-screen"),
         (e.no_dual_stream, "--no-dual-stream"),
@@ -517,7 +518,7 @@ mod tests {
                      --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
                      --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --step-batch 2 \
                      --mtp-full-batch 3 --expert-ring --on-demand-kv --prefill-fp8 gdp.wqkv_gate,mlp.w2 --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
-                     --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000 --vision-cache-budget 3MiB";
+                     --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000 --vision-cache-budget 3MiB --no-w2-columns";
         let given: Vec<&str> = given.split_whitespace().collect();
         let cli = Cli::command();
         let flags = |command: &str| cli.find_subcommand(command).unwrap().get_arguments().filter_map(|a| a.get_long()).collect::<BTreeSet<_>>();

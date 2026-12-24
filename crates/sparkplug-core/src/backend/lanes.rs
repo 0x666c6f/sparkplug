@@ -216,7 +216,7 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
             let count = experts.bytes.checked_div(experts.stride_bytes)?;
             let (hidden, width, routes) = (experts.n as Bytes, experts.k as Bytes, rows as Bytes * top_k as Bytes);
             t.read(experts.dev, experts.bytes as Bytes);
-            if matches!(call, KernelCall::Mxfp4Moe(_)) {
+            if matches!(call, KernelCall::Mxfp4Moe(_)) && !matches!(experts.aux, SPK_AUX_W2_COLUMNS | SPK_AUX_W2_CROWDED) {
                 // S2 planes in the place of the W1 scales, or beside the tensor.
                 t.read(experts.aux, count as Bytes * experts.sub_offsets[2].saturating_sub(experts.sub_offsets[1]) as Bytes);
             }

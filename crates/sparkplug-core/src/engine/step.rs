@@ -41,7 +41,7 @@ use super::prefill::Turns;
 use super::window::Drafting;
 use super::*;
 use crate::arch::{
-    BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits, FP8_SCRATCH,
+    BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, W2Columns, WindowLimits, FP8_SCRATCH,
 };
 use crate::backend::{Backend, Dev, GraphCapture, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
@@ -117,6 +117,8 @@ pub(super) struct Runner {
     bytes: Vec<u8>,
     /// What `EngineConfig::packed_scales` did.
     packed_scales: PackedScales,
+    /// What `EngineConfig::w2_columns` did.
+    w2_columns: W2Columns,
     /// The numeric faults of the last while: too many end the engine.
     faults: Faults,
     /// `None` without an image encoder.
@@ -159,7 +161,10 @@ pub(crate) fn engine_thread(
         }
     };
     runner.publish_state(&sh);
-    sh.stat(|s| s.packed_scales = runner.packed_scales);
+    sh.stat(|s| {
+        s.packed_scales = runner.packed_scales;
+        s.w2_columns = runner.w2_columns;
+    });
     sh.set_health(Health::Ready);
     let _ = ready.send(Ok(()));
     let mut active: Vec<Active> = Vec::new();
@@ -573,6 +578,11 @@ impl Runner {
             Residency::Device if cfg.packed_scales => bound.pack_scales(backend.as_mut())?,
             _ => PackedScales::default(),
         };
+        // So does this.
+        let w2_columns = match weights.residency() {
+            Residency::Device if cfg.w2_columns => bound.store_w2_columns(backend.as_mut())?,
+            _ => W2Columns::default(),
+        };
         if cfg.dual_stream {
             bound.enable_dual_stream();
         }
@@ -632,6 +642,7 @@ impl Runner {
             graphs: HashMap::new(),
             bytes: vec![],
             packed_scales,
+            w2_columns,
             faults: Faults::default(),
             desk,
             _weights: weights,

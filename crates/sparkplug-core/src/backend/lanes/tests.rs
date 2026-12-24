@@ -260,6 +260,9 @@ fn the_scales_of_mxfp4_experts_are_read_from_their_planes() {
     let upd = Range { res: MEMORY, start: apart("upd"), end: apart("upd") + EXPERTS as u64 * 32 };
     let reads = |c: OwnedCall| touches(&c.as_call()).unwrap().reads.contains(&upd);
     assert!(reads(OwnedCall::Mxfp4Moe(args)) && !reads(OwnedCall::W25Decode(args)));
+    // Nor is it one for experts whose W2 is stored by column: such a call reads what one by row does.
+    let of = |aux| touches(&OwnedCall::Mxfp4Moe(SpkExpertArgs { experts: SpkWeight { aux, ..planes }, ..args }).as_call()).unwrap().reads;
+    assert!([SPK_AUX_W2_COLUMNS, SPK_AUX_W2_CROWDED].into_iter().all(|aux| of(aux) == of(0)));
 }
 
 fn emit(calls: &[OwnedCall], sink: &mut dyn Backend) -> Result<(), BackendError> {

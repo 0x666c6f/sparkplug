@@ -1072,11 +1072,11 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
     const bool batch = line_rows > kLineRows && spk_expert_batch_takes(a);
     if (a->flags & SPK_EXPERT_PREFILL) { /* a few rows of a prefill (K08): what more of them take, below */
       SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
-      SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));
+      SPK_TRY((spk_by_column(a->experts) ? spk_columns_w2(rt, a, false, false) : launch_stage<FMT, 2, 4>(rt, p2, what)));
       return spk_expert_reduce_launch(rt, a, p1.k);
     }
     SpkStatus s = batch ? spk_expert_batch(rt, a) : launch_line<FMT, 1>(rt, p1);
-    if (!batch && s == SPK_OK) s = launch_line<FMT, 2>(rt, p2);
+    if (!batch && s == SPK_OK) s = spk_by_column(a->experts) ? spk_columns_w2(rt, a, true, true) : launch_line<FMT, 2>(rt, p2);
     if (s != SPK_OK) { /* W1's queue is W2's to set back; a capture that failed never runs */
       if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
       return s;
@@ -1091,7 +1091,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
     return spk_mxfp4_prefill(rt, a); /* a prefill pass: k08_prefill.cu */
   } else {
     SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
-    SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));
+    SPK_TRY((spk_by_column(a->experts) ? spk_columns_w2(rt, a, false, false) : launch_stage<FMT, 2, 4>(rt, p2, what)));
   }
   return spk_expert_reduce_launch(rt, a, p1.k);
 }

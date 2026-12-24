@@ -423,6 +423,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
         self.inner.s2_pack(experts, image, install)
     }
+    fn w2_columns(&mut self, experts: &SpkWeight, image: Dev, image_bytes: u64) -> Result<Option<SpkColumnsStats>, BackendError> {
+        self.inner.w2_columns(experts, image, image_bytes)
+    }
     fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
         self.inner.prefill_fp8(scratch, bytes)
     }
@@ -727,6 +730,9 @@ impl<B: Backend> Backend for DemandBackend<B> {
     }
     fn encode_more(&mut self, rows: u32) -> Result<Option<Dev>, BackendError> {
         self.inner.encode_more(rows)
+    }
+    fn w2_columns(&mut self, experts: &SpkWeight, image: Dev, image_bytes: u64) -> Result<Option<SpkColumnsStats>, BackendError> {
+        self.inner.w2_columns(experts, image, image_bytes)
     }
     fn has_dense_kernels(&self) -> bool {
         self.inner.has_dense_kernels()

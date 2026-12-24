@@ -44,6 +44,7 @@ DEFAULTS = {
     "router_unpruned_blocks": [27],
     "no_router_pruning": False,
     "packed_scales": False,
+    "no_w2_columns": False,
     "no_head_screen": False,
     "no_draft_screen": False,
     "no_dual_stream": False,
