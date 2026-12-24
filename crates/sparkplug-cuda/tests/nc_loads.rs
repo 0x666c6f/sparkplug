@@ -72,6 +72,7 @@ fn only_weights_are_loaded_by_nc() {
         ("l1_draft_screen.cu", "cw pw"),
         ("l2_sparse_w2.cu", "codes scales"),
         ("stream.cu", "p"), // the reader of the bandwidth test
+        ("vision.cu", "weight"),
     ];
     let ordered = loads_of_the_header();
     let mut found = BTreeMap::<String, BTreeSet<String>>::new();

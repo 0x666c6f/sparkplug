@@ -184,6 +184,17 @@
     "stream.cu": {
       "k_stream_crc": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4100, "dynamic_smem": null},
       "k_stream_read": {"registers": 23, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 16, "dynamic_smem": null}
+    },
+    "vision.cu": {
+      "k_vis_attend": {"registers": 167, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_linear<0>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_linear<1>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_linear<2>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_linear<3>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_linear<4>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_linear<5>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_norm": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 48, "dynamic_smem": null},
+      "k_vis_unfold": {"registers": 18, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null}
     }
   }
 }
