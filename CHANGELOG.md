@@ -594,6 +594,10 @@ All notable changes to this project are documented in this file. The format is b
   also where its last records were lost. It was `failed` there.
 - `serve` says why its engine failed also where the device does not shut down within 10 seconds of the fault. The log had
   only that it did not.
+- `/debug/config` of `serve --dashboard`, and with it the settings in a diagnostic bundle, has every flag of `serve` with
+  what it was given or its default, under `flags`. It had a list written by hand, without `--vision`, `--vision-max-pixels`,
+  `--vision-cache-budget` and 33 more, and did not say so. A key, a path, an address or a name is only said to be
+  `"set"` ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
 - A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
   stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
   program ran although requests were there.

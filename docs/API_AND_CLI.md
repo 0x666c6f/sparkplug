@@ -1486,7 +1486,7 @@ counts and its times.
 | `/v1/telemetry/experts` | 404: nothing counts the experts yet |
 | `/debug/requests`, `/debug/requests/{id}` | the open requests and the last 256; one of them with what the engine did for it |
 | `/debug/memory`, `/debug/anomalies` | what the memory is for; the rules for the warnings, with their limits and values of now |
-| `/debug/config` | the settings in force. Of the key it says that there is one, and it names no path |
+| `/debug/config` | the settings in force, as the engine and the server have them, and under `flags` every flag of `serve` by its key in a configuration file (§1.1), with what it was given or its default. `null` is a flag that was not given and whose default is worked out at the start, or that has none. Of what may be a key, a path, an address or a name it says `"set"`, and nothing else |
 | `/debug/bundle` | a diagnostic bundle for `doctor --bundle` (§2.1): the snapshot, the last ten minutes, the settings, `/metrics`, the last spans and what the kernel says of the machine. The report of `doctor` is not in it |
 | `/readyz` | 200 or 503, and why this server should get no requests |
 

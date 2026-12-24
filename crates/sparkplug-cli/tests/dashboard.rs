@@ -179,6 +179,64 @@ fn the_page_shows_what_the_server_does() {
     assert!(weights["tensors"].as_u64().unwrap() > 0 && weights["integrity"]["matched_at_start"] == weights["tensors"], "{weights}");
 }
 
+/// Whoever asks a running server how it is set hears of every flag that `serve --help` has, whichever way it was given. Of what may
+/// be a key, a path, an address or a name it only says that there is one. The bundle has the same.
+#[test]
+fn the_settings_have_every_flag_of_serve_and_nothing_private() {
+    const PRIVATE: &str = "quokka-4711";
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join(PRIVATE);
+    std::fs::create_dir(&own).unwrap();
+    let (file, trace, cache) = (own.join("sparkplug.toml"), own.join("trace.jsonl"), own.join("cache"));
+    std::fs::write(&file, "[serve]\nvision_max_pixels = 784\ndefault_min_p = 0.25\n").unwrap();
+    let collector = format!("http://127.0.0.1:9/{PRIVATE}");
+    let srv = Server::start(&[
+        "--dashboard",
+        "--config",
+        s(&file),
+        "--trace-out",
+        s(&trace),
+        "--ssd-cache",
+        s(&cache),
+        "--ssd-cache-budget",
+        "1GiB",
+        "--otlp-endpoint",
+        &collector,
+        "--served-model-name",
+        "nemochonk-nano",
+        PRIVATE,
+    ]);
+    let (status, text) = srv.get("/debug/config");
+    assert_eq!(status, 200, "{text}");
+    let config: Value = serde_json::from_str(&text).unwrap();
+    let help = stdout(&run(&["serve", "--help"]));
+    let flags: Vec<String> = help.lines().filter_map(|l| Some(l.strip_prefix("      --")?.split([' ', '[']).next()?.replace('-', "_"))).collect();
+    assert!(flags.len() > 60 && flags.iter().any(|flag| flag == "vision_cache_budget"), "{flags:?}");
+    let missing: Vec<&String> = flags.iter().filter(|flag| config["flags"].get(flag.as_str()).is_none()).collect();
+    assert!(missing.is_empty(), "/debug/config does not name {missing:?}");
+    for (flag, value) in [
+        ("max_context", json!(1024)),
+        ("vision", json!(false)),
+        ("vision_max_pixels", json!(784)),
+        ("vision_cache_budget", json!(256 << 20)),
+        ("default_min_p", json!(0.25)),
+        ("ssd_cache_budget", json!(1 << 30)),
+        ("stream_granularity", json!("step")),
+        ("api_key", json!(null)),
+        ("ssd_cache", json!("set")),
+        ("trace_out", json!("set")),
+        ("otlp_endpoint", json!("set")),
+        ("served_model_name", json!(["set", "set"])),
+        ("artifact", json!("set")),
+        ("config", json!("set")),
+    ] {
+        assert_eq!(config["flags"][flag], value, "{flag}");
+    }
+    assert!(!text.contains(PRIVATE) && !text.contains(s(dir.path())), "{text}");
+    let bundle = sparkplug_diag::read(&bytes_of(&srv, "/debug/bundle")[..]).unwrap();
+    assert_eq!(String::from_utf8_lossy(bundle.part(part::CONFIG).unwrap()), text);
+}
+
 /// An address of this machine that is not its loopback, if it has a network.
 fn own_address() -> Option<IpAddr> {
     // Of a datagram socket this sends nothing: the system only picks the address that it would send from.

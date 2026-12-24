@@ -13,6 +13,7 @@ mod doctor;
 mod export_taps;
 mod fail;
 mod files;
+mod flags;
 mod interactive;
 mod memory;
 mod model;
