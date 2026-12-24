@@ -15,6 +15,11 @@ use super::k::K;
 use crate::fail::Fail;
 
 pub const SCHEMA: &str = "sparkplug.bench/1";
+/// What the figures of a run over HTTP mean, as a number that goes up when that changes ([`compare`] says so of two
+/// reports). 1, which no report names: the first token was the first with text, a first pass was cold whatever the server
+/// had cached, answers ended where the model did, `mean_accepted_tokens` was over the server's life, and the soak took
+/// two lengths of one answer with reasoning for two answers.
+const FIGURES: u64 = 2;
 
 /// What the gates of SPEC.md §10 are measured on: every number is this artifact's.
 const GATE_ARCH: &str = "nemochonk_nano";
@@ -596,6 +601,7 @@ pub fn build(run: &Run, sections: &[Section]) -> Value {
     let metrics: Map<String, Value> = sections.iter().flat_map(|s| s.metrics.iter().map(|(k, v)| (k.clone(), json!(v)))).collect();
     let mut r = Map::new();
     r.insert("schema".into(), json!(SCHEMA));
+    r.insert("figures".into(), json!(FIGURES));
     r.insert("suite".into(), json!(run.suite));
     run.stamp.onto(&mut r);
     let mem_total = sparkplug_core::telemetry::MemInfo::read().map(|m| m.total);
@@ -790,6 +796,12 @@ pub fn compare(old: &Value, new: &Value, against: &str) -> Comparison {
             differ(key, &find(&a, key), &find(&b, key));
         }
     }
+    if [old, new].iter().all(|r| r["target"]["kind"] == "url") && old["figures"] != new["figures"] {
+        differences.push(
+            "figures: over HTTP the two do not mean the same by TTFT and decode tok/s of a model that reasons, by a cold pass, by mean_accepted_tokens and by the violations of a soak (docs/API_AND_CLI.md §4)"
+                .into(),
+        );
+    }
     let comparable = old["mode"] == new["mode"] && old["suite"] == new["suite"];
     let (om, nm) = (metrics_of(old), metrics_of(new));
     let mut table = Table::new("", &["metric", "saved", "this run", "delta", "delta %"]);
@@ -967,6 +979,24 @@ mod tests {
         assert!(c.comparable);
         assert_eq!(c.json["deltas"]["decode.warm.decode_tok_s"]["delta_pct"], 23.0);
         assert!(!c.differences.iter().any(|d| d.starts_with("config.")), "no configuration to hold against: {:?}", c.differences);
+    }
+
+    /// The figures over HTTP meant something else before. In process they are what they were.
+    #[test]
+    fn a_report_from_before_a_figure_changed_is_not_compared_in_silence() {
+        let of = |kind: &'static str| {
+            let mut s = section("decode", "speculative", vec![]);
+            s.target.kind = kind;
+            build(&run("decode"), &[s])
+        };
+        let before = |kind: &'static str| {
+            let mut r = of(kind);
+            r.as_object_mut().unwrap().remove("figures").unwrap();
+            r
+        };
+        let says = |old: &Value, new: &Value| compare(old, new, "saved.json").differences.iter().filter(|d| d.starts_with("figures: ")).count();
+        assert_eq!((says(&before("url"), &of("url")), says(&of("url"), &of("url"))), (1, 0));
+        assert_eq!((says(&before("local"), &of("local")), says(&before("local"), &of("url"))), (0, 0));
     }
 
     #[test]

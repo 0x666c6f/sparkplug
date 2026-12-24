@@ -293,6 +293,16 @@ All notable changes to this project are documented in this file. The format is b
   they were; only tests give a table ([docs/ADRs/ADR-017-shared-paged-kv-pool.md](docs/ADRs/ADR-017-shared-paged-kv-pool.md), stage 1).
 - `prompt_cache_retention` has to be `in_memory` or a time such as `24h`, and `prompt_cache_key` a string. Anything else
   is refused with 400; it was ignored, or on `/v1/responses` accepted without effect.
+- `sparkplug bench` ends with exit code 8 when a gate was judged and failed, without `--gate` too. It printed FAIL and ended
+  with 0 unless `--gate` was given. A script that goes on after such a run has to accept 8, as `deploy/soak/soak.py` does.
+  `--gate` still asks for more: that a gate was judged and passed.
+- Some figures of `sparkplug bench --url` mean something else than before. TTFT is the time to the first token also where that
+  has no text, as with a model that reasons, and decode-only tok/s counts from there; it was the first token with text.
+  `decode` asks a sparkplug server for `ignore_eos`, so that every pass has `--max-tokens` tokens. `mean_accepted_tokens` is
+  of the steps of the run and not of the server's life. A first pass whose prompt came from the prefix cache is `first` and
+  not `cold`, and has no `cold.*` metrics. Reports name this as `figures` 2, and
+  `--compare` lists it as a difference to an older one ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4). The `windows` of a soak,
+  in process too, count a request that was refused at first once, when it is answered.
 
 ### Fixed
 
@@ -530,6 +540,13 @@ All notable changes to this project are documented in this file. The format is b
   its own empty files were there.
 - `run --backend shadow --ssd-cache` that ends with a comparison out of tolerance deletes what it has saved in the SSD
   prefix cache. The engine saves whenever it is idle, so a chat had left most of its state there.
+- `sparkplug bench --suite soak --url` no longer takes two lengths of one answer for two answers when the model reasons. An
+  answer of 12 tokens that was cut within its reasoning was compared with one of 24 as if its reasoning had ended there.
+  Reasoning and content are compared apart now, to the last character where both answers are whole. So it finds what it
+  missed: an answer that is shorter than it was, one that ends for another reason, a `finish_reason` `length` before
+  `max_tokens`, and another beginning in a stream that the client left.
+- `sparkplug bench --suite decode --warm-passes 0` reports no warm mean instead of 0 tok/s, and `--suite exactness` the mode
+  that ran instead of always `speculative`.
 
 ## [0.1.0] - 2026-12-22
 

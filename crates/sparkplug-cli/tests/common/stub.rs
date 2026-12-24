@@ -13,6 +13,7 @@
 //! With [`Options::one_engine`] a prompt holds up the streams that write, as on an engine of one thread, and
 //! prompts are cached with a checkpoint at every 64th token. Its `/metrics` then say both.
 #![allow(dead_code)]
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -38,6 +39,8 @@ pub enum Fault {
     IgnoresStop,
     /// A request's own K is ignored.
     IgnoresK,
+    /// `stream_options.include_usage` is ignored.
+    NoUsage,
     /// Every chat completion is a 500.
     Broken,
     /// Every one after this many.
@@ -61,6 +64,12 @@ pub struct Options {
     /// Time before the first token, per prompt token.
     pub prompt_token_delay: Duration,
     pub api_key: Option<&'static str>,
+    /// A prompt that comes again is restored from a prefix cache, in whole blocks of 64 tokens.
+    pub prefix_cache: bool,
+    /// The first token of every answer has no text, as the mark that opens the reasoning of a model.
+    pub marked: bool,
+    /// Decode steps of one token each that the server ran before its first request here.
+    pub past_steps: u64,
     pub fault: Fault,
     /// Prompts and tokens take turns, and prompts are cached.
     pub one_engine: bool,
@@ -77,6 +86,9 @@ impl Default for Options {
             token_delay: Duration::ZERO,
             prompt_token_delay: Duration::ZERO,
             api_key: None,
+            prefix_cache: false,
+            marked: false,
+            past_steps: 0,
             fault: Fault::None,
             one_engine: false,
         }
@@ -122,6 +134,7 @@ pub struct Counters {
     pub active: AtomicUsize,
     pub max_active_seen: AtomicUsize,
     unstable: AtomicU64,
+    seen: Mutex<HashSet<String>>,
 }
 
 pub struct Stub {
@@ -313,7 +326,12 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
         read_on_the_engine(o, c, tokens(messages))
     } else {
         std::thread::sleep(o.prompt_token_delay * p as u32);
-        0
+        let again = o.prefix_cache && !c.seen.lock().unwrap().insert(messages.to_string());
+        if again {
+            p / 64 * 64
+        } else {
+            0
+        }
     };
     let tools = v["tools"].as_array().is_some_and(|t| !t.is_empty());
     let (mut pieces, mut finish) = (answer(messages, v["temperature"].as_f64().unwrap_or(1.0), v["seed"].as_u64().unwrap_or(0), max_tokens, salt), "length");
@@ -336,6 +354,9 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
             used += piece.len();
         }
         (pieces, finish) = (kept, "stop");
+    }
+    if let (true, Some(first)) = (o.marked, pieces.first_mut()) {
+        first.clear();
     }
     let mut completion = pieces.len() as u64;
     if o.fault == Fault::Overcount {
@@ -370,6 +391,13 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
     let gone = |c: &Counters| {
         c.disconnects.fetch_add(1, Ordering::SeqCst);
     };
+    // A sparkplug server sends the role with the first token, others as soon as they have the request.
+    let with_the_role = o.residency.is_some();
+    let mut turns = Turns { c, last: None };
+    let mut turn = || if o.one_engine { turns.token(o.token_delay) } else { std::thread::sleep(o.token_delay) };
+    if with_the_role {
+        turn();
+    }
     if send(s, chunk(json!({"role": "assistant", "content": ""}), Value::Null).to_string()).is_err() {
         return gone(c);
     }
@@ -379,19 +407,19 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
             return gone(c);
         }
     }
-    let mut turns = Turns { c, last: None };
-    for piece in &pieces {
-        if o.one_engine {
-            turns.token(o.token_delay);
-        } else {
-            std::thread::sleep(o.token_delay);
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 || !with_the_role {
+            turn();
+        }
+        if piece.is_empty() {
+            continue;
         }
         if send(s, chunk(json!({"content": piece}), Value::Null).to_string()).is_err() {
             return gone(c);
         }
     }
     let mut tail = vec![chunk(json!({}), json!(finish)).to_string()];
-    if v["stream_options"]["include_usage"].as_bool().unwrap_or(false) {
+    if v["stream_options"]["include_usage"].as_bool().unwrap_or(false) && o.fault != Fault::NoUsage {
         tail.push(json!({"id": "chatcmpl-stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [], "usage": usage}).to_string());
     }
     if o.fault != Fault::NoDone {
@@ -446,12 +474,15 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
         ("GET", "/metrics") if o.residency.is_some() => {
             let n = |counter: &AtomicU64| counter.load(Ordering::SeqCst);
             let (all, exact, steps, drafted) = (n(&c.completions), n(&c.exact), n(&c.steps), [n(&c.drafted[0]), n(&c.drafted[1])]);
+            // 2.25 tokens a step of these requests, and one of those before them: the gauge is over all.
+            let all_steps = o.past_steps + steps;
+            let mean_a = (o.past_steps as f64 + 2.25 * steps as f64) / all_steps.max(1) as f64;
             let (k0, spec, lossy) = if o.lossy { (0, 0, all) } else { (exact, all - exact, 0) };
             let text = format!(
                 "# TYPE sparkplug_build_info gauge\nsparkplug_build_info{{version=\"0.1.0\",git_sha=\"0a1b2c3d4e5f\",arch=\"nemochonk_nano\"}} 1\n\
                  # TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
                  sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} {lossy}\n\
-                 sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\nsparkplug_decode_step_seconds_count {steps}\n\
+                 sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens {mean_a}\nsparkplug_decode_step_seconds_count {all_steps}\n\
                  sparkplug_mtp_drafted_total{{position=\"0\"}} {}\nsparkplug_mtp_drafted_total{{position=\"1\"}} {}\n\
                  sparkplug_mtp_accepted_total{{position=\"0\"}} 0\nsparkplug_mtp_accepted_total{{position=\"1\"}} 0\n\
                  sparkplug_router_routes_total {}\nsparkplug_router_rows_total {}\n",

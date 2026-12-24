@@ -8,13 +8,14 @@
 use std::io::Write;
 use std::time::Instant;
 
-use serde_json::{json, Value};
+use serde_json::json;
 use sparkplug_core::backend::Backend;
 use sparkplug_cuda::CudaBackend;
 use sparkplug_format::reader::{MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 
+use crate::bench::report::{Cmp, Criterion, Gate};
 use crate::cli::{BenchArgs, Residency};
-use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, OK, USAGE};
+use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, USAGE};
 
 /// The load-time budget of the residency stage (WEIGHT_FORMAT.md §7.5).
 const LOAD_BUDGET_S: f64 = 1.2;
@@ -27,7 +28,8 @@ fn gbps(bytes: u64, s: f64) -> f64 {
     }
 }
 
-pub fn run(a: BenchArgs) -> Result<u8> {
+/// The suite, up to G-C0 as it judged it.
+pub fn run(a: BenchArgs) -> Result<Gate> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite residency needs an artifact"))?;
     let t = Instant::now();
     let mut backend = CudaBackend::new().map_err(|e| Fail::new(DEVICE_UNSUPPORTED, format!("CUDA backend: {e}")))?;
@@ -168,9 +170,6 @@ pub fn run(a: BenchArgs) -> Result<u8> {
     if let Some(path) = &a.report {
         std::fs::write(path, serde_json::to_string_pretty(&report).unwrap_or_default()).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;
     }
-    let report: Value = report;
-    if a.gate && report["gate_g_c0"] != true {
-        return Err(Fail::new(crate::fail::GATE_FAILED, "gate G-C0 failed"));
-    }
-    Ok(OK)
+    let within = Criterion::new("residency tiers that load within it", fits.len() as f64, Cmp::AtLeast, 1.0, "");
+    Ok(Gate::new("G-C0", format!("the artifact loads in {LOAD_BUDGET_S} s"), vec![within]))
 }

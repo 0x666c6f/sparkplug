@@ -328,7 +328,7 @@ def bench(words):
     report = {"requests": requests, "tokens": 16 * requests, "invariant_checks": 5 * requests, "drift_pct": -0.5, "scenarios": {}}
     report.update(errors=2 * bad, error_lines=["stream 7: cut off"] * bad, invariant_violations=int(bad), violation_lines=["a token twice"] * bad)
     Path(given["--report"]).write_text(json.dumps(report), encoding="utf-8")
-    return 0
+    return 8 if bad else 0
 
 
 if __name__ == "__main__":

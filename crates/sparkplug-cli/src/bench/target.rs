@@ -73,6 +73,9 @@ pub struct Remote {
     /// `x_sparkplug.mtp_k`: the K a sparkplug server runs a request at that names none, or `auto` where
     /// its engine chooses. `None` for any other server.
     pub k: Option<K>,
+    /// It names itself a sparkplug server (`x_sparkplug`): it knows `ignore_eos`, and the first event of its stream,
+    /// which has the role and no text, comes with the first token.
+    pub sparkplug: bool,
     /// How long one request may stay silent.
     pub timeout: Duration,
     /// `x_sparkplug.max_concurrency`: requests that a sparkplug server decodes at once.
@@ -135,15 +138,9 @@ impl Remote {
             judged: !reference,
         };
         let sparkplug = x.is_object();
-        let mut server = Remote {
-            ep,
-            model,
-            info,
-            max_context: entry["max_model_len"].as_u64(),
-            k: K::from_json(&x["mtp_k"]),
-            timeout: Duration::from_secs(600),
-            max_concurrency: x["max_concurrency"].as_u64(),
-        };
+        let (max_context, k, timeout) = (entry["max_model_len"].as_u64(), K::from_json(&x["mtp_k"]), Duration::from_secs(600));
+        let max_concurrency = x["max_concurrency"].as_u64();
+        let mut server = Remote { ep, model, info, max_context, k, sparkplug, timeout, max_concurrency };
         if sparkplug {
             server.info.git_sha = server.metrics().as_deref().and_then(built_from);
         }
@@ -246,6 +243,14 @@ pub fn mean_active_k_between(before: Option<&str>, after: Option<&str>) -> Optio
     mean_active_k(count("sparkplug_router_routes_total")?, count("sparkplug_router_rows_total")?)
 }
 
+/// The tokens a decode step committed on average between two scrapes. What a server exports is the mean over all the
+/// steps it ever ran (`mean_accepted_tokens`), those of other requests included.
+pub fn mean_a_between(before: Option<&str>, after: Option<&str>) -> Option<f64> {
+    let of = |text: &str| Some((metric(text, "sparkplug_mean_accepted_tokens")?, metric(text, "sparkplug_decode_step_seconds_count")?));
+    let ((mean, steps), (mean_before, steps_before)) = (of(after?)?, before.and_then(of).unwrap_or_default());
+    (steps > steps_before).then(|| (mean * steps - mean_before * steps_before) / (steps - steps_before))
+}
+
 /// The modes of the requests a server finished between two scrapes of its `/metrics`, each once; none
 /// for a server that does not count requests by mode.
 pub fn modes_between(before: Option<&str>, after: Option<&str>) -> Vec<String> {
@@ -278,6 +283,9 @@ pub struct Pass {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub ttft_s: f64,
+    /// No event of a stream over HTTP said when the first token came, as when all it had was a token without text:
+    /// `ttft_s` is then the time to the end of the answer.
+    pub ttft_unseen: bool,
     pub total_s: f64,
     /// Client-side gap between consecutive token events, µs.
     pub gap: Quantiles,
@@ -361,6 +369,7 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
         cached_tokens: cached as u64,
         completion_tokens: n,
         ttft_s: ttft.map_or(total_s, |d| d.as_secs_f64()),
+        ttft_unseen: false,
         total_s,
         gap: gaps.summary(),
         itl: Some(t.itl),
@@ -382,20 +391,28 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
 }
 
 /// Whether a streamed delta carries generated text: content, reasoning or a tool call. The role
-/// chunk does not — some servers send it before the first token exists.
+/// chunk does not — some servers send it before the first token exists. A sparkplug server sends it with
+/// that token ([`Remote::sparkplug`]).
 pub fn delta_has_text(delta: &Value) -> bool {
     ["content", "reasoning", "reasoning_content"].iter().any(|k| delta[*k].as_str().is_some_and(|s| !s.is_empty()))
         || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
 }
 
 /// One streamed chat completion over HTTP, with usage. It asks for `k`, where that is a number: the
-/// server's own K, or its engine's choice, is what a request gets that names none.
+/// server's own K, or its engine's choice, is what a request gets that names none. A sparkplug server is asked
+/// for `ignore_eos` as well, as the engine in process is: others may not know the field.
+///
+/// The first token of a model that reasons is a mark without text. A sparkplug server says all the same when it
+/// comes, by its role chunk. Of any other one the first event with text is the first that is certain.
 pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32, seed: u64, k: Option<K>) -> Result<Pass> {
     let mut body = json!({
         "model": r.model, "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": temperature, "seed": seed,
     });
     if let Some(k) = k.and_then(K::field) {
         body["x_mtp_k"] = json!(k);
+    }
+    if r.sparkplug {
+        body["ignore_eos"] = json!(true);
     }
     stream_remote(r, body, &mut |_, _| true)
 }
@@ -424,6 +441,9 @@ pub fn stream_remote(r: &Remote, mut body: Value, on_text: &mut dyn FnMut(&Value
                 if let Some(f) = c["finish_reason"].as_str() {
                     finish = Some(f.to_string());
                 }
+                if r.sparkplug && c["delta"]["role"].is_string() {
+                    ttft.get_or_insert_with(|| at.duration_since(t0));
+                }
                 if delta_has_text(&c["delta"]) {
                     gaps.event_at(at);
                     ttft.get_or_insert_with(|| at.duration_since(t0));
@@ -449,6 +469,7 @@ pub fn stream_remote(r: &Remote, mut body: Value, on_text: &mut dyn FnMut(&Value
         cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
         completion_tokens: u["completion_tokens"].as_u64().unwrap_or(events),
         ttft_s: ttft.map_or(total_s, |d: Duration| d.as_secs_f64()),
+        ttft_unseen: ttft.is_none(),
         total_s,
         gap: gaps.summary(),
         finish: finish.unwrap_or_else(|| "unknown".into()),
@@ -477,6 +498,18 @@ mod tests {
         assert_eq!(mode_between(Some(&scrape(3, 1)), Some(&scrape(3, 1))), "external", "nothing counted: not a server that says");
         assert_eq!(mode_between(None, Some(&scrape(1, 1))), "external");
         assert_eq!(modes_between(Some(&scrape(3, 1)), Some(&scrape(4, 7))), ["lossless_k0", "speculative"], "what is mixed is not lost");
+    }
+
+    #[test]
+    fn mean_a_is_of_the_steps_between_two_scrapes_and_not_of_the_servers_life() {
+        let scrape = |mean: f64, steps: u64| format!("sparkplug_mean_accepted_tokens {mean}\nsparkplug_decode_step_seconds_count {steps}\n");
+        let between = |before: &str, after: &str| mean_a_between(Some(before), Some(after));
+        // 9,000 steps of one token, then 1,000 of 2.5.
+        let of = between(&scrape(1.0, 9_000), &scrape(1.15, 10_000)).unwrap();
+        assert!((of - 2.5).abs() < 1e-9, "{of}");
+        assert_eq!(between("", &scrape(2.25, 100)), Some(2.25), "a server that had counted nothing yet");
+        assert_eq!(between(&scrape(2.25, 100), &scrape(2.25, 100)), None, "no step ran");
+        assert_eq!((between("", ""), mean_a_between(None, None)), (None, None));
     }
 
     #[test]

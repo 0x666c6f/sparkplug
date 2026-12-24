@@ -25,7 +25,7 @@ use crate::model::PoolArgs;
 const GATES: [(u32, &str, f64); 2] = [(5960, "G-P1", 1.703), (8139, "G-P2", 2.325)];
 
 /// The prefix cache restores whole 64-token sub-blocks: fewer cached tokens than that is a miss.
-const CACHE_GRAIN: u64 = 64;
+pub(super) const CACHE_GRAIN: u64 = 64;
 
 /// Sizing requests a probe may spend over HTTP beyond its runs.
 const SIZING_BUDGET: u32 = 12;
@@ -245,6 +245,10 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
                 p.sizing.len(),
                 p.sizing.iter().map(|r| r.prompt_tokens).min_by_key(|t| t.abs_diff(p.tokens as u64))
             ));
+        }
+        let unseen = p.runs.iter().filter(|r| r.ttft_unseen).count();
+        if unseen > 0 {
+            s.notes.push(format!("probe {}: {unseen} run(s) streamed no text, so their TTFT is the time to the end of the answer", p.tokens));
         }
         if warm_cache > 0 {
             s.notes.push(format!("probe {}: {warm_cache} run(s) restored cached tokens — not a cold prefill", p.tokens));
