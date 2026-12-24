@@ -213,12 +213,12 @@ mod tests {
         assert!(f.push(c, |_| ()).is_ok_and(|purged| purged.len() == 1 && purged[0].id == RequestId(2)));
         assert!(matches!(f.try_pop(), Some(Next::Request(q)) if q.id == RequestId(3)));
         assert_eq!((f.depth(), f.try_pop().is_none()), ((0, 1), true));
-        assert!(f.close().is_empty() && matches!(f.pop(), Next::Stop) && matches!(f.try_pop(), Some(Next::Stop)));
+        assert!(f.close().is_empty() && matches!(f.try_pop(), Some(Next::Stop)) && matches!(f.pop(), Next::Stop));
     }
 
     #[test]
     fn a_bounded_wait_ends_with_a_request_with_the_stop_or_with_its_time() {
-        const LONG: Duration = Duration::from_secs(600);
+        const LONG: Duration = Duration::from_secs(60);
         let started = Instant::now();
         let f = Fifo::new(1, 1);
         assert!(f.pop_within(Duration::from_millis(5)).is_none());

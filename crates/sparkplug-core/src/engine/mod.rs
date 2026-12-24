@@ -791,7 +791,7 @@ mod tests {
         sh.set_health(Health::Busy);
         end(&sh);
         assert_eq!(sh.health(), Health::Failed, "nobody asked it to end");
-        assert!(matches!(sh.fifo.pop(), fifo::Next::Stop), "and it takes no more requests");
+        assert!(matches!(sh.fifo.try_pop(), Some(fifo::Next::Stop)), "and it takes no more requests");
         let sh = shared();
         sh.set_health(Health::Draining);
         sh.stopping.store(true, Ordering::SeqCst);
