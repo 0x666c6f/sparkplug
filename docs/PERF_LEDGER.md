@@ -41,8 +41,8 @@ report shows it.
   are gone, so hold these four rows against each other and not against those. Which step program the c16 runs took was
   not verified.
 - **The rows of 2026-12-24** are tagged [MEASURED] in their source, and I entered them by hand. Each build was made on its
-  branch shortly before the merge, and stands for the commit of main that has its kernels. The first two rows of 1533f63 are
-  of builds on main as of #139. A percentage is the median of the change from pair to pair, with the lowest and the highest
+  branch shortly before the merge; its row names the commit of main with the same kernels. For the first two rows of 1533f63
+  that branch was on main as of #139. A percentage is the median of the change from pair to pair, with the lowest and the highest
   pair, and so not always the quotient of the two medians.
 - **`cold prompts`** in those rows is a script that asks `/v1/completions` for one token and takes the time of the whole
   request, on texts of its own. Hold it against other rows of its kind, not against `bench prefill`.
