@@ -1182,7 +1182,7 @@ headers are ignored.
 |---|---|
 | `model` | required, a served name (§6.6); Claude Code has to be told one, see below |
 | `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
-| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks |
+| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks, and so it cannot stand between a `tool_use` and its `tool_result` there |
 | `system` | a string, or `text` blocks |
 | blocks of the user | `text`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
