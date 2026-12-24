@@ -62,7 +62,7 @@ pub struct BenchArgs {
     /// Soak length in seconds.
     #[arg(long, default_value_t = 1800, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=u32::MAX as u64))]
     pub duration: u64,
-    /// Reference logits for model parity.
+    /// Reference logits for model parity. Not there yet: the run ends with an error that says so.
     #[arg(long, value_name = "DIR")]
     pub ref_dir: Option<PathBuf>,
     /// Requests decoded at once in the soak and in the servers cold-start spawns; with --url, the
