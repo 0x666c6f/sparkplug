@@ -288,7 +288,8 @@ the served model cannot use, or that no client sends by accident:
 
 18. A message-level `"prefix": true` on the final assistant message is honoured (§6.4); `from_openai`
     drops it, the native model reads it.
-19. Image and audio parts are refused as `unsupported_content`: the model is served text-only.
+19. Audio parts are refused as `unsupported_content`, and so are image parts unless `serve --vision` has opened the
+    image encoder.
 20. Booleans must be JSON booleans (pydantic also takes `1` and `"true"`).
 21. A lone surrogate escape (`"\ud800"`) becomes U+FFFD when read. Python keeps the surrogate and
     tiktoken replaces it when it encodes: the tokens are the same.

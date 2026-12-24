@@ -370,7 +370,7 @@ and utility on the two Sparks.
   [ADR-014](ADRs/ADR-014-muse-qwen4.md)); on the device their kernels (K15–K19) do not exist.
 - Quality-gated byte reductions: L6, L7, L8.
 - A coarser indexer for very long contexts (R-11).
-- Vision input (a specification: [P6_PIXTRAL_VISION_SPEC.md](P6_PIXTRAL_VISION_SPEC.md)).
+- Vision input. Built since, as `serve --vision` ([P6_VISION_GPU.md](P6_VISION_GPU.md)).
 
 ---
 

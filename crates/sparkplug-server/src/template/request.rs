@@ -11,9 +11,9 @@
 //!
 //! Unknown fields are ignored, as `from_openai` ignores them. Three points differ from it on purpose
 //! and are listed in `docs/M3_SERVER_NOTES.md` §3.3: a message-level `"prefix": true` is honoured
-//! (API_AND_CLI.md §6.4; `from_openai` drops it, the native model reads it); image and audio parts are
-//! refused as [`ErrorKind::Unsupported`] (the model is served text-only); booleans must be JSON
-//! booleans (pydantic also takes `1` and `"true"`).
+//! (API_AND_CLI.md §6.4; `from_openai` drops it, the native model reads it); audio parts are refused as
+//! [`ErrorKind::Unsupported`], and so are image parts unless the server has its image encoder open
+//! ([`Pictures`]); booleans must be JSON booleans (pydantic also takes `1` and `"true"`).
 use super::pyjson::{self, Value};
 use super::schema;
 use super::{ErrorKind, TemplateError};

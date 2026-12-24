@@ -4,8 +4,9 @@
 //!
 //! Nothing here runs unless somebody opens a [`VisionEncoder`]. It then holds the weights as the checkpoint has them
 //! (BF16), a table of RoPE angles and the scratch of one picture, all allocated by [`VisionEncoder::open`] and given
-//! back by [`VisionEncoder::close`]; [`VisionMemory::of`] says how much that is before anything is allocated. The engine
-//! opens none yet, so the memory plan of the text model does not know it.
+//! back by [`VisionEncoder::close`]; [`VisionMemory::of`] says how much that is before anything is allocated.
+//! `CudaBackend::open_pictures` opens one for `serve --vision`, whose memory plan has it as `vision`, and the engine then
+//! runs a pass in parts, between the steps of the streams (docs/P6_VISION_GPU.md §6).
 //!
 //! One picture is one pass. Its patches attend to each other and to no other picture's, which is what the block-diagonal
 //! mask of a batch says.

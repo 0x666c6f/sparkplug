@@ -299,7 +299,7 @@ A client opens a connection for each request, and a request may take as long as 
 
 - **Nothing is kept.** `store` has no effect. `previous_response_id`, `conversation`, `prompt` and `background` of
   `/v1/responses` are refused: the whole conversation goes into each request.
-- **Text only.** Images, audio and files are refused.
+- **No audio and no files.** Pictures, PNG or JPEG in base64, are for a server that runs with `--vision`; any other refuses them.
 - **Tools are functions of yours.** There is no web search and no code interpreter. The arguments of a call may not fit
   the schema unless the tool says `strict`; `/v1/responses` does not assume it, as OpenAI does.
 - **The reasoning is there to read**, in `reasoning` of a message and as an item of a response. Send it back with the

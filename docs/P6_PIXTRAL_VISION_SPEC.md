@@ -297,8 +297,8 @@ sums: they are what the bit-exact comparison on x86-64 was made with.
 
 ## 5. The CPU reference
 
-In `crates/sparkplug-core/src/reference/`, FP32, scalar, no `unsafe`, no new dependency. Nothing in the engine calls it:
-it is the oracle for the stages of [§11](#11-next-stages), as `ReferenceBackend` is for the text kernels.
+In `crates/sparkplug-core/src/reference/`, FP32, scalar, no `unsafe`, no new dependency. It is the oracle for the
+stages of [§11](#11-next-stages), as `ReferenceBackend` is for the text kernels, and what that backend runs for `--vision`.
 
 | File | What it has |
 |---|---|
@@ -772,15 +772,16 @@ Accepted only on an artifact with vision:
 ## 10. What is done of the test plan
 
 Of the first draft's eight points: 1 (preprocess), 2 (token layout), 3 (RoPE), 4 (attention mask), 5 (encoder forward)
-and 6 (adapter and injection) are the tests of [§5](#5-the-cpu-reference). Open:
+and 6 (adapter and injection) are the tests of [§5](#5-the-cpu-reference). The other two:
 
-7. **API**: the parser's accept and refuse matrix of [§9](#9-api-surface-proposal-unchanged-from-the-first-draft).
+7. **API**: done for the interface as it was built ([API_AND_CLI.md](API_AND_CLI.md) §6.16), in
+   `crates/sparkplug-server/tests/pictures.rs`.
 8. **Goldens against the published code.** Done as a measurement, not as files in the tree: the pixel tensors and
    the token ids of 80 pictures against `mistral_common` ([§4.4](#44-resize)) and the encoder's rows of seven pictures
    against `mistral_inference` and `transformers` on the published weights ([§5.2](#52-on-the-published-weights)).
    `vision_reference` repeats the second for whoever has the tensors. It does not settle the GELU
-   ([§13](#13-open-questions)). Still open: golden files of pixels and tokens, which need no weights and belong with
-   the decoder of [§11.2](#112-server-cratessparkplug-server-and-the-request-path).
+   ([§13](#13-open-questions)). Of golden files that need no weights, those of the tokens are there
+   (`tests/golden/ttok/pictures.jsonl`); one of the pixels is still open.
 
 ## 11. Next stages
 
@@ -820,16 +821,15 @@ The section must not be in the range that a text-only server makes resident.
 
 ### 11.3 CUDA (`crates/sparkplug-cuda`)
 
-The encoder, its kernels and their tests are there: [P6_VISION_GPU.md](P6_VISION_GPU.md). What is left on this side is the
-write of its rows over the `[IMG]` rows of a prompt, the pass in parts beside text that is decoded, and its memory in
-`plan_for` (`crates/sparkplug-cli/src/model.rs`); the design of each is in
-[its §6](P6_VISION_GPU.md#6-a-picture-in-a-prompt), with the reuse of encoded pictures and what the
-prefix cache has to know. The decode step's programs stay as they are.
+The encoder, its kernels and their tests are there: [P6_VISION_GPU.md](P6_VISION_GPU.md). So are the write of its rows over
+the `[IMG]` rows of a prompt, the pass in parts beside text that is decoded, its memory in the plan, the reuse of encoded
+pictures and what the prefix cache has to know: [its §6](P6_VISION_GPU.md#6-a-picture-in-a-prompt). The decode step's
+programs stayed as they were.
 
 ## 12. Impact on the text path
 
-Zero, and it has to stay zero. This branch adds two modules that nothing calls and one document. The later stages must
-keep: no change to the decode step's programs; no new branch in the embedding kernel when a request has no picture (the
+Zero, and it has to stay zero. The reference is two modules that nothing of the text path calls. What was built on it had
+to keep: no change to the decode step's programs; no new branch in the embedding kernel when a request has no picture (the
 scatter is a launch of its own, made only for requests with pictures); vision weights not resident unless asked for;
 the text gates unchanged and their texts identical.
 

@@ -5,7 +5,8 @@
 //!   `/metrics`, its settings, the report of `sparkplug doctor`, and after a fault [`fault`].
 //! - [`write()`] packs them. A [`Redactor`] goes over every part first, so that nothing private is in the file:
 //!   no key, no home directory, no name of the host, no IP address and no text of a request.
-//! - A [`Shelf`] keeps the last ones on disk. The server puts one there by itself when its engine fails.
+//! - A [`Shelf`] keeps the last ones on disk, for a server that puts one there by itself when its engine fails.
+//!   `sparkplug serve` does not do that yet: with `--dashboard` it makes one when it is asked, at `/debug/bundle`.
 //! - [`examine()`] says what is wrong in a bundle, and [`Report`] is all of it for `sparkplug doctor --bundle`.
 //!
 //! `tests/after_a_fault.rs` does all of that in the order in which a server does it.
