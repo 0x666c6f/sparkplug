@@ -14,7 +14,7 @@ use std::io::{self, IoSlice};
 use std::net::{Shutdown, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
 
@@ -129,6 +129,15 @@ impl Conn {
         self.0.late.load(Ordering::SeqCst)
     }
 
+    /// The address of the client, while there is one.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.0.tcp.peer_addr().ok()
+    }
+
+    pub fn held(&self) -> Held {
+        Held(Arc::downgrade(&self.0))
+    }
+
     /// Resolves once the client has closed the connection or lost it.
     pub async fn left(&self) {
         loop {
@@ -159,6 +168,16 @@ impl Conn {
         if let Some(writer) = self.0.writer.lock().unwrap().take() {
             writer.wake();
         }
+    }
+}
+
+/// A connection as somebody remembers it who does not keep it open.
+pub(crate) struct Held(Weak<Shared>);
+
+impl Held {
+    /// `None` once it is closed.
+    pub fn get(&self) -> Option<Conn> {
+        self.0.upgrade().map(Conn)
     }
 }
 

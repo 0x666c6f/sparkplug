@@ -12,7 +12,7 @@
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
 //!   that left or stopped reading is noticed; `inbox`: the bodies of requests on their way in, and the
 //!   memory they take; `places`: the engine's places when it is the server that ends an answer; `panics`:
-//!   what a bug costs, and whom;
+//!   what a bug costs, and whom; `aside`: routes that a server which stops does not wait for;
 //! - [`guard`]: a server that may not go on, an engine that hangs, and memory for the next request;
 //!   [`selfcheck`]: an engine that computes the wrong tokens;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8); `openapi`: `/openapi.json`;
@@ -41,6 +41,7 @@ use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
 use sparkplug_grammar::VocabMaskIndex;
 use tokio::sync::Semaphore;
 
+mod aside;
 mod chat;
 mod completions;
 mod conn;
@@ -64,6 +65,7 @@ pub mod stop;
 pub mod template;
 mod tokenize;
 
+pub use aside::Aside;
 pub use conn::configure_socket;
 pub use errors::ApiError;
 pub use guard::{Guard, Memory};
@@ -498,7 +500,7 @@ pub async fn serve(
 }
 
 /// [`serve`] for [`router_with`]. A response of one of the `extra` routes that has no end of its own holds up
-/// the shutdown until it is broken off: it has to end by itself once the engine drains.
+/// the shutdown until it is broken off: it has to end by itself once the engine drains, or be one of an [`Aside`].
 pub async fn serve_with(
     listener: tokio::net::TcpListener,
     state: AppState,

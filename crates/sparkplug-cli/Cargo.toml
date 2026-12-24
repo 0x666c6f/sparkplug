@@ -26,6 +26,9 @@ sparkplug-eagle3 = { workspace = true }
 sparkplug-spec = { workspace = true, features = ["engine"] }
 sparkplug-ssd-cache = { workspace = true, features = ["flags"] }
 sparkplug-otlp = { workspace = true }
+sparkplug-live = { workspace = true }
+sparkplug-dashboard = { workspace = true }
+axum = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 libc = { workspace = true }

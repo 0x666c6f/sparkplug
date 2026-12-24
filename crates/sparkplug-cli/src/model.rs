@@ -14,7 +14,7 @@ use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::StatePool;
 use sparkplug_core::testing::{PageOrder, PageTabledPool};
-use sparkplug_core::{EngineError, HostStatePool, ModelArch, PoolConfig, ProfileResolution, RetentionLimits, RuntimeProfile, WeightStore};
+use sparkplug_core::{EngineError, HostStatePool, Limits, ModelArch, PoolConfig, ProfileResolution, RetentionLimits, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 use sparkplug_ssd_cache::SsdMonitor;
@@ -110,6 +110,8 @@ pub struct Loaded {
     pub geometry: StateGeometry,
     /// What the start has taken of the machine's memory, or requests will.
     pub plan: Plan,
+    /// What the engine sizes its scratch memory by.
+    pub limits: Limits,
     /// The SSD prefix cache of `--ssd-cache`, which outlives the process.
     pub ssd: Option<SsdMonitor>,
     /// Where this engine's own records begin in it.
@@ -283,14 +285,16 @@ pub fn warn_of_forced(profile: &ProfileResolution) {
 
 /// What a start takes of the machine's memory. `architecture` is built for it once more, because a program
 /// is bound to its weights where they are, and here they have no place yet: that costs a millisecond.
-fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolArgs) -> Result<Plan> {
+fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolArgs) -> Result<(Plan, Limits)> {
     let (arch, router, profile, max_context) = architecture(store, e)?;
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
     let step = memory::step_size(arch.as_ref(), profile, backend.caps().step_entries, backend.max_program_rows());
     // What the backend says, not the flag: a device without such memory allocates the state whole.
     let demand = backend.demand_memory_stats();
     let on_demand = if demand.enabled { memory::on_demand_bytes(&arch.state_geometry(), p.slots, max_context, demand.chunk_bytes) } else { 0 };
-    Ok(Plan { comes_with_use: backend.caps().is_reference, on_demand, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) })
+    let plan =
+        Plan { comes_with_use: backend.caps().is_reference, on_demand, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) };
+    Ok((plan, memory::limits(arch.as_ref(), step, e, p, max_context)))
 }
 
 /// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
@@ -464,14 +468,14 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let (mut plan, mut ssd) = (None, None);
     let mut checked = |store: &MmapStore, backend: &dyn Backend| {
         let needed = plan_for(store, backend, e, p)?;
-        fits(&needed)?;
+        fits(&needed.0)?;
         plan = Some(needed);
         ssd = wire::cache::open_ssd(e, store, backend.caps(), &router)?;
         Ok(())
     };
     let Opened { backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
     let mut backend = wrap(backend, &store)?;
-    let plan = plan.expect("every backend is made with a look at the artifact");
+    let (plan, limits) = plan.expect("every backend is made with a look at the artifact");
     let mut st = Startup::default();
     // §7.5 budgets process start and argument parsing with the header, footer and index checks.
     st.add("verify", args_s + load.verify_s);
@@ -612,6 +616,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         geometry,
         plan,
         ssd_since: ssd.as_ref().and_then(SsdMonitor::mark),
+        limits,
         ssd,
         origin,
         store,
@@ -681,6 +686,11 @@ impl Loaded {
     /// The artifact, for what it says about its model besides the weights.
     pub fn artifact(&self) -> &dyn WeightStore {
         self.store.as_ref()
+    }
+
+    /// The same, to build the architecture from it.
+    pub fn store(&self) -> &MmapStore {
+        &self.store
     }
 
     /// Payload bytes of the artifact (what `pmd_mapped_bytes` is a part of).

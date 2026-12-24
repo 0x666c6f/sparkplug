@@ -4,7 +4,8 @@ Status: as built on `main` at `359a852`; what is specified and not built is in �
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Engine behaviour behind these surfaces:
 [ARCHITECTURE.md](ARCHITECTURE.md). Source tags: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
-One binary, `sparkplug`, with six subcommands: `serve`, `run`, `bench`, `convert`, `export-taps`, `doctor`. No web UI.
+One binary, `sparkplug`, with six subcommands: `serve`, `run`, `bench`, `convert`, `export-taps`, `doctor`. No web UI but the
+page of `serve --dashboard`, which shows and changes nothing (§6.15).
 
 ---
 
@@ -181,6 +182,8 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder: every span and per-request record, written off the engine thread |
 | `--otlp-endpoint ADDR` | none | send a trace of each request to the OpenTelemetry collector at `HOST[:PORT]` or `http://HOST[:PORT][/BASE]`: OTLP over HTTP with JSON, port 4318, `POST /v1/traces`. No TLS: run a collector on the same machine and let that one use it. A collector that is slow or gone does not slow serving. Not with `--no-telemetry` |
+| `--dashboard` | off | serve a live page at `/dashboard`, and the figures behind it (§6.15): speed, pauses and their causes, requests, memory. It answers only to this machine, whatever `--host` says; with `--api-key` the figures need the key. One thread more, and nothing new in a step. Without it the server has none of these routes. Also `SPARKPLUG_DASHBOARD` |
+| `--dashboard-allow-other-machines` | off | with `--dashboard`: other machines may see the page too, as far as `--host` lets them reach the server, and whoever comes through a proxy on this one. The page goes over the network without encryption; without `--api-key`, `serve` warns that everybody sees it. Without `--dashboard` it exits 2. Also `SPARKPLUG_DASHBOARD_ALLOW_OTHER_MACHINES` |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
@@ -230,7 +233,7 @@ look at, `trace_out` and `port` first. The exit code is that of the first one th
 is the one `serve` would end with, and 0 when none does. `--json` prints one object: `ok`, `exit_code`,
 `version`, `git_sha`, and `checks`, each with `check`, `status`, `detail`, `advice` and `data`.
 
-**`--bundle FILE`** reads a diagnostic bundle instead (the crate `sparkplug-diag` writes them, no command does yet), on
+**`--bundle FILE`** reads a diagnostic bundle instead, which a server with `--dashboard` writes at `/debug/bundle` (§6.15), on
 any machine, and checks nothing of this one. It prints
 the state of the server that the bundle is from, what was wrong with it, the worst first, and how long its last
 steps took. The exit code is about the file: 0 if it can be read, whatever it says, 3 if it is damaged or no
@@ -619,7 +622,8 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | GET | `/openapi.json` | this contract as OpenAPI 3.1, the file [sdk/openapi.json](../sdk/openapi.json) |
 | POST | `/selfcheck` | the engine is asked for its known answers (§6.13) |
 
-Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
+Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` there are the routes of §6.15 besides, which are no part of
+`openapi.json`: they are for the page, and change with it.
 
 ### 6.1 `POST /v1/chat/completions` — request
 
@@ -1169,7 +1173,7 @@ token is kept for this: a fingerprint is 28 bits of a hash that begins with a ra
 **Over the hours.** Whether the server still writes as it did at first is only to be seen at the same shape: so many streams,
 and windows with room for so many drafts (*K*). From these series, hold an hour of `decode_step_by_shape_seconds` and of
 `stream_gap_seconds` against an earlier one (`offset 1d`), as far back as Prometheus keeps its data. The live figures of
-`sparkplug-live` need no Prometheus. They divide the time since the server started into periods of ten minutes. For each shape
+`--dashboard` (§6.15) need no Prometheus. They divide the time since the server started into periods of ten minutes. For each shape
 whose steps took ten seconds of a period or more, a period has the tokens of all streams ÷ the time in these steps, and
 p50 and p99 of the gap between two pieces, right within 1 %. Steps that captured a graph are left out. `latency.stability` of a
 frame then has for each shape, from its second period on, each figure in its first period (`first`) and its latest (`now`),
@@ -1445,6 +1449,48 @@ conversation.
 | 529 | `overloaded_error` | the 503s: `not_ready`, `shutting_down`, `queue_timeout`, with their `Retry-After` |
 
 A path below `/v1/messages` that the server does not have (`/v1/messages/batches`) is a 404 of §6.9.
+
+### 6.15 The live page: `serve --dashboard`
+
+Off by default: without the flag every path here is a 404 `not_found`, and the server has no thread and no series for it. All
+routes are `GET`, and none changes anything. No answer has a prompt, an output or a token id in it; a request is a number, its
+counts and its times.
+
+| Path | Answer |
+|---|---|
+| `/dashboard` | the page, with `/dashboard/app.js`, `/dashboard/charts.js` and `/dashboard/app.css`. It needs nothing from elsewhere, and asks for the key if the server has one |
+| `/v1/telemetry/snapshot` | everything there is to know now, as JSON: load, speed, latency, pauses, requests, memory, warnings, and the series of `/metrics` |
+| `/v1/telemetry/stream` | the same as server-sent events: `hello` (a snapshot), then `frame` up to four times a second (`?hz=1` to `4`), `series`, `anomaly`, `done` for a request that has ended, and `bye` when the server ends |
+| `/v1/telemetry/history` | the last ten minutes by the second (`?res=1s`), or the last day by the minute (`?res=1m`) |
+| `/v1/telemetry/bottlenecks` | what keeps the server from being faster, worked out from its snapshot |
+| `/v1/telemetry/experts` | 404: nothing counts the experts yet |
+| `/debug/requests`, `/debug/requests/{id}` | the open requests and the last 256; one of them with what the engine did for it |
+| `/debug/memory`, `/debug/anomalies` | what the memory is for; the rules for the warnings, with their limits and values of now |
+| `/debug/config` | the settings in force. Of the key it says that there is one, and it names no path |
+| `/debug/bundle` | a diagnostic bundle for `doctor --bundle` (§2.1): the snapshot, the last ten minutes, the settings, `/metrics`, the last spans and what the kernel says of the machine. The report of `doctor` is not in it |
+| `/readyz` | 200 or 503, and why this server should get no requests |
+
+**Who may see it.** `/readyz` answers everybody, as `/healthz` does. The rest:
+
+| HTTP | `code` | Refused is |
+|---:|---|---|
+| 403 | `other_machine` | a connection that does not come from a loopback address, and a request with `Forwarded`, `Via`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`, which came through a proxy; unless `--dashboard-allow-other-machines` is given |
+| 403 | `cross_site_request` | what another website had the browser send: `Sec-Fetch-Site: cross-site`, or an `Origin` that is not the address in `Host` |
+| 403 | `host_not_allowed` | without `--api-key`: a `Host` that is a name other than `localhost`. A website can have its own name point at this machine (DNS rebinding), and would then read the figures through the browser of whoever visits it |
+| 401 | `invalid_api_key` | with `--api-key`: a request for figures without it. The four files of the page have none in them, and load without |
+
+**What viewers can cost.** At most eight streams are open at a time, and 32 other answers on their way; one more is 503
+`too_many_viewers` or `too_many_answers`, with `Retry-After`. One bundle is made at a time, the next is 429 `bundle_in_progress`. The
+figures are put together on a thread of their own, one answer at a time, not on those that serve the API. A viewer that reads too
+slowly misses frames, and `sparkplug_dashboard_frames_skipped_total` counts them; `sparkplug_dashboard_viewers` is how many streams are
+open. One that reads nothing is closed after `--client-timeout`. A server that stops says goodbye and closes what is left a quarter of a
+second later.
+
+`/metrics` has more series with the page: `sparkplug_memory_bytes`, `sparkplug_weights_component_bytes`, `sparkplug_anomaly_active`,
+`sparkplug_anomalies_total`, what the GPU reports (`sparkplug_gpu_…`), and the `process_…` series that Prometheus defines.
+
+The limits of the warnings are estimates, and none has been held against a GPU under load. The rules for a text that repeats itself
+(`output_…`) never fire: nothing gives them the tokens.
 
 **Claude Code**: [CODING_AGENTS.md](CODING_AGENTS.md) has its variables, and what of it has been tried.
 

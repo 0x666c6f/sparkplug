@@ -22,6 +22,8 @@ use sparkplug_diag::Where;
 use sparkplug_server::{Checked, Guard, KnownAnswer, Memory, ReasoningEffort, ReasoningField, ServerConfig, StreamGranularity};
 use tokio::net::TcpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::chat_format;
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
@@ -30,6 +32,7 @@ use crate::fail::{leave, message_of, say, Fail, Result, DEVICE_FAULT, IO, OK, UN
 use crate::memory;
 use crate::model::{self, next_event, Loaded, PoolArgs};
 use crate::selfcheck;
+use crate::wire::dashboard::{self, Page};
 use crate::wire::drafter::KPolicyArg;
 use crate::wire::telemetry::{export_traces, EXPORT_GRACE};
 
@@ -375,12 +378,29 @@ pub fn check_trace(a: &ServeArgs) -> Result<()> {
     model::check_trace(&a.engine, [("the artifact", a.artifact.as_deref()), ("--self-check", known.as_deref())])
 }
 
+/// Lets the responses out and closes the connections, within [`CLOSE_GRACE`]. Those of the page have less.
+async fn close(stop: oneshot::Sender<()>, server: &mut JoinHandle<std::io::Result<()>>, page: Option<&Page>) {
+    let _ = stop.send(());
+    let page = async {
+        match page {
+            Some(page) => page.leave().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::time::timeout(CLOSE_GRACE, server) => {}
+        never = page => match never {},
+    }
+}
+
 pub fn run(a: ServeArgs) -> Result<u8> {
-    let reserve = memory::reserve(a.guard.memory_reserve, MemInfo::read().map_or(0, |machine| machine.total));
+    let machine = MemInfo::read();
+    let reserve = memory::reserve(a.guard.memory_reserve, machine.as_ref().map_or(0, |machine| machine.total));
     let pool = pool_args(&a);
     // What can be known to be wrong is said now, and not when the model has been read.
     let cfg = server_config(&a);
     cfg.validate().map_err(Fail::usage)?;
+    dashboard::check(&a)?;
     check_trace(&a).map_err(|f| f.of("--trace-out"))?;
     if a.guard.self_check_record {
         return selfcheck::record(&a, &pool, reserve);
@@ -416,6 +436,8 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         ..cfg
     };
     let state = sparkplug_server::AppState::guarded(guard.clone(), Arc::new(m.tokenizer.clone()), cfg);
+    let page = Page::open(&m, &a, &state, machine.map(|machine| machine.available))?;
+    let beside = page.as_ref().map_or_else(axum::Router::new, Page::routes);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let grace = Duration::from_secs(a.shutdown_grace);
     let ended = rt.block_on(async {
@@ -428,10 +450,13 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         // Ready: the warm-up stage is whatever came between the engine and the bound socket.
         m.ready(t_warm.elapsed().as_secs_f64() - m.startup.self_check_s);
         say(format_args!("listening on {addr}"));
+        if page.is_some() {
+            tracing::info!("dashboard at http://{addr}/dashboard, for {} machine", if a.dashboard_allow_other_machines { "any" } else { "this" });
+        }
         m.report_huge_pages();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = oneshot::channel::<()>();
         // A task of its own: it accepts and answers whatever this one is waiting for.
-        let mut server = tokio::spawn(sparkplug_server::serve(listener, state, async move {
+        let mut server = tokio::spawn(sparkplug_server::serve_with(listener, state, beside, async move {
             let _ = stopped.await;
         }));
         let failed = tokio::select! {
@@ -448,8 +473,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         };
         if let Some(failed) = failed {
             // The requests it had are getting their errors: let the responses out, then go.
-            let _ = stop.send(());
-            let _ = tokio::time::timeout(CLOSE_GRACE, &mut server).await;
+            close(stop, &mut server, page.as_ref()).await;
             return Err(failed);
         }
         say(format_args!("draining (up to {} s; a second signal exits at once)", grace.as_secs()));
@@ -468,8 +492,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
                 None => drain(&m, &guard, grace_ends, stall).await,
             };
             // Only now: until here the server has told whoever came that it is shutting down.
-            let _ = stop.send(());
-            let _ = tokio::time::timeout(CLOSE_GRACE, &mut server).await;
+            close(stop, &mut server, page.as_ref()).await;
             ended
         };
         tokio::select! {
@@ -480,6 +503,9 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             ended = finish => ended,
         }
     });
+    if let Some(page) = page {
+        page.end(rt);
+    }
     if guard.is_wrong() {
         forget_what_is_in_doubt(&m, guard.trusted());
     }

@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::serve::Listener;
-use axum::Router;
+use axum::{Extension, Router};
 use sparkplug_dashboard::{router, router_counted, Access, Counters, DebugPage, Event, ExpertQuery, Readiness, Resolution, Source, Subscription};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpSocket, TcpStream};
@@ -39,6 +40,13 @@ pub struct Script {
     /// A bundle waits for this, if there is one.
     pub gate: Mutex<Option<Arc<Notify>>>,
     pub broken: Mutex<bool>,
+    /// While it is set nothing that is asked gets an answer: the thread that asks stands still.
+    pub still: AtomicBool,
+    /// How many ask now, and the most there ever were at a time.
+    asking: AtomicUsize,
+    pub most: AtomicUsize,
+    /// Bytes that a history and a bundle have besides.
+    pub pad: AtomicUsize,
 }
 
 struct Guard(Arc<AtomicUsize>);
@@ -68,6 +76,10 @@ impl Script {
             ready: Mutex::new(Readiness { ready: true, reasons: vec![], queued: 2, active: 1 }),
             gate: Mutex::default(),
             broken: Mutex::default(),
+            still: AtomicBool::new(false),
+            asking: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            pad: AtomicUsize::new(0),
         })
     }
 
@@ -104,6 +116,25 @@ impl Script {
         *self.theirs.lock().unwrap() = None;
     }
 
+    /// Every question comes through here.
+    fn asked(&self) {
+        self.most.fetch_max(self.asking.fetch_add(1, SeqCst) + 1, SeqCst);
+        // Not for ever: a test for which nothing else goes on now has to fail, and not to hang.
+        let since = std::time::Instant::now();
+        while self.still.load(SeqCst) {
+            std::thread::sleep(MS);
+            if since.elapsed() > STUCK {
+                self.still.store(false, SeqCst);
+            }
+        }
+        self.asking.fetch_sub(1, SeqCst);
+    }
+
+    /// Whether somebody asks now.
+    pub fn is_asked(&self) -> bool {
+        self.asking.load(SeqCst) > 0
+    }
+
     pub fn viewers(&self) -> usize {
         self.guards.load(SeqCst)
     }
@@ -116,6 +147,7 @@ impl Script {
 
 impl Source for Script {
     fn snapshot(&self) -> Arc<str> {
+        self.asked();
         let (seq, state) = *self.state.lock().unwrap();
         format!(r#"{{"schema":1,"build":{{"git_sha":"6d795e7"}},"frame":{}}}"#, frame(seq, state)).into()
     }
@@ -134,39 +166,63 @@ impl Source for Script {
     }
 
     fn history(&self, res: Resolution) -> Arc<str> {
-        format!(r#"{{"schema":1,"res_s":{}}}"#, if res == Resolution::Second { 1 } else { 60 }).into()
+        self.asked();
+        let pad = " ".repeat(self.pad.load(SeqCst));
+        format!(r#"{{"schema":1,"res_s":{}}}{pad}"#, if res == Resolution::Second { 1 } else { 60 }).into()
     }
 
     fn experts(&self, q: ExpertQuery) -> Option<Arc<str>> {
+        self.asked();
         *self.counted.lock().unwrap() = Some(q);
         (!*self.broken.lock().unwrap()).then(|| r#"{"schema":1,"experts":512}"#.into())
     }
 
     fn debug(&self, what: DebugPage) -> Option<String> {
+        self.asked();
         (what != DebugPage::Request(404)).then(|| format!(r#"{{"page":"{what:?}"}}"#))
     }
 
     fn ready(&self) -> Readiness {
+        self.asked();
         self.ready.lock().unwrap().clone()
     }
 
     fn bundle(&self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send>> {
-        let (gate, broken) = (self.gate.lock().unwrap().clone(), *self.broken.lock().unwrap());
+        let (gate, broken, pad) = (self.gate.lock().unwrap().clone(), *self.broken.lock().unwrap(), self.pad.load(SeqCst));
         Box::pin(async move {
             if let Some(gate) = gate {
-                gate.notified().await;
+                let _ = tokio::time::timeout(STUCK, gate.notified()).await;
             }
             if broken {
                 return Err(io::Error::other("/home/somebody/.local/state is full"));
             }
-            Ok(b"\x1f\x8bbundle".to_vec())
+            Ok([&b"\x1f\x8bbundle"[..], &vec![0; pad]].concat())
         })
     }
 }
 
-/// Asks the routes without a connection. `localhost` is the host unless `headers` name another.
+/// Somebody on this machine.
+pub fn here() -> ConnectInfo<SocketAddr> {
+    ConnectInfo(([127, 0, 0, 1], 50_000).into())
+}
+
+/// Asks the routes without a connection, as somebody on this machine. `localhost` is the host unless `headers` name another.
 pub async fn ask(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, Bytes) {
+    ask_from(app, Some(here()), method, uri, headers).await
+}
+
+/// [`ask`] of somebody elsewhere, or nobody knows where.
+pub async fn ask_from(
+    app: &Router,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Bytes) {
     let mut req = Request::builder().method(method).uri(uri);
+    if let Some(peer) = peer {
+        req = req.extension(peer);
+    }
     if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
         req = req.header(header::HOST, "localhost:8000");
     }
@@ -221,7 +277,7 @@ impl InMemory {
         let (connect, wire) = mpsc::unbounded_channel();
         let counters = Arc::<Counters>::default();
         let app: Router = router_counted(script.clone(), access, counters.clone());
-        tokio::spawn(async move { axum::serve(Wire(wire), app).await });
+        tokio::spawn(async move { axum::serve(Wire(wire), app.layer(Extension(here()))).await });
         InMemory { connect, room, counters }
     }
 
@@ -240,7 +296,7 @@ pub async fn serve(script: &Arc<Script>, access: Access) -> SocketAddr {
     let listener = socket.listen(64).unwrap();
     let addr = listener.local_addr().unwrap();
     let app: Router = router(script.clone(), access);
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await });
     addr
 }
 
