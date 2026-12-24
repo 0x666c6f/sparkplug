@@ -1113,6 +1113,9 @@ the order they were generated. What a client gets it can send back as it is.
 called. The description of the namespace comes before that of its first function. A call has `"name": "f"` and
 `"namespace": "ns"`, in the answer and in `input`. `tool_choice` names the function `ns__f`.
 
+**An output without a call.** A `function_call_output` without `call_id` has a `name` (and a `namespace`): the client ran
+the function by itself. The model reads it as the result of a call without arguments.
+
 **Refused by name** (400 `unsupported_parameter`): `previous_response_id`, `conversation`, `prompt`,
 `background: true` and items of type `item_reference`, since the server keeps nothing between requests;
 tools other than functions and namespaces of them, which it would have to run itself (`web_search`, …); `truncation: "auto"`.

@@ -220,7 +220,7 @@ async fn codex_calls_a_function_in_a_namespace_and_sends_the_call_back() {
     let done = events.iter().find(|e| e["type"] == "response.function_call_arguments.done").unwrap();
     assert_eq!(done["name"], "create_goal");
 
-    // In the form in which Codex keeps them.
+    // In the form in which Codex keeps them. It adds what one of its functions says that nobody called.
     let mut input = beginning();
     input.push(json!({"type": "reasoning", "id": thought["id"], "summary": [], "content": thought["content"], "encrypted_content": null}));
     input.push(json!({"type": "function_call", "status": "completed", "id": called["id"], "name": "create_goal", "namespace": "goals",
@@ -228,6 +228,9 @@ async fn codex_calls_a_function_in_a_namespace_and_sends_the_call_back() {
     input.push(json!({"type": "function_call_output", "id": "fco_1", "call_id": called["call_id"], "output": "{\"goal\":{}}"}));
     let result = format!("{before}{call}[TOOL_RESULTS]{{\"goal\":{{}}}}[/TOOL_RESULTS]");
     assert_eq!(prompt_of(&rig, RESPONSES, &codex(json!(input), codex_tools())).await, result);
+    input.push(json!({"type": "function_call_output", "id": "fco_2", "name": "goal_objective", "namespace": "agent", "output": "Say hello."}));
+    let uncalled = "[TOOL_CALLS]agent__goal_objective[ARGS]{}</s>[TOOL_RESULTS]Say hello.[/TOOL_RESULTS]";
+    assert_eq!(prompt_of(&rig, RESPONSES, &codex(json!(input), codex_tools())).await, format!("{result}{uncalled}"));
 
     // Not in a stream it is the same.
     rig.say(&[&["[TOOL_CALLS]", "goals__get_goal", "[ARGS]", "{}", "[TOOL_CALLS]", "exec_command", "[ARGS]", "{}", "</s>"]]);
@@ -236,6 +239,34 @@ async fn codex_calls_a_function_in_a_namespace_and_sends_the_call_back() {
     let answer = rig.answer(RESPONSES, &whole.to_string()).await;
     let names = answer["output"].as_array().unwrap().iter().map(|item| (item["name"].clone(), item.get("namespace").cloned())).collect::<Vec<_>>();
     assert_eq!(names, [(json!("get_goal"), Some(json!("goals"))), (json!("exec_command"), None)]);
+}
+
+#[tokio::test]
+async fn an_output_without_a_call_says_which_function_it_is_of() {
+    let rig = rig();
+    let call = json!({"type": "function_call", "call_id": "c", "name": "exec_command", "arguments": "{}"});
+    let output = json!({"type": "function_call_output", "call_id": "c", "output": "r"});
+    let uncalled = json!({"type": "function_call_output", "call_id": null, "name": "clock", "output": "noon"});
+    let user = json!({"role": "user", "content": "q"});
+    for (input, end) in [
+        (json!([user, uncalled]), "[INST]q[/INST][TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS]"),
+        // While another one runs.
+        (
+            json!([user, call, uncalled, output]),
+            "[TOOL_CALLS]exec_command[ARGS]{}[TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][TOOL_RESULTS]noon[/TOOL_RESULTS]",
+        ),
+        // Again and again.
+        (
+            json!([user, uncalled, uncalled]),
+            "[TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS][TOOL_CALLS]clock[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS]",
+        ),
+    ] {
+        let prompt = prompt_of(&rig, RESPONSES, &codex(input, codex_tools())).await;
+        assert!(prompt.ends_with(end), "{prompt}");
+    }
+    let nobody = json!({"type": "function_call_output", "output": "r"});
+    let says = refused(&rig, RESPONSES, &codex(json!([user, nobody]), codex_tools())).await;
+    assert_eq!(says, "`input[1]`: `call_id` is required, or the `name` of a function that ran without a call");
 }
 
 #[tokio::test]

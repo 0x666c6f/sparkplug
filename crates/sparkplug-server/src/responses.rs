@@ -502,7 +502,19 @@ impl Messages {
                 self.turn.calls.push(object([("id", required(&item, "call_id")?), ("type", string("function")), ("function", function)]));
             }
             Some("function_call_output") => {
-                let (id, output) = (required(&item, "call_id")?, content(&mut item, "output")?);
+                let id = match item.string("call_id")? {
+                    Some(id) => string(id),
+                    // The client ran a function that nobody called, and names it. A chat has results of calls only, so
+                    // there is one, without arguments: what a function says is not to look like the user's words.
+                    None if item.get("name").is_some() => {
+                        let function = object([("name", called(&item)?), ("arguments", string("{}"))]);
+                        let id = string(&format!("uncalled-{}", self.done.len()));
+                        self.turn.calls.push(object([("id", id.clone()), ("type", string("function")), ("function", function)]));
+                        id
+                    }
+                    None => return invalid("`call_id` is required, or the `name` of a function that ran without a call"),
+                };
+                let output = content(&mut item, "output")?;
                 self.end_turn(false);
                 self.done.push(object([("role", string("tool")), ("tool_call_id", id), ("content", output)]));
             }

@@ -472,6 +472,8 @@ All notable changes to this project are documented in this file. The format is b
   than a longer one. Two cold prompts that left such a pass between them, or a prompt with so few tokens behind its
   cached prefix, could take another token at temperature 0 than the prompt alone and cold. A short tail behind a cached
   prefix is read up to 1.6 ms slower for it.
+- `/v1/responses` takes a `function_call_output` without `call_id` that has the `name` of its function, as OpenAI's API does.
+  Codex CLI sends one after a goal was made, and every later request of that conversation was refused.
 
 ## [0.1.0] - 2026-12-22
 

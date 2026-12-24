@@ -3467,6 +3467,47 @@
         },
         "description": "What a function returned."
       },
+      "InputUncalledOutput": {
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "output"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "function_call_output"
+          },
+          "call_id": {
+            "type": "null"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "$ref": "#/components/schemas/InputContent"
+          },
+          "id": {
+            "description": "Not looked at."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "If the last item is a text or reasoning of the assistant that is `in_progress` or `incomplete`, the answer continues it. Any other item counts as `completed`."
+          }
+        },
+        "description": "What a function returned that the client ran without a call. The model reads it as the result of a call without arguments."
+      },
       "InputItem": {
         "oneOf": [
           {
@@ -3480,6 +3521,9 @@
           },
           {
             "$ref": "#/components/schemas/InputFunctionCallOutput"
+          },
+          {
+            "$ref": "#/components/schemas/InputUncalledOutput"
           }
         ],
         "description": "An item of `output` of an earlier response is one as it is."
