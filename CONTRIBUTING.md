@@ -16,8 +16,9 @@ Remove prompts, API keys and other private data first.
 
 ## Building
 
-Rust 1.85 or newer is required. Formatting and lints depend on the toolchain, so use the version that
-[ci.yml](.github/workflows/ci.yml) pins for those two.
+Rust 1.85 or newer is required: `tools/ci/ci.sh msrv` checks that the workspace and its tests compile on that version.
+Formatting and lints depend on the toolchain, so use the version that [ci.yml](.github/workflows/ci.yml) pins for those
+two.
 
 ```bash
 cargo build --release -p sparkplug-cli                  # CPU only: no GPU, no CUDA toolkit

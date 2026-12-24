@@ -12,6 +12,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `fmt` | `cargo fmt --all -- --check` |
 | `clippy` | clippy over the workspace and its tests, with warnings as errors |
 | `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
+| `msrv` | `cargo check` of the workspace and its tests on [the oldest Rust that is promised](#the-oldest-rust), with the default features and with all of them |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
 | `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc, which it looks for where `build.rs` does: `NVCC`, then `CUDA_HOME` or `CUDA_PATH`, then `/usr/local/cuda`. Without nvcc it says what it leaves out. Then [the expert kernels on the CPU](#kernels-on-the-cpu), for which it needs g++ and rustc |
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
@@ -21,6 +22,20 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 
 A stage goes on after a failure, so that one run shows all there is to mend: every file of Python tests runs, then what
 follows them. Only where the tests are those of the judge, in `test` and `hygiene`, there is no verdict without them.
+
+## The oldest Rust
+
+The other stages use the Rust that `ci.yml` pins, so `msrv` alone notices what only a newer compiler takes. clippy knows
+`rust-version` too, but it looks at calls of the standard library, not at what the compiler infers.
+
+The version is `rust-version` in [Cargo.toml](../../Cargo.toml), which neither `ci.yml` nor `ci.sh` repeats: the one installs
+the toolchain of that name, and the other looks for it, or for a patch release of it, among those of rustup. The default
+toolchain stays as it is.
+
+Without that toolchain `tools/ci/ci.sh msrv` prints the command that installs it and is listed as skipped, not as passed.
+With `CI` set, as on GitHub, that is a failure. The stage checks twice, since each time there is code that the other
+leaves out. From nothing the first check took 212 s and the second another 19 s, with one job on a DGX Spark where other
+builds ran `[MEASURED-CPU]`. It runs no tests: one that compiles on the oldest Rust and fails there is not noticed.
 
 ## The `tools` stage
 
