@@ -465,10 +465,13 @@ fn what_is_about_to_be_copied_is_locked_until_it_is() {
         let mut device = FlakyDevice { watch: Some((0, 0)), ..FlakyDevice::new(damaged) };
         let opts = OpenOptions { residency: ResidencyPolicy::Device, mlock, available: Some(available), populate_ahead: 0, ..OpenOptions::default() };
         let (store, _) = MmapStore::open_on(&path, opts, &mut device).unwrap();
-        // One chunk is read in while the one before it is copied.
-        let allowed = mlock != MlockPolicy::Off && available == 0 && limit >= 256 << 20;
-        let held = device.launches.iter().filter(|l| l.2).count();
-        assert_eq!(held, if allowed { device.launches.len() } else { 0 }, "{mlock:?}, limit {limit}, {available} bytes available, {damaged} damaged copies");
+        let wanted = mlock != MlockPolicy::Off && available == 0;
+        for (k, &(bytes, _, held)) in device.launches.iter().enumerate() {
+            // One chunk is read in while the one before it is copied. A lower limit has room for small chunks only, and how many
+            // of them depends on what is locked at that moment.
+            let right = if !wanted || bytes > limit { !held } else { held || limit < 256 << 20 };
+            assert!(right, "launch {k} of {bytes} bytes, locked: {held}, {mlock:?}, limit {limit}, {available} bytes available, {damaged} damaged copies");
+        }
         assert!(!locked(store.bytes().as_ptr() as u64, store.bytes().len() as u64), "{mlock:?}: something is still locked");
     }
 }
