@@ -2,7 +2,8 @@
 
 What sparkplug measured, one row a measurement, each with the commit that ran and how busy the machine was. All of it
 is from Spark A (DGX Spark, GB10, 20 CPU cores, CUDA 13.0) with `nemochonk-nano.splug` in the default recipe,
-`w25-int4-mxfp8`.
+`w25-int4-mxfp8`, unless a row names recipe `mxfp4`: that is `nemochonk-nano-mxfp4.splug`, with the checkpoint's own experts
+at 4.25 bits.
 
 ## Adding a row
 
@@ -39,6 +40,12 @@ report shows it.
   `serve` row of 6562d82 from `fin48.s` had a load of 1.5–3.2), and the scripts that drove the `serve` rows of that day
   are gone, so hold these four rows against each other and not against those. Which step program the c16 runs took was
   not verified.
+- **The rows of 2026-12-24** are tagged [MEASURED] in their source, and I entered them by hand. Each build was made on its
+  branch shortly before the merge, and stands for the commit of main that has its kernels. The first two rows of 1533f63 are
+  of builds on main as of #139. A percentage is the median of the change from pair to pair, with the lowest and the highest
+  pair, and so not always the quotient of the two medians.
+- **`cold prompts`** in those rows is a script that asks `/v1/completions` for one token and takes the time of the whole
+  request, on texts of its own. Hold it against other rows of its kind, not against `bench prefill`.
 
 **Where the rows come from.** A row the script wrote names its report. The first ones, up to 6562d82, were entered from
 [M2_NOTES.md](M2_NOTES.md) and from the raw logs of the runs, which are not part of this repository: `MEASURED.md` and
@@ -259,3 +266,19 @@ before have the names on the left for the same commits, and `ledger.py check` ta
 | 2026-12-23 | cc5f8cb | 4.5 → 1.7 | bench exactness, K = 2, T = 0, LM head in full, draft head screened, 256 tokens a prompt, --head-audit 128 | 32 of 32 prompts identical to K = 0, 8,192 tokens, 1.927 tokens a step, G-X1 pass | `exact-fix.json` |
 | 2026-12-23 | cc5f8cb | 3.0 → 2.8 | bench prefill, median of 4, --head-audit 128, in turn, and with 6562d82 (1.727 and 2.307 s, 1.651 and 2.275 s) | 5,960 tokens in 1.346 s (1.315–1.422), 8,139 tokens in 1.827 s (1.816–1.851), G-P1 pass, G-P2 pass | `s10-02-fix.json` |
 | 2026-12-23 | cc5f8cb | 5.7 → 4.9 | bench prefill, median of 4, --head-audit 128, in turn, and with 6562d82 (1.727 and 2.307 s, 1.651 and 2.275 s) | 5,960 tokens in 1.346 s (1.337–1.359), 8,139 tokens in 1.845 s (1.829–1.897), G-P1 pass, G-P2 pass | `s10-06-fix.json` |
+| 2026-12-24 | 1533f63 | 1.8–27.6 | bench prefill, recipe `mxfp4`, median of 3 after three prompts of 8,191 tokens, --head-audit 128, 5 runs in turn with the build before it | 4,096 tokens in 0.991 s, 6,144 in 1.458 s, 8,192 in 1.930 s, 32,768 in 8.148 s (before it 2.079, 3.115, 4.209 and 17.766 s); tok/s +110.2 % (+109.5 to +132.6), +113.8 % (+95.2 to +135.8), +118.8 % (+116.3 to +134.8) and +117.7 % (+112.1 to +135.5) | [MEASURED] #151, entered by hand |
+| 2026-12-24 | 1533f63 | 2.1–11.4 | prod-bench decode, recipe `mxfp4`, suite prompts, 160 tokens, T = 0, K = auto, 2 warm passes, 5 runs in turn with the build before it | c1: 98.7 tok/s decode (before it 98.6), +0.10 % (−0.47 to +0.78); c8: 228.9 tok/s decode (before it 196.7), +16.23 % (+15.38 to +19.56) | [MEASURED] #151, entered by hand |
+| 2026-12-24 | 1533f63 | 8.0 → 7.8 | bench prefill, recipe `mxfp4`, median of 3 after three prompts of 8,191 tokens, --head-audit 128, in turn with 29c6f78 | 4,096 tokens in 1.043 s, 6,144 in 1.528 s, 8,192 in 2.037 s, 32,768 in 8.577 s (29c6f78: 2.120, 3.177, 4.285 and 17.994 s) | [MEASURED] #151, entered by hand |
+| 2026-12-24 | 1533f63 | 1.3–2.7 | prod-bench decode, recipe `mxfp4`, 256 tokens, T = 0, 3 warm passes, prod-bench's bench prompt at c1, suite prompts and K = auto at c4 and c8, 4 runs in turn with edea70f | c1: 91.9 tok/s decode at K = 2, 93.1 at K = auto; c4: 173.4 tok/s decode; c8: 222.7 tok/s decode | [MEASURED] #157, entered by hand |
+| 2026-12-24 | edea70f | 1.4–2.2 | prod-bench decode, recipe `mxfp4`, 256 tokens, T = 0, 3 warm passes, prod-bench's bench prompt at c1, suite prompts and K = auto at c4 and c8, 4 runs in turn with 1533f63 | c1: 105.5 tok/s decode at K = 2, +14.9 % (+14.1 to +17.6), 106.4 at K = auto, +14.3 % (+13.8 to +14.9); c4: 220.5 tok/s decode, +27.4 % (+26.6 to +29.1); c8: 290.0 tok/s decode, +29.6 % (+26.1 to +31.8) | [MEASURED] #157, entered by hand |
+| 2026-12-24 | 1533f63 | 1.5–3.1 | cold prompts, recipe `mxfp4`, median of 3 a length after three prompts of 8,191 tokens, 4 runs in turn with edea70f | 4,096 tokens in 1.073 s, 8,192 in 2.047 s, 32,768 in 8.579 s | [MEASURED] #157, entered by hand |
+| 2026-12-24 | edea70f | 1.6–3.3 | cold prompts, recipe `mxfp4`, median of 3 a length after three prompts of 8,191 tokens, 4 runs in turn with 1533f63 | 4,096 tokens in 1.052 s, 8,192 in 2.005 s, 32,768 in 8.426 s; time −1.0 % (−3.2 to +0.5), −1.7 % (−3.2 to +0.7) and −1.4 % (−2.8 to +0.5) | [MEASURED] #157, entered by hand |
+| 2026-12-24 | cb8c845 | 1.4–5.6 | prod-bench decode, recipe `mxfp4`, 256 tokens, T = 0, 3 warm passes, prod-bench's bench prompt at c1, suite prompts and K = auto at c4 and c8, 4 runs in turn with edea70f | c8: 297.7 tok/s decode (edea70f 291.5), +2.2 % (+1.5 to +7.4); c4: −0.5 % (−2.4 to −0.4); c1: +0.1 to +0.2 % | [MEASURED] on #159, named in #161, entered by hand |
+| 2026-12-24 | cb8c845 | 1.4–8.8 | prod-bench decode, recipe `mxfp4`, 256 tokens, T = 0, 3 warm passes, prod-bench's bench prompt at c1, suite prompts and K = auto at c4 and c8, 4 runs in turn with 9896308 | c1: 105.5 tok/s decode at K = 2, 106.5 at K = auto; c4: 220.7 tok/s decode; c8: 300.1 tok/s decode | [MEASURED] #161, entered by hand |
+| 2026-12-24 | 9896308 | 1.4–3.1 | prod-bench decode, recipe `mxfp4`, 256 tokens, T = 0, 3 warm passes, prod-bench's bench prompt at c1, suite prompts and K = auto at c4 and c8, 4 runs in turn with cb8c845 | c1: 106.9 tok/s decode at K = 2, +1.3 % (+0.8 to +1.5), 107.7 at K = auto, +1.1 % (+0.8 to +1.2); c4: 225.5 tok/s decode, +2.3 % (+1.9 to +3.3); c8: 305.7 tok/s decode, +2.0 % (+1.7 to +2.3) | [MEASURED] #161, entered by hand |
+| 2026-12-24 | cb8c845 | 1.5–9.8 | cold prompts, recipe `mxfp4`, median of 3 a length after three prompts of 8,191 tokens, 4 runs in turn with 9896308 | 4,096 tokens in 1.029 s, 8,192 in 1.940 s, 32,768 in 8.141 s | [MEASURED] #161, entered by hand |
+| 2026-12-24 | 9896308 | 1.3–5.1 | cold prompts, recipe `mxfp4`, median of 3 a length after three prompts of 8,191 tokens, 4 runs in turn with cb8c845 | 4,096 tokens in 1.030 s, 8,192 in 1.936 s, 32,768 in 8.128 s; time −0.3 % (−2.0 to +0.1), −0.5 % (−11.6 to −0.1) and −0.2 % (−0.6 to +0.1) | [MEASURED] #161, entered by hand |
+| 2026-12-24 | 9896308 | 1.4–2.1 | prod-bench decode, the default recipe, 256 tokens, T = 0, 3 warm passes, prod-bench's bench prompt at c1, suite prompts and K = auto at c4 and c8, 1 run in turn with cb8c845 | c1: 113.4 tok/s decode at K = 2 (cb8c845 113.6), 112.4 at K = auto (112.5); c4: 249.1 tok/s decode (249.6); c8: 340.7 tok/s decode (339.9) | [MEASURED] #161, entered by hand |
+| 2026-12-24 | 9896308 | 1.4 → 1.6 | cold prompts, the default recipe, median of 3 a length after three prompts of 8,191 tokens, 1 run in turn with cb8c845 | 4,096 tokens in 0.961 s (cb8c845 0.962), 8,192 in 1.851 s (1.841), 32,768 in 7.784 s (7.795) | [MEASURED] #161, entered by hand |
+| 2026-12-24 | 9896308 | 1.3–5.1 | serve, recipe `mxfp4`, its own time from start to ready, 4 starts; how much of the file was in the page cache was not controlled | ready in 6.761, 7.716, 10.711 and 31.538 s; weights 50.576 GiB in device memory | [MEASURED] the servers' logs of the runs above, entered by hand |
+| 2026-12-24 | 9896308 | 1.4 | serve, the default recipe, its own time from start to ready, 1 start, right after one of cb8c845 on the same file | ready in 2.606 s (cb8c845 before it 8.663 s); weights 29.576 GiB in device memory | [MEASURED] the server's log of the run above, entered by hand |
