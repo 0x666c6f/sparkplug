@@ -1289,6 +1289,12 @@ changes in this section:
   |---|---|---|
   | whole file first | 30.4, 30.6, 53.5 s; copies 9.5 to 39.6 s | 4.2, 28.9, 45.0 s; copies 1.4 to 35.4 s |
   | 2 GiB ahead of the copies | 10.6, 13.5, 13.0 s; copies 0.7 to 1.0 s | 12.5, 19.7, 22.8 s; copies 0.7 to 2.1 s |
+  | that again, on a quieter machine | 10.9, 12.1 s; copies 0.7 to 0.8 s | 6.8, 4.5 s; copies 3.5, 1.8 s |
+  | as built, by turns with the row above: with the lock, and what was copied given back | 12.0, 12.2 s; copies 0.7 s | 3.6, 3.2 s; copies 0.6 s |
+
+  With at most 8 GiB for the pages of the file, 16 threads that read the drive and a second program on the GPU, the whole
+  file first was not in the device after 100 s, in 2 of 2 tries. As built it took 21.7 s, in the one try there was.
+  `[MEASURED]`
 
   A copy that waits is also what ended loads now and then. While a kernel waits for a page from the drive, the GPU
   cannot turn to another program. If one wants it, such as the remote desktop, and the drive is busy, the driver gives
