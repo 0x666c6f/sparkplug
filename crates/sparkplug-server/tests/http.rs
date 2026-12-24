@@ -32,13 +32,7 @@ fn app(api_key: Option<&str>) -> axum::Router {
 /// Waits for the engine thread to go back to `Ready` after its last request (it does so right
 /// after sending the last event).
 async fn idle(rig: &Rig) {
-    for _ in 0..5_000 {
-        if rig.engine.health() == Health::Ready {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("the engine never went back to Ready");
+    until("the engine goes back to Ready", || rig.engine.health() == Health::Ready).await;
 }
 
 /// A prompt long enough to leave 64-token checkpoints behind.

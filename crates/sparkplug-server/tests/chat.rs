@@ -1008,7 +1008,8 @@ async fn a37_logprobs_travel_with_the_chunks_and_cover_every_token() {
     assert_eq!((last["finish_reason"].as_str(), last["logprobs"]["content"][0]["token"].as_str()), (Some("stop"), Some("</s>")));
 }
 
-#[tokio::test]
+/// By a clock that goes on only when nobody has anything to do: how busy the machine is makes no difference.
+#[tokio::test(start_paused = true)]
 async fn a38_keep_alive_comments_flow_while_the_request_waits_for_its_first_token() {
     let rig = scripted(ServerConfig { keep_alive: Duration::from_millis(20), ..server_config() });
     rig.source.manual();
@@ -1108,13 +1109,7 @@ async fn a40_a_client_that_leaves_a_stream_cancels_the_request() {
     assert!(!rig.source.held.lock().unwrap()[0].cancelled());
     drop(socket);
     assert!(rig.source.cancelled(0).await, "the engine's request was cancelled");
-    for _ in 0..200 {
-        if rig.state.metrics().outcome(sparkplug_server::Outcome::Cancelled) == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(rig.state.metrics().outcome(sparkplug_server::Outcome::Cancelled), 1);
+    until("it is counted", || rig.state.metrics().outcome(sparkplug_server::Outcome::Cancelled) == 1).await;
     let _ = stop.send(());
     server.await.unwrap().unwrap();
 }

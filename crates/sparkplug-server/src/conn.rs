@@ -492,7 +492,8 @@ mod tests {
             let (_client, mut io) = connected(patience).await;
             io.conn.begun(false);
             io.conn.answered().await;
-            let since = Instant::now();
+            // The client's time began with its connection, a moment ago.
+            let since = if closes { Instant::now() } else { io.moved };
             if closes {
                 io.closing.set(since).unwrap();
             }

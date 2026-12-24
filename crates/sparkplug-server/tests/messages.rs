@@ -1267,8 +1267,9 @@ async fn every_error_is_in_the_envelope_of_the_api() {
     assert_eq!(rig.state.metrics().outcome(Outcome::Rejected), refused + 2);
 }
 
-/// A client that waits is told that the server is there, in a way that the API has for it.
-#[tokio::test]
+/// A client that waits is told that the server is there, in a way that the API has for it. By a clock that goes on only
+/// when nobody has anything to do: how busy the machine is makes no difference.
+#[tokio::test(start_paused = true)]
 async fn pings_flow_while_the_request_waits_for_its_first_token() {
     let rig = scripted(ServerConfig { keep_alive: Duration::from_millis(20), ..server_config() });
     rig.source.manual();

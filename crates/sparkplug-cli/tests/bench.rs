@@ -259,9 +259,13 @@ fn bench_soak_at_max_concurrency_8_keeps_every_invariant_on_the_reference_backen
     let f = fixture();
     let dir = tempfile::tempdir().unwrap();
     let (report, md) = (dir.path().join("soak.json"), dir.path().join("soak.md"));
-    let o = bench(&f.artifact, "soak", &["--duration", "6", "--max-concurrency", "8", "--report", s(&report), "--report-md", s(&md)]);
-    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
-    let r = json(&report);
+    // What happens in a given time depends on the machine: a soak in which something has not come up yet is repeated, longer.
+    let mut soaks = ["6", "30", "120"].iter().map(|seconds| {
+        let o = bench(&f.artifact, "soak", &["--duration", seconds, "--max-concurrency", "8", "--report", s(&report), "--report-md", s(&md)]);
+        assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+        json(&report)
+    });
+    let r = soaks.find(|r| r["engine"]["cached_tokens"] != 0).expect("turns extend a conversation the prefix cache holds");
     assert_eq!((r["errors"].as_u64(), r["invariant_violations"].as_u64()), (Some(0), Some(0)), "{}\n{}", r["error_lines"], r["violation_lines"]);
     assert!(r["invariant_checks"].as_u64().unwrap() > 500, "{}", r["invariant_checks"]);
     assert_eq!(
@@ -282,7 +286,7 @@ fn bench_soak_at_max_concurrency_8_keeps_every_invariant_on_the_reference_backen
     let c = |k: &str| e[k].as_u64().unwrap();
     assert_eq!(c("submitted"), c("completed") + c("cancelled") + c("failed") + c("rejected_queue_full"), "{e}");
     assert!(c("max_active") <= 8 && c("max_active") >= 2 && c("failed") == 0 && c("cancelled") > 0 && c("rejected_queue_full") > 0, "{e}");
-    assert!(c("cached_tokens") > 0, "turns extend a conversation the prefix cache holds: {e}");
+    assert!(c("cached_tokens") > 0, "{e}");
     assert!(r["drain_s"].as_f64().unwrap() < 10.0);
     // Six windows; memory held against the plan.
     let windows = r["windows"].as_array().unwrap();
@@ -589,11 +593,18 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     let verdicts: Vec<(&str, &str)> = r["gates"].as_array().unwrap().iter().map(|g| (g["id"].as_str().unwrap(), g["verdict"].as_str().unwrap())).collect();
     assert_eq!(verdicts, [("G-D1", "pass"), ("G-D2", "pass"), ("G-P1", "pass"), ("G-S1", "not_judged")]);
     assert_eq!(r["suites"]["soak"]["invariant_violations"], 0, "{}", r["suites"]["soak"]["violation_lines"]);
+    // What comes up in a second depends on the machine: a soak that has not got as far is repeated, longer.
+    for seconds in ["8", "60"] {
+        if open.disconnects() == 0 {
+            bench_url(&open.url, "soak", &["--duration", seconds, "--max-concurrency", "4"]);
+        }
+    }
     assert!(open.disconnects() > 0, "the soak hung up on streams");
 
     // A server that answers the same request two ways fails the soak, however short.
     let unstable = Stub::start(Options { fault: Fault::Unstable, ..Options::default() });
-    let o = bench_url(&unstable.url, "soak", &["--duration", "1", "--max-concurrency", "4", "--gate"]);
+    let mut soaks = ["1", "8", "60"].iter().map(|seconds| bench_url(&unstable.url, "soak", &["--duration", seconds, "--max-concurrency", "4", "--gate"]));
+    let o = soaks.find(|o| stdout(o).contains("violation: ")).expect("the same request comes twice");
     assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
     assert!(stderr(&o).contains("gate G-S1") && stderr(&o).contains("FAIL (invariant violations"), "{}", stderr(&o));
     assert!(stdout(&o).contains("violation: ") && stdout(&o).contains("the same request answered differently"), "{}", stdout(&o));

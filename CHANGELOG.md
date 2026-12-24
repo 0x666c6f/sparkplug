@@ -577,6 +577,10 @@ All notable changes to this project are documented in this file. The format is b
   knows, that a `tool_result` has no `tool_use` or that an `id` is there twice.
 - `/v1/responses` goes on with a finished `message` or `reasoning` of the assistant at the end of `input` (Mistral's
   format). Codex CLI sends it there when a stream broke off behind it, and the 400 ended its turn.
+- The dashboard's list of requests names one that was refused after it had begun (no memory, no token allowed) `refused`
+  also where its last records were lost. It was `failed` there.
+- `serve` says why its engine failed also where the device does not shut down within 10 seconds of the fault. The log had
+  only that it did not.
 
 ## [0.1.0] - 2026-12-22
 

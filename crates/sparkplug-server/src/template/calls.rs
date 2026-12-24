@@ -747,6 +747,12 @@ mod tests {
         assert!(seen.len() > 100, "the schemas say much the same: {} different answers", seen.len());
     }
 
+    /// The time that this thread has had on a CPU: what a computation costs, whatever else the machine does.
+    fn cpu_time() -> std::time::Duration {
+        let says = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+        std::time::Duration::from_nanos(says.split(' ').next().unwrap().parse().unwrap())
+    }
+
     /// The schemas are the client's: none of a few megabytes takes a second.
     #[test]
     fn a_schema_is_read_in_the_time_its_length_takes() {
@@ -774,9 +780,9 @@ mod tests {
         ] {
             let tools = format!(r#"[{{"name": "f", "parameters": {{"properties": {{{properties}}}, "$defs": {{{definitions}}}}}}}]"#);
             let tools = pyjson::parse(&tools).unwrap();
-            let since = std::time::Instant::now();
+            let before = cpu_time();
             let signatures = Signatures::of(tools.as_array().unwrap());
-            let took = since.elapsed();
+            let took = cpu_time() - before;
             println!("{what}: {took:?}");
             assert!(took < std::time::Duration::from_secs(1), "{what}: {took:?}");
             assert_eq!(signatures.types["f"]["p"], want, "{what}");

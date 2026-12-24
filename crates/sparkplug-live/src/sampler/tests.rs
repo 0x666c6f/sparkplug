@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sparkplug_core::engine::{Engine, Generation};
+use sparkplug_core::engine::{Constraint, Engine, GenerateRequest, Generation};
 use sparkplug_core::telemetry::{PauseCause, Pauses, Shares, Span, SpanKind, StepShapeWord};
+use sparkplug_core::TokenId;
 
 use super::*;
 use crate::events::Step;
@@ -723,7 +724,18 @@ fn what_nobody_records_is_unknown_and_not_zero() {
     assert_eq!(b.opened, Vec::<String>::new(), "nobody can say that it is stuck");
 }
 
+/// The time that this thread has had on a CPU: what a computation costs, whatever else the machine does.
+fn cpu_time() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` outlives the call that writes it.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// The requirement: a tick at sixteen streams with a viewer takes less than 2 ms on this machine. And its memory does not grow.
+///
+/// Other work on the machine can make most ticks longer, but no tick cheaper: the median counts on the CPU, and by the clock
+/// the shortest.
 #[test]
 fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
     // What a real engine serves after one request and after two, in turns, every two seconds as the thread reads it.
@@ -738,7 +750,7 @@ fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
         .collect();
 
     let mut b = Bench::new();
-    let (mut work, mut longest) = (busy(16), 0);
+    let (mut work, mut longest, mut shortest) = (busy(16), 0, [f64::MAX; 3]);
     let mut watched = |b: &mut Bench, seconds: u64, times: &mut [Vec<f64>; 3]| {
         let end = b.now + seconds * SECOND;
         while b.now < end {
@@ -748,11 +760,13 @@ fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
             }
             let reads = next % (2 * SECOND) == 0;
             b.input.page = if reads { pages.pop_front() } else { None };
-            let t = Instant::now();
+            let (t, cpu) = (Instant::now(), cpu_time());
             b.tick(next, &mut |_| {});
             let changed = if reads { serde_json::to_string(&b.s.changed()).unwrap().len() } else { usize::MAX };
             longest = longest.max(serde_json::to_string(&b.s.frame()).unwrap().len());
-            times[if reads { 2 } else { b.input.second as usize }].push(t.elapsed().as_secs_f64() * 1e3);
+            let kind = if reads { 2 } else { b.input.second as usize };
+            times[kind].push((cpu_time() - cpu).as_secs_f64() * 1e3);
+            shortest[kind] = shortest[kind].min(t.elapsed().as_secs_f64() * 1e3);
             assert!(changed > 1_000, "{changed} B of changes");
             pages.extend(b.input.page.take());
         }
@@ -773,7 +787,7 @@ fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
     let [tick, second, with_page] = medians;
     println!("a tick at c16 with a viewer: {tick:.3} ms, once a second {second:.3} ms, with /metrics every other second {with_page:.3} ms");
     println!("the longest frame has {longest} B; the heap has grown by {grown} B in 15 minutes");
-    assert!(medians.iter().all(|ms| *ms < 2.0), "{medians:?}");
+    assert!(medians.iter().chain(&shortest).all(|ms| *ms < 2.0), "{medians:?}, by the clock at least {shortest:?}");
     assert!(grown.abs() < 64 << 10, "{grown} B in 15 simulated minutes");
 }
 
@@ -1222,6 +1236,31 @@ fn requests_that_the_log_has_forgotten_go_on() {
     drop(runs.collect_blocking());
     waits.collect_blocking();
     w.settle();
+}
+
+/// Whoever has lost the last span of a request asks the engine's log how it ended. One that the engine had to refuse has not
+/// failed, there as in its spans.
+#[test]
+fn a_refused_request_is_no_failed_one_where_its_last_span_is_lost() {
+    /// Allows no token.
+    #[derive(Debug, Clone)]
+    struct Nothing;
+    impl Constraint for Nothing {
+        fn masks(&mut self, _: &[TokenId], _: &mut [u64]) {}
+        fn draft(&mut self, _: &mut [TokenId], _: usize) -> usize {
+            0
+        }
+        fn commit(&mut self, _: &[TokenId]) {}
+        fn boxed(&self) -> Box<dyn Constraint> {
+            Box::new(Nothing)
+        }
+    }
+    let engine = Arc::new(engine());
+    let w = Watching::new(&engine);
+    let refused = engine.submit(GenerateRequest { constraint: Some(Box::new(Nothing)), ignore_eos: false, ..request(1, 20, 4) }).unwrap();
+    let id = refused.id.0;
+    refused.collect_blocking();
+    assert_eq!(w.probe.ending(id), Some(Some("rejected")));
 }
 
 /// `--no-telemetry`: the engine still counts its requests and their tokens, and each request that runs holds one slot.

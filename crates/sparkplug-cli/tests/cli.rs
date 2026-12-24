@@ -15,7 +15,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use common::{
-    bin, bin_under, code, dense_fixture, fixture, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s,
+    bin, bin_under, code, dense_fixture, fixture, free_port, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s,
     signalled_while_it_writes, stderr, stdout, three_tap_artifact, Server,
 };
 use serde_json::Value;
@@ -187,7 +187,7 @@ fn nobody_gets_through_to_a_server_that_is_not_ready() {
     let path = std::ffi::CString::new(s(&pipe)).unwrap();
     // SAFETY: the path is a string that lives until the call returns.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let server = bin().args(["serve", s(&pipe), "--port", &addr.port().to_string()]).stderr(Stdio::piped()).spawn().unwrap();
     // Opens once the server opens the other end, so the server is at its artifact.
     let artifact = std::fs::File::options().write(true).open(&pipe).unwrap();

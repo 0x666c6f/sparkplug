@@ -829,7 +829,7 @@ fn c7_a_text_that_cannot_go_on_fails_its_request_alone() {
             assert!(last.is_none_or(|(n, l)| logprobs.is_none() == l.is_none() && l.is_none_or(|l| l == n)), "{why}: {last:?}");
             inside += last.is_some_and(|(n, _)| n > 1) as u32;
             assert_eq!(emitted_tokens(&events_of(going)), beside, "{why}");
-            assert_eq!(r.engine.request_log(id).last(), Some(&RequestState::Done(DoneReason::Failed)));
+            assert_eq!(r.engine.request_log(id).last(), Some(&RequestState::Done(DoneReason::Rejected)));
             let s = r.engine.stats();
             assert_eq!((s.failed, s.completed, s.active, s.generated_tokens), (1, 1, 0, 40 + at as u64), "{why}");
             assert_ne!(r.engine.health(), Health::Failed);

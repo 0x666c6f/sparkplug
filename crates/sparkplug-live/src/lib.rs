@@ -569,6 +569,7 @@ impl Probe {
                 DoneReason::Length => "length",
                 DoneReason::Cancelled => "cancelled",
                 DoneReason::Failed => "failed",
+                DoneReason::Rejected => "rejected",
             })),
             Some(_) => None,
         }

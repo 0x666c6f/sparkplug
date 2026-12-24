@@ -253,24 +253,14 @@ impl Scripted {
 
     /// The feeding end of the `i`-th manual generation, once it was submitted.
     pub async fn feed(&self, i: usize) -> tokio::sync::mpsc::Sender<Event> {
-        for _ in 0..2_000 {
-            if let Some(g) = self.held.lock().unwrap().get(i) {
-                return g.events.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        panic!("generation {i} was never submitted");
+        until(&format!("generation {i} is submitted"), || self.held.lock().unwrap().len() > i).await;
+        self.held.lock().unwrap()[i].events.clone()
     }
 
     /// Waits until the consumer of the `i`-th manual generation cancelled it.
     pub async fn cancelled(&self, i: usize) -> bool {
-        for _ in 0..2_000 {
-            if self.held.lock().unwrap().get(i).is_some_and(ScriptedGeneration::cancelled) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        false
+        until(&format!("generation {i} is cancelled"), || self.held.lock().unwrap().get(i).is_some_and(ScriptedGeneration::cancelled)).await;
+        true
     }
 
     /// The deterministic log-probabilities the script reports for the `index`-th emitted token.

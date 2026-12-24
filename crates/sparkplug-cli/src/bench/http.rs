@@ -643,7 +643,8 @@ mod tests {
     fn errors_name_what_went_wrong() {
         let url = serve(|req, mut s| {
             let answer = if req.line.contains("/slow") {
-                std::thread::sleep(Duration::from_millis(600));
+                // Until the client has given up and left.
+                let _ = s.read(&mut [0]);
                 sized(200, "text/plain", "late")
             } else if req.line.contains("/garbage") {
                 "SMTP ready\r\n\r\n".to_string()

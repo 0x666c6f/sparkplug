@@ -251,20 +251,20 @@ fn assert_numeric_fault((status, body): (u16, String)) {
 fn a_request_without_numbers_ends_alone_and_the_server_checks_itself() {
     let t = recorded();
     let mut srv = serve(&t, &["--self-check-interval", "0"]);
-    let (addr, asked) = (srv.addr.clone(), long_answer(2_500, false));
-    let beside = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &asked));
-    until("somebody is served", || page(&srv, "sparkplug_active_requests") == 1.0);
     let b = rare(&t);
     spoil(&t.artifact, b);
     for n in 1..=3 {
+        let (addr, asked) = (srv.addr.clone(), long_answer(2_500, false));
+        let beside = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &asked));
+        until("somebody is served", || page(&srv, "sparkplug_active_requests") == 1.0);
         assert_numeric_fault(ask_about(&srv.addr, 3, b));
         until("it has checked itself", || page(&srv, "sparkplug_self_checks_total{result=\"passed\"}") == f64::from(1 + n));
+        assert!(!beside.is_finished(), "it was not beside all of that");
         assert_eq!((page(&srv, "sparkplug_numeric_faults_total"), srv.get("/healthz").0), (f64::from(n), 200));
+        let (status, body) = beside.join().unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, &v["choices"][0]["message"]["content"]), (200, &json!("a".repeat(2_500))));
     }
-    assert!(!beside.is_finished(), "it was not beside all of them");
-    let (status, body) = beside.join().unwrap();
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!((status, &v["choices"][0]["message"]["content"]), (200, &json!("a".repeat(2_500))));
 
     assert_numeric_fault(ask_about(&srv.addr, 3, b));
     let exit = srv.wait(STUCK);
@@ -300,14 +300,16 @@ fn a_numeric_fault_in_a_drain_is_looked_into_before_the_end() {
         let flags = if saves { vec!["--self-check-interval", "0", "--ssd-cache", s(&cache)] } else { vec!["--self-check-interval", "0"] };
         let mut srv = serve(&t, &flags);
         let b = rare(&t);
-        spoil(&t.artifact, b);
         if wrong {
             turn(&t.artifact);
         }
-        let addr = srv.addr.clone();
-        let last = std::thread::spawn(move || ask_about(&addr, 500, b));
-        until("it is in the engine", || page(&srv, "sparkplug_active_requests") + page(&srv, "sparkplug_numeric_faults_total") > 0.0);
+        // An answer of nothing but `b`, which has numbers until the drain has begun.
+        let (addr, asked) = (srv.addr.clone(), long_answer(3_500, false).replace(&byte_token(b'a').to_string(), &byte_token(b).to_string()));
+        let last = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &asked));
+        until("it is in the engine", || page(&srv, "sparkplug_active_requests") == 1.0);
         srv.signal(SIGTERM);
+        until("the server drains", || srv.get("/healthz").0 == 503);
+        spoil(&t.artifact, b);
         if wrong {
             assert_found_out(&mut srv, &how);
         } else {
