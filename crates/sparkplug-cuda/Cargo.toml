@@ -27,3 +27,7 @@ sparkplug-format = { workspace = true }
 sparkplug-models = { workspace = true }
 sparkplug-mxfp4s2 = { workspace = true }
 tempfile = { workspace = true }
+
+[[example]]
+name = "vision_encoder"
+required-features = ["cuda"]

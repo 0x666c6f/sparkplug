@@ -2,7 +2,8 @@
 
 Status: **specification and CPU reference, checked on the published weights**
 ([§5.2](#52-on-the-published-weights)).
-There is no converter change, no server change and no device code: [§11](#11-next-stages) lists them.
+The encoder also runs on the GPU ([P6_VISION_GPU.md](P6_VISION_GPU.md)), called by nothing in the engine yet. There is no
+converter change and no server change: [§11](#11-next-stages) lists them.
 Priority: **below the c1 text north star**. Nothing here touches the text decode path ([§12](#12-impact-on-the-text-path)).
 Model rule: only checkpoints as their makers published them. The vision weights are unquantized BF16 and stay so.
 
@@ -568,9 +569,8 @@ Floating-point operations (a multiplication and an addition count as two), from 
 Attention grows with the square of the patches: it is a tenth of the work at 512 × 512 (N = 1,444, 5.26e12 in all) and
 nearly half at full size. A batch of pictures costs the sum of its pictures, since no picture attends to another.
 
-**Time on a GB10 (DGX Spark)** `[ESTIMATE]`. No vision kernel has run on the device, and this tree has no measured
-rate for BF16 matrix products of these shapes. The table divides the operations by three assumed sustained rates; it
-is arithmetic, not a forecast, until one of the rates is measured.
+**Time on a GB10 (DGX Spark)** `[ESTIMATE]`. Written before a vision kernel had run on the device: the table divides the
+operations by three assumed sustained rates. The measured times are in [P6_VISION_GPU.md](P6_VISION_GPU.md#5-time).
 
 | Picture | Operations | at 5 TFLOP/s | at 15 TFLOP/s | at 40 TFLOP/s |
 |---|---:|---:|---:|---:|
@@ -745,8 +745,8 @@ measured.
   reference's function of the same name (a whole block in BF16 cost 4.2e-3 at most on `photo_cat`), and end to end
   only against a bound taken from the tables above.
 - Scores and the softmax in FP32 in either case. Rounding the scores alone to BF16 was not tried here.
-- I would build the FP32 version first and treat BF16 activations as an optimization to be measured against it. How
-  much faster BF16 products are on the GB10 for these shapes is `[UNKNOWN]`: nothing ran on a device.
+- The FP32 version is built ([P6_VISION_GPU.md](P6_VISION_GPU.md)). BF16 activations would be an optimization to be
+  measured against it; how much faster they are on the GB10 for these shapes is `[UNKNOWN]`.
 
 ## 9. API surface (proposal, unchanged from the first draft)
 
@@ -807,7 +807,7 @@ The section must not be in the range that a text-only server makes resident.
 |---|---|---|
 | new crate `crates/sparkplug-vision` | absent | decode PNG, JPEG and WebP to RGB or RGBA rows (the only new dependency; fuzz it, cap sizes before decoding), then call `reference::vision_preprocess`. Its golden test compares pixel tensors with `mistral_common` and closes the open question of [§4.4](#44-resize) |
 | `src/template/request.rs:29` `Chunk`, `:315` | `image_url` and `image` are refused: `ErrorKind::Unsupported`, "text only" | add `Chunk::Image`, parsed by the rules of §9, only when the served artifact has vision; otherwise today's refusal |
-| `src/template/mod.rs:100` `Segment`, `:291` `MistralV15::render` | control tokens and text | add a segment for a picture that expands to the run of [§4.3](#43-tokens). **Where** the run stands relative to the text of its message is `[UNKNOWN]` until a golden of `mistral_common` fixes it |
+| `src/template/mod.rs:100` `Segment`, `:291` `MistralV15::render` | control tokens and text | add a segment for a picture that expands to the run of [§4.3](#43-tokens). Where the run stands relative to the text of its message: [P6_VISION_GPU.md](P6_VISION_GPU.md#61-where-the-image-tokens-go-in-a-prompt) |
 | `src/template/format.rs:245` | media parts of other chat formats are refused | stays, unless another served model gets vision |
 | `src/schema.rs:1025`, `tests/chat.rs:266` | hold the 400 `unsupported_content` | keep for text-only artifacts; add the same requests against an artifact with vision |
 | `src/chat.rs:1107` (`prompt_tokens`), `:517` (`prompt_tokens_details`) | count text tokens | count image tokens before admission; add `image_tokens` |
@@ -819,17 +819,11 @@ The section must not be in the range that a text-only server makes resident.
 
 ### 11.3 CUDA (`crates/sparkplug-cuda`)
 
-| File | Today | Change |
-|---|---|---|
-| `kernels/` (new files), `build.rs` | text kernels K01 to K14 and the levers | a vision family, run once per picture at prefill and never inside a decode step: the patch convolution as a matrix product over unfolded patches; RMSNorm; the linear layers on BF16 weights; RoPE in two dimensions folded into the q and k products; attention in tiles with the block-diagonal mask ([§7](#7-memory)); the feed-forward step in tiles; the merger's gather and product; the adapter |
-| `crates/sparkplug-cli/src/model.rs:279` `plan_for` | the memory plan of the text model | the vision section resident only when the artifact has it and the server is started for it; its 3.34 GB and the scratch of §7 in the plan |
-| `kernels/k01_embed.cu`, `kernels/k10_prefill.cu` | the lookup and the prefill window | a scatter of the encoder's rows over the `[IMG]` rows after the lookup; no branch in the kernel when a request has no picture |
-| `src/step_graph.rs` | the decode step's programs | unchanged: the encoder is a graph of its own |
-| `tests/` | device against `ReferenceBackend` | each vision kernel against the function of the same name in `reference::vision` on the small shapes of its tests, then `encode_images_traced` stage by stage. The tolerance depends on where the kernels keep their results ([§8.2](#82-precision)): with activations in FP32 the adapter's rows should stay within 1e-3 relative of the reference `[ESTIMATE]`; with activations in BF16 they are 5e-2 to 1.5e-1 away on the published weights for pictures of 440 patches or more `[MEASURED]`, and only single steps can be held tightly. No FP16 |
-
-Also to decide there: a cache of encoded pictures keyed by a hash of the file's bytes; whether the encoder's run may be
-interleaved with decode steps of other streams (`--interleaved-prefill-rows` covers the text prefill of the 3,080
-tokens, not the encoder's own seconds).
+The encoder, its kernels and their tests are there: [P6_VISION_GPU.md](P6_VISION_GPU.md). What is left on this side is the
+write of its rows over the `[IMG]` rows of a prompt, the pass in parts beside text that is decoded, and its memory in
+`plan_for` (`crates/sparkplug-cli/src/model.rs`); the design of each is in
+[its §6](P6_VISION_GPU.md#6-what-is-left-before-a-user-can-send-a-picture), with the reuse of encoded pictures and what the
+prefix cache has to know. The decode step's programs stay as they are.
 
 ## 12. Impact on the text path
 
@@ -849,11 +843,12 @@ the text gates unchanged and their texts identical.
 - **`transformers` and the feed-forward activation** ([§0](#0-sources-and-tags), point 2): a conversion of this
   checkpoint with the script at `[TF]` computes another encoder unless `hidden_act` is set to `"silu"`. Nobody should
   take an encoder golden from `transformers` without checking that field.
-- `[UNKNOWN]` **Where the image tokens stand in a MistralV15 prompt** relative to the text of their message, and
-  whether anything separates two pictures, until a golden of `mistral_common` fixes it.
+- **Where the image tokens stand in a MistralV15 prompt** is answered: in the order of the content, but for one picture
+  behind nothing but text, which goes first; nothing separates two pictures
+  ([P6_VISION_GPU.md](P6_VISION_GPU.md#61-where-the-image-tokens-go-in-a-prompt)). A golden with the model's own
+  vocabulary is still to be made.
 - `[UNKNOWN]` **Decoding**: which Pillow modes and file kinds have to be taken, and how a decoder in Rust differs from
   Pillow's on JPEG (the inverse transform and the chroma upsampling are not bit-exact between libraries).
-- `[UNKNOWN]` **Rates on the GB10** for BF16 products of these shapes: every time of [§8](#8-cost) hangs on one.
 - Memory: 3.34 GB resident and up to about 1 GiB of scratch ([§7](#7-memory)) against the KV pool.
 - Scheduling: an encode of seconds, then a prefill of up to 3,080 tokens per picture, beside streams that decode.
 - The decoder is new attack surface: caps before decoding, a fuzzer, no fetch of URLs.
