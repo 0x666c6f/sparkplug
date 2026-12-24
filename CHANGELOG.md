@@ -488,6 +488,10 @@ All notable changes to this project are documented in this file. The format is b
 - RAM tier: a restore point whose hint is renewed counts once against the share of its `prompt_cache_key`, and one that
   gets no share takes no hint from the others. In both cases restore points lost their hints though there was room.
 - `x_cache_ttl_s: 0` asks for nothing with an `x_cache_priority` of `high` or `low` too. It was taken for five minutes.
+- A conversation whose last message is to be continued is refused with 400 if the assistant has made a tool call right
+  before it that has no result, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. Its prompt ended in the old
+  call, so the answer could be a call that the model had not made; with `tools` it was a 500, or a 400 about
+  `response_format`.
 
 ## [0.1.0] - 2026-12-22
 

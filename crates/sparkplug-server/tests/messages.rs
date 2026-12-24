@@ -1046,6 +1046,23 @@ async fn a_request_that_is_not_one_is_refused_in_the_words_of_the_api() {
     let messages = after(json!([{"type": "tool_result", "tool_use_id": "zzzzzzzzz", "content": "x"}]));
     let says = invalid(&rig, PATH, &message(json!({"messages": messages, "tools": [weather()]}))).await;
     assert_eq!(says, "Unexpected tool call id in tool results");
+    // A call without a result, and behind it a text to be gone on with. The template makes a turn of the two, whose
+    // prompt ends in the call: the answer would be a call that the model never made, or an error of the server.
+    let old = json!({"type": "tool_use", "id": "a1B2c3D4e", "name": "old", "input": {"x": 1}});
+    let text = json!({"type": "text", "text": "So"});
+    let thought = json!({"type": "thinking", "thinking": "Hm.", "signature": SIGNATURE});
+    for turns in [
+        json!([{"role": "assistant", "content": [old, thought, text]}]),
+        json!([{"role": "assistant", "content": [old]}, {"role": "assistant", "content": "So"}]),
+        json!([{"role": "assistant", "content": [call]}, {"role": "assistant", "content": [text]}]),
+    ] {
+        let messages: Vec<Value> = user("q").as_array().unwrap().iter().chain(turns.as_array().unwrap()).cloned().collect();
+        for tools in [json!({}), json!({"tools": [weather()]})] {
+            rig.say(&[&["</s>"]]);
+            let says = invalid(&rig, PATH, &message(with(&tools, json!({"messages": messages})))).await;
+            assert!(says.contains("tool call") && says.contains("no result"), "{turns}: {says}");
+        }
+    }
     // No JSON, no object, no model, not this server's model.
     let (status, kind, _) = refusal(&rig, PATH, "{\"model\": ").await;
     assert_eq!((status, kind.as_str()), (400, "invalid_request_error"));

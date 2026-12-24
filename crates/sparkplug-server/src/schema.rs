@@ -669,9 +669,16 @@ fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields) 
     let tool_choice = tool_choice(body, &declared)?;
     // What a response cannot be the continuation of: the parser would have no call to attach the
     // arguments to.
-    if let Some(Message::Assistant { tool_calls: Some(calls), prefix: true, .. }) = messages.last() {
-        if !calls.is_empty() {
+    if let Some(Message::Assistant { tool_calls, prefix: true, .. }) = messages.last() {
+        let calls = |calls: &Option<Vec<_>>| calls.as_ref().is_some_and(|calls| !calls.is_empty());
+        if calls(tool_calls) {
             return Err(ApiError::invalid_value("messages", "a prefix message cannot have `tool_calls`"));
+        }
+        // The template makes one turn of what the assistant says in a row, with the calls at its end.
+        let turn = messages.iter().rev().map_while(|m| if let Message::Assistant { tool_calls, .. } = m { Some(tool_calls) } else { None });
+        if turn.into_iter().any(calls) {
+            let message = "the answer cannot go on with the last message: right before it the assistant has made a tool call that has no result";
+            return Err(ApiError::invalid_value("messages", message));
         }
     }
     let request = template::ChatRequest { messages, tools, tool_choice, reasoning_effort: None, response_format };
@@ -1151,6 +1158,11 @@ mod tests {
             // The continuation of a tool call would have no call to belong to.
             (
                 r#"[{"role": "user", "content": "a"}, {"role": "assistant", "prefix": true, "tool_calls": [{"id": "abc123xyz", "function": {"name": "f", "arguments": "{}"}}]}]"#,
+                invalid("messages"),
+            ),
+            // Nor would that of a text right behind one: the template makes a turn of the two.
+            (
+                r#"[{"role": "user", "content": "a"}, {"role": "assistant", "tool_calls": [{"id": "abc123xyz", "function": {"name": "f", "arguments": "{}"}}]}, {"role": "assistant", "content": "So", "prefix": true}]"#,
                 invalid("messages"),
             ),
         ] {
