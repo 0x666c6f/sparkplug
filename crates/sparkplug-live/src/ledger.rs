@@ -38,6 +38,8 @@ pub struct MemoryPlan {
     slots: u32,
     checkpoint_budget: u64,
     limits: Limits,
+    /// What the image encoder allocates beside the text model's (`--vision`): 0 without it.
+    pub image_encoder: u64,
     /// `MemAvailable` before the first allocation. Without it nobody can say what else took memory since.
     pub available_before: Option<u64>,
     /// How much of them is in memory is only counted with `profile_mem`.
@@ -54,6 +56,7 @@ struct Parts {
     pass_records: u64,
     scratch: Vec<(String, u64)>,
     control: u64,
+    image_encoder: u64,
 }
 
 impl Parts {
@@ -62,7 +65,7 @@ impl Parts {
     }
 
     fn total(&self) -> u64 {
-        self.weights + self.kv + self.rings + self.checkpoints + self.pass_records + self.scratch() + self.control
+        self.weights + self.kv + self.rings + self.checkpoints + self.pass_records + self.scratch() + self.control + self.image_encoder
     }
 }
 
@@ -70,7 +73,7 @@ impl MemoryPlan {
     /// `payload_span` is that of the artifact, `limits` are those the engine sizes its scratch by. `on_device` says that the engine runs
     /// on the GPU with a copy of the weights; the reference backend has its rows in the process and reads the weights from the file.
     pub fn new(arch: Arc<dyn ModelArch>, payload_span: u64, on_device: bool, slots: u32, checkpoint_budget: u64, limits: Limits) -> MemoryPlan {
-        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, available_before: None, files: vec![] }
+        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, image_encoder: 0, available_before: None, files: vec![] }
     }
 
     pub(crate) fn geometry(&self) -> StateGeometry {
@@ -96,6 +99,7 @@ impl MemoryPlan {
             pass_records: records(MAX_PASS_CHECKPOINTS as u64 + 1),
             scratch: self.arch.scratch_plan(&limits).buffers,
             control: entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (limits.max_prefill_rows as u64 + 1) * 4 + 16,
+            image_encoder: self.image_encoder,
         }
     }
 }
@@ -167,6 +171,9 @@ impl Ledger {
             all("scratch", place, p.scratch()),
             all("control", place, p.control),
         ];
+        if p.image_encoder > 0 {
+            out.push(all("image_encoder", place, p.image_encoder));
+        }
         if self.plan.on_device {
             out.extend([all("shim", Place::Device, SHIM_BYTES), all("staging", Place::Host, SPK_STAGING_BYTES)]);
         }
@@ -654,6 +661,28 @@ pub(crate) mod tests {
             assert_eq!(l.trend.per_hour().unwrap_or(0.0), 0.0);
         }
         assert_eq!(l.leak(), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
+    }
+
+    /// `--vision` allocates its encoder beside what the text model needs.
+    #[test]
+    fn the_image_encoder_is_in_the_plan() {
+        const ENCODER: u64 = 4 << 30;
+        let page = Page::default();
+        let with = |encoder: u64| ledger(MemoryPlan { image_encoder: encoder, ..nano_plan(8) });
+        let (without, l) = (with(0), with(ENCODER));
+        let row = |l: &Ledger| l.rows(&readings(&page)).into_iter().find(|r| r.id == "image_encoder").map(|r| (r.place, r.reserved_bytes, r.used_bytes));
+        assert_eq!((row(&without), row(&l)), (None, Some((Place::Device, ENCODER, Some(ENCODER)))));
+        // It is not what other programs took.
+        let unexplained = |l: &Ledger| l.memory(readings(&page)).unexplained_bytes.unwrap();
+        assert_eq!(unexplained(&without) - unexplained(&l), ENCODER as i64);
+        let json = |l: &Ledger| serde_json::from_str::<Value>(&l.json(&l.memory(readings(&page)), &[])).unwrap();
+        let (before, after) = (json(&without), json(&l));
+        assert_eq!(after["planned_bytes"].as_u64().unwrap() - before["planned_bytes"].as_u64().unwrap(), ENCODER);
+        // A new start gives it back and takes it again.
+        assert_eq!(after["fits"], before["fits"]);
+        // The same start, with less left over.
+        let needed = |l: Ledger| Ledger { plan: MemoryPlan { available_before: Some(0), ..l.plan.clone() }, ..l }.tight_start(128 << 30, &page).unwrap().1;
+        assert_eq!(needed(l) - needed(without), ENCODER);
     }
 
     /// The rows of pictures lie in the memory of the process, up to `--vision-cache-budget`.

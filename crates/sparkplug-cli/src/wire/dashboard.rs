@@ -134,6 +134,8 @@ fn sources(m: &Loaded, a: &ServeArgs, state: &AppState, available_before: Option
     }
     let mut plan = MemoryPlan::new(arch, m.payload_bytes(), on_device, slots, a.checkpoint_budget, m.limits);
     plan.available_before = available_before;
+    // The rows of pictures that are kept lie in the process, and come with use.
+    plan.image_encoder = m.plan.vision.saturating_sub(a.engine.vision.vision_cache_budget);
     plan.files.push(FileRow { id: "artifact_cache".into(), path: artifact.into(), range: 0..file_bytes });
     let state = state.clone();
     Ok(Sources { engine: engine.clone(), exposition: Box::new(move |out| out.push_str(&metrics::render(&state))), facts, weights, plan })
