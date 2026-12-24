@@ -926,8 +926,11 @@ enum Block {
 
 /// The arguments of a call as the `input` of a `tool_use` block, which is an object.
 fn input_json(arguments: &str) -> Json {
-    match pyjson::parse(arguments) {
-        Ok(input @ Value::Object(_)) => Json::from(&input),
+    // As the model wrote them, which is what a stream sends: read and written again, a number that no float has would be
+    // another one here, or `null`.
+    let is_json = || serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_ok();
+    match arguments.trim_start().starts_with('{') && is_json() {
+        true => Json::Written(arguments.trim().to_owned()),
         // A tool without parameters, called without a word.
         _ if arguments.trim().is_empty() => Json::Object(vec![]),
         _ => Json::object([(INVALID_INPUT, arguments.into())]),
@@ -1376,10 +1379,18 @@ mod tests {
 
     #[test]
     fn the_arguments_of_a_call_are_an_object_or_said_to_be_none() {
-        assert_eq!(input_json(r#"{"b": 2, "a": [1.5, "x"]}"#).compact(), r#"{"b":2,"a":[1.5,"x"]}"#);
+        assert_eq!(input_json(r#"{"b": 2, "a": [1.5, "x"]}"#).compact(), r#"{"b": 2, "a": [1.5, "x"]}"#);
         assert_eq!(input_json("").compact(), "{}");
         assert_eq!(input_json(" \n").compact(), "{}");
         assert_eq!(input_json(r#"{"city": "Par"#).compact(), r#"{"_invalid_json":"{\"city\": \"Par"}"#);
         assert_eq!(input_json("[1]").compact(), r#"{"_invalid_json":"[1]"}"#);
+        // No number of JSON's, which would be `null` here: a client would run the call with that.
+        for not_json in [r#"{"x": NaN}"#, r#"{"x": -Infinity}"#] {
+            assert_eq!(input_json(not_json).get(INVALID_INPUT).map(Json::compact), Some(Json::from(not_json).compact()));
+        }
+        // And one that is too large for a float, which is JSON all the same: the client reads it as the stream's.
+        assert_eq!(input_json(r#"{"x": 1e999}"#).compact(), r#"{"x": 1e999}"#);
+        let deep = format!("{{\"x\": {}1{}}}", "[".repeat(300), "]".repeat(300));
+        assert_eq!(input_json(&deep).compact(), deep);
     }
 }

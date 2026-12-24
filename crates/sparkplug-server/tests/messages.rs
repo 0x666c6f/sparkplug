@@ -340,7 +340,7 @@ async fn a_stream_is_named_events_without_a_last_word() {
 async fn a_stream_adds_up_to_the_answer_in_one_piece() {
     let rig = scripted(server_config());
     let tools = json!([weather(), {"name": "f", "input_schema": {"type": "object"}}]);
-    let scripts: [&[&[&str]]; 7] = [
+    let scripts: [&[&[&str]]; 10] = [
         &[&["Yes.", "</s>"]],
         &[&["</s>"]],
         &[&["[THINK]", "Hm.", "[/THINK]", "</s>"]],
@@ -349,6 +349,10 @@ async fn a_stream_adds_up_to_the_answer_in_one_piece() {
         // Arguments that are not JSON, and none at all.
         &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": ", "</s>"]],
         &[&["A"], &["[TOOL_CALLS]", "f", "[ARGS]", "</s>"]],
+        // Python would read the first of these, and JSON has no such number. The others are JSON.
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": NaN}", "</s>"]],
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": 12345678901234567890123, \"y\": \"\\u00e9\"}", "</s>"]],
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", " {\"x\":\n[1.50, null]}", "</s>"]],
     ];
     for steps in scripts {
         let fields = json!({"messages": user("q"), "tools": tools, "thinking": {"type": "adaptive"}});
@@ -367,6 +371,9 @@ async fn a_stream_adds_up_to_the_answer_in_one_piece() {
     rig.say(scripts[6]);
     let v = answer(&rig, json!({"messages": user("q"), "tools": tools})).await;
     assert_eq!(v["content"][1]["input"], json!({}));
+    rig.say(scripts[7]);
+    let v = answer(&rig, json!({"messages": user("q"), "tools": tools})).await;
+    assert_eq!(v["content"][0]["input"], json!({"_invalid_json": "{\"x\": NaN}"}), "and not {{\"x\": null}}");
 }
 
 #[tokio::test]

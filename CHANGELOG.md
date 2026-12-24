@@ -494,6 +494,8 @@ All notable changes to this project are documented in this file. The format is b
   `response_format`.
 - `finish_reason` is `tool_calls` for a call that the budget has cut also where `tool_choice` asks for a call and no tool is
   strict, as API_AND_CLI.md §6.5 says. It was `length` where the answer is held to the names of the tools.
+- `/v1/messages`: the `input` of a `tool_use` is what the model wrote, as in a stream. `{"x": NaN}` came as
+  `{"x": null}`, and now comes as `_invalid_json`; a number too large for a double came as `null` too.
 
 ## [0.1.0] - 2026-12-22
 
