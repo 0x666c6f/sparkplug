@@ -449,6 +449,13 @@ about where the reasoning ends. A half-sent character (U+FFFD) at such a cut is 
 scenario cuts its string from the content of an answer of 24 tokens; a note says how often a model that reasons had none. The
 tokens of a request that the client left are counted as its events. A refused request is tried again, and is one request.
 
+One difference is none: what the prefix cache had of a prompt may decide between two tokens that the model holds for as
+good as equally likely, because a row that a decode step computed is not to the bit the row of a prefill (invariant I8,
+[ARCHITECTURE.md](ARCHITECTURE.md) §7.2). So where two answers at temperature 0 differ and one of the prompts was cached
+in part, a sparkplug server is asked once more, with `x_cache: "bypass"` and `logprobs`. Both have to be that answer, or go
+another way at a token within 0.25 of the likeliest in log-probability. They are counted as `answers_undecided`. Everything
+else is a violation: any difference between two answers without the cache, and one at a token that was less likely.
+
 Reports over HTTP from before this (without `figures`) mean something else by TTFT and decode-only tok/s of a model that
 reasons, by a cold pass, by `mean_accepted_tokens` and by a soak's violations. `--compare` lists that as a difference.
 

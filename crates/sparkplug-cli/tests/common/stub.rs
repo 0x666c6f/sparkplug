@@ -66,6 +66,9 @@ pub struct Options {
     pub api_key: Option<&'static str>,
     /// A prompt that comes again is restored from a prefix cache, in whole blocks of 64 tokens.
     pub prefix_cache: bool,
+    /// The answer to a later turn begins with another token where its prompt came from the prefix cache, one that is
+    /// less likely by this much.
+    pub cache_moves: Option<f64>,
     /// The first token of every answer has no text, as the mark that opens the reasoning of a model.
     pub marked: bool,
     /// Decode steps of one token each that the server ran before its first request here.
@@ -87,6 +90,7 @@ impl Default for Options {
             prompt_token_delay: Duration::ZERO,
             api_key: None,
             prefix_cache: false,
+            cache_moves: None,
             marked: false,
             past_steps: 0,
             fault: Fault::None,
@@ -322,12 +326,19 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
     let stream = v["stream"].as_bool().unwrap_or(false);
     let model = v["model"].as_str().unwrap_or("stub").to_string();
     let salt = if o.fault == Fault::Unstable { 1 + c.unstable.fetch_add(1, Ordering::SeqCst) } else { 0 };
-    let cached = if o.one_engine {
+    // Nothing of this comes from the cache, or stays in it.
+    let bypass = v["x_cache"] == "bypass";
+    let later = messages.as_array().is_some_and(|m| m.len() > 1);
+    let cached = if bypass {
+        0
+    } else if o.one_engine {
         read_on_the_engine(o, c, tokens(messages))
     } else {
         std::thread::sleep(o.prompt_token_delay * p as u32);
         let again = o.prefix_cache && !c.seen.lock().unwrap().insert(messages.to_string());
-        if again {
+        if again && later && o.cache_moves.is_some() {
+            p - 1
+        } else if again {
             p / 64 * 64
         } else {
             0
@@ -335,6 +346,10 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
     };
     let tools = v["tools"].as_array().is_some_and(|t| !t.is_empty());
     let (mut pieces, mut finish) = (answer(messages, v["temperature"].as_f64().unwrap_or(1.0), v["seed"].as_u64().unwrap_or(0), max_tokens, salt), "length");
+    let instead = o.cache_moves.map(|less| (" moved", less));
+    if let (Some((other, _)), Some(first), true) = (instead, pieces.first_mut(), later && cached > 0) {
+        *first = other.to_string();
+    }
     // A stop string ends the answer where it first occurs and is not returned.
     let stops: Vec<String> = match &v["stop"] {
         Value::String(x) => vec![x.clone()],
@@ -379,8 +394,14 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
         std::thread::sleep(o.token_delay * pieces.len() as u32);
         let message =
             if tools { json!({"role": "assistant", "content": null, "tool_calls": [call]}) } else { json!({"role": "assistant", "content": pieces.concat()}) };
+        let likely = |piece: &String| {
+            let own = json!({"token": piece, "logprob": -0.5});
+            let other = instead.map(|(other, less)| json!({"token": other, "logprob": -0.5 - less}));
+            json!({"token": piece, "logprob": -0.5, "top_logprobs": std::iter::once(own).chain(other).collect::<Vec<_>>()})
+        };
+        let logprobs = (v["logprobs"] == true).then(|| json!({"content": pieces.iter().map(likely).collect::<Vec<_>>()}));
         let body = json!({"id": "chatcmpl-stub", "object": "chat.completion", "created": 0, "model": model,
-                          "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage});
+                          "choices": [{"index": 0, "message": message, "finish_reason": finish, "logprobs": logprobs}], "usage": usage});
         return respond(s, 200, "application/json", &body.to_string());
     }
     let chunk = |delta: Value, finish: Value| json!({"id": "chatcmpl-stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});

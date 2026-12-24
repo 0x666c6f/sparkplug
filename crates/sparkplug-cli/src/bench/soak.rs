@@ -4,7 +4,8 @@
 //! ledger holds every answer against the invariants a server must keep under load:
 //!
 //! * the same request gives the same tokens, whatever ran beside it and whatever the prefix cache
-//!   held (I8), and a shorter answer is a prefix of a longer one;
+//!   held (I8), and a shorter answer is a prefix of a longer one. What the cache held may decide between
+//!   two tokens that are as good as equally likely ([`UNDECIDED`]), and nothing else;
 //! * a stream is `Started`, tokens, one terminal event, nothing after; usage counts what was sent;
 //! * a stop ends the answer at its first occurrence; a cancel ends it within a few tokens;
 //! * a full queue refuses and nothing else does; nothing is lost: at rest, every submitted
@@ -26,11 +27,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Generation, Health, DEFAULT_INTERLEAVED_PREFILL_ROWS};
+use sparkplug_core::engine::{Engine, Event, FinishReason, GenerateRequest, Generation, Health, TokenLogprobs, DEFAULT_INTERLEAVED_PREFILL_ROWS};
 use sparkplug_core::error::Rejected;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
-use sparkplug_core::RetentionLimits;
+use sparkplug_core::{CachePolicy, RetentionLimits};
 
 use super::http::{HttpError, SseEnd};
 use super::k::{self, K};
@@ -65,6 +66,14 @@ const EVENT_DEADLINE: Duration = Duration::from_secs(120);
 /// How long past the end the clients may take to finish what they started.
 const WIND_DOWN: Duration = Duration::from_secs(60);
 const LINES_KEPT: usize = 20;
+/// Two tokens whose log-probabilities are at most this far apart are as good as equally likely. The row that a decode
+/// step computed and the row that a prefill computes at the same position agree to the kernels' tolerance (I8), so a
+/// prompt that finds the one or the other in the cache has slightly other probabilities. On the GB10 those of the three
+/// likeliest tokens moved by 0.13 at most in 90 % of the cases and by 0.33 in 99 %. The answers that differed for it
+/// parted at tokens 0.002 to 0.028 apart.
+const UNDECIDED: f64 = 0.25;
+/// How many tokens a server is asked for in the place of each it chose.
+const INSTEAD: u8 = 20;
 
 const TOPICS: usize = 6;
 const SHORT_NEW: u32 = 24;
@@ -178,7 +187,8 @@ pub struct Done {
 #[derive(Default)]
 struct Inner {
     done: Vec<Done>,
-    references: HashMap<u64, Vec<u32>>,
+    /// The tokens of each request, and whether the prefix cache had a part of its prompt.
+    references: HashMap<u64, (Vec<u32>, bool)>,
     /// What each request was answered over HTTP, once for every `max_tokens` it was asked with.
     answers: HashMap<u64, Vec<Answer>>,
     violations: u64,
@@ -196,6 +206,8 @@ pub struct Ledger {
     /// Answers held against an earlier one to the same request, and those of them that differ.
     compared: AtomicU64,
     differing: AtomicU64,
+    /// Those that went another way at a token the model held as likely as the other one: no violation.
+    undecided: AtomicU64,
     /// Turns of the stop scenario over HTTP that had no answer to cut a stop string from.
     no_stop: AtomicU64,
     /// Streams that came to their end without `usage`.
@@ -204,8 +216,8 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn new() -> Ledger {
-        let [checks, compared, differing, no_stop, uncounted] = Default::default();
-        Ledger { t0: Instant::now(), inner: Mutex::default(), checks, compared, differing, no_stop, uncounted }
+        let [checks, compared, differing, undecided, no_stop, uncounted] = Default::default();
+        Ledger { t0: Instant::now(), inner: Mutex::default(), checks, compared, differing, undecided, no_stop, uncounted }
     }
 
     pub fn now(&self) -> f64 {
@@ -244,32 +256,43 @@ impl Ledger {
     /// common prefix (the same request gives the same tokens; a shorter answer is a prefix of a
     /// longer one). Keeps the longer as the reference and returns it.
     pub fn reference(&self, key: u64, what: &str, out: &[u32]) -> Vec<u32> {
+        self.reference_or(key, what, (out, false), |_| None)
+    }
+
+    /// The same for an answer of which it is known whether the prefix cache had a part of the prompt. `alone` makes the
+    /// first tokens once more without the cache, and says how likely each was: see [`UNDECIDED`].
+    fn reference_or(&self, key: u64, what: &str, (out, cached): (&[u32], bool), alone: impl FnOnce(usize) -> Option<Vec<TokenLogprobs>>) -> Vec<u32> {
         let previous = {
             let mut i = self.inner.lock().unwrap();
             match i.references.get(&key) {
                 Some(r) => Some(r.clone()),
                 None => {
-                    i.references.insert(key, out.to_vec());
+                    i.references.insert(key, (out.to_vec(), cached));
                     None
                 }
             }
         };
-        let Some(prev) = previous else { return out.to_vec() };
+        let Some((prev, prev_cached)) = previous else { return out.to_vec() };
         let common = prev.len().min(out.len());
         let agree = prev[..common] == out[..common];
+        if !agree && (cached || prev_cached) && alone(common).is_some_and(|a| allowed(&a, &prev) && allowed(&a, out)) {
+            self.undecided.fetch_add(1, Ordering::Relaxed);
+            self.agreed(true, String::new);
+            return prev;
+        }
         self.agreed(agree, || {
             let at = prev.iter().zip(out).position(|(a, b)| a != b).unwrap_or(common);
             format!("{what}: the same request answered differently from position {at} ({:?} then, {:?} now)", prev.get(at), out.get(at))
         });
         if agree && out.len() > prev.len() {
-            self.inner.lock().unwrap().references.insert(key, out.to_vec());
+            self.inner.lock().unwrap().references.insert(key, (out.to_vec(), cached));
             return out.to_vec();
         }
         prev
     }
 
     pub fn known(&self, key: u64) -> Option<Vec<u32>> {
-        self.inner.lock().unwrap().references.get(&key).cloned()
+        self.inner.lock().unwrap().references.get(&key).map(|r| r.0.clone())
     }
 
     /// One answer held against the earlier ones.
@@ -280,12 +303,13 @@ impl Ledger {
     }
 
     /// Holds `now` against every answer the request `key` got before, however many tokens each was asked for
-    /// ([`Answer::departs`]), and keeps it as the one of its `max_tokens` if that has none yet.
-    fn hold(&self, key: u64, what: &str, now: Answer) {
+    /// ([`Answer::departs`]), and keeps it as the one of its `max_tokens` if that has none yet. `alone` asks for up to so
+    /// many tokens once more without the prefix cache: see [`UNDECIDED`].
+    fn hold(&self, key: u64, what: &str, now: Answer, alone: impl FnOnce(u32) -> Option<Alone>) {
         let departs = {
             let mut i = self.inner.lock().unwrap();
             let earlier = i.answers.entry(key).or_default();
-            let departs = earlier.iter().find_map(|then| then.departs(&now));
+            let departs = earlier.iter().find_map(|then| then.departs(&now).map(|how| (then.clone(), now.clone(), how)));
             let first = earlier.is_empty();
             match earlier.iter_mut().find(|then| then.limit == now.limit) {
                 _ if departs.is_some() => {}
@@ -299,7 +323,13 @@ impl Ledger {
             }
             departs
         };
-        self.agreed(departs.is_none(), || format!("{what}: the same request answered differently {}", departs.unwrap_or_default()));
+        let Some((then, now, how)) = departs else {
+            self.agreed(true, String::new);
+            return;
+        };
+        let undecided = (then.cached || now.cached) && alone(then.limit.min(now.limit)).is_some_and(|a| a.allows(&then) && a.allows(&now));
+        self.undecided.fetch_add(u64::from(undecided), Ordering::Relaxed);
+        self.agreed(undecided, || format!("{what}: the same request answered differently {how}"));
     }
 
     /// The answer to the request `key` for up to `limit` tokens, if there was one.
@@ -347,6 +377,8 @@ struct Answer {
     finish: Option<String>,
     /// The `max_tokens` of the request.
     limit: u32,
+    /// Whether the prefix cache had a part of the prompt, or may have had: the client left before it was told.
+    cached: bool,
 }
 
 impl Answer {
@@ -404,6 +436,56 @@ impl Answer {
             text.pop();
         }
         text
+    }
+}
+
+/// Whether `ids` goes another way than an answer without the prefix cache only at a token that was as likely.
+fn allowed(alone: &[TokenLogprobs], ids: &[u32]) -> bool {
+    let Some((a, id)) = alone.iter().zip(ids).find(|(a, id)| a.token != **id) else { return true };
+    a.top.iter().find(|x| x.0 == *id).is_some_and(|x| f64::from(a.logprob - x.1) <= UNDECIDED)
+}
+
+/// What a server answers over HTTP without the prefix cache, with how likely the model held each token and others in
+/// its place.
+struct Alone {
+    answer: Answer,
+    tokens: Vec<(String, f64, Vec<(String, f64)>)>,
+}
+
+impl Alone {
+    /// From a completion in one response, asked for up to `limit` tokens. `None` without the probabilities.
+    fn of(v: &Value, limit: u32) -> Option<Alone> {
+        let (choice, m) = (&v["choices"][0], &v["choices"][0]["message"]);
+        let mut reply = Reply { finish: choice["finish_reason"].as_str().map(str::to_string), ..Reply::default() };
+        reply.wrote(Part::Reasoning, reasoning_of(m));
+        reply.wrote(Part::Content, m["content"].as_str().unwrap_or(""));
+        let one = |t: &Value| Some((t["token"].as_str()?.to_string(), t["logprob"].as_f64()?));
+        let tokens = choice["logprobs"]["content"].as_array()?.iter().map(|t| {
+            let (token, logprob) = one(t)?;
+            Some((token, logprob, t["top_logprobs"].as_array()?.iter().filter_map(one).collect()))
+        });
+        Some(Alone { answer: Answer { in_order: false, ..reply.answer(limit) }, tokens: tokens.collect::<Option<_>>()? })
+    }
+
+    /// Whether `other`, an answer to the same request, is this one, or goes another way at a token that was as likely.
+    fn allows(&self, other: &Answer) -> bool {
+        if self.answer.departs(other).is_none() {
+            return true;
+        }
+        let text = |a: &Answer| a.part(Part::Reasoning).chain(a.part(Part::Content)).collect::<String>();
+        let (mine, theirs) = (text(&self.answer), text(other));
+        let (mut mine, mut theirs) = (mine.as_str(), theirs.as_str());
+        // Whether a token before this one may have been a longer one: "It" goes on from "I" as well.
+        let mut longer = false;
+        for (token, logprob, instead) in &self.tokens {
+            // One that is no text is passed over, such as the mark that opens the reasoning.
+            let Some(rest) = mine.strip_prefix(token.as_str()).filter(|_| !token.is_empty()) else { continue };
+            let as_likely = |least: usize| instead.iter().any(|(t, p)| t.len() >= least && theirs.starts_with(t.as_str()) && logprob - p <= UNDECIDED);
+            let Some(also) = theirs.strip_prefix(token.as_str()) else { return longer || as_likely(1) };
+            longer |= as_likely(token.len() + 1);
+            (mine, theirs) = (rest, also);
+        }
+        false
     }
 }
 
@@ -545,6 +627,8 @@ impl<'a> Ask<'a> {
 #[derive(Default)]
 struct Got {
     ids: Vec<u32>,
+    /// Of a request that asked for them.
+    logprobs: Vec<TokenLogprobs>,
     prompt_tokens: u32,
     cached: u32,
     finish: Option<FinishReason>,
@@ -625,11 +709,12 @@ impl Local<'_> {
                     l.check(started == 1 && got.ids.is_empty(), || format!("{name}: Started twice, or after tokens"));
                     (got.prompt_tokens, got.cached) = (prompt_tokens, cached_tokens);
                 }
-                Event::Tokens { ids, .. } => {
+                Event::Tokens { ids, logprobs, .. } => {
                     l.check(started == 1, || format!("{name}: tokens before Started"));
                     l.check(!ids.is_empty(), || format!("{name}: a Tokens event without tokens"));
                     got.t_first.get_or_insert_with(|| l.now());
                     got.ids.extend(ids.iter().copied());
+                    got.logprobs.extend(logprobs.into_iter().flatten());
                     match &mut waiting {
                         None if cancel_after.is_some_and(|n| got.ids.len() >= n) => {
                             g.cancel();
@@ -684,6 +769,17 @@ impl Local<'_> {
         });
     }
 
+    /// The first `n` tokens of a greedy answer once more, without the prefix cache.
+    fn alone(&self, rt: &tokio::runtime::Runtime, kind: Kind, ask: &Ask, n: usize) -> Option<Vec<TokenLogprobs>> {
+        if ask.temperature > 0.0 {
+            return None;
+        }
+        let again = self.request(&Ask::greedy(ask.prompt, n as u32));
+        let mut g = self.submit(kind, &GenerateRequest { cache: CachePolicy::Bypass, logprobs: Some(INSTEAD), ..again })?;
+        let got = self.collect(rt, kind, &mut g, None, None);
+        self.sound(kind, &got).then_some(got.logprobs)
+    }
+
     /// One request run to its end and held against every earlier answer to it.
     fn fixed(&self, rt: &tokio::runtime::Runtime, kind: Kind, ask: Ask) -> Option<Got> {
         let mut g = self.submit(kind, &self.request(&ask))?;
@@ -698,7 +794,7 @@ impl Local<'_> {
                 format!("{}: asked for {} tokens with ignore_eos, got {} and {:?}", kind.name(), ask.max_new, got.ids.len(), got.finish)
             });
         }
-        self.ledger.reference(ask.key(), kind.name(), &got.ids);
+        self.ledger.reference_or(ask.key(), kind.name(), (&got.ids, got.cached > 0), |n| self.alone(rt, kind, &ask, n));
         self.ledger.done(kind, Outcome::Completed, got.t_first, got.ids.len() as u64);
         Some(got)
     }
@@ -1037,7 +1133,8 @@ impl Reply {
     }
     /// It as the answer to a request for up to `limit` tokens.
     fn answer(&self, limit: u32) -> Answer {
-        Answer { text: self.text.clone(), in_order: true, finish: self.finish.clone(), limit }
+        let cached = self.usage.as_ref().is_none_or(|u| u["prompt_tokens_details"]["cached_tokens"] != 0);
+        Answer { text: self.text.clone(), in_order: true, finish: self.finish.clone(), limit, cached }
     }
 }
 
@@ -1181,11 +1278,22 @@ impl Http<'_> {
         key_of(&[&chars(&messages.to_string()), &[temperature.to_bits(), seed as u32]])
     }
 
+    /// The answer to a request at temperature 0 once more, without the prefix cache and with the probabilities. Only a
+    /// sparkplug server is asked: it is the one that says what the cache may change.
+    fn alone(&self, kind: Kind, messages: &Value, temperature: f32, limit: u32) -> Option<Alone> {
+        if !self.r.sparkplug || temperature > 0.0 {
+            return None;
+        }
+        let mut body = self.body(messages.clone(), limit, 0.0, 1);
+        (body["x_cache"], body["logprobs"], body["top_logprobs"]) = (json!("bypass"), json!(true), json!(INSTEAD));
+        Alone::of(&self.post(kind, &body)?, limit)
+    }
+
     /// A streamed request run to its end and held against every earlier answer to it.
     fn fixed(&self, kind: Kind, messages: Value, max_tokens: u32, temperature: f32, seed: u64) -> Option<Reply> {
         let key = Self::key(&messages, temperature, seed);
-        let reply = self.stream(kind, self.body(messages, max_tokens, temperature, seed), None)?;
-        self.ledger.hold(key, kind.name(), reply.answer(max_tokens));
+        let reply = self.stream(kind, self.body(messages.clone(), max_tokens, temperature, seed), None)?;
+        self.ledger.hold(key, kind.name(), reply.answer(max_tokens), |n| self.alone(kind, &messages, temperature, n));
         self.ledger.done(kind, Outcome::Completed, reply.t_first, reply.tokens());
         Some(reply)
     }
@@ -1236,9 +1344,9 @@ impl Http<'_> {
     fn disconnect(&self, topic: usize) {
         let messages = Self::user(&self.short[topic]);
         let key = Self::key(&messages, 0.0, 1);
-        let body = self.body(messages, CANCEL_NEW, 0.0, 1);
+        let body = self.body(messages.clone(), CANCEL_NEW, 0.0, 1);
         let Some(reply) = self.stream(Kind::Cancel, body, Some(CANCEL_AFTER as u64)) else { return };
-        self.ledger.hold(key, "cancel", reply.answer(CANCEL_NEW));
+        self.ledger.hold(key, "cancel", reply.answer(CANCEL_NEW), |n| self.alone(Kind::Cancel, &messages, 0.0, n));
         // A short answer may end before the client hangs up; that is a completion.
         let outcome = if reply.end == Some(SseEnd::HungUp) { Outcome::Cancelled } else { Outcome::Completed };
         self.ledger.done(Kind::Cancel, outcome, reply.t_first, reply.events);
@@ -1248,17 +1356,18 @@ impl Http<'_> {
     fn plain(&self, topic: usize) {
         let messages = Self::user(&self.short[topic]);
         let key = Self::key(&messages, 0.0, 1);
-        let Some(v) = self.post(Kind::Plain, &self.body(messages, SHORT_NEW, 0.0, 1)) else { return };
+        let Some(v) = self.post(Kind::Plain, &self.body(messages.clone(), SHORT_NEW, 0.0, 1)) else { return };
         let (l, m) = (self.ledger, &v["choices"][0]["message"]);
         l.check(v["object"] == "chat.completion" && m["role"] == "assistant", || {
             format!("plain: not a chat.completion with an assistant message: {}", excerpt(&v))
         });
         l.check(v["choices"][0]["finish_reason"].is_string(), || format!("plain: no finish_reason: {}", excerpt(&v)));
         self.check_usage(Kind::Plain, &v["usage"], v["choices"][0]["finish_reason"].as_str(), SHORT_NEW);
-        let mut reply = Reply { finish: v["choices"][0]["finish_reason"].as_str().map(str::to_string), ..Reply::default() };
+        let usage = Some(v["usage"].clone());
+        let mut reply = Reply { usage, finish: v["choices"][0]["finish_reason"].as_str().map(str::to_string), ..Reply::default() };
         reply.wrote(Part::Reasoning, reasoning_of(m));
         reply.wrote(Part::Content, m["content"].as_str().unwrap_or(""));
-        l.hold(key, "plain", Answer { in_order: false, ..reply.answer(SHORT_NEW) });
+        l.hold(key, "plain", Answer { in_order: false, ..reply.answer(SHORT_NEW) }, |n| self.alone(Kind::Plain, &messages, 0.0, n));
         l.done(Kind::Plain, Outcome::Completed, None, v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
     }
 
@@ -1516,6 +1625,7 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let elapsed_s = ledger.now();
     let checks = ledger.checks.load(Ordering::Relaxed);
     let (compared, differing) = (ledger.compared.load(Ordering::Relaxed), ledger.differing.load(Ordering::Relaxed));
+    let undecided = ledger.undecided.load(Ordering::Relaxed);
     let (no_stop, uncounted) = (ledger.no_stop.load(Ordering::Relaxed), ledger.uncounted.load(Ordering::Relaxed));
     let inner = ledger.inner.into_inner().unwrap();
     let win = windows(&inner.done, duration.as_secs_f64(), WINDOWS.max((a.duration / WINDOW_S) as usize));
@@ -1606,6 +1716,11 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
         inner.errors, inner.violations
     ));
     s.notes.push(format!("{compared} answers held against an earlier one to the same request · {differing} of them differ"));
+    if undecided > 0 {
+        s.notes.push(format!(
+            "{undecided} more went another way where the model holds two tokens for equally likely, within {UNDECIDED} in log-probability: what the prefix cache had of the prompt decides between those, and that is no violation"
+        ));
+    }
     if uncounted > 0 {
         s.notes
             .push(format!("{uncounted} streams came without usage: their tokens are counted as stream events, a lower bound when one event carries several"));
@@ -1660,6 +1775,7 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     b.insert("invariant_checks".into(), json!(checks));
     b.insert("answers_compared".into(), json!(compared));
     b.insert("answers_differing".into(), json!(differing));
+    b.insert("answers_undecided".into(), json!(undecided));
     b.insert("windows".into(), json!(windows_json));
     b.insert("scenarios".into(), Value::Object(kinds_json));
     b.insert("drift_pct".into(), json!(drift));
@@ -1818,20 +1934,20 @@ mod tests {
     fn every_answer_is_held_against_all_the_earlier_ones_to_its_request() {
         let l = Ledger::new();
         let so_far = || (l.compared.load(Ordering::Relaxed), l.differing.load(Ordering::Relaxed), l.inner.lock().unwrap().violations);
-        l.hold(7, "turn", answered("abc", "length", 12));
+        l.hold(7, "turn", answered("abc", "length", 12), |_| None);
         assert_eq!(so_far(), (0, 0, 0), "there was nothing to hold it against");
-        l.hold(7, "short", answered("abcdef|gh", "length", 24));
-        l.hold(7, "turn", answered("abc", "length", 12));
-        l.hold(7, "cancel", answered("a", "", 200));
-        l.hold(7, "cancel", answered("abcdef|ghij", "", 200));
-        l.hold(8, "short", answered("xyz", "length", 24));
+        l.hold(7, "short", answered("abcdef|gh", "length", 24), |_| None);
+        l.hold(7, "turn", answered("abc", "length", 12), |_| None);
+        l.hold(7, "cancel", answered("a", "", 200), |_| None);
+        l.hold(7, "cancel", answered("abcdef|ghij", "", 200), |_| None);
+        l.hold(8, "short", answered("xyz", "length", 24), |_| None);
         assert_eq!(so_far(), (4, 0, 0));
         assert_eq!(l.answer(7, 24).map(|a| a.content()), Some("gh".into()));
         assert!(l.answer(7, 200).is_some_and(|a| a.content() == "ghij") && l.answer(9, 24).is_none(), "of those that were left the longest");
         // Another one is a violation, and does not become what the next are held against.
-        l.hold(7, "short", answered("abcdef|gx", "length", 24));
-        l.hold(7, "turn", answered("abd", "length", 12));
-        l.hold(7, "short", answered("abcdef|gh", "length", 24));
+        l.hold(7, "short", answered("abcdef|gx", "length", 24), |_| None);
+        l.hold(7, "turn", answered("abd", "length", 12), |_| None);
+        l.hold(7, "short", answered("abcdef|gh", "length", 24), |_| None);
         assert_eq!(so_far(), (7, 2, 2));
         let i = l.inner.lock().unwrap();
         assert!(
@@ -1842,6 +1958,58 @@ mod tests {
         assert_eq!(i.answers[&7].len(), 3, "one for each max_tokens");
     }
 
+    #[test]
+    fn what_the_cache_had_decides_between_tokens_as_likely_and_nothing_else() {
+        // " gib" by a hair before "." after the mark that opens the reasoning, as a server says it.
+        let token = |t: &str, p: f64| json!({"token": t, "logprob": p});
+        let one = |all: &[(&str, f64)]| {
+            let mut first = token(all[0].0, all[0].1);
+            first["top_logprobs"] = all.iter().map(|x| token(x.0, x.1)).collect();
+            first
+        };
+        let alone = |gap: f64, limit: u32| {
+            let content =
+                [one(&[("[THINK]", -0.1)]), one(&[("I", -0.1), ("It", -0.2)]), one(&[(" gib", -1.0), (".", -1.0 - gap), (" g", -9.0)]), one(&[("ber", -0.1)])];
+            let choice = json!({"message": {"reasoning": "I gibber", "content": ""}, "finish_reason": "length", "logprobs": {"content": content}});
+            Alone::of(&json!({"choices": [choice]}), limit).unwrap()
+        };
+        let other = |text: &str| answered(text, "length", 4);
+        for (text, near, far) in [
+            ("I gibber", true, true),
+            // As likely, and then its own way.
+            ("I. Should", true, false),
+            // Not at that token, at one that the server did not name, and one that ends where nothing says so.
+            ("It gibber", true, true),
+            ("I should", false, false),
+            ("Oh", false, false),
+            ("", false, false),
+        ] {
+            assert_eq!((alone(0.02, 4).allows(&other(text)), alone(0.6, 4).allows(&other(text))), (near, far), "{text:?}");
+        }
+        assert!(!alone(0.02, 4).allows(&answered("I", "stop", 4)), "a model that was done is not cut");
+        assert!(alone(0.02, 4).allows(&answered("I", "length", 2)) && alone(0.02, 4).allows(&answered("I gibberish", "length", 9)));
+        assert!(Alone::of(&json!({"choices": [{"message": {"content": "I"}, "logprobs": null}]}), 4).is_none());
+
+        let so_far = |l: &Ledger| [&l.compared, &l.differing, &l.undecided].map(|n| n.load(Ordering::Relaxed));
+        let with = |cached: bool, text: &str| Answer { cached, ..other(text) };
+        for (cached, gap, counts) in [(true, 0.02, [1, 0, 1]), (true, 0.6, [1, 1, 0]), (false, 0.02, [1, 1, 0])] {
+            let l = Ledger::new();
+            l.hold(7, "turn", with(false, "I gibber"), |_| panic!("nothing differs"));
+            l.hold(7, "turn", with(cached, "I. Should"), |n| Some(alone(gap, n)));
+            assert_eq!(so_far(&l), counts, "{cached} {gap}");
+            assert_eq!(l.inner.lock().unwrap().violations, counts[1]);
+        }
+        // The same of tokens in-process.
+        let one = |token: u32, instead: u32, gap: f32| TokenLogprobs { token, logprob: -1.0, top: vec![(token, -1.0), (instead, -1.0 - gap)] };
+        for (cached, gap, out, counts) in
+            [(true, 0.02, [1, 9, 4], [1, 0, 1]), (true, 0.6, [1, 9, 4], [1, 1, 0]), (true, 0.02, [1, 8, 3], [1, 1, 0]), (false, 0.02, [1, 9, 4], [1, 1, 0])]
+        {
+            let l = Ledger::new();
+            l.reference_or(7, "turn", (&[1, 2, 3], false), |_| panic!("nothing differs"));
+            let kept = l.reference_or(7, "turn", (&out, cached), |n| Some([one(1, 5, 0.0), one(2, 9, gap), one(3, 5, 0.0)][..n].to_vec()));
+            assert_eq!((kept, so_far(&l)), (vec![1, 2, 3], counts), "{cached} {gap} {out:?}");
+        }
+    }
     #[test]
     fn only_the_first_lines_are_kept_and_every_one_is_counted() {
         let l = Ledger::new();

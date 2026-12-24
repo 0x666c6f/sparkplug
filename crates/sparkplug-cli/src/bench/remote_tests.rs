@@ -406,6 +406,21 @@ fn backpressure_is_not_an_error() {
 }
 
 #[test]
+fn a_turn_from_the_prefix_cache_may_go_another_way_where_two_tokens_are_as_likely() {
+    let soak_with = |less: f64, seen: &str| {
+        let options = Options { prefix_cache: true, cache_moves: Some(less), ..Options::default() };
+        soak_of(options, 1, |_, s| count(s, seen) > 0).1
+    };
+    let counts = |s: &Section| ["answers_undecided", "answers_differing", "invariant_violations", "errors"].map(|key| count(s, key) > 0);
+    let s = soak_with(0.02, "answers_undecided");
+    assert_eq!((counts(&s), s.gates[0].verdict()), ([true, false, false, false], Verdict::NotJudged), "{:#?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.contains(" more went another way where the model holds two tokens for equally likely")), "{:#?}", s.notes);
+    // One that the model holds for less likely is a state that is wrong.
+    let s = soak_with(1.0, "answers_differing");
+    assert_eq!((counts(&s), s.gates[0].verdict()), ([false, true, true, false], Verdict::Fail), "{:#?}", s.notes);
+}
+
+#[test]
 fn a_server_that_breaks_a_rule_fails_the_soak_whatever_its_length() {
     let failed = |s: &Section| s.gates[0].verdict() == Verdict::Fail && matches!(gate_outcome(std::slice::from_ref(s)), GateOutcome::Failed(_));
     let violation = |s: &Section, needle: &str| s.notes.iter().any(|n| n.starts_with("violation: ") && n.contains(needle));

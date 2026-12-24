@@ -654,6 +654,10 @@ All notable changes to this project are documented in this file. The format is b
   cannot turn to another program meanwhile, such as the remote desktop, and the driver ends a load that keeps one waiting
   for 4 s (Xid 109). The file is now read in at most 2 GiB ahead of its copy. Where memory is short those pages are locked
   until they are copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it, and what was copied first makes room.
+- `sparkplug bench --suite soak` no longer fails a healthy server because two tokens were as good as equally likely. What the
+  prefix cache had of a prompt can decide between those (invariant I8), and with the 4-bit artifact three of the suite's
+  own prompts have such a place: 47 of 6,337 answers were called violations. A difference is now looked up without the
+  cache, and counted as `answers_undecided` if the model does not decide it. Any other is a violation as before.
 
 ## [0.1.0] - 2026-12-22
 
