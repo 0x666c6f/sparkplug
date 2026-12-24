@@ -203,6 +203,13 @@ SPEED-Bench at temperature 0 `[MEASURED]`:
 One stream takes the steps of the line above within 3 %. Eight take 8 to 9 % more than the engine's table for the default recipe has at K = 1 and 2, 4 %
 more at K = 0 and 16 % at K = 3. More drafts than three were not timed with these kernels.
 
+**`--k-policy auto` keeps one table of steps for both recipes.** It weighs drafts by the engine's own table ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)). I gave it the
+steps above in its place, all of them up to 16 streams, and ran 4-bit experts with either table by turns, beside fixed K: SPEED-Bench, 11 categories, temperature 0, five
+rounds. The second table changed the decode rate by +0.5 % at one stream (−0.1 to +0.6 by round), −1.7 % at four (−1.9 to +2.6) and +1.3 % at eight (−1.9 to +2.5)
+`[MEASURED]`, which is no gain. At eight streams the engine even used one draft in the same share of its steps, 67 %, with either table. A K is picked by the ratio of the
+steps to each other, and up to eight streams that has hardly moved. The best fixed K is 2 at one stream and 1 at four and eight, and `auto` is 0.4 % ahead of it, 1.1 % ahead and
+1.1 % behind (medians). For the six numbers of `--step-costs`, `pass=11.80,row=1.47,batch=0.10,entry=0.63,draft=0.85,draft-entry=0.11` misses none of the steps above by more than 3.5 %.
+
 ### 6.2 The gain
 
 **There is a published example of what such a training gives**: the 3-tap file of §9 is this very block, trained on chains of five passes over 19,996
