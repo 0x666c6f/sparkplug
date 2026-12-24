@@ -477,6 +477,77 @@ async fn a_request_waits_for_a_place_no_longer_than_it_may() {
     assert!(matches!(ended.last(), Some(Event::Finished { .. })), "{ended:?}");
 }
 
+/// Nor for the pages of a pool that the slots share: a request that the engine has taken out of the queue has no slot
+/// until there are pages for it, and those behind it wait with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waits_for_pages_no_longer_than_it_may() {
+    const LIMIT: Duration = Duration::from_secs(1);
+    let cfg = ServerConfig { queue_timeout: Some(LIMIT), ..server_config() };
+    // A conversation is promised pages up to the end of the context here, and that is the whole pool.
+    let rig = real(cfg, EngineOptions { slots: 3, max_concurrency: 3, kv_pool: 1024, pause_on: Some(decode_start()), ..Default::default() });
+    let ask = |prompt: &str, n: u32| {
+        let (app, body) = (rig.app.clone(), body(json!({"prompt": prompt, "max_tokens": n, "ignore_eos": true})));
+        tokio::spawn(async move { call(&app, to("/v1/completions", &body)).await })
+    };
+    let first = ask("a", 8);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let since = Instant::now();
+    let waiting = [ask("b", 2), ask("c", 2)];
+    until("both are in the queue", || rig.engine.stats().queued == 2).await;
+    // The engine takes them behind this step, and stops in the next one.
+    rig.gate.release();
+    until("there are no pages for them", || rig.engine.stats().waited_for_pages == 1).await;
+    for answer in waiting {
+        let (status, _, body) = tokio::time::timeout(STUCK, answer).await.expect("nobody tells it").unwrap();
+        assert_eq!((status, code(&body).as_str()), (StatusCode::SERVICE_UNAVAILABLE, "queue_timeout"), "{body}");
+    }
+    assert!(since.elapsed() >= LIMIT, "{:?}", since.elapsed());
+    assert!(!first.is_finished());
+    rig.gate.open();
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    assert_eq!(ask("d", 2).await.unwrap().0, StatusCode::OK, "the pages are there for the next");
+}
+
+/// A request that waits for another one to read what their prompts have in common may yet find no pages, and be told so
+/// after its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_comes_to_wait_for_pages_late_is_told_too() {
+    const LIMIT: Duration = Duration::from_secs(1);
+    let cfg = ServerConfig { queue_timeout: Some(LIMIT), ..server_config() };
+    let programs: CallFilter = Box::new(|c| matches!(c, KernelCall::EmbedGather(a) if a.ids == 0 || a.rows > 100));
+    // Pages for two conversations.
+    let rig = real(cfg, EngineOptions { slots: 3, max_concurrency: 3, kv_pool: 2048, pause_on: Some(programs), ..Default::default() });
+    // Enough of it that the one behind waits for whoever reads it.
+    let read: Vec<TokenId> = (0..300).map(|i| 100 + i % 90).collect();
+    let ask = |prompt: Value, n: u32| {
+        let (app, body) = (rig.app.clone(), body(json!({"prompt": prompt, "max_tokens": n, "ignore_eos": true})));
+        tokio::spawn(async move { call(&app, to("/v1/completions", &body)).await })
+    };
+    let first = ask("a".into(), 8);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let since = Instant::now();
+    let reads = ask(json!(read), 8);
+    until("it is in the queue", || rig.engine.stats().queued == 1).await;
+    let follows = ask(json!([&read[..], &[99; 5]].concat()), 2);
+    until("so is the other", || rig.engine.stats().queued == 2).await;
+    // Behind this step the engine takes both, and stops in the pass that reads the prompt of the second. The third waits
+    // for that, and not for a slot.
+    rig.gate.release();
+    until("both are out of it", || rig.engine.stats().active == 3).await;
+    tokio::time::sleep((LIMIT + Duration::from_millis(200)).saturating_sub(since.elapsed())).await;
+    assert_eq!((follows.is_finished(), rig.engine.stats().waited_for_pages), (false, 0));
+    rig.gate.release();
+    until("there are no pages for it", || rig.engine.stats().waited_for_pages == 1).await;
+    let (status, _, body) = tokio::time::timeout(STUCK, follows).await.expect("nobody tells it").unwrap();
+    assert_eq!((status, code(&body).as_str()), (StatusCode::SERVICE_UNAVAILABLE, "queue_timeout"), "{body}");
+    rig.gate.open();
+    for answer in [first, reads] {
+        assert_eq!(answer.await.unwrap().0, StatusCode::OK);
+    }
+}
+
 /// A source behind which the engine fails while a request is on its way to it.
 struct FailsMeanwhile(Arc<Engine>, Vec<TokenId>);
 

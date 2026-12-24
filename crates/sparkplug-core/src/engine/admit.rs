@@ -206,7 +206,7 @@ impl Runner {
     /// the order they came. In a shared pool of pages a request that finds too few of them keeps its turn:
     /// nobody behind it begins before it, or a long prompt could wait for ever.
     pub(super) fn wake(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
-        let (mut i, mut held_up) = (0, false);
+        let (mut i, mut held_up, mut short) = (0, false, SmallVec::new());
         while i < active.len() {
             let others_run = active.iter().any(|a| a.lease.is_some());
             let (ahead, rest) = active.split_at_mut(i);
@@ -218,12 +218,19 @@ impl Runner {
             // Also behind one that has to wait: what is read by now is nothing to wait for.
             a.wait.refresh(ahead);
             held_up |= self.pageless == Some(a.q.id);
-            if held_up || a.wait.reader(ahead).is_some() {
+            if held_up {
+                short.push(a.q.id);
+                continue;
+            }
+            if a.wait.reader(ahead).is_some() {
                 continue;
             }
             match self.restore(sh, a, others_run) {
                 Ok(true) => {}
-                Ok(false) => held_up = true,
+                Ok(false) => {
+                    held_up = true;
+                    short.push(a.q.id);
+                }
                 Err(Stop::Cancelled) => {
                     i -= 1;
                     let a = active.remove(i);
@@ -243,6 +250,7 @@ impl Runner {
                 Err(Stop::Fatal(e)) => return Err(e),
             }
         }
+        sh.fifo.short_of_pages(short);
         Ok(())
     }
 

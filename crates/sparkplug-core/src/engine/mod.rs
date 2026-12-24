@@ -661,6 +661,12 @@ impl Engine {
         self.shared.fifo.holds(id)
     }
 
+    /// Whether request `id` has no slot because others have to end first: it is in the queue, or it has left it and
+    /// waits for pages of the pool that the slots share (ADR-017), its own turn or that of one before it.
+    pub fn waits_for_others(&self, id: RequestId) -> bool {
+        self.shared.fifo.waits(id)
+    }
+
     /// The state transitions recorded for a request.
     pub fn request_log(&self, id: RequestId) -> Vec<RequestState> {
         locked(&self.shared.log).of(id)

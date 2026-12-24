@@ -650,6 +650,8 @@ All notable changes to this project are documented in this file. The format is b
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 - With `--vision`, a long conversation that was read anew had every picture encoded again once its pictures took more than
   `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
+- With `--kv-pool`, `--queue-timeout` also holds for a request that waits for room in the pool. The engine had taken it out
+  of the queue by then, so it was never told and waited for as long as its client did.
 
 ## [0.1.0] - 2026-12-22
 

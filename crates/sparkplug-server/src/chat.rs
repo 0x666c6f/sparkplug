@@ -701,7 +701,7 @@ pub(crate) struct Run {
     /// The engine had no room for a further choice; when to ask again.
     ask_again: Option<Instant>,
     queue_wait: Duration,
-    /// By when it must have a slot ([`crate::ServerConfig::queue_timeout`]). `None` once it has.
+    /// By when it must have a slot ([`crate::ServerConfig::queue_timeout`]). `None` once it has begun.
     slot_by: Option<Instant>,
     t_submit: Instant,
     t_first: Option<Instant>,
@@ -780,22 +780,23 @@ impl Run {
                 next = std::future::poll_fn(|cx| self.poll_event(cx)) => return Ok(next),
                 _ = at(ask_again), if ask_again.is_some() => self.ask_again = None,
                 _ = at(slot_by), if slot_by.is_some() => {
-                    self.slot_by = None;
-                    if !self.has_a_slot() {
+                    if self.waits_for_a_slot() {
                         // The client waits still, and it is the server that ends this: like a queue that is full.
                         return Err(self.fail(Outcome::Rejected, ApiError::queue_timeout()));
                     }
+                    // Out of the queue is not yet in a slot (`--kv-pool`): it may be found short of pages from now until it begins.
+                    self.slot_by = Some(Instant::now() + ASK_AGAIN);
                 }
             }
         }
     }
 
-    /// Whether any of the generations is not in the queue any more. The engine's first event comes later,
-    /// when the prompt has been read.
-    fn has_a_slot(&self) -> bool {
-        self.live.iter().any(|&i| match &self.choices[i].stage {
-            Stage::Generating(generation, _) => !self.s.engine().is_queued(generation.id),
-            _ => false,
+    /// Whether every one of the generations waits for others to end. The engine's first event comes later than
+    /// the slot, when the prompt has been read.
+    fn waits_for_a_slot(&self) -> bool {
+        self.live.iter().all(|&i| match &self.choices[i].stage {
+            Stage::Generating(generation, _) => self.s.engine().waits_for_others(generation.id),
+            _ => true,
         })
     }
 

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use smallvec::SmallVec;
+
 use super::locked;
 use super::request::{Event, GenerateRequest};
 use crate::error::Rejected;
@@ -35,6 +37,8 @@ struct Inner {
     items: VecDeque<Queued>,
     /// Requests the engine has taken and not given back: each has a slot.
     active: usize,
+    /// Those of the active ones that wait for pages of the pool that the slots share.
+    short_of_pages: SmallVec<[RequestId; 16]>,
     open: bool,
 }
 
@@ -65,7 +69,12 @@ pub(crate) struct Fifo {
 
 impl Fifo {
     pub fn new(slots: usize, capacity: usize) -> Self {
-        Fifo { inner: Mutex::new(Inner { items: VecDeque::new(), active: 0, open: true }), cv: Condvar::new(), slots, capacity }
+        Fifo {
+            inner: Mutex::new(Inner { items: VecDeque::new(), active: 0, short_of_pages: SmallVec::new(), open: true }),
+            cv: Condvar::new(),
+            slots,
+            capacity,
+        }
     }
 
     /// Enqueues `q`, calling `on_queued` under the queue lock (so the `Queued` transition is
@@ -135,6 +144,17 @@ impl Fifo {
     /// Whether request `id` waits here: until the moment it counts as active.
     pub fn holds(&self, id: RequestId) -> bool {
         locked(&self.inner).items.iter().any(|q| q.id == id)
+    }
+
+    /// These of the requests the engine took have no slot yet, and wait until others give pages back.
+    pub fn short_of_pages(&self, ids: SmallVec<[RequestId; 16]>) {
+        locked(&self.inner).short_of_pages = ids;
+    }
+
+    /// Whether request `id` waits for others to end: here, or for their pages.
+    pub fn waits(&self, id: RequestId) -> bool {
+        let g = locked(&self.inner);
+        g.items.iter().any(|q| q.id == id) || g.short_of_pages.contains(&id)
     }
 
     /// The requests that wait and the active ones, at one moment.
