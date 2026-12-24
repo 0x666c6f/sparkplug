@@ -1265,7 +1265,8 @@ sub-agents have it. What follows from that:
 **`count_tokens`** takes the same body and answers `{"input_tokens": N}`: the prompt laid out and tokenised as
 `/v1/messages` does it, however long, with nothing generated.
 
-**Errors** have the API's envelope on both paths, with the messages of §6.9:
+**Errors** have the API's envelope on both paths, with the messages of §6.9. Only a prompt that does not fit is told so in
+Anthropic's words, `prompt is too long: 140213 tokens > 131072 maximum`: Claude Code reads them and sums its conversation up.
 
 ```json
 {"type": "error", "error": {"type": "invalid_request_error", "message": "`max_tokens` is required"}}

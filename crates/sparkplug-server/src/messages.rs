@@ -133,10 +133,19 @@ fn said(status: StatusCode) -> (StatusCode, &'static str) {
     }
 }
 
+/// A prompt that is too long, in the words of Anthropic's error. The code of an error has no place in this API, so
+/// clients read the message: Claude Code knows this one, sums its conversation up and asks again.
+fn too_long(error: &ApiError) -> Option<String> {
+    let lengths = (error.code == "context_length_exceeded").then_some(&error.message)?;
+    let (prompt, limit) = lengths.strip_prefix("prompt is ")?.split_once(" tokens; the context limit is ")?;
+    Some(format!("prompt is too long: {prompt} tokens > {limit} maximum"))
+}
+
 /// `{"type": "error", "error": {"type", "message"}}`: the body of an error, and the data of an `error` event.
 fn error_json(error: &ApiError) -> Json {
     let (_, kind) = said(error.status);
-    Json::object([("type", "error".into()), ("error", Json::object([("type", kind.into()), ("message", error.message.as_str().into())]))])
+    let message = too_long(error).unwrap_or_else(|| error.message.clone());
+    Json::object([("type", "error".into()), ("error", Json::object([("type", kind.into()), ("message", message.into())]))])
 }
 
 /// An answer as it is, unless it is an error of the server: that keeps its headers and gets the body of this API.

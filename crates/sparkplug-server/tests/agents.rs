@@ -151,6 +151,20 @@ async fn claude_code_finds_a_tool_and_the_prompt_goes_on_from_where_it_was() {
     assert_eq!(refused(&rig, MESSAGES, &all).await, "at least one tool must have defer_loading=false: all tools cannot be deferred");
 }
 
+/// Claude Code looks for these words, sums its conversation up and goes on with that. With others it gives up.
+#[tokio::test]
+async fn claude_code_is_told_that_its_prompt_is_too_long_in_the_words_it_knows() {
+    let rig = scripted(server_config());
+    let ask = |words: usize| claude_code(json!([{"role": "user", "content": "x ".repeat(words)}]), json!([]));
+    let long = ask(2_000);
+    let (_, count) = send(&rig, COUNT, &long).await;
+    let tokens = serde_json::from_str::<Value>(&count).unwrap()["input_tokens"].as_u64().unwrap();
+    assert_eq!(refused(&rig, MESSAGES, &long).await, format!("prompt is too long: {tokens} tokens > 1024 maximum"));
+    // So long that nobody counts to the end.
+    let says = refused(&rig, MESSAGES, &ask(100_000)).await;
+    assert!(says.starts_with("prompt is too long: at least ") && says.ends_with(" tokens > 1024 maximum"), "{says}");
+}
+
 /// The name of an MCP server comes before that of its tool.
 #[tokio::test]
 async fn a_tool_of_an_mcp_server_can_have_a_long_name() {

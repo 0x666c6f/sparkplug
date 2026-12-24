@@ -472,6 +472,8 @@ All notable changes to this project are documented in this file. The format is b
   than a longer one. Two cold prompts that left such a pass between them, or a prompt with so few tokens behind its
   cached prefix, could take another token at temperature 0 than the prompt alone and cold. A short tail behind a cached
   prefix is read up to 1.6 ms slower for it.
+- `/v1/messages` says `prompt is too long: N tokens > M maximum` when a prompt does not fit, as Anthropic does. Claude Code
+  reads these words: it sums the conversation up and goes on. With the server's own words it stopped.
 - `/v1/responses` takes a `function_call_output` without `call_id` that has the `name` of its function, as OpenAI's API does.
   Codex CLI sends one after a goal was made, and every later request of that conversation was refused.
 - The name of a tool may have 128 characters, as in the APIs of Anthropic and OpenAI. It was 64, and one MCP server with a
