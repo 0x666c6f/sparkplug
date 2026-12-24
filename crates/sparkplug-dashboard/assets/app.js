@@ -615,6 +615,7 @@ const ROWS = {
   weights: 'Weights', kv: 'Conversations (KV)', rings: 'Recurrent state', checkpoints: 'Checkpoints of prompts', pass_records: 'Records of a prompt pass',
   scratch: 'Working space', control: 'Control blocks', staging: 'Read-back buffer', shim: 'CUDA helper', host_anon: 'Host memory of this process',
   artifact_cache: 'Weights file, in the page cache', ngram_table: 'N-gram table, in the page cache', prefix_ram: 'Prefix cache in RAM',
+  image_encoder: 'Image encoder', picture_rows: 'Kept rows of pictures, in host memory', picture_requests: 'Pictures of requests, in host memory',
 };
 const COMPONENTS = {
   experts: 'Routed experts', drafter_experts: 'Experts of the drafter', embedding: 'Embedding', gdp: 'GDP mixers', lm_head: 'LM head', shared_experts: 'Shared experts',
@@ -961,6 +962,7 @@ function memory(d, fresh) {
   ['p', { class: 'note' }, `Each has room for ${bytes(engine.kv_bytes_per_slot)}, which is ${fixed(engine.max_context)} tokens. One more slot costs ${bytes(room.cost)}; ${
     room.more ? `${fixed(room.more)} more would fit and leave 5 % of the memory free` : 'there is no room for one that leaves 5 % of the memory free'}.`]);
   tiers(d);
+  pictures(d);
   const trend = m.host_trend_bytes_per_h;
   put('m-trend', !known(trend) ? 'Its trend is known after half an hour.' : Math.abs(trend) < MIB ? 'It stays the same.' : `It ${trend > 0 ? 'grows' : 'shrinks'} by ${bytes(Math.abs(trend))} an hour.`);
   if (!fresh) return;
@@ -1005,6 +1007,27 @@ function tiers(d) {
     ...(reads ? [['h4', null, 'Why the others were read'], ['div', { class: 'scroll inner' }, table(['Tokens that were', 'Tokens', 'Share', 'Requests, mostly for this'],
       read.map(([name, tokens, requests]) => [name, { n: fixed(tokens) }, { n: percent(tokens / reads) }, { n: known(requests) ? fixed(requests) : '' }]))]] : []),
     ['p', { class: 'note' }, `“Restored” is over ${lastMinute(d)}, all else since the start.`, !ram || !ssd ? ` The cache ${!ram && !ssd ? 'in RAM and the one on the SSD are' : ram ? 'on the SSD is' : 'in RAM is'} not switched on.` : '']);
+}
+
+/** What a server with `--vision` holds of pictures and may hold, and what it was started with. No other has such a card. */
+function pictures(d) {
+  const at = key => d.series[`sparkplug_${key}`] ?? null;
+  const pixels = at('picture_max_pixels');
+  $('m-pictures-card').hidden = pixels === null;
+  if (pixels === null) return;
+  const encoder = d.frame.memory.rows.find(r => r.id === 'image_encoder')?.reserved_bytes;
+  const [read, hits, misses] = ['pictures_encoded_total', 'picture_cache_hits_total', 'picture_cache_misses_total'].map(at);
+  const row = (name, holds, most, flag) => [name, { n: bytes(holds) }, { n: bytes(most) }, ['code', null, flag]];
+  put('m-pictures',
+    ['div', { class: 'scroll inner' }, table(['Where', 'Holds', 'May hold', 'Set by'], [
+      row('Image encoder', encoder, encoder, '--vision'),
+      row('Rows of pictures seen before', at('picture_cache_bytes'), at('picture_cache_budget_bytes'), '--vision-cache-budget'),
+      row('Pictures of requests', at('picture_request_bytes'), at('picture_request_budget_bytes'), '--vision-request-budget'),
+    ])],
+    ['p', null, `The encoder has read ${many(read, 'picture')} since the start.`,
+      hits + misses > 0 && ` Of ${many(hits + misses, 'picture')} that a prompt needed, ${percent(hits / (hits + misses))} had their rows kept.`],
+    ['p', { class: 'note' }, `One request may have ${many(at('picture_max_new'), 'new picture')} (`, ['code', null, '--vision-max-new-pictures'],
+      `), and any number that the server still has. A picture of more than ${fixed(pixels)} pixels is scaled down (`, ['code', null, '--vision-max-pixels'], ').']);
 }
 
 function weights(d, fresh) {

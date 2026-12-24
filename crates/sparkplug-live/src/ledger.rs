@@ -29,6 +29,23 @@ pub struct FileRow {
     pub range: Range<u64>,
 }
 
+/// What the process may hold for pictures with `--vision`. It takes the memory as pictures come. What the encoder has from the
+/// start is [`MemoryPlan::image_encoder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PictureBudgets {
+    /// The most that the rows that are kept may take (`--vision-cache-budget`).
+    pub kept: u64,
+    /// The most that requests may hold for their pictures (`--vision-request-budget`), and the pixels of the one that the
+    /// encoder takes out of its file.
+    pub requests: u64,
+}
+
+impl PictureBudgets {
+    pub fn total(&self) -> u64 {
+        self.kept.saturating_add(self.requests)
+    }
+}
+
 /// What the engine allocates at its start. The RAM tier is not in here: `/metrics` names its budget.
 #[derive(Clone)]
 pub struct MemoryPlan {
@@ -40,6 +57,8 @@ pub struct MemoryPlan {
     limits: Limits,
     /// What the image encoder allocates beside the text model's (`--vision`): 0 without it.
     pub image_encoder: u64,
+    /// `None` without `--vision`.
+    pub pictures: Option<PictureBudgets>,
     /// `MemAvailable` before the first allocation. Without it nobody can say what else took memory since.
     pub available_before: Option<u64>,
     /// How much of them is in memory is only counted with `profile_mem`.
@@ -73,7 +92,7 @@ impl MemoryPlan {
     /// `payload_span` is that of the artifact, `limits` are those the engine sizes its scratch by. `on_device` says that the engine runs
     /// on the GPU with a copy of the weights; the reference backend has its rows in the process and reads the weights from the file.
     pub fn new(arch: Arc<dyn ModelArch>, payload_span: u64, on_device: bool, slots: u32, checkpoint_budget: u64, limits: Limits) -> MemoryPlan {
-        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, image_encoder: 0, available_before: None, files: vec![] }
+        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, image_encoder: 0, pictures: None, available_before: None, files: vec![] }
     }
 
     pub(crate) fn geometry(&self) -> StateGeometry {
@@ -147,6 +166,11 @@ impl Ledger {
         Ledger { plan, parts, tensors, ring_per_slot: facts.ring_bytes_per_slot, trend: Trend::default(), next_minute: 0, worked: false }
     }
 
+    /// What there may be of pictures in the process, all together.
+    fn pictures(&self) -> u64 {
+        self.plan.pictures.map_or(0, |p| p.total())
+    }
+
     /// Bytes that the engine reserved outside the process, the pinned buffer and the budget of the RAM tier included.
     fn reserved(&self, ram_tier: u64) -> u64 {
         if self.plan.on_device {
@@ -177,7 +201,16 @@ impl Ledger {
         if self.plan.on_device {
             out.extend([all("shim", Place::Device, SHIM_BYTES), all("staging", Place::Host, SPK_STAGING_BYTES)]);
         }
-        out.push(row("host_anon", Place::Host, 0, (r.process != Process::default()).then_some(r.process.anonymous)));
+        // Pictures lie in the memory of the process. Each byte is in one row, so its own has the rest.
+        let mut host = r.process.anonymous;
+        if let Some(p) = &self.plan.pictures {
+            for ((id, used), most) in PICTURE_ROWS.into_iter().zip(PICTURES).zip([p.kept, p.requests]) {
+                let used = r.page.get(used).map(bytes);
+                host = host.saturating_sub(used.unwrap_or(0));
+                out.push(row(id, Place::Host, most, used));
+            }
+        }
+        out.push(row("host_anon", Place::Host, 0, (r.process != Process::default()).then_some(host)));
         for (id, place, [budget, used]) in [("prefix_ram", place, RAM_TIER), ("prefix_ssd", Place::Ssd, SSD_TIER)] {
             if let Some(budget) = r.page.get(budget).filter(|b| *b > 0.0) {
                 out.push(row(id, place, bytes(budget), r.page.get(used).map(bytes)));
@@ -227,8 +260,9 @@ impl Ledger {
             return;
         }
         (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
-        // The rows of pictures that are kept come with use, up to a budget: they are no growth either.
-        let pictures = r.page.get(PICTURE_CACHE).map_or(0, bytes);
+        // The rows of pictures that are kept come with use, up to a budget, and so does what requests hold of pictures: they
+        // are no growth either.
+        let pictures = PICTURES.iter().filter_map(|used| r.page.get(used)).map(bytes).fold(0, u64::saturating_add);
         let host = r.process.anonymous.saturating_sub(pictures);
         self.trend.push(host as f64, self.unexplained(r).map(|b| b as f64), worked);
     }
@@ -239,7 +273,7 @@ impl Ledger {
 
     /// Whether the start left the machine less than a twentieth of its memory: the memory that was free, and what it took.
     pub fn tight_start(&self, total: u64, page: &Page) -> Option<(u64, u64)> {
-        let needed = self.parts.total() + ram_tier(page) + total / 20;
+        let needed = self.parts.total() + self.pictures() + ram_tier(page) + total / 20;
         self.plan.available_before.map(|free| (free, needed)).filter(|(free, needed)| free < needed)
     }
 
@@ -267,16 +301,18 @@ impl Ledger {
         // What a new start would find: what is available now, and what this one would give back. On a GPU with memory of its own that
         // is all but the pinned buffer.
         let held = self.reserved(tier);
-        let (total, free) = match memory.vram {
-            Some(card) => (card.total_bytes, card.free_bytes.saturating_add(held.saturating_sub(SPK_STAGING_BYTES))),
-            None => (memory.total_bytes, memory.available_bytes.saturating_add(held)),
+        // Pictures lie in the process: what it has of them now would come back too, and a card has none of it.
+        let of_pictures = memory.rows.iter().filter(|r| PICTURE_ROWS.contains(&r.id.as_str())).filter_map(|r| r.used_bytes).fold(0, u64::saturating_add);
+        let (total, free, pictures) = match memory.vram {
+            Some(card) => (card.total_bytes, card.free_bytes.saturating_add(held.saturating_sub(SPK_STAGING_BYTES)), 0),
+            None => (memory.total_bytes, memory.available_bytes.saturating_add(held).saturating_add(of_pictures), self.pictures()),
         };
-        let fits = |slots, context| self.plan.parts(slots, context).total() + tier + total / 20 <= free;
+        let fits = |slots, context| self.plan.parts(slots, context).total() + pictures + tier + total / 20 <= free;
         let longest = self.plan.arch.spec().max_context / 1024;
         let page = Page {
             schema: SCHEMA,
             memory,
-            planned_bytes: self.parts.total() + tier,
+            planned_bytes: self.parts.total() + self.pictures() + tier,
             available_before_bytes: self.plan.available_before,
             one_more_slot_bytes: (self.parts.kv + self.parts.rings) / slots.max(1) as u64,
             fits: Fits { slots: (1..=64).rev().find(|&n| fits(n, context)), max_context: (1..=longest).rev().map(|k| k * 1024).find(|&c| fits(slots, c)) },
@@ -289,9 +325,12 @@ impl Ledger {
 
 /// What each tier of the prefix cache may hold, and what it holds.
 const RAM_TIER: [&str; 2] = ["sparkplug_ram_tier_budget_bytes", "sparkplug_ram_tier_used_bytes"];
-/// What the rows of pictures that are kept take of the process's memory (`--vision-cache-budget`).
-const PICTURE_CACHE: &str = "sparkplug_picture_cache_bytes";
 const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkplug_ssd_prefix_cache_live_bytes"];
+
+/// What pictures take of the process's memory: the rows that are kept, and what requests have.
+const PICTURES: [&str; 2] = ["sparkplug_picture_cache_bytes", "sparkplug_picture_request_bytes"];
+/// The rows of the plan for them.
+const PICTURE_ROWS: [&str; 2] = ["picture_rows", "picture_requests"];
 
 /// The budget of the RAM tier. The pool takes all of it at the start, where it has its slots: on a device it is in no figure of the
 /// process, and what the tier holds of it does not count as growth.
@@ -709,6 +748,84 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(l.leak().since_first, Some(34.0 * 8.0 * MIB), "what is no picture still counts");
+    }
+
+    /// What there may be of pictures is in the plan beside the encoder, and each of the three is there once.
+    #[test]
+    fn what_there_may_be_of_pictures_has_rows_and_is_in_every_sum() {
+        const ENCODER: u64 = 3 << 30;
+        const BUDGETS: PictureBudgets = PictureBudgets { kept: 256 << 20, requests: 525 << 20 };
+        let mut page = Page::default();
+        page.read("sparkplug_picture_cache_bytes 8411136\nsparkplug_picture_request_bytes 40000\n");
+        let blind = MemoryPlan { available_before: Some(0), ..nano_plan(8) };
+        let sees = MemoryPlan { image_encoder: ENCODER, pictures: Some(BUDGETS), ..blind.clone() };
+        for (on_device, place) in [(true, Place::Device), (false, Place::Host)] {
+            let [without, l] = [&blind, &sees].map(|plan| ledger(MemoryPlan { on_device, ..plan.clone() }));
+            let [before, m] = [&without, &l].map(|l| l.memory(readings(&page)));
+            let more: Vec<_> = m.rows.iter().filter(|r| before.rows.iter().all(|b| b.id != r.id)).cloned().collect();
+            let row = |id: &str, place, reserved_bytes, used| MemoryRow { id: id.into(), place, reserved_bytes, used_bytes: Some(used) };
+            let kept = row("picture_rows", Place::Host, BUDGETS.kept, 8_411_136);
+            assert_eq!(more, [row("image_encoder", place, ENCODER, ENCODER), kept, row("picture_requests", Place::Host, BUDGETS.requests, 40_000)]);
+            // The memory of the process is in three rows now, and each byte in one of them.
+            let ids = [PICTURE_ROWS[0], PICTURE_ROWS[1], "host_anon"];
+            let host = |m: &Memory| m.rows.iter().filter(|r| ids.contains(&r.id.as_str())).filter_map(|r| r.used_bytes).sum::<u64>();
+            assert_eq!((host(&m), host(&before)), (400 << 20, 400 << 20));
+            // What there is of them lies in the process, which is counted. The encoder does not, unless the engine does.
+            let encoder = if on_device { ENCODER as i64 } else { 0 };
+            assert_eq!(m.unexplained_bytes, before.unexplained_bytes.map(|b| b - encoder));
+            let planned = |l: &Ledger, m: &Memory| serde_json::from_str::<Value>(&l.json(m, &[])).unwrap()["planned_bytes"].as_u64().unwrap();
+            assert_eq!(planned(&l, &m) - planned(&without, &before), ENCODER + BUDGETS.total());
+            // A start needs room for all of it.
+            let needed = |l: &Ledger| l.tight_start(128 << 30, &page).unwrap().1;
+            assert_eq!(needed(&l) - needed(&without), ENCODER + BUDGETS.total());
+        }
+    }
+
+    /// What else would fit does not depend on how much of the budgets is taken now: a new start gives it back.
+    #[test]
+    fn pictures_that_are_held_now_are_not_counted_a_second_time() {
+        const HELD: u64 = 700 << 20;
+        let budgets = PictureBudgets { kept: 256 << 20, requests: 525 << 20 };
+        let fits = |pictures: Option<PictureBudgets>, vram: Option<Vram>, available: u64, held: u64| {
+            let l = ledger(MemoryPlan { pictures, ..nano_plan(8) });
+            let kept = held.min(budgets.kept);
+            let mut page = Page::default();
+            page.read(&format!("sparkplug_picture_cache_bytes {kept}\nsparkplug_picture_request_bytes {}\n", held - kept));
+            let m = l.memory(Readings { machine: Machine { available, ..readings(&page).machine }, vram, ..readings(&page) });
+            let v: Value = serde_json::from_str(&l.json(&m, &[])).unwrap();
+            [&v["fits"]["slots"], &v["fits"]["max_context"]].map(|v| v.as_u64())
+        };
+        // Steps that are smaller than what is held, over more than a slot.
+        let steps: Vec<_> = (0..12).map(|step| (10 << 30) + step * (100 << 20)).collect();
+        let empty: Vec<_> = steps.iter().map(|&available| fits(Some(budgets), None, available, 0)).collect();
+        let full: Vec<_> = steps.iter().map(|&available| fits(Some(budgets), None, available - HELD, HELD)).collect();
+        assert_eq!(full, empty);
+        assert_ne!(empty[0], empty[11], "a step that is counted twice shows");
+        // The budgets need room in the machine, and none on a card.
+        let blind: Vec<_> = steps.iter().map(|&available| fits(None, None, available, 0)).collect();
+        assert_ne!(blind, empty);
+        for &free_bytes in &steps {
+            let card = Some(Vram { total_bytes: 128 << 30, used_bytes: (128 << 30) - free_bytes, free_bytes });
+            assert_eq!(fits(Some(budgets), card, 60 << 30, HELD), fits(None, card, 60 << 30, 0));
+        }
+    }
+
+    /// Sessions that bring more pictures from turn to turn have requests hold more and more, up to a budget.
+    #[test]
+    fn what_requests_hold_of_pictures_is_no_leak() {
+        let run = |leak: u64| {
+            let mut l = ledger(nano_plan(8));
+            for minute in 0..40 {
+                let (kept, requests) = (100 << 20, (minute * 12) << 20);
+                let mut page = Page::default();
+                page.read(&format!("sparkplug_picture_cache_bytes {kept}\nsparkplug_picture_request_bytes {requests}\n"));
+                let anonymous = (400 << 20) + kept + requests + minute * leak;
+                l.second(minute * 60 * SECOND, &Readings { process: Process { anonymous, ..Default::default() }, ..readings(&page) }, true);
+            }
+            l.leak()
+        };
+        assert_eq!(run(0), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
+        assert_eq!(run(3 << 20).half_hour, Some((90.0 * MIB, true)));
     }
 
     #[test]
