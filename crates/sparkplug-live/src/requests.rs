@@ -4,7 +4,7 @@
 //! span, the engine's own count of its requests says that a row is left over, and its log how the request ended.
 use std::collections::{BTreeMap, VecDeque};
 
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, LossNote, Mode};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, LossNote, Mode};
 
 use crate::dist::dist;
 use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM};
@@ -379,6 +379,7 @@ impl Table {
                     self.missed += tokens as i64 - r.output_tokens as i64;
                     (r.output_tokens, r.cached_tokens, r.kv_bytes, r.finish) = (tokens, cached, kv_bytes, Some(finish.into()));
                     (r.submitted_unix_ms, r.age_ms, r.mode) = (self.sizes.unix_ms(e.start), (e.end - e.start) / 1000, e.mode.name().into());
+                    r.cache_loss = r.cache_loss.take().filter(|_| finish != Ending::Rejected.name());
                     let done = r.clone();
                     self.tell(done);
                     return;
@@ -393,6 +394,8 @@ impl Table {
             r.last = r.last.max(e.end); // nobody saw the last ones: they came until its end
         }
         (r.output, r.cached, r.submitted, r.came, r.mode) = (tokens, cached, e.start, true, e.mode);
+        // As in the engine's record: one that is refused has lost nothing.
+        r.loss = r.loss.filter(|_| finish != Ending::Rejected.name());
         if let Some(positions) = kv_bytes.checked_div(self.sizes.kv_per_position) {
             r.positions = u32::try_from(positions).unwrap_or(u32::MAX);
         }
@@ -762,6 +765,25 @@ mod tests {
         assert_eq!(t.first_tokens(100 * MS)["continuation"].p50, 30_000);
         assert_eq!(t.tokens(100 * MS).unwrap().p50, 31_000 / 4, "31 ms for the four tokens after the first");
         assert!(t.first_tokens(400 * SECOND).is_empty() && t.tokens(400 * SECOND).is_none(), "five minutes later");
+    }
+
+    /// It ran and found no memory, or its constraint allowed no token. Whether the row is still open or not.
+    #[test]
+    fn a_request_that_was_refused_lost_nothing() {
+        for (finish, lost) in [("stop", true), ("failed", true), ("rejected", false)] {
+            for closed in [false, true] {
+                let mut t = table();
+                begin(&mut t, 7, 2, 10);
+                assert!(row(&t, 7, 45).cache_loss.is_some());
+                if closed {
+                    let row = t.place(7).unwrap();
+                    t.close(row, 60 * MS, None);
+                }
+                t.apply(&event(7, 2, [10, 60], What::Finished { finish, tokens: 1, cached: 40, kv_bytes: 1_000 }));
+                let r = row(&t, 7, 100);
+                assert_eq!((r.finish.as_deref(), r.cache_loss.is_some()), (Some(finish), lost), "closed before: {closed}");
+            }
+        }
     }
 
     #[test]

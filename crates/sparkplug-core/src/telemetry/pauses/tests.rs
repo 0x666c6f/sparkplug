@@ -1,6 +1,6 @@
 //! Every scenario is a hand-written course of spans whose answer can be added up on paper. Times in µs.
 use super::*;
-use crate::telemetry::{CacheOutcome, DraftSource, Telemetry, TelemetryConfig};
+use crate::telemetry::{CacheOutcome, DraftSource, Ending, Telemetry, TelemetryConfig};
 use PauseCause::*;
 
 /// An engine's thread that does one thing after the other, and writes its spans as it goes.
@@ -192,6 +192,23 @@ fn nothing_is_counted_twice_or_left_out() {
         assert_eq!(sum(|p| p.gap_us), last - first);
         assert!(all.iter().all(|p| p.lost_us() < p.gap_us));
     }
+}
+
+/// The engine reads a prompt for five seconds, and then there is no memory for its request nor for the next step of stream
+/// 1; a fourth request is refused at once. What follows no token was no pause, and stream 2 has the only one.
+#[test]
+fn a_refusal_is_no_pause() {
+    let mut e = Engine::new();
+    e.first(1);
+    e.first(2);
+    e.step(&[1, 2], 20_000);
+    e.pass(5_000_000, &[(3, 4_096)]);
+    for refused in [3, 1, 4] {
+        e.span(SpanKind::Finished, refused, 0, [Ending::Rejected as u64, 0, 0, 0]);
+    }
+    e.step(&[2], 20_000);
+    let long: Vec<_> = e.pauses().into_iter().filter(Pause::is_long).collect();
+    assert_eq!(long.iter().map(|p| (p.request, p.rows, parts(p))).collect::<Vec<_>>(), [(2, 4_096, vec![(Prompt, 5_000_000)])]);
 }
 
 #[test]

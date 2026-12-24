@@ -535,6 +535,42 @@ fn t14_what_was_read_of_a_prompt_says_why() {
     assert!(!page.contains("losses_total{reason=\"never_seen\"}"), "new text is no loss");
 }
 
+/// T-14: a request that is refused while it runs, because its constraint allows no token after the fifth, counts neither
+/// as one that lost what was cached nor as a stream that stood still at its end.
+#[test]
+fn t14_a_request_that_is_refused_is_no_loss_and_no_pause() {
+    let r = rig_with(RigOptions { slots: 1, ..Default::default() });
+    let t = r.engine.telemetry();
+    let records = t.attach_exporter(16).unwrap();
+    let (a, other) = (long_prompt(&r, 300), distinct_prompt(&r, 150));
+    for p in [&a, &other] {
+        r.greedy(p, 1);
+    }
+    let counted = || (LossReason::ALL.map(|why| t.read_tokens(why)), LossReason::LOST.map(|why| t.losses(why)));
+    let new = [0, 0, 0, 0, 0, 0, 299 + 149];
+    assert_eq!(counted(), (new, [0; 6]));
+
+    // The slot gave `a` up for the other text, so all of it is read again.
+    let dead_end: Rule = Arc::new(|text| Next::of(|t| text.len() < 5 && t >= 16));
+    let ev = r.engine.submit(under(&dead_end, GenerateRequest::greedy(a.clone(), 30)).0).unwrap().collect_blocking();
+    assert!(matches!(ev.last(), Some(Event::Failed(_))), "{ev:?}");
+    assert_eq!(counted(), (new, [0; 6]), "nothing is counted for it");
+    let refused = records.try_iter().last().unwrap();
+    assert_eq!((refused.finish, refused.completion_tokens, refused.cached_tokens, refused.loss), ("rejected", 5, 0, None));
+    // The gaps are those between its tokens. None runs from the last of them to its end.
+    let mut page = String::new();
+    t.render_prometheus(&mut page);
+    let gaps = page.lines().filter_map(|l| l.strip_prefix("sparkplug_stream_gap_seconds_count{")?.split_once("} ")?.1.parse::<u32>().ok());
+    assert_eq!(gaps.sum::<u32>(), refused.decode_steps, "{page}");
+
+    // What it read stays cached, up to the last token: the same prompt has nothing to read. The text that had to make way
+    // for the refused one has, and counts.
+    r.greedy(&a, 1);
+    assert_eq!(counted(), (new, [0; 6]));
+    r.greedy(&other, 1);
+    assert_eq!(counted(), ([0, 149, 0, 0, 0, 0, 299 + 149], [0, 1, 0, 0, 0, 0]));
+}
+
 /// Tokens that two prompts begin with alike.
 fn common(a: &[sparkplug_core::ids::TokenId], b: &[sparkplug_core::ids::TokenId]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()

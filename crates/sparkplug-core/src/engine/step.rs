@@ -1386,7 +1386,8 @@ impl Runner {
             cached_tokens: a.usage.cached_tokens,
             shared_prefix: a.tr.shared_prefix,
             cache: a.tr.cache,
-            loss: a.tr.loss,
+            // One that is refused counts for nothing. What it read stays cached, if it comes again.
+            loss: a.tr.loss.filter(|_| ending != Ending::Rejected),
             queue_wait_us: a.timings.queue_wait.as_micros() as u64,
             restore_us: a.tr.restore_us,
             prefill_us: a.tr.chunks.iter().map(|c| c.dur_us).sum(),

@@ -1088,7 +1088,8 @@ pauses below, with the same limit: spans that nobody read in time are missing.
 **Pauses.** A *gap* is the time from the end of the step that made a stream's last token to the end of the step that
 makes its next one; a step that emits several tokens ends one gap. What a stream's own step usually takes (the median
 of the last 15 programs with as many entries and rows) is no loss; the rest of the gap is *lost*. A **long pause** is
-a gap of 0.1 s or more of which at least half is lost. Lost time is divided by what the engine did in it:
+a gap of 0.1 s or more of which at least half is lost. The wait after a stream's last token is none, however the request
+ended: also if it was refused while it ran (`rejected`). Lost time is divided by what the engine did in it:
 
 | `cause` | The engine |
 |---|---|
@@ -1112,18 +1113,20 @@ that it read all the same, the prefix cache tells apart, in this order from the 
 | `reason` | The tokens |
 |---|---|
 | `no_checkpoint` | are cached, and come after the last point where the request can resume: up to 63 tokens at every turn of a hybrid model. Also state that a request with drafts cannot use because it lacks the drafter's rows, and state on the SSD that is not worth the read or could not be read |
-| `evicted_ssd`, `evicted_ram`, `evicted_slot` | were cached, and that place gave them up last. A slot gives up what it holds for another conversation, and the end of a conversation when a request goes back to an earlier point of it |
+| `evicted_ssd`, `evicted_ram`, `evicted_slot` | were cached, and that place gave them up last. A slot gives up what it holds for another conversation, and the end of a conversation when a request goes back to an earlier point of it. |
 | `differs` | come after position *N*, where the prompt leaves the closest cached text, which goes on with something else |
 | `never_seen` | come after everything that was ever cached for such a beginning since the server started. This is new text and no loss |
 | `unknown` | may have been cached once. Of what is evicted, only fingerprints stay, so it is not known what else began like it; and a fingerprint may have made room for a later one |
 
 The sum is the prompt without its restored part and without its last token, which is always computed. A request with the
-cache off is not counted. What is or was cached and shares less than 64 tokens after the last multiple of 64 with the prompt
-does not show, unless it ended there; what is only on the SSD shows in whole strips of 64 tokens, so that *N* may be up to 63
-too small. A conversation with a changed beginning and a new one behind the same system prompt look alike: both are `differs`,
-at the *N* that says where. If *N* is below 64, the few tokens in common are the chat template's, and the prompt counts as
-new text; unless the cached text has the same tokens from 64 to 127, as after a change that keeps the length. So a date of
-another length in the first 64 tokens passes for new text.
+cache off is not counted, and neither is one that was refused, before it began or while it ran: its `cache_loss` is
+`null`, and what it read is cached for the same prompt sent again. What is or was cached and shares less than 64 tokens
+after the last multiple of 64 with the prompt does not show, unless it ended there; what is only on the SSD shows in
+whole strips of 64 tokens, so that *N* may be up to 63 too small. A conversation with a changed beginning and a new one
+behind the same system prompt look alike: both are `differs`, at the *N* that says where. If *N* is below 64, the few
+tokens in common are the chat template's, and the prompt counts as new text; unless the cached text has the same tokens
+from 64 to 127, as after a change that keeps the length. So a date of another length in the first 64 tokens passes for
+new text.
 
 The record of a request (`--trace-out`) has it as `cache_loss`, `null` if nothing but the last token was read:
 `{"reason": "differs", "at": 500, "tokens": {"no_checkpoint": 52, "differs": 569}}`. `reason` is the one with the most tokens,
