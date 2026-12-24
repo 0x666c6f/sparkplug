@@ -722,6 +722,7 @@ pub fn bundle(path: &Path, as_json: bool) -> Result<u8> {
 pub fn run(a: DoctorArgs) -> Result<u8> {
     // Flags that do not go together end `serve` before anything else does.
     crate::serve::server_config(&a.serve).validate().map_err(Fail::usage)?;
+    crate::wire::dashboard::check(&a.serve)?;
     let checks = examine(&Machine::this(), &a.serve);
     let out = if a.json { format!("{}\n", to_json(&checks)) } else { text(&checks) };
     match (print(out), verdict(&checks)) {

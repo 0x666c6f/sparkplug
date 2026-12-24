@@ -3,7 +3,8 @@
 **Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by
 streams, K and draft source, traces over OTLP/HTTP with JSON where this ADR said gRPC, and a dashboard
 and alert rules that a test holds to `/metrics`; 2026-12-24: what the engine did in each long pause of a
-stream, how evenly streams write by how many there are, and why the prefix cache did not save a prompt)
+stream, how evenly streams write by how many there are, why the prefix cache did not save a prompt, and a live page
+that `serve` mounts when it is told to)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
@@ -145,6 +146,25 @@ speculative or lossy ones.
   renamed series would leave an empty panel and an alert that never fires, so a test runs a server and
   checks every query against its page: that the series, labels and label values exist, that `rate` gets a
   counter, and that the two sides of an operator can match (`sparkplug-server`, `tests/metrics.rs`).
+- **The live page** (`serve --dashboard`, crates `sparkplug-live` and `sparkplug-dashboard`; routes and refusals in
+  [API_AND_CLI.md](../API_AND_CLI.md) §6.15). One thread reads the span ring, the `/metrics` page and `/proc`, as any other reader
+  does, and works out the figures; the engine's thread writes nothing new and waits for nobody.
+  - *Off by default.* The page stood as a library for a while because its overhead beside steps on the GPU was not measured. It still is
+    not, and the limits of its warnings are estimates. So a server has it only if it is asked for, and otherwise not a route, a
+    thread or an allocation of it. A default of "on" needs that measurement first.
+    What it takes of the CPU is known: with an engine that only writes the records of 150 steps a second for 16 streams, 0.2 % of one
+    CPU while nobody looks and 1.3 % with eight viewers, who add 8 MiB `[MEASURED-CPU]`.
+  - *This machine only.* `--host 0.0.0.0` is said for the API, by people who may not think of a page. So reaching the page from
+    elsewhere takes words of its own, `--dashboard-allow-other-machines`. Whoever asks is told by the connection, not by a header, and a
+    server that cannot tell refuses. A key is not required with it, but its absence is logged: a proxy in front may have its own.
+  - *Websites.* The browser of whoever sits at the machine is on the machine. `Host` stops a name that was pointed here
+    (DNS rebinding), `Sec-Fetch-Site` and `Origin` stop the rest, and no answer has a header that would let another site read it.
+  - *Viewers wait, never the server.* A frame takes the place of the one before, events go into a ring, and both are bounded. The page
+    is asked on a blocking thread, one question at a time, because putting a snapshot together takes longer than a thread that
+    serves the API should be away. A server that stops waits for the answers of the API, but the page's connections are closed
+    a quarter of a second after its last word.
+  - *Not built.* A bundle at a fault: the server ends, and what it knew goes with it. The watch for an output that repeats itself:
+    it would have to see the tokens of every stream.
 - **Memory, the self-check and the prefix cache over weeks.** `sparkplug_process_memory_bytes{kind}` is the
   server's own memory (committed, anonymous, file, swap), read when the page is asked for;
   `sparkplug_memory_plan_bytes{part}` is what it said at the start that it would take. Gate G-S1 compares the

@@ -199,6 +199,12 @@ All notable changes to this project are documented in this file. The format is b
   time lost by cause, the slowest stream against the median one, the time to the first token by what the cache had, and why the
   other tokens were read, in both reports and for `--compare`. The same seed sends the same requests. It judges no gate
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
+- `serve --dashboard`, off by default: a live page at `/dashboard` with the speed of the server, its pauses and their
+  causes, its requests, its memory and its warnings, and the figures behind it as JSON. It answers only to the machine it
+  runs on; `--dashboard-allow-other-machines` lets others see it, and with `--api-key` the figures need the key. No
+  prompt, output or token id is in it, and no viewer holds up a request or the end of the server. What it costs beside
+  steps on the GPU has not been measured ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
+- `/debug/bundle` of a server with `--dashboard` writes the diagnostic bundle that `sparkplug doctor --bundle` reads.
 
 ### Changed
 

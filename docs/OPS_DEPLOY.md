@@ -225,8 +225,13 @@ code is about the file: 0 if it can be read, whatever it says, 3 if it is damage
 cannot be opened. `tar -xzf` opens a bundle too. No key, no text of a request, no home directory, no
 name of the host and no IP address is in it. The addresses that every machine has stay, such as 127.0.0.1
 and 0.0.0.0: they say whether others can reach the server. The name of another machine may be in it, such
-as that of the collector in `--otlp-endpoint`. No command writes a bundle yet: the crate `sparkplug-diag` has what a
-server needs for it, and `serve` does not use it.
+as that of the collector in `--otlp-endpoint`. A server with `--dashboard` writes one when it is asked:
+
+```sh
+curl -sOJ http://127.0.0.1:8000/debug/bundle                # with a key: -H "Authorization: Bearer $KEY"
+```
+
+Take it while the problem is there. A server whose engine has failed ends, and leaves no bundle behind.
 
 Then start the service:
 
@@ -285,6 +290,25 @@ systemctl start sparkplug
 To watch it, [deploy/observability](../deploy/observability/README.md) has a Prometheus scrape job, alert
 rules and a Grafana dashboard. `SPARKPLUG_OTLP_ENDPOINT` sends a trace of each request to an OpenTelemetry
 collector.
+
+### The live page
+
+`SPARKPLUG_DASHBOARD=1` adds a page that needs neither of them: http://127.0.0.1:8000/dashboard, with the speed, the pauses
+and their causes, the requests, the memory and the warnings of the last hours
+([API_AND_CLI.md](API_AND_CLI.md) §6.15). It answers only to the machine that the server runs on, whatever `--host` says. From
+another one, take the port along:
+
+```sh
+ssh -L 8000:127.0.0.1:8000 spark      # then http://127.0.0.1:8000/dashboard on your own machine
+```
+
+`SPARKPLUG_DASHBOARD_ALLOW_OTHER_MACHINES=1` lets other machines ask as well, and whoever comes through a proxy on
+this one. The page then goes over the network without encryption, so set `SPARKPLUG_API_KEY`, or let the proxy see to both. A
+proxy on this machine that adds no `Forwarded`, `Via`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` cannot be told from
+somebody who sits at it: do not let one pass on `/dashboard`, `/v1/telemetry` and `/debug` by accident.
+
+The page is off by default because nobody has measured yet what it costs beside steps on the GPU. Its thread does not
+touch the engine's, and it is the first to wait when the CPUs are busy.
 
 ## 6. Lifecycle
 
