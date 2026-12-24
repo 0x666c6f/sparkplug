@@ -72,7 +72,7 @@ sparkplug/
     │       ├── weights.rs           # WeightStore, TensorView, roles, formats
     │       ├── layouts/             # decoders of the packed formats              numerics.rs  # scalar number formats
     │       ├── state.rs             # StatePool, SlotLease, HostStatePool, checkpoint policy
-    │       ├── state/               # arena.rs tree.rs (the prefix tree) tier.rs (the RAM tier)
+    │       ├── state/               # arena.rs shared.rs (one pool of pages) tree.rs (the prefix tree) tier.rs (the RAM tier)
     │       ├── sampler.rs           # Sampler, SamplingParams, HostSampler, GraphSampler
     │       ├── constraint.rs        # Constraint: what structured output may say (ADR-015)
     │       ├── picture.rs           # pictures in a prompt, and what the prefix cache knows them by
@@ -449,8 +449,8 @@ pub enum CheckpointKind { Tail, Turn, Anchor }
 ```
 
 Adapters: `HostStatePool` (arenas from the backend's own allocator: device memory on CUDA, plain heap
-memory on the reference backend) and `SsdStatePool` (`sparkplug-ssd-cache`), which puts the SSD prefix cache
-behind another pool. The retention and matching *policy* is in `sparkplug-core::state`.
+memory on the reference backend; with `--kv-pool` one pool of pages that the slots share) and `SsdStatePool`
+(`sparkplug-ssd-cache`), which puts the SSD prefix cache behind another pool. The retention and matching *policy* is in `sparkplug-core::state`.
 
 ### 3.5 `Sampler`
 
@@ -753,8 +753,8 @@ typedef struct SpkSlotView {                /* 296 bytes; one per entry, rewritt
   uint64_t capacity_tokens;
   uint32_t kv_layers, ring_entries;
   uint64_t recurrent_bytes;
-  const uint32_t* page_table;   /* NULL, as the engine writes it: position p is record p. Else record
-                                   page_table[p >> 8] << 8 | p & 255 (ADR-017 §4); only tests give one */
+  const uint32_t* page_table;   /* NULL where the slot has an arena: position p is record p. Else record
+                                   page_table[p >> 8] << 8 | p & 255 (ADR-017 §4), with --kv-pool */
 } SpkSlotView;
 
 typedef struct SpkBatchView {               /* 256 bytes; one per captured batch size B ∈ {1, 2, 4, 8, 16} */
@@ -979,11 +979,11 @@ Rules:
    does not fit the configured context is rejected before it is queued.
 2. **Arenas are position-indexed and contiguous.** Position `p` of KV layer `l` is at
    `kv_rows[l] + 528·p`; there is no block table, no paging, no indirection. Rollback is a length.
-   [ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md) proposes one pool of pages that all slots share, and would
-   supersede this rule. It is proposed, and nothing of it runs in the engine: what exists since #122 is its allocator
-   and K11 and K12 for the CPU that read through a page table, with their tests, beside the path described here.
-   (Since its stage 1 the kernels on the device read through a table too, which only tests give, and the ADR is
-   accepted for its stage 2. The engine has arenas, and this rule stands.)
+   With `--kv-pool`, off by default, there is one pool instead of the arenas
+   ([ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md)): a slot is a table of pages of 256 positions, and position `p` is
+   at `kv_rows[l] + 528·(table[p >> 8]·256 + (p & 255))`. The pool is taken at the start, so rule 1 holds, and
+   rollback is still a length. Conversations that have a prefix in common name the same pages; a slot writes only into
+   pages it alone names. A request starts when there are pages for its prompt and for 4,096 positions of its answer.
 3. **State is device memory in every tier.** Whatever the residency of the weights, state, scratch and control
    are `cudaMalloc` memory (§5.2). `Backend::alloc` hides it: on the reference backend they are heap memory.
 4. **Unused weights can be reclaimed by the kernel.** Under tier A′, and under tier A where registration
@@ -1196,7 +1196,9 @@ On `acquire(prompt)`:
    conversation's first prompt, and `H ≥ fork_threshold × slot.len` (default 0.5). So is the slot that a cold start
    would evict anyway. Otherwise the request gets the least recently used idle slot and the shared
    prefix is copied into it — `R × 5,940` B of arena plus one checkpoint — so that two conversations
-   sharing only a system prompt do not destroy each other's state.
+   sharing only a system prompt do not destroy each other's state. With `--kv-pool` nothing is copied but the
+   checkpoint and the page that `R` lies in, 1.5 MB at most; and the conversation that the slot had stays in the
+   pool, without a slot, until its pages are needed.
 5. Copy the checkpoint at `R` into ring entry `ring_base`; write the slot's `SpkSlotView` record.
 6. Prefill `[R, prompt.len − 1)`: the **tail recompute**, at most 63 tokens plus whatever is genuinely new.
    The prompt's last token is the input of the first decode step (§7.3).
@@ -1213,11 +1215,11 @@ plus new tokens — 1 token for that prompt (5,633 = 88 × 64 + 1).
 
 ### 8.4 Slots under concurrency
 
-A slot is self-contained: its KV arena, indexer keys, **its own GDP state ring** and its token history,
-addressed through its `SpkSlotView`. Leases are exclusive (I1); `acquire` prefers the best-matching
+A slot is self-contained: its KV arena (or its pages of the pool), indexer keys, **its own GDP state ring** and
+its token history, addressed through its `SpkSlotView`. Leases are exclusive (I1); `acquire` prefers the best-matching
 unleased slot, forks from a leased one, and otherwise takes the least-recently-used unleased slot. With
-all slots leased, admission waits — the FIFO is the back-pressure. Step graphs are captured per batch
-size; the control blocks and slot records in control memory, not the graph, name the slots
+all slots leased, or with `--kv-pool` too few pages free, admission waits — the FIFO is the back-pressure.
+Step graphs are captured per batch size; the control blocks and slot records in control memory, not the graph, name the slots
 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
 
 ### 8.5 Beyond the slots: the RAM tier and the SSD

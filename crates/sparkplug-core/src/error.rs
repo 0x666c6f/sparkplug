@@ -61,6 +61,12 @@ impl From<WeightError> for ArchError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StateError {
     Exhausted(String),
+    /// The pool of KV pages (ADR-017) has fewer pages for the caller than it needs, with everything idle given
+    /// up. Nothing was changed: there may be enough once a running request has ended.
+    NoPages {
+        needed: u32,
+        available: u32,
+    },
     Backend(BackendError),
 }
 simple_error!(StateError);

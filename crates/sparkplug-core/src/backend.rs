@@ -1730,6 +1730,12 @@ pub trait Backend: Send {
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         DemandMemoryStats::default()
     }
+    /// Says how many conversations name each page of a shared KV pool (ADR-017): `arrays` are the pool's, a
+    /// page of each belongs to every one of `names`. A backend that checks what its kernels touch holds them
+    /// to it; the others have no use for it.
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        let _ = (arrays, names);
+    }
 
     /// Dual stream (ADR-013 §3): the launches after `fork` and `lane(true)` may run beside the
     /// ones after `lane(false)`, until `join`, after which everything waits for both. A program

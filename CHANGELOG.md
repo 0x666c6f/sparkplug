@@ -225,6 +225,11 @@ All notable changes to this project are documented in this file. The format is b
   requests take and may take, and the settings that they go by. The two have rows of their own in the plan of memory, and
   the row of the process's memory (`host_anon`) has the rest. `/debug/config` has these settings, and `/metrics` has them as
   `picture_…` gauges, with `picture_request_bytes` for what requests hold now.
+- `serve --kv-pool POSITIONS`, off by default: the slots share one pool of KV memory instead of having memory for
+  `--max-context` tokens each. A prefix that conversations have in common is held once, and a conversation stays when its
+  slot goes to another one, until its pages are needed. A request waits while the pool has no room for it, `doctor`
+  counts the pool, and `/metrics` says what is in it (`kv_pool_*`). The tokens are the same either way
+  ([ADR-017](docs/ADRs/ADR-017-shared-paged-kv-pool.md) §14).
 
 ### Changed
 
@@ -648,6 +653,8 @@ All notable changes to this project are documented in this file. The format is b
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 - With `--vision`, a long conversation that was read anew had every picture encoded again once its pictures took more than
   `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
+- The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
+  `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
 
 ## [0.1.0] - 2026-12-22
 

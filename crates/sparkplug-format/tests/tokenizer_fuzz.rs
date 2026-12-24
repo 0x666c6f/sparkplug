@@ -20,7 +20,9 @@ fn below(rng: &mut Rng, n: usize) -> usize {
     (rng.next_u64() % n as u64) as usize
 }
 
-fn pick<'a, T>(rng: &mut Rng, of: &'a [T]) -> &'a T {
+// Not `of: &'a [T]`: where a `&str` is wanted, rustc 1.85 then looks for a `[str]`.
+fn pick<'a, T>(rng: &mut Rng, of: &'a (impl AsRef<[T]> + ?Sized)) -> &'a T {
+    let of = of.as_ref();
     &of[below(rng, of.len())]
 }
 

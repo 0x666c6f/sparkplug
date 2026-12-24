@@ -11,6 +11,10 @@
 //!   (`SpkStepCtl::slot_id`). A record that names another slot's is refused before the kernel
 //!   runs, and so is any access a kernel makes to the state of a slot it does not run for — a
 //!   kernel without a slot record runs for none.
+//! - **In a shared pool a slot's state is its pages** (ADR-017). The KV arrays belong to all slots, and a
+//!   page of them to those whose page tables name it ([`crate::backend::Backend::pages_named`]). A kernel
+//!   reaches the pages that its slot's table names, and writes only into one that no other conversation,
+//!   running, idle or published, names as well.
 //! - **The entries of a call do not meet.** No entry writes a byte that another entry reads or
 //!   writes. A batched call then computes the same whatever the order of its entries, which is
 //!   what allows a kernel to take the rows of all of them in one launch.
@@ -24,18 +28,19 @@
 //! (`sparkplug-models/tests/isolation.rs`).
 use super::common::read_ctl;
 use super::Mem;
-use crate::backend::{Dev, KernelCall, OwnedCall, SpkSlotView};
+use crate::backend::{Dev, KernelCall, OwnedCall, SpkSlotView, SPK_KV_PAGE_SHIFT};
 use crate::error::BackendError;
 use crate::ids::SlotId;
 
 type Kernel = fn(&mut Mem, &KernelCall<'_>) -> Result<(), BackendError>;
 
 /// The kernel call that is running, as [`Mem`] judges its accesses.
-#[derive(Clone, Copy)]
 pub(super) struct Running {
     family: &'static str,
     /// The slot whose state it may reach.
     slot: Option<SlotId>,
+    /// The page table of its slot record: the pages of a shared pool it may reach.
+    table: Vec<u32>,
     /// Its entry in a batched call, whose accesses are logged.
     entry: Option<u32>,
 }
@@ -56,6 +61,23 @@ impl Running {
         let what = if write { "writes" } else { "reads" };
         let who = self.slot.map_or("a call without a slot".into(), |s| format!("slot {s}"));
         Err(BackendError::Invalid(format!("{} for {who} {what} the state of slot {owner} at [{addr:#x}, +{len})", self.family)))
+    }
+
+    /// Refuses an access to a page of a shared pool that the call's page table does not name, and a write into
+    /// one that somebody else names too. `at` is the access's place in an array of the pool, whose pages have
+    /// so many `names` and `page_bytes` bytes each.
+    pub(super) fn admit_pages(&self, names: &[u32], page_bytes: u64, at: u64, len: u64, write: bool) -> Result<(), BackendError> {
+        let who = || self.slot.map_or("a call without a slot".into(), |s| format!("slot {s}"));
+        for page in at / page_bytes.max(1)..(at + len).div_ceil(page_bytes.max(1)) {
+            let named = names.get(page as usize).copied().unwrap_or(0);
+            let what = match (self.table.iter().any(|&e| e as u64 == page), write) {
+                (true, true) if named > 1 => format!("writes into page {page} of the KV pool, which {named} conversations name"),
+                (true, _) => continue,
+                (false, _) => format!("{} page {page} of the KV pool, which its table does not name", if write { "writes" } else { "reads" }),
+            };
+            return Err(BackendError::Invalid(format!("{} for {} {what}", self.family, who())));
+        }
+        Ok(())
     }
 
     /// Adds an access to the log of a batched call; a range that goes on where the last one ended
@@ -135,11 +157,23 @@ fn run(
     if !m.guarded() {
         return kernel(m);
     }
-    let slot = slot_of(m, family, blocks)?;
-    m.set_running(Some(Running { family, slot, entry }));
+    let (slot, table) = (slot_of(m, family, blocks)?, table_of(m, blocks.1)?);
+    m.set_running(Some(Running { family, slot, table, entry }));
     let r = kernel(m);
     m.set_running(None);
     r
+}
+
+/// The page table that a call's slot record names; empty without one.
+fn table_of(m: &Mem, record: Dev) -> Result<Vec<u32>, BackendError> {
+    if record == 0 {
+        return Ok(vec![]);
+    }
+    let v = SpkSlotView::from_bytes(&m.read(record, SpkSlotView::BYTES)?);
+    if v.page_table == 0 {
+        return Ok(vec![]);
+    }
+    m.u32s(v.page_table, v.capacity_tokens.div_ceil(1 << SPK_KV_PAGE_SHIFT) as usize)
 }
 
 /// The slot a call with these control block and slot record runs for. A step's is the one its
@@ -205,6 +239,40 @@ mod tests {
 
     fn meets(log: &[Access]) -> Option<(u32, u32)> {
         meeting(log).map(|(a, b)| (a.entry, b.entry))
+    }
+
+    /// Four pages of 16 bytes, one of them free: the call's table names pages 2 and 1, and page 1 has two names.
+    #[test]
+    fn a_call_reaches_the_pages_of_its_table_and_writes_into_those_nobody_else_names() {
+        let mut m = Mem::default();
+        let (array, table, record) = (m.alloc(64), m.alloc(8), m.alloc(SpkSlotView::BYTES as u64));
+        m.hold_state(array);
+        m.name_pages([array].into_iter(), &[1, 2, 1, 0]);
+        m.put_u32(table, &[2, 1]).unwrap();
+        let mut view = SpkSlotView { kv_layers: 1, capacity_tokens: 512, page_table: table, ..Default::default() };
+        view.kv_rows[0] = array;
+        m.write(record, &view.to_bytes()).unwrap();
+        let mut run = |record: Dev, at: u64, len: usize, write: bool| {
+            let access = |m: &mut Mem| if write { m.write(array + at, &vec![1; len]) } else { m.read(array + at, len).map(drop) };
+            one_slot(&mut m, "K", 0, record, access).map_err(|e| e.to_string())
+        };
+        for (at, len) in [(16, 32), (16, 1), (47, 1)] {
+            assert_eq!(run(record, at, len, false), Ok(()), "{at}, {len}");
+        }
+        assert_eq!(run(record, 32, 16, true), Ok(()));
+        for (at, len, write, what) in [
+            (16, 16, true, "writes into page 1 of the KV pool, which 2 conversations name"),
+            (31, 2, true, "writes into page 1 of the KV pool, which 2 conversations name"),
+            (0, 1, true, "writes page 0 of the KV pool, which its table does not name"),
+            (15, 2, false, "reads page 0 of the KV pool, which its table does not name"),
+            (47, 2, false, "reads page 3 of the KV pool, which its table does not name"),
+        ] {
+            let e = run(record, at, len, write).unwrap_err();
+            assert!(e.contains(what), "{at}, {len}: {e}");
+        }
+        assert!(run(0, 32, 1, false).unwrap_err().contains("a call without a slot reads page 2"));
+        // The host is not held to anything.
+        m.write(array, &[0; 64]).unwrap();
     }
 
     #[test]

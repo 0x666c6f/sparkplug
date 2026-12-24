@@ -2,7 +2,7 @@
 # What has to pass on a machine without a GPU. Every stage runs, also after one has failed, and so does every file of
 # Python tests in a stage.
 #
-#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk] [tools] [hygiene] [soak]      (no stage named: all)
+#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [msrv] [test] [kernels] [sdk] [tools] [hygiene] [soak]      (no stage named: all)
 #
 # See tools/ci/README.md.
 set -uo pipefail
@@ -20,15 +20,15 @@ stages=()
 suite_args=()
 for arg in "$@"; do
   case $arg in
-    fmt | clippy | cuda | test | kernels | sdk | tools | hygiene | soak) stages+=("$arg") ;;
+    fmt | clippy | cuda | msrv | test | kernels | sdk | tools | hygiene | soak) stages+=("$arg") ;;
     --no-model-files) suite_args+=("$arg") ;;
     *)
-      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels] [sdk] [tools] [hygiene] [soak]" >&2
+      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [msrv] [test] [kernels] [sdk] [tools] [hygiene] [soak]" >&2
       exit 2
       ;;
   esac
 done
-((${#stages[@]})) || stages=(fmt clippy cuda test kernels sdk tools hygiene soak)
+((${#stages[@]})) || stages=(fmt clippy cuda msrv test kernels sdk tools hygiene soak)
 
 # The tests of one Python file, or of those in a directory: how many ran, which it skipped and the verdict, or all it says
 # if one failed. The exit status is not enough: it is 0 for a file without `unittest.main()`, for one whose process a test
@@ -64,6 +64,28 @@ stage() {
     # Type-checks the FFI layer and the device tests, and the code behind every other opt-in feature. build.rs
     # does not call nvcc: no toolkit is needed.
     cuda) SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings ;;
+    # The oldest Rust that Cargo.toml promises, which rustup may have as 1.85 or as 1.85.1. Type checks only, once with
+    # the default features and once with all of them: each has code that the other leaves out.
+    msrv)
+      local rust toolchain code=0
+      rust=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+      if [[ -z $rust ]]; then
+        echo "Cargo.toml has no rust-version"
+        return 1
+      fi
+      toolchain=$(rustup toolchain list 2>/dev/null | grep -oE "^${rust//./\\.}(\.[0-9]+)?-[^ ]+" | sort -V | tail -n 1)
+      if [[ -z $toolchain ]]; then
+        echo "no Rust $rust: whether the workspace builds on it was not checked (rustup toolchain install $rust --profile minimal)"
+        # A hosted runner has what ci.yml installs. GitHub sets CI.
+        [[ -z ${CI-} ]] || return 1
+        skipped+=("$1")
+        return 0
+      fi
+      echo "with $toolchain"
+      rustup run "$toolchain" cargo check --workspace --all-targets --locked --keep-going || code=1
+      SPARKPLUG_CUDA_CHECK_ONLY=1 rustup run "$toolchain" cargo check --workspace --all-features --all-targets --locked --keep-going || code=1
+      return $code
+      ;;
     test) python_tests tools/ci/test_cpu_suite.py && python3 -IB tools/ci/cpu_suite.py "${suite_args[@]}" ;;
     # Launch plans, the registers and spills of the CUDA kernels against their budget (docs/KERNEL_LAB.md), and what the
     # expert kernels compute, on the CPU. Without nvcc the tests skip what needs it, and there is nothing to hold against
@@ -110,15 +132,22 @@ stage() {
 # In braces, and with an `exit` before the last one: bash reads a file as it goes, and has read all of this one then. It
 # would go on in the middle of some other line if somebody saved the file during a stage.
 {
+  passed=()
   failed=()
+  skipped=()
   for s in "${stages[@]}"; do
     echo "== ci: $s"
-    stage "$s" || failed+=("$s")
+    if ! stage "$s"; then
+      failed+=("$s")
+    elif [[ " ${skipped[*]} " != *" $s "* ]]; then
+      passed+=("$s")
+    fi
   done
+  ((${#skipped[@]} == 0)) || echo "== ci: skipped: ${skipped[*]}"
   if ((${#failed[@]})); then
     echo "== ci: FAILED: ${failed[*]}"
     exit 1
   fi
-  echo "== ci: passed: ${stages[*]}"
+  echo "== ci: passed: ${passed[*]:-nothing}"
   exit 0
 }

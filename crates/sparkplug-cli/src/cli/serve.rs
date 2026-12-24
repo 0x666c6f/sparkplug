@@ -52,6 +52,13 @@ pub struct ServeArgs {
     /// State slots; default = --max-concurrency.
     #[arg(long, env = "SPARKPLUG_SLOTS", value_parser = clap::value_parser!(u32).range(1..))]
     pub slots: Option<u32>,
+    /// Give the slots one pool of KV memory for this many tokens, all conversations together, in place
+    /// of memory for --max-context tokens each; 0 is off. What prompts have in common is held once,
+    /// and a conversation stays when its slot goes to another one. A request waits while the pool has
+    /// no room for its prompt, and an answer that finds the pool full ends with `length`. The tokens
+    /// are the same either way. Not with --on-demand-kv, nor with --ssd-cache.
+    #[arg(long, env = "SPARKPLUG_KV_POOL", default_value_t = 0, value_name = "POSITIONS", value_parser = parse_kv_pool)]
+    pub kv_pool: u64,
     #[arg(long, env = "SPARKPLUG_CHECKPOINT_BUDGET", default_value = "4GiB", value_parser = parse_size)]
     pub checkpoint_budget: u64,
     #[arg(long, env = "SPARKPLUG_TURN_KEEP", default_value_t = 8)]
@@ -132,6 +139,15 @@ pub struct ServeArgs {
     /// Not a flag. What all of them were given, for `/debug/config`: [`crate::config`] writes it.
     #[arg(skip)]
     pub flags: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `--kv-pool`: 0, or as many positions as a pool of pages can have.
+fn parse_kv_pool(s: &str) -> Result<u64, String> {
+    let n: u64 = s.parse().map_err(|e| format!("{e}"))?;
+    match n {
+        0 | 256..=0x8000_0000 => Ok(n),
+        _ => Err("it is a number of tokens from 256 to 2147483648, or 0 for no pool".into()),
+    }
 }
 
 /// `--anchor-interval`: a multiple of 64 (0 disables anchors).

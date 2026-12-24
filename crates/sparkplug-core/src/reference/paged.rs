@@ -14,7 +14,7 @@
 //! positions inside one page is contiguous, which is what lets K11's scan read a page of keys at once.
 //!
 //! The reference backend comes here for a call whose slot record has a page table ([`dsa_index_tabled`],
-//! [`smqa_attend_tabled`]); no engine writes such a record yet, ADR-017 says in which stage one will.
+//! [`smqa_attend_tabled`]).
 use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, Matrix};
 use super::k11::{decode_kv_row, encode_kv_row};
 use super::Mem;

@@ -261,6 +261,19 @@ pub fn render(s: &AppState) -> String {
         p.gauge("picture_request_bytes", "What requests that wait or are being read hold for their pictures now, in host memory.", held);
         p.gauge("picture_request_budget_bytes", "The most that this may be (--vision-request-budget).", most);
     }
+    let kv = &st.kv_pages;
+    p.gauge("kv_pool_pages", "Pages of 256 tokens in the KV pool that the slots share (--kv-pool); 0 where each slot has memory of its own.", kv.total);
+    p.gauge("kv_pool_pages_free", "Of these, the ones that hold nothing.", kv.free);
+    p.gauge("kv_pool_pages_used", "Of these, the ones that hold rows of a conversation, or of several.", kv.total - kv.free);
+    p.gauge("kv_pool_pages_used_peak", "The most pages that were in use at a time.", kv.peak);
+    p.gauge("kv_pool_pages_reserved", "Free pages promised to running requests.", kv.reserved);
+    p.gauge("kv_pool_pages_shared", "Pages in use that several conversations have in common.", kv.shared);
+    p.gauge("kv_pool_pages_idle", "Pages in use that no running request has: they are given up when one needs them.", kv.idle);
+    p.gauge("kv_pool_published", "Conversations that are kept without a slot.", kv.published);
+    p.counter("kv_pool_evictions_total", "Conversations given up for the pages they held.", kv.evicted);
+    p.counter("kv_pool_page_copies_total", "Pages copied because a request went on in the middle of one that is shared.", kv.copies);
+    p.counter("kv_pool_waits_total", "Requests that waited because the pool had no room for their prompt.", st.waited_for_pages);
+    p.counter("kv_pool_ended_total", "Answers that ended with `length` because the pool was full.", st.ended_for_pages);
     let memory = |of: fn(&guard::Memory) -> u64| s.guard().memory().map_or(0, of);
     p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));
     p.gauge("memory_promised_bytes", "What the running requests may still take of the machine's memory.", memory(guard::Memory::promised));

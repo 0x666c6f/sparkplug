@@ -683,6 +683,50 @@ fn a_conversation_that_lost_its_slot_resumes_from_the_ram_tier() {
     assert!(!page.contains("ssd_prefix_cache"), "there is none");
 }
 
+/// `--kv-pool` (ADR-017): the slots share one pool. There is one slot, another conversation takes it, and the
+/// first goes on where it was, out of the pages it still has. When the pool is too small for both, it does not,
+/// and answers the same.
+#[test]
+fn a_conversation_that_lost_its_slot_resumes_from_the_pool() {
+    let (one, other) = ("A tiny model reads the text and writes it back. ".repeat(8), "Something else altogether, and as long. ".repeat(10));
+    let flat = Server::start(&["--max-concurrency", "1"]);
+    let (first, prompt, _) = chat(&flat, &one);
+    let page = flat.get("/metrics").1;
+    assert_eq!(metric(&page, "sparkplug_kv_pool_pages"), Some(0.0), "there is none: {page}");
+    let slots = metric(&page, "sparkplug_memory_plan_bytes{part=\"slots\"}").unwrap();
+    for (positions, pages, stays) in [("8192", 32.0, true), ("768", 3.0, false)] {
+        let srv = Server::start(&["--max-concurrency", "1", "--kv-pool", positions]);
+        let plan = srv.log.iter().find(|l| l.contains("memory plan: ")).unwrap();
+        assert!(plan.contains(&format!("state 1 slots of up to 1024 in one pool of {positions} tokens: ")), "{plan}");
+        assert_eq!(chat(&srv, &one), (first.clone(), prompt, 0));
+        chat(&srv, &other);
+        let (again, _, cached) = chat(&srv, &one);
+        // All but the last token, which is always computed. The template is common to both conversations.
+        assert_eq!((&again, cached == prompt - 1), (&first, stays), "{cached} of {prompt} tokens");
+        let page = srv.get("/metrics").1;
+        let pool = |name: &str| metric(&page, &format!("sparkplug_kv_pool_{name}")).unwrap_or_else(|| panic!("no {name} in\n{page}"));
+        assert_eq!((pool("pages"), pool("pages_free") + pool("pages_used")), (pages, pages));
+        assert_eq!((pool("pages_reserved"), pool("pages_idle")), (0.0, pool("pages_used")), "nobody runs");
+        assert_eq!((pool("evictions_total") > 0.0, pool("waits_total"), pool("ended_total")), (!stays, 0.0, 0.0), "{page}");
+        // 1,024 positions a slot without a pool; the table of the slot is what comes on top.
+        let kv = metric(&page, "sparkplug_state_bytes{kind=\"kv_reserved\"}").unwrap();
+        let planned = metric(&page, "sparkplug_memory_plan_bytes{part=\"slots\"}").unwrap();
+        assert_eq!(planned > slots, positions == "8192", "{planned} against {slots}");
+        assert!(planned > kv && kv > 0.0, "{page}");
+    }
+}
+
+/// A prompt that the whole pool cannot hold is refused like one that the context cannot.
+#[test]
+fn a_prompt_longer_than_the_pool_is_refused() {
+    let srv = Server::start(&["--kv-pool", "256"]);
+    let ask = |text: String| http_post(&srv.addr, "/v1/completions", &json!({"model": "nemochonk-nano", "prompt": text, "max_tokens": 4}).to_string());
+    let (status, answer) = ask("A tiny model reads the text and writes it back. ".repeat(20));
+    assert!(status == 400 && answer.contains("context_length_exceeded"), "{status}: {answer}");
+    let (status, answer) = ask("A tiny model".into());
+    assert_eq!(status, 200, "{answer}");
+}
+
 /// A dense model has no GDP state. A prefix of it resumes at any position, also from the RAM tier; the
 /// SSD prefix cache does not know how, says so, and stays out of it.
 #[test]

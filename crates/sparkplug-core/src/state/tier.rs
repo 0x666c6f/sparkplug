@@ -44,7 +44,7 @@ use crate::backend::{Backend, BufSlice};
 use crate::error::{BackendError, StateError};
 use crate::ids::{Position, TokenId};
 
-use super::arena::{Arena, Frames};
+use super::arena::{Arena, Frames, Rows};
 use super::loss::Place;
 use super::retain::{standing, Kept, Standing, PLAIN};
 use super::tree::{common, NodeId, Point, Tree, ROOT, STRIP};
@@ -316,7 +316,7 @@ impl Tier {
         tree: &mut Tree,
         hit: Hit,
         from: Position,
-        slot: &Arena,
+        slot: Rows<'_>,
         ring: Option<BufSlice>,
         sink: &mut dyn Backend,
     ) -> Result<Position, BackendError> {
@@ -333,7 +333,9 @@ impl Tier {
             n = tree[n].parent;
         }
         for (at, there, positions) in runs(strips.into_iter().rev()) {
-            slot.copy(at, &self.arena, there, positions, sink)?;
+            for (first, place, n) in slot.runs(at, positions) {
+                slot.arena.copy(place, &self.arena, there + (first - at), n, sink)?;
+            }
         }
         if let (Some(ring), Some(point)) = (ring, &tree[hit.node].point) {
             self.state(point, ring, |state, slice| sink.copy(slice, state))?;
@@ -430,7 +432,7 @@ impl Tier {
         // The state first: what an evicted one left fits it exactly, and strips would break that up.
         let point = Point { state: self.frames.take(self.state_frames), base: 0.0, used: 0, kept };
         let kv = self.frames.take(new);
-        let copied = self.fill(held, at, &kv, &point, slot.arena, state, sink);
+        let copied = self.fill(held, at, &kv, &point, slot.rows, state, sink);
         if copied.is_err() {
             // Nothing in the tree says that these frames hold anything.
             kv.into_iter().chain(point.state).for_each(|run| self.frames.give(run));
@@ -507,10 +509,15 @@ impl Tier {
         lack.reverse();
         let strips = lack.iter().filter_map(|&n| Some((tree[tree[n].parent].end, tree[n].frame? as Position * GRID, tree[n].tokens.len() as u64)));
         for (from, there, positions) in runs(strips) {
-            self.arena.copy(there, slot.arena, from, positions, sink)?;
+            self.take(there, slot.rows, from, positions, sink)?;
         }
         lack.into_iter().for_each(|n| tree[n].drafted = true);
         Ok(())
+    }
+
+    /// Copies the KV rows of positions `[from, from + positions)` of a slot to the positions from `at` on.
+    fn take(&self, at: Position, slot: Rows<'_>, from: Position, positions: u64, sink: &mut dyn Backend) -> Result<(), BackendError> {
+        slot.runs(from, positions).into_iter().try_for_each(|(first, place, n)| self.arena.copy(at + (first - from), slot.arena, place, n, sink))
     }
 
     /// Copies the KV rows of a slot from strip `first` to position `at` into the frames `kv`, and a GDP
@@ -522,14 +529,14 @@ impl Tier {
         at: Position,
         kv: &[std::ops::Range<u32>],
         point: &Point,
-        slot: &Arena,
+        slot: Rows<'_>,
         state: Option<BufSlice>,
         sink: &mut dyn Backend,
     ) -> Result<(), BackendError> {
         let mut from = first as Position * GRID;
         for run in kv {
             let positions = (run.len() as Position * GRID).min(at - from);
-            self.arena.copy(run.start as Position * GRID, slot, from, positions, sink)?;
+            self.take(run.start as Position * GRID, slot, from, positions, sink)?;
             from += positions;
         }
         match state {
@@ -705,7 +712,7 @@ pub(super) struct Losing<'a> {
     pub history: &'a [TokenId],
     /// How much of the history has the drafter's KV rows.
     pub drafted: Position,
-    pub arena: &'a Arena,
+    pub rows: Rows<'a>,
     /// The hint of the request that last used it, and the time by the pool's clock.
     pub kept: Option<Kept>,
     pub now: std::time::Duration,
@@ -1030,7 +1037,7 @@ mod tests {
             self.tree.sync(0, tokens);
             let path = self.tree.path(0).to_vec();
             let lost: Vec<_> = points.iter().map(|&at| (at, self.state.map(|s| s.all()))).collect();
-            let slot = Losing { path: &path, history: tokens, drafted: tokens.len() as Position, arena: &self.slot, kept: self.kept, now: self.now };
+            let slot = Losing { path: &path, history: tokens, drafted: tokens.len() as Position, rows: Rows::flat(&self.slot), kept: self.kept, now: self.now };
             self.tier.save(&mut self.tree, &slot, &lost, pin, &mut self.b).unwrap();
             self.tree.cut(0, 0, &[]);
             self.tier.check(&self.tree);
@@ -1045,7 +1052,7 @@ mod tests {
         fn resume(&mut self, prompt: &[TokenId]) -> Position {
             let hit = self.tier.find(&self.tree, &self.tree.walk(prompt), prompt, prompt.len() as Position - 1, true).0;
             let Some(hit) = hit else { return 0 };
-            self.tier.load(&mut self.tree, hit, 0, &self.slot, self.state.map(|s| s.all()), &mut self.b).unwrap();
+            self.tier.load(&mut self.tree, hit, 0, Rows::flat(&self.slot), self.state.map(|s| s.all()), &mut self.b).unwrap();
             hit.at
         }
 

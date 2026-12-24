@@ -27,6 +27,7 @@ use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::reference::k09::{committed_state, GdpState};
 use sparkplug_core::reference::vision::{VisionEncoderConfig, VisionEncoderWeights};
+use sparkplug_core::state::KvPoolConfig;
 use sparkplug_core::telemetry::{DraftSource, Mode};
 use sparkplug_core::testing::{
     AfterLaunch, CallFilter, DemandBackend, DemandMemory, Gate, IdleWork, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool,
@@ -150,6 +151,8 @@ pub struct RigOptions {
     /// `--on-demand-kv`: the bytes of a chunk, and the positions of slots that can have memory at once.
     pub on_demand: Option<(u64, u64)>,
     pub max_new_pictures: u32,
+    /// The slots share a pool of KV pages like this, in place of memory of their own (ADR-017).
+    pub kv_pool: Option<KvPoolConfig>,
 }
 
 impl Default for RigOptions {
@@ -202,6 +205,7 @@ impl Default for RigOptions {
             ram_tier: 0,
             on_demand: None,
             max_new_pictures: EngineConfig::default().max_new_pictures,
+            kv_pool: None,
         }
     }
 }
@@ -294,7 +298,11 @@ pub fn rig_with(o: RigOptions) -> Rig {
         }
     };
     // Through the backend that the engine has: its memory on demand is in the books of that one.
-    let pool = HostStatePool::new(geom, pool_cfg, backend.as_mut()).unwrap().with_policy(o.anchor_interval, o.fork_threshold);
+    let pool = match o.kv_pool.or_else(|| in_place_of_arenas(arch.as_ref(), &pool_cfg)) {
+        Some(pages) => HostStatePool::shared(geom, pool_cfg, pages, backend.as_mut()),
+        None => HostStatePool::new(geom, pool_cfg, backend.as_mut()),
+    };
+    let pool = pool.unwrap().with_policy(o.anchor_interval, o.fork_threshold);
     let pool = SharedPool::new(if o.ram_tier > 0 { pool.with_ram_tier(o.ram_tier, backend.as_mut()).unwrap() } else { pool });
     let pool = match o.on_idle {
         Some(work) => pool.on_idle(work),
@@ -332,6 +340,30 @@ pub fn rig_with(o: RigOptions) -> Rig {
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
     let engine = Engine::open_with_drafter(cfg, parts, o.host).unwrap();
     Rig { _gate_opens: OpenOnDrop(gate.clone()), engine, backend: shared, pool, gate, tokenizer, recurrent_bytes: geom.recurrent_bytes, memory }
+}
+
+/// Set for the process of [`again_with_pages`].
+const PAGES: &str = "SPARKPLUG_TEST_PAGES_IN_PLACE_OF_ARENAS";
+
+/// What a rig that asks for no pool of pages is given when [`PAGES`] is set: as many pages as its slots would have
+/// memory for, and no conversation is kept without a slot.
+fn in_place_of_arenas(arch: &dyn ModelArch, cfg: &PoolConfig) -> Option<KvPoolConfig> {
+    let positions = cfg.slots.max(1) as u64 * cfg.capacity_tokens.next_multiple_of(KvPoolConfig::PAGE);
+    let set = std::env::var_os(PAGES).is_some() && arch.reads_page_tables();
+    set.then(|| KvPoolConfig { published: 0, ..KvPoolConfig::of(positions) })
+}
+
+/// Runs the tests of this program once more, but for `this` one that asks for it, in a process where the slots of every
+/// rig share one pool of KV pages (ADR-017). At least `n` of them have to pass there.
+pub fn again_with_pages(this: &str, n: u32) {
+    if std::env::var_os(PAGES).is_some() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--skip", this]).env(PAGES, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+    let passed = said.split("test result: ok. ").nth(1).and_then(|s| s.split(' ').next()).and_then(|n| n.parse::<u32>().ok());
+    assert!(passed.is_some_and(|passed| passed >= n), "{said}");
 }
 
 impl Rig {
@@ -470,6 +502,16 @@ struct ScriptState {
 }
 
 impl ScriptState {
+    /// Keeps the slot records of the program whose `entries` control blocks are at `ctl`.
+    fn note_views(&mut self, backend: &mut dyn Backend, ctl: Dev, entries: u64) {
+        for e in 0..if self.slot == 0 { 0 } else { entries } {
+            let (mut c, mut v) = ([0u8; SpkStepCtl::BYTES], [0u8; SpkSlotView::BYTES]);
+            backend.read(ctl + e * SpkStepCtl::BYTES as u64, &mut c).unwrap();
+            backend.read(self.slot + e * SpkSlotView::BYTES as u64, &mut v).unwrap();
+            self.views.insert(SpkStepCtl::from_bytes(&c).slot_id, SpkSlotView::from_bytes(&v));
+        }
+    }
+
     /// What the script makes of draft `j` of the slot `ctl` drives, after K14 advanced the block:
     /// the token at `position + 1 + j`. `None` leaves the drafter's.
     fn draft(&mut self, ctl: &SpkStepCtl, j: usize) -> Option<(Draft, TokenId)> {
@@ -550,19 +592,20 @@ impl DraftScript {
                 KernelCall::EmbedGather(a) if runs_trunk(a) => st.trunk_ran = true,
                 KernelCall::SampleVerify(a) => {
                     st.ctl = a.ctl;
-                    let (slot, entries) = (st.slot, a.rows.checked_div(a.entry_rows).unwrap_or(1) as u64);
+                    let entries = a.rows.checked_div(a.entry_rows).unwrap_or(1) as u64;
                     // A program that drafts samples and verifies in two launches.
                     if a.ops & SPK_SV_VERIFY != 0 && !std::mem::take(&mut st.trunk_ran) {
                         st.on_demand.push(entries as usize);
                     }
-                    for e in 0..if slot == 0 { 0 } else { entries } {
-                        let (mut c, mut v) = ([0u8; SpkStepCtl::BYTES], [0u8; SpkSlotView::BYTES]);
-                        backend.read(a.ctl + e * SpkStepCtl::BYTES as u64, &mut c).unwrap();
-                        backend.read(slot + e * SpkSlotView::BYTES as u64, &mut v).unwrap();
-                        st.views.insert(SpkStepCtl::from_bytes(&c).slot_id, SpkSlotView::from_bytes(&v));
+                    st.note_views(backend, a.ctl, entries);
+                }
+                KernelCall::DsaIndex(a) => {
+                    st.slot = a.slot;
+                    // A step whose tokens the host samples has no K14, and a prefill pass no control block.
+                    if a.ctl != 0 {
+                        st.note_views(backend, a.ctl, a.rows.checked_div(a.entry_rows).unwrap_or(1) as u64);
                     }
                 }
-                KernelCall::DsaIndex(a) => st.slot = a.slot,
                 // The draft head: the shortlist's argmax for each entry, into its control block's
                 // `window_ids[1 + j]`.
                 KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
@@ -672,12 +715,24 @@ impl Rig {
         committed_gdp_state(&self.backend, view, ctl).into_iter().flat_map(|st| [st.s, st.conv].concat()).collect()
     }
 
-    /// The KV rows and indexer keys of positions `[0, upto)` of one KV layer.
+    /// The KV rows and indexer keys of positions `[0, upto)` of one KV layer, wherever the slot has them.
     pub fn kv(&self, view: &SpkSlotView, layer: usize, upto: Position) -> (Vec<u8>, Vec<u8>) {
         use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
-        let rows = self.backend.read_bytes(view.kv_rows[layer], upto as usize * kv_row_bytes(32) as usize);
-        let keys = self.backend.read_bytes(view.index_keys[layer], upto as usize * index_key_bytes(16) as usize);
-        (rows, keys)
+        let runs = self.runs(view, upto);
+        let read = |at: u64, row: u64| runs.iter().flat_map(|&(first, n)| self.backend.read_bytes(at + first * row, (n * row) as usize)).collect();
+        (read(view.kv_rows[layer], kv_row_bytes(32) as u64), read(view.index_keys[layer], index_key_bytes(16) as u64))
+    }
+
+    /// Where the rows of the positions `[0, upto)` lie in the arrays: `(first, how many)`, one run for each page of a
+    /// slot that has a page table.
+    fn runs(&self, view: &SpkSlotView, upto: Position) -> Vec<(u64, u64)> {
+        const PAGE: u64 = KvPoolConfig::PAGE;
+        if view.page_table == 0 {
+            return vec![(0, upto)];
+        }
+        let names = self.backend.read_bytes(view.page_table, 4 * upto.div_ceil(PAGE) as usize);
+        let names = names.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap()) as u64);
+        names.enumerate().map(|(i, page)| (page * PAGE, PAGE.min(upto - i as u64 * PAGE))).collect()
     }
 }
 

@@ -557,6 +557,9 @@ impl ModelArch for HybridArch {
         }
     }
 
+    fn reads_page_tables(&self) -> bool {
+        true
+    }
     fn max_step_entries(&self) -> u32 {
         SPK_MAX_BATCH
     }

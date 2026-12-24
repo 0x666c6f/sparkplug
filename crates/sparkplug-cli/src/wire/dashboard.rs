@@ -134,7 +134,7 @@ fn sources(m: &Loaded, a: &ServeArgs, state: &AppState, available_before: Option
         weights.integrity = Integrity::default();
     }
     let mut plan = MemoryPlan::new(arch, m.payload_bytes(), on_device, slots, a.checkpoint_budget, m.limits);
-    plan.available_before = available_before;
+    (plan.kv_pool, plan.available_before) = (a.kv_pool, available_before);
     // `m.plan.vision` is all of it in one sum. What there is of pictures lies in the process, and comes with use.
     if let Some((encoder, pictures)) = a.engine.vision.memory(m.store()) {
         (plan.image_encoder, plan.pictures) = (encoder, Some(pictures));
@@ -173,7 +173,7 @@ fn settings(m: &Loaded, a: &ServeArgs) -> String {
         },
         "engine": {
             "max_context": info.max_context, "max_concurrency": cfg.max_concurrency, "slots": a.slots.unwrap_or(a.max_concurrency),
-            "step_batch": cfg.step_batch, "mtp_k": info.effective_k(cfg.default_k), "k_policy": if info.auto_k { "auto" } else { "fixed" },
+            "kv_pool": a.kv_pool, "step_batch": cfg.step_batch, "mtp_k": info.effective_k(cfg.default_k), "k_policy": if info.auto_k { "auto" } else { "fixed" },
             "mtp_full_batch": cfg.full_k_batch, "host_drafts": cfg.host_drafts.max_k,
             "max_prefill_rows": cfg.max_prefill_rows, "interleaved_prefill_rows": cfg.interleaved_prefill_rows,
             "dual_stream": cfg.dual_stream, "packed_scales": cfg.packed_scales, "expert_ring": cfg.expert_ring,
