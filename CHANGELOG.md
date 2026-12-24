@@ -194,6 +194,11 @@ All notable changes to this project are documented in this file. The format is b
 - `sparkplug-live` and the Speed page of the dashboard: whether the engine still writes as it did at first. For each number of
   streams and drafts, the rate and the pauses of the first ten minutes against the latest, and how far apart the periods of the last
   24 hours are. The Grafana dashboard has the step time and the pauses against the same hour of the day before.
+- `sparkplug bench --suite smoothness --url URL`: 1, 4 and 8 streams (`--streams`) write while never-seen prompts of four lengths,
+  the turns of a growing conversation and a prompt with a changing beginning arrive. It reports the pauses between two pieces of text, the
+  time lost by cause, the slowest stream against the median one, the time to the first token by what the cache had, and why the
+  other tokens were read, in both reports and for `--compare`. The same seed sends the same requests. It judges no gate
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
 
 ### Changed
 

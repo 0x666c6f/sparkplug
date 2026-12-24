@@ -9,12 +9,15 @@
 //! It counts a decode step for every token after the first, with the drafts of the K the request ran
 //! at: the one it names (`x_mtp_k`), else the server's own. Where that is its engine's to choose, the
 //! first third of a request drafts two tokens a step and the rest one.
+//!
+//! With [`Options::one_engine`] a prompt holds up the streams that write, as on an engine of one thread, and
+//! prompts are cached with a checkpoint at every 64th token. Its `/metrics` then say both.
 #![allow(dead_code)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -59,6 +62,8 @@ pub struct Options {
     pub prompt_token_delay: Duration,
     pub api_key: Option<&'static str>,
     pub fault: Fault,
+    /// Prompts and tokens take turns, and prompts are cached.
+    pub one_engine: bool,
 }
 
 impl Default for Options {
@@ -73,12 +78,36 @@ impl Default for Options {
             prompt_token_delay: Duration::ZERO,
             api_key: None,
             fault: Fault::None,
+            one_engine: false,
         }
     }
 }
 
+/// What [`Options::one_engine`] counts, times in µs.
+#[derive(Default)]
+struct Streams {
+    /// Streams that have written and are not over.
+    writing: u64,
+    /// Long pauses of these (0.1 s or more) while a prompt was read, and the time lost in them.
+    pauses: u64,
+    lost: u64,
+    /// Pieces of text after the first of each stream, and the time between them.
+    gaps: u64,
+    wrote: u64,
+    /// The prompts so far, each as its tokens.
+    prompts: Vec<Vec<String>>,
+    /// Prompt tokens that were read.
+    read: u64,
+    /// How many have had their turn on the engine.
+    served: u64,
+}
+
 #[derive(Default)]
 pub struct Counters {
+    streams: Mutex<Streams>,
+    /// How many have asked for a turn on the engine, and a call to them when one is over.
+    asked: AtomicU64,
+    turn: Condvar,
     /// Chat completions answered (not the refused ones), and those of them that ran without the drafter.
     pub completions: AtomicU64,
     exact: AtomicU64,
@@ -166,6 +195,72 @@ pub fn prompt_tokens(messages: &Value) -> u64 {
     1 + messages.as_array().unwrap_or(&empty).iter().map(|m| 3 + m["content"].as_str().unwrap_or("").split_whitespace().count() as u64).sum::<u64>()
 }
 
+/// The tokens of a prompt: three for the role of each message, and its words.
+fn tokens(messages: &Value) -> Vec<String> {
+    let empty = vec![];
+    let of = |m: &Value| {
+        let role = m["role"].as_str().unwrap_or("").to_string();
+        [role, "[".into(), "]".into()].into_iter().chain(m["content"].as_str().unwrap_or("").split_whitespace().map(String::from)).collect::<Vec<_>>()
+    };
+    std::iter::once("<s>".to_string()).chain(messages.as_array().unwrap_or(&empty).iter().flat_map(of)).collect()
+}
+
+/// Runs on the one engine, in the order of the calls. A lock alone would go to whoever is quickest: on a busy machine a
+/// stream writes its whole answer before a prompt gets it.
+fn on_the_engine<T>(c: &Counters, run: impl FnOnce(&mut Streams) -> T) -> T {
+    let mine = c.asked.fetch_add(1, Ordering::SeqCst);
+    let mut e = c.turn.wait_while(c.streams.lock().unwrap(), |e| e.served != mine).unwrap();
+    let out = run(&mut e);
+    e.served += 1;
+    drop(e);
+    c.turn.notify_all();
+    out
+}
+
+/// Reads a prompt on the one engine, for which every stream that writes waits. Returns how much of it was cached.
+fn read_on_the_engine(o: &Options, c: &Counters, prompt: Vec<String>) -> u64 {
+    on_the_engine(c, |e| {
+        let common = |other: &Vec<String>| other.iter().zip(&prompt).take_while(|(a, b)| a == b).count();
+        let cached = e.prompts.iter().map(common).max().unwrap_or(0).min(prompt.len() - 1) / 64 * 64;
+        let took = o.prompt_token_delay * (prompt.len() - cached) as u32;
+        std::thread::sleep(took);
+        if took >= Duration::from_millis(100) {
+            e.pauses += e.writing;
+            e.lost += e.writing * took.as_micros() as u64;
+        }
+        e.read += (prompt.len() - cached) as u64;
+        e.prompts.push(prompt);
+        cached as u64
+    })
+}
+
+/// The turns of one stream on the one engine.
+struct Turns<'a> {
+    c: &'a Counters,
+    last: Option<Instant>,
+}
+
+impl Turns<'_> {
+    fn token(&mut self, took: Duration) {
+        on_the_engine(self.c, |e| {
+            std::thread::sleep(took);
+            let now = Instant::now();
+            match self.last.replace(now) {
+                Some(last) => (e.gaps, e.wrote) = (e.gaps + 1, e.wrote + (now - last).as_micros() as u64),
+                None => e.writing += 1,
+            }
+        });
+    }
+}
+
+impl Drop for Turns<'_> {
+    fn drop(&mut self) {
+        if self.last.is_some() {
+            self.c.streams.lock().unwrap().writing -= 1;
+        }
+    }
+}
+
 /// The answer to a request, one piece per token; greedy ignores the seed.
 pub fn answer(messages: &Value, temperature: f64, seed: u64, max_tokens: u64, salt: u64) -> Vec<String> {
     let sampled = if temperature > 0.0 { mix(seed ^ temperature.to_bits()) } else { 0 };
@@ -214,7 +309,12 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
     let stream = v["stream"].as_bool().unwrap_or(false);
     let model = v["model"].as_str().unwrap_or("stub").to_string();
     let salt = if o.fault == Fault::Unstable { 1 + c.unstable.fetch_add(1, Ordering::SeqCst) } else { 0 };
-    std::thread::sleep(o.prompt_token_delay * p as u32);
+    let cached = if o.one_engine {
+        read_on_the_engine(o, c, tokens(messages))
+    } else {
+        std::thread::sleep(o.prompt_token_delay * p as u32);
+        0
+    };
     let tools = v["tools"].as_array().is_some_and(|t| !t.is_empty());
     let (mut pieces, mut finish) = (answer(messages, v["temperature"].as_f64().unwrap_or(1.0), v["seed"].as_u64().unwrap_or(0), max_tokens, salt), "length");
     // A stop string ends the answer where it first occurs and is not returned.
@@ -252,7 +352,8 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
             position.fetch_add(1, Ordering::SeqCst);
         }
     }
-    let usage = json!({"prompt_tokens": p, "completion_tokens": completion, "total_tokens": p + completion, "prompt_tokens_details": {"cached_tokens": 0}});
+    let usage =
+        json!({"prompt_tokens": p, "completion_tokens": completion, "total_tokens": p + completion, "prompt_tokens_details": {"cached_tokens": cached}});
     if !stream {
         std::thread::sleep(o.token_delay * pieces.len() as u32);
         let message =
@@ -278,8 +379,13 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
             return gone(c);
         }
     }
+    let mut turns = Turns { c, last: None };
     for piece in &pieces {
-        std::thread::sleep(o.token_delay);
+        if o.one_engine {
+            turns.token(o.token_delay);
+        } else {
+            std::thread::sleep(o.token_delay);
+        }
         if send(s, chunk(json!({"content": piece}), Value::Null).to_string()).is_err() {
             return gone(c);
         }
@@ -296,6 +402,25 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
             return gone(c);
         }
     }
+}
+
+/// The series of the streams and of the prompt cache. All streams are one class, and none is compared with another.
+fn streams_page(e: &Streams) -> String {
+    let seconds = |us: u64| us as f64 / 1e6;
+    format!(
+        "sparkplug_stream_pauses_total{{cause=\"prompt\"}} {}\nsparkplug_stream_pauses_total{{cause=\"unknown\"}} 0\n\
+         sparkplug_stream_pause_lost_seconds_total{{cause=\"prompt\"}} {}\nsparkplug_stream_pause_lost_seconds_total{{cause=\"unknown\"}} 0\n\
+         sparkplug_stream_pause_spans_missed_total 0\n\
+         sparkplug_stream_gap_seconds_sum{{streams=\"16\"}} {}\nsparkplug_stream_gap_seconds_count{{streams=\"16\"}} {}\n\
+         sparkplug_stream_piece_tokens_total{{streams=\"16\"}} {}\n\
+         sparkplug_prefix_cache_read_tokens_total{{reason=\"never_seen\"}} {}\n",
+        e.pauses,
+        seconds(e.lost),
+        seconds(e.wrote),
+        e.gaps,
+        e.gaps,
+        e.read
+    )
 }
 
 fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
@@ -336,6 +461,7 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
                 steps * 4 * 7 + steps / 2,
                 steps * 4
             );
+            let text = if o.one_engine { text + &streams_page(&c.streams.lock().unwrap()) } else { text };
             respond(&mut s, 200, "text/plain; version=0.0.4", &text)
         }
         ("POST", "/v1/chat/completions") => chat(o, c, &mut s, &req.body),

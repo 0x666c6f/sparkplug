@@ -75,6 +75,8 @@ pub struct Remote {
     pub k: Option<K>,
     /// How long one request may stay silent.
     pub timeout: Duration,
+    /// `x_sparkplug.max_concurrency`: requests that a sparkplug server decodes at once.
+    pub max_concurrency: Option<u64>,
 }
 
 fn remote_fail(url: &str, e: HttpError) -> Fail {
@@ -133,8 +135,15 @@ impl Remote {
             judged: !reference,
         };
         let sparkplug = x.is_object();
-        let mut server =
-            Remote { ep, model, info, max_context: entry["max_model_len"].as_u64(), k: K::from_json(&x["mtp_k"]), timeout: Duration::from_secs(600) };
+        let mut server = Remote {
+            ep,
+            model,
+            info,
+            max_context: entry["max_model_len"].as_u64(),
+            k: K::from_json(&x["mtp_k"]),
+            timeout: Duration::from_secs(600),
+            max_concurrency: x["max_concurrency"].as_u64(),
+        };
         if sparkplug {
             server.info.git_sha = server.metrics().as_deref().and_then(built_from);
         }
@@ -383,12 +392,19 @@ pub fn delta_has_text(delta: &Value) -> bool {
 /// server's own K, or its engine's choice, is what a request gets that names none.
 pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32, seed: u64, k: Option<K>) -> Result<Pass> {
     let mut body = json!({
-        "model": r.model, "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": temperature,
-        "seed": seed, "stream": true, "stream_options": {"include_usage": true},
+        "model": r.model, "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": temperature, "seed": seed,
     });
     if let Some(k) = k.and_then(K::field) {
         body["x_mtp_k"] = json!(k);
     }
+    stream_remote(r, body, &mut |_, _| true)
+}
+
+/// Streams the chat completion of `body`. `on_text` gets every delta that carries text and when it arrived; once it
+/// returns `false` the client hangs up, and `finish` is `cancelled`.
+pub fn stream_remote(r: &Remote, mut body: Value, on_text: &mut dyn FnMut(&Value, Instant) -> bool) -> Result<Pass> {
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage": true});
     let (mut gaps, mut ttft, mut events, mut usage, mut finish, mut bad) = (GapTracker::new(), None, 0u64, None, None, None);
     let t0 = Instant::now();
     let end =
@@ -405,13 +421,14 @@ pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32
                 usage = Some(v["usage"].clone());
             }
             if let Some(c) = v["choices"].get(0) {
+                if let Some(f) = c["finish_reason"].as_str() {
+                    finish = Some(f.to_string());
+                }
                 if delta_has_text(&c["delta"]) {
                     gaps.event_at(at);
                     ttft.get_or_insert_with(|| at.duration_since(t0));
                     events += 1;
-                }
-                if let Some(f) = c["finish_reason"].as_str() {
-                    finish = Some(f.to_string());
+                    return on_text(&c["delta"], at);
                 }
             }
             true
@@ -421,8 +438,10 @@ pub fn generate_remote(r: &Remote, user: &str, max_tokens: u32, temperature: f32
     if let Some(b) = bad {
         return Err(Fail::new(UNCLASSIFIED, format!("bench --url {}: {b}", r.ep.url())));
     }
-    if end != SseEnd::Done {
-        return Err(Fail::new(UNCLASSIFIED, format!("bench --url {}: the stream ended without [DONE]", r.ep.url())));
+    match end {
+        SseEnd::Done => {}
+        SseEnd::HungUp => finish = Some("cancelled".into()),
+        SseEnd::Closed => return Err(Fail::new(UNCLASSIFIED, format!("bench --url {}: the stream ended without [DONE]", r.ep.url()))),
     }
     let u = usage.unwrap_or(Value::Null);
     Ok(Pass {

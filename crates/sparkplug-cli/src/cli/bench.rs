@@ -11,7 +11,7 @@ pub struct BenchArgs {
     pub artifact: Option<PathBuf>,
     #[arg(long)]
     pub suite: Suite,
-    /// Measure an OpenAI-compatible server over HTTP instead (suites decode, prefill, soak).
+    /// Measure an OpenAI-compatible server over HTTP instead (suites decode, prefill, soak, smoothness).
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
     /// The `model` sent to --url (default: the first the server lists).
@@ -45,7 +45,7 @@ pub struct BenchArgs {
     /// Warm passes after the cold one; timed starts of cold-start; runs per prefill probe.
     #[arg(long, visible_alias = "passes", default_value_t = 5)]
     pub warm_passes: u32,
-    /// One seed per warm pass.
+    /// One seed per warm pass. The first is that of the requests of the smoothness suite.
     #[arg(long, value_delimiter = ',', default_value = "42,43,44,45,46", value_name = "LIST")]
     pub seeds: Vec<u64>,
     /// Sampling temperature of the decode suite; `--suite all` also runs it at 0.6.
@@ -62,6 +62,9 @@ pub struct BenchArgs {
     /// Soak length in seconds.
     #[arg(long, default_value_t = 1800, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=u32::MAX as u64))]
     pub duration: u64,
+    /// smoothness: how many streams write while other requests come, one stage for each.
+    #[arg(long, value_delimiter = ',', default_value = "1,4,8", value_name = "LIST", value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub streams: Vec<u32>,
     /// Reference logits for model parity. Not there yet: the run ends with an error that says so.
     #[arg(long, value_name = "DIR")]
     pub ref_dir: Option<PathBuf>,
@@ -92,6 +95,9 @@ pub enum Suite {
     /// Load time and streaming bandwidth of every residency tier (gate G-C0).
     Residency,
     Soak,
+    /// Pauses of 1, 4 and 8 streams while other requests come, what caused them, and what the prompt cache
+    /// kept (needs --url).
+    Smoothness,
     /// K = 2 against K = 0, token for token, at temperature 0 with the full head (gate G-X1).
     Exactness,
     All,

@@ -303,12 +303,12 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--suite decode\|prefill\|cold-start\|kernels\|parity\|residency\|soak\|exactness\|all` | required | |
-| `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`); without `--model` the first model it lists |
+| `--suite decode\|prefill\|cold-start\|kernels\|parity\|residency\|soak\|smoothness\|exactness\|all` | required | |
+| `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`, `smoothness`); without `--model` the first model it lists |
 | `--prompt-file FILE` | a fixed text of 38 tokens | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
 | `--warm-passes N` (alias `--passes`) | `5` | warm passes after the cold one; also the timed starts of `cold-start` and the runs of each `prefill` probe, one at least |
 | `--prompt TEXT` | | inline benchmark prompt instead of `--prompt-file` |
-| `--seeds LIST` | `42,43,44,45,46` | one seed per warm pass, in turn; the cold pass has the first |
+| `--seeds LIST` | `42,43,44,45,46` | one seed per warm pass, in turn; the cold pass has the first. The first is also the seed of the requests of `smoothness` |
 | `--max-tokens N` | `256` | N ≥ 1 |
 | `--temperature F` | `0` | a finite number, 0 or more; also run with `0.6` when `--suite all` |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
@@ -317,6 +317,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--prefill-tokens LIST` | `5960,8139` | cold prefill probe lengths, the baseline's probes `[STUDY]` |
 | `--duration SECS` | `1800` | soak length, 1 to 4,294,967,295 |
 | `--max-concurrency N` | `8` | requests decoded at once in the soak and in the servers `cold-start` spawns; with `--url`, the client streams of the soak |
+| `--streams LIST` | `1,4,8` | `smoothness`: how many streams write while other requests come, one stage for each; 1 to 64 |
 | `--checkpoint-budget SIZE` | `4GiB` | checkpoint budget of the soak's engine and of the servers `cold-start` spawns |
 | `--no-cold-disk` | off | `cold-start`: leave out the start after `posix_fadvise(DONTNEED)`, which evicts the artifact for everyone |
 | `--serve-arg ARG` | none | `cold-start`: one more argument for the spawned `serve`; repeatable (`--serve-arg=--warmup`) |
@@ -338,10 +339,11 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `residency` | (local only) loads the artifact in every residency tier and streams the whole payload once per pass | per tier: map, populate, register, allocate and copy times, 2 MiB-mapped bytes, first-pass and best bandwidth, checksum; gate G-C0 |
 | `exactness` | (local only) 32 prompts, each at K = `--mtp-k` and at K = 0 on one engine, at temperature 0, with the LM head in full and the draft head on its screen, whatever `--no-head-screen` says | per prompt: the first token that differs, tok/s at both K, `mean_a`; which heads were screened; gate G-X1 |
 | `soak` | continuous mixed traffic for `--duration` (short and long prompts, tools, stop strings, cancellations) | errors, state-invariant violations, memory growth, tok/s drift |
+| `smoothness` | (`--url` only) 1, 4 and 8 streams write while other requests come one after the other: never-seen prompts of four lengths, a conversation that grows, and a prompt whose beginning changes (below) | pauses between two pieces of text p50/p95/p99/max, the time lost by cause, fairness, TTFT by cache outcome, cached tokens, why the others were read; no gate |
 
 **As built.** Every suite exists. `kernels`, `parity` and `residency` need a build with `--features cuda`
 and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `prefill`, `cold-start`
-and `exactness` (neither with `--url`) and `soak`; the other suites are run on their own. `kernels` profiles a real
+and `exactness` (neither with `--url`) and `soak`; the other suites, `smoothness` among them, are run on their own. `kernels` profiles a real
 generation with one sync per launch rather than each family in isolation: time, launches and weight
 bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the kernel half
 only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges, at
@@ -350,6 +352,42 @@ K = 2 or the K the engine chooses, G-D1 (temperature 0) or G-D2 (temperature 0.6
 prompt) it measures the rate alone, and can fail that gate but not pass it: `kernels --gate` measures the
 bandwidths too and judges it whole. Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync
 after every kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
+
+**`smoothness`.** For each number of `--streams` that many clients write without a break, each on a short prompt of its own,
+and beside them 18 *visitors* send one request after the other, in an order that the seed decides: 8 `new` prompts (256,
+1,024, 4,096 and 8,192 words, each twice), the 6 turns of a conversation (`turn`: 512 words, then 64 at every turn), and 4
+`edited` prompts, of which the first 128 words and the last 1,024 are always the same and the 8 between them never. The
+next visitor comes when the one before has its answer of 32 tokens and the streams have written 32 more pieces of text each, on
+average. So the same seed sends the same requests in the same order however fast the server is; only how much the
+streams write meanwhile depends on it. On a server with a context of less than 65,536 tokens all texts are shorter in
+proportion, and the report says so. A visitor needs a place beside the streams: a server that decodes 8 requests at once
+is refused for `--streams 8` (exit 2), and needs `--max-concurrency 9`.
+
+What is reported of each stage, from the moment all streams write to the last visitor:
+
+- *Pauses*, as the client sees them: the time between two pieces of text of one of the streams, over all of them. The
+  time to a first token is none.
+- *Time lost by cause*: `stream_pause_lost_seconds_total` by its causes (§6.8), and as a share of the time that the streams
+  wrote, which is the sum of `stream_gap_seconds`. The answers to visitors are streams too, and count with their 32 tokens.
+- *Fairness*: the mean of `stream_fairness_ratio`, the tokens of the slowest stream ÷ those of the median one over ten seconds; none
+  for one stream, and none in a stage that is shorter. `pieces_least_of_median` is the same of the pieces that the client
+  counted over the whole stage, which any server has.
+- *TTFT by cache outcome* and the *cached-token ratio* of the visitors: `miss` if nothing was cached, `repeat` if all but the
+  last token was, else `continuation`.
+- *Why tokens were read*: `prefix_cache_read_tokens_total` and `prefix_cache_losses_total` by reason. The server counts a
+  request when it ends, and the prompts of the streams count too.
+
+What the server has to say comes from its `/metrics` before and after a stage, and the suite reads the page every two seconds so
+that no step is forgotten in between. A server without these series gets a report without them. The prompts of a run stay in
+the cache of the server: for a second run with the same seed start it again, or the report says how many of the new prompts it
+knew. No limit is set on any figure: `--compare` holds a run against a saved report.
+
+```
+sparkplug serve MODEL.splug --port 8000 --max-concurrency 9
+sparkplug bench --url http://127.0.0.1:8000 --suite smoothness --report before.json --report-md before.md
+# the other build or setting, started anew
+sparkplug bench --url http://127.0.0.1:8000 --suite smoothness --report after.json --compare before.json
+```
 
 The headers of `decode`, `prefill` and `soak`, and every report but those of `kernels`, `parity` and
 `residency`, carry the **mode tag** — `lossless_k0` (K = 0, exact head, default router), `speculative` (MTP

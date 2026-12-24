@@ -9,7 +9,7 @@ use super::outputs::Results;
 use super::report::{gate_outcome, GateOutcome, Section, Verdict, Why};
 use super::room::Room;
 use super::stub::{Fault, Options, Stub};
-use super::{check_axis, decode, decode_over, prefill, soak};
+use super::{check_axis, decode, decode_over, prefill, smoothness, soak};
 use crate::cli::{BenchArgs, Cli, Command};
 use crate::fail::{IO, UNCLASSIFIED, USAGE};
 
@@ -231,6 +231,84 @@ fn soak_over_http_runs_every_scenario_and_finds_nothing_on_a_sound_server() {
     }
     assert_eq!(s.body["windows"].as_array().unwrap().len(), soak::WINDOWS);
     assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::NotEstablished(_)));
+}
+
+/// One engine reads 20 µs for each prompt token, and the streams wait. All sums are done by hand.
+#[test]
+fn smoothness_over_http_finds_what_held_up_the_streams() {
+    let options = Options { one_engine: true, prompt_token_delay: Duration::from_micros(20), token_delay: Duration::from_micros(100), ..Options::default() };
+    let stub = Stub::start(options);
+    let s = smoothness::run(&args(&stub.url, &["--suite", "smoothness", "--streams", "1,3"])).expect("the suite runs");
+    assert!(s.headline.contains("suite smoothness") && s.headline.ends_with("mode speculative · k 2 · streams 1,3 · seed 42"), "{}", s.headline);
+    assert!(s.gates.is_empty() && s.notes.is_empty(), "{:?}", s.notes);
+    let near = |a: &serde_json::Value, b: f64| (a.as_f64().unwrap() - b).abs() < 1e-6;
+    let stages = s.body["stages"].as_array().unwrap();
+    assert_eq!(stages.len(), 2);
+    for (stage, streams) in stages.iter().zip([1u64, 3]) {
+        assert_eq!((stage["streams"].as_u64(), stage["pieces"].as_array().unwrap().len()), (Some(streams), streams as usize));
+        // Every prompt has four tokens besides its words. New ones share nothing.
+        let new = 2 * (256 + 1024 + 4096 + 8192) + 8 * 4;
+        assert_eq!(stage["cache"]["new"], serde_json::json!({"requests": 8, "prompt_tokens": new, "cached_tokens": 0}));
+        // 516 tokens, and with every turn 35 of the answer before and 67 of its own. All that came before is there
+        // again, up to the checkpoint below: 512, 576, 704, 768, 896.
+        let turns: u64 = (0..6).map(|i| 516 + i * 102).sum();
+        assert_eq!(stage["cache"]["turn"], serde_json::json!({"requests": 6, "prompt_tokens": turns, "cached_tokens": 3456}));
+        // 132 of 1,164 tokens stay as they were.
+        assert_eq!(stage["cache"]["edited"], serde_json::json!({"requests": 4, "prompt_tokens": 4 * 1164, "cached_tokens": 3 * 128}));
+        assert!(near(&stage["cached_ratio"], 3840.0 / (new + turns + 4656) as f64), "{}", stage["cached_ratio"]);
+        // Eight new prompts, the first turn and the first of the edited ones.
+        assert_eq!((stage["ttft_us"]["miss"]["count"].as_u64(), stage["ttft_us"]["continuation"]["count"].as_u64()), (Some(10), Some(8)));
+        // 8,196 tokens take 164 ms, 4,100 only 82: two long pauses for every stream, and nothing else is one.
+        let told = &stage["server"];
+        assert_eq!(told["long_pauses"], serde_json::json!({"prompt": 2.0 * streams as f64, "unknown": 0.0}));
+        let lost = 2.0 * streams as f64 * 0.16392;
+        assert!(near(&told["lost_s"]["prompt"], lost) && near(&told["lost_s"]["unknown"], 0.0), "{told}");
+        assert!(near(&told["lost_pct"]["prompt"], 100.0 * lost / told["written_s"].as_f64().unwrap()), "{told}");
+        let q = &stage["pause_us"];
+        assert!(q["max"].as_u64().unwrap() >= 163_920 && q["p50"].as_u64().unwrap() < 82_000, "{q}");
+        assert!(q["count"].as_u64().unwrap() >= 18 * 32 * streams, "{q}");
+        assert!(stage["ttft_us"]["miss"]["max"].as_u64().unwrap() >= 163_920);
+        // The visitors read this much; no answer of a stream ended meanwhile.
+        assert!(told["read_tokens"]["never_seen"].as_f64().unwrap() >= (new + turns + 4656 - 3840) as f64, "{told}");
+        assert_eq!((told["tokens_per_piece"].as_f64(), &told["fairness"]), (Some(1.0), &serde_json::Value::Null));
+    }
+    assert!(stages[0]["pieces_least_of_median"].is_null() && stages[1]["pieces_least_of_median"].as_f64().unwrap() <= 1.0);
+    let metric = |name: &str| s.metrics.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} in {:?}", s.metrics)).1;
+    assert!(metric("smoothness.c1.pause_max_ms") >= 163.92 && metric("smoothness.c3.lost_pct") == metric("smoothness.c3.lost_pct.prompt"));
+    assert!(metric("smoothness.c3.ttft_continuation_p50_ms") > 0.0 && metric("smoothness.c3.read_tokens.never_seen") > 0.0);
+    // The same seed on the same server: nothing is new any more, and the report says so.
+    let again = smoothness::run(&args(&stub.url, &["--suite", "smoothness", "--streams", "1"])).unwrap();
+    assert!(again.notes.iter().any(|n| n.starts_with("the server knew 8 of the 8 new prompts")), "{:?}", again.notes);
+    let other = smoothness::run(&args(&stub.url, &["--suite", "smoothness", "--streams", "1", "--seeds", "7"])).unwrap();
+    assert_eq!(other.body["stages"][0]["cache"], stages[0]["cache"], "another seed is as much work");
+    assert!(other.notes.is_empty(), "{:?}", other.notes);
+}
+
+#[test]
+fn smoothness_measures_a_server_that_says_nothing_of_itself() {
+    let external = Stub::start(Options { residency: None, max_model_len: 32_768, ..Options::default() });
+    let s = smoothness::run(&args(&external.url, &["--suite", "smoothness", "--streams", "2"])).unwrap();
+    let stage = &s.body["stages"][0];
+    assert!(stage["server"].is_null() && stage["pause_us"]["count"].as_u64().unwrap() > 0 && s.mode == "external");
+    // Half the context, half the words.
+    assert_eq!(stage["cache"]["new"]["prompt_tokens"], 256 + 1024 + 4096 + 8192 + 8 * 4);
+    for says in ["the server's context is 32768 tokens and not 65536 or more", "the server does not say what its streams waited for"] {
+        assert!(s.notes.iter().any(|n| n.contains(says)), "{says:?} in {:?}", s.notes);
+    }
+}
+
+#[test]
+fn smoothness_says_what_it_cannot_measure() {
+    let full = Stub::start(Options { max_active: 8, ..Options::default() });
+    let e = smoothness::run(&args(&full.url, &["--suite", "smoothness"])).unwrap_err();
+    assert_eq!((e.code, full.completions()), (USAGE, 0), "{}", e.message);
+    assert!(e.message.contains("decodes 8 requests at once, and 8 streams beside a new prompt are 9") && e.message.contains("--max-concurrency 9"));
+    // What ends a stream or a visitor ends the run, and does not leave it waiting.
+    for fault in [Fault::Broken, Fault::BrokenAfter(3), Fault::NoDone] {
+        let stub = Stub::start(Options { fault, ..Options::default() });
+        let e = smoothness::run(&args(&stub.url, &["--suite", "smoothness", "--streams", "2"])).unwrap_err();
+        assert!(e.code == UNCLASSIFIED && e.message.starts_with("2 streams: "), "{fault:?}: {}", e.message);
+    }
 }
 
 #[test]
