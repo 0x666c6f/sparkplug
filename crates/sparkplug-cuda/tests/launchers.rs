@@ -16,6 +16,7 @@ use sparkplug_core::layouts::ExpertGeom;
 use sparkplug_core::weights::TensorFormat::{self, *};
 use sparkplug_cuda::levers::{SPK_M2_FMT_MXFP4_W2T, SPK_M2_HEAD_DRAFT};
 use sparkplug_cuda::step_graph::glue::SpkSgArgs;
+use sparkplug_cuda::vision::*;
 
 #[path = "launchers/source.rs"]
 mod source;
@@ -380,6 +381,21 @@ fn glue() -> SpkSgArgs {
     SpkSgArgs { ctls: mem(), batch: mem(), entries: 4, k: 2, ..Default::default() }
 }
 
+/// The queries of the largest picture, 110 by 110 patches, or that product with another epilogue.
+fn vision_product(epilogue: u32) -> SpkVisLinearArgs {
+    let with = |other| if epilogue == other { mem() } else { 0 };
+    let (w2, rope) = (with(SPK_VIS_GATE), with(SPK_VIS_ROPE));
+    SpkVisLinearArgs { w: mem(), w2, x: mem(), y: mem(), rope, rows: 12_100, n: 2048, k: 2048, epilogue, cols: 110, head_dim: 128, positions: 110, reserved: 0 }
+}
+
+fn vision_attention() -> SpkVisAttendArgs {
+    SpkVisAttendArgs { q: mem(), k: mem(), v: mem(), out: mem(), rows: 12_100, heads: 16, head_dim: 128, scale: 128f32.powf(-0.5) }
+}
+
+fn patches() -> SpkVisUnfoldArgs {
+    SpkVisUnfoldArgs { x: mem(), y: mem(), rows: 110, cols: 110, side: 14, channels: 3, stride: 592, interleaved: 0 }
+}
+
 /// Calls of every launcher: its name, the arguments, and the kernels it launches.
 fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
     let update = SpkResidNormArgs { streams: mem(), update: mem(), out_b: mem(), weight_b: mem(), ..norm() };
@@ -419,6 +435,19 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_sample_verify", words(&sample()), vec!["k_pick_parts", "k_sample_verify"]),
         ("spk_sg_begin", words(&SpkSgArgs { entry_slots: mem(), ..glue() }), vec!["k_sg_begin"]),
         ("spk_sg_end", words(&glue()), vec!["k_sg_end"]),
+        ("spk_v_linear", words(&vision_product(SPK_VIS_NONE)), vec!["k_vis_linear"]),
+        ("spk_v_linear", words(&vision_product(SPK_VIS_ADD)), vec!["k_vis_linear"]),
+        ("spk_v_linear", words(&vision_product(SPK_VIS_ROPE)), vec!["k_vis_linear"]),
+        ("spk_v_linear", words(&vision_product(SPK_VIS_GATE)), vec!["k_vis_linear"]),
+        ("spk_v_linear", words(&vision_product(SPK_VIS_GELU_TANH)), vec!["k_vis_linear"]),
+        ("spk_v_linear", words(&vision_product(SPK_VIS_GELU_ERF)), vec!["k_vis_linear"]),
+        (
+            "spk_v_norm",
+            words(&SpkVisNormArgs { weight: mem(), x: mem(), y: mem(), rows: 12_100, d: 2048, eps: 1e-5, ..Default::default() }),
+            vec!["k_vis_norm"],
+        ),
+        ("spk_v_attend", words(&vision_attention()), vec!["k_vis_attend"]),
+        ("spk_v_unfold", words(&patches()), vec!["k_vis_unfold"]),
     ]
 }
 
@@ -734,5 +763,42 @@ fn the_fp8_path_without_room_for_its_operands_is_refused() {
         assert_eq!((fp8(rt, mem() as *mut c_void, 4096), fp8(rt, std::ptr::null_mut(), 0)), (SPK_OK, SPK_OK));
         assert_eq!(fp8(std::ptr::null_mut(), mem() as *mut c_void, 4096), SPK_E_INVALID);
         destroy(rt);
+    }
+}
+
+/// The encoder's launchers say what they do not take. A grid they do launch is one CUDA takes, up to the largest picture.
+#[test]
+fn vision_calls_that_the_kernels_do_not_take_are_refused() {
+    let (p, a, u) = (vision_product(SPK_VIS_ROPE), vision_attention(), patches());
+    let off = "off a 16-byte boundary";
+    for bad in [SpkVisLinearArgs { w: p.w + 8, ..p }, SpkVisLinearArgs { x: p.x + 8, ..p }] {
+        refused("spk_v_linear", &bad, SPK_E_INVALID, off);
+    }
+    refused("spk_v_linear", &SpkVisLinearArgs { k: 588, ..p }, SPK_E_INVALID, "a weight [2048, 588]");
+    refused("spk_v_linear", &SpkVisLinearArgs { epilogue: SPK_VIS_GATE, w2: 0, ..p }, SPK_E_INVALID, "a gate without its second weight");
+    refused("spk_v_linear", &SpkVisLinearArgs { epilogue: 6, ..p }, SPK_E_INVALID, "unknown epilogue 6");
+    for bad in [
+        SpkVisLinearArgs { rope: 0, ..p },
+        SpkVisLinearArgs { positions: 109, ..p },
+        SpkVisLinearArgs { rows: 110 * 110 + 1, ..p },
+        SpkVisLinearArgs { cols: 0, ..p },
+        SpkVisLinearArgs { head_dim: 96, ..p },
+    ] {
+        refused("spk_v_linear", &bad, SPK_E_INVALID, "RoPE over");
+    }
+    refused("spk_v_attend", &SpkVisAttendArgs { k: a.k + 4, ..a }, SPK_E_INVALID, off);
+    refused("spk_v_attend", &SpkVisAttendArgs { out: a.q, ..a }, SPK_E_INVALID, "takes the place of an input");
+    for head_dim in [0, 4, 136] {
+        refused("spk_v_attend", &SpkVisAttendArgs { head_dim, ..a }, SPK_E_INVALID, "heads of");
+    }
+    refused("spk_v_unfold", &SpkVisUnfoldArgs { stride: 587, ..u }, SPK_E_INVALID, "rows of 587");
+    refused("spk_v_unfold", &SpkVisUnfoldArgs { y: u.x, ..u }, SPK_E_INVALID, "nothing to gather");
+    refused("spk_v_norm", &SpkVisNormArgs { weight: mem(), x: mem(), y: mem(), rows: 0, d: 2048, ..Default::default() }, SPK_E_INVALID, "0 rows");
+
+    for rows in (1..=40).chain([255, 256, 2049, 12_100]) {
+        for epilogue in SPK_VIS_NONE..=SPK_VIS_GELU_ERF {
+            assert_eq!(call("spk_v_linear", &words(&SpkVisLinearArgs { rows, ..vision_product(epilogue) })).status, SPK_OK, "{rows} rows");
+        }
+        assert_eq!(call("spk_v_attend", &words(&SpkVisAttendArgs { rows, ..a })).status, SPK_OK, "{rows} rows");
     }
 }

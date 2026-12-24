@@ -268,6 +268,17 @@ impl Device {
         self.captured_call()
     }
 
+    /// One launch of the image encoder (`vision`). It is no part of a step, so no graph takes it.
+    #[cfg(feature = "cuda")]
+    pub fn launch_vision(&mut self, call: &crate::vision::VisionCall) -> Result<(), BackendError> {
+        if self.capture.is_some() {
+            return Err(BackendError::Capture(format!("{} during a graph capture", call.name())));
+        }
+        // SAFETY: `rt` is live; the addresses inside the call are device ranges of this runtime, as for `launch`.
+        let s = unsafe { crate::vision::launch(self.rt, call) };
+        self.check(s, call.name())
+    }
+
     /// Counts a launcher call of the capture in progress, and cuts the capture after the first
     /// [`HEAD_PART_CALLS`] of them: `cudaGraphLaunch` costs about 0.6 µs per node on the host
     /// before the device starts, so a step graph of 430 kernels left the device idle for
