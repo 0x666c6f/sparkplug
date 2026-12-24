@@ -594,6 +594,13 @@ All notable changes to this project are documented in this file. The format is b
   also where its last records were lost. It was `failed` there.
 - `serve` says why its engine failed also where the device does not shut down within 10 seconds of the fault. The log had
   only that it did not.
+- A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
+  stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
+  program ran although requests were there.
+- The dashboard's warning about a memory leak does not count the rows of pictures that are kept
+  (`--vision-cache-budget`). With the default budget a cache that only filled was as large as the growth it warns of.
+- The live page's plan of memory has a row for the image encoder of `--vision`. Until now the plan left it out, and the
+  page put its memory down to other programs.
 
 ## [0.1.0] - 2026-12-22
 

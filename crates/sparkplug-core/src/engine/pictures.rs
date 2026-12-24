@@ -182,6 +182,9 @@ impl Runner {
             return Ok(false);
         }
         desk.prompts_next = true;
+        let (t, lossy) = (Instant::now(), self.lossy);
+        // A stream that waits meanwhile waits for a prompt: the turn is a pass over it, of no rows.
+        let turn = |a: &Active| sh.tel.span(SpanKind::PrefillChunk, a.mode(lossy), a.q.id.0, a.slot, t, t.elapsed(), [a.read, 0, a.tr.chunks.len() as u64, 0]);
         let q = &active[i].q;
         let image = &q.req.pictures[n].image;
         if begun.is_none() {
@@ -196,13 +199,17 @@ impl Runner {
             s.picture_turns += 1;
             s.pictures_encoded += done.is_some() as u64;
         });
-        let Some(from) = done else { return Ok(true) };
+        let Some(from) = done else {
+            turn(&active[i]);
+            return Ok(true);
+        };
         desk.encoding = None;
         let (rows, columns) = desk.spec.shape(image);
         let mut wide = vec![0; rows as usize * columns as usize * desk.spec.width as usize * 4];
         self.backend.read(from, &mut wide)?;
         let Some(narrow) = to_bf16(&wide) else {
             // Nothing of it is in the slot, but where it comes from nobody knows, as with logits that are not numbers.
+            turn(&active[i]);
             let a = active.remove(i);
             return if self.isolate(sh, a) { Err(too_many()) } else { Ok(true) };
         };
@@ -218,6 +225,7 @@ impl Runner {
         } else {
             desk.waiting = Some(((q.id, n), narrow));
         }
+        turn(&active[i]);
         Ok(true)
     }
 }
