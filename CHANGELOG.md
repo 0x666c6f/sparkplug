@@ -598,6 +598,10 @@ All notable changes to this project are documented in this file. The format is b
   what it was given or its default, under `flags`. It had a list written by hand, without `--vision`, `--vision-max-pixels`,
   `--vision-cache-budget` and 33 more, and did not say so. A key, a path, an address or a name is only said to be
   `"set"` ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
+- `/v1/responses` refuses two functions that the model would know by one name, such as `f` of the namespace `ns` beside a
+  plain `ns__f`, with a 400 that names both. A call of the plain one came back as one of the other.
+- `/v1/messages` refuses two tools of one name, as Anthropic does. A `tool_reference` to the first, one with
+  `defer_loading`, took the definition of the other out of the prompt.
 - A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
   stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
   program ran although requests were there.

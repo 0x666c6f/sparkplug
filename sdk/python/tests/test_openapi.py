@@ -314,6 +314,7 @@ RULES = (
     r"what a conversation begins with is the `system` of the request",
     "the schema of `output_config.format` cannot be enforced",
     "at least one tool must have defer_loading=false",
+    "tool names must be unique",
     "Tool reference '.*' not found in available tools",
     # The tiny model of the tests has no image encoder, and the file describes pictures for a server that has one.
     "image(_url)? content parts are not served: text only",

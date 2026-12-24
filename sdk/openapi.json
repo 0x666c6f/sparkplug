@@ -3715,7 +3715,7 @@
           "name": {
             "type": "string",
             "minLength": 1,
-            "description": "The model reads it before the name of each function: `NAMESPACE__NAME`, which has 128 characters at most."
+            "description": "The model reads it before the name of each function: `NAMESPACE__NAME`, which has 128 characters at most. Two different functions that would have one such name are refused."
           },
           "description": {
             "type": [
@@ -6169,7 +6169,8 @@
           },
           "name": {
             "type": "string",
-            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+            "description": "No two tools of a request have the same."
           },
           "description": {
             "type": [

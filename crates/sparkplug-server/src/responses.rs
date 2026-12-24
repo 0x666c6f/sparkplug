@@ -6,6 +6,8 @@
 //! checks, the same reading of the answer. Only how the answer is written is this module's own
 //! ([`Responses`]). The server keeps nothing between requests: whoever goes on with a conversation sends all
 //! of it, and what would need an earlier response is refused, as are tools that the server would have to run.
+use std::collections::HashMap;
+
 use axum::body::Bytes;
 use axum::response::Response;
 use sparkplug_core::engine::GenerateRequest;
@@ -646,6 +648,31 @@ fn namespace(at: &str, space: &Value) -> Result<(Vec<(Value, Spaced)>, Json), Ap
     Ok((functions, Json::object(members)))
 }
 
+/// The tools so far by what the model calls them: where each is, and how the client knows it if it is in a namespace.
+type Known = HashMap<String, (String, Option<Spaced>)>;
+
+/// Refuses the function at `at` if the model would know another one by the same name, but the client does not: a call would
+/// come back as one of the wrong function.
+fn told_apart(known: &mut Known, at: String, flat: &str, spaced: Option<&Spaced>) -> Result<(), ApiError> {
+    let Some((other_at, other)) = known.get(flat) else {
+        known.insert(flat.to_owned(), (at, spaced.cloned()));
+        return Ok(());
+    };
+    if other.as_ref() == spaced {
+        return Ok(());
+    }
+    let of = |spaced: Option<&Spaced>| match spaced {
+        Some(tool) => format!("the function {:?} of the namespace {:?}", tool.name, tool.namespace),
+        None => format!("the function {flat:?}"),
+    };
+    let message = format!(
+        "`{other_at}` is {}, and `{at}` is {}: the model knows both as {flat:?}, so a call would not say which it is of; rename one of them",
+        of(other.as_ref()),
+        of(spaced)
+    );
+    Err(ApiError::invalid_value("tools", message))
+}
+
 /// `tools`: how a chat has them, how the response repeats them, and those that are in a namespace.
 fn tools(body: &mut Fields) -> Result<(Value, Json, Vec<Spaced>), ApiError> {
     let list = match body.take("tools") {
@@ -653,17 +680,21 @@ fn tools(body: &mut Fields) -> Result<(Value, Json, Vec<Spaced>), ApiError> {
         Some(Value::Array(list)) => list,
         Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
     };
-    let (mut of_a_chat, mut echo, mut spaced) = (vec![], vec![], vec![]);
+    let (mut of_a_chat, mut echo, mut spaced, mut known) = (vec![], vec![], vec![], Known::new());
     for (i, t) in list.iter().enumerate() {
         let at = format!("tools[{i}]");
         if t.get("type").and_then(Value::as_str) == Some("namespace") {
             let (functions, repeated) = namespace(&at, t)?;
             let (functions, names): (Vec<_>, Vec<_>) = functions.into_iter().unzip();
+            for (j, tool) in names.iter().enumerate() {
+                told_apart(&mut known, format!("{at}.tools[{j}]"), &tool.flat, Some(tool))?;
+            }
             of_a_chat.extend(functions);
             spaced.extend(names);
             echo.push(repeated);
         } else {
             let (function, repeated) = tool(&at, t)?;
+            told_apart(&mut known, at, t.get("name").and_then(Value::as_str).unwrap_or_default(), None)?;
             of_a_chat.push(function);
             echo.push(repeated);
         }

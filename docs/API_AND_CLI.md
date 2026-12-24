@@ -1291,7 +1291,9 @@ the order they were generated. What a client gets it can send back as it is.
 
 **Namespaces.** The model knows a function `f` of the namespace `ns` as `ns__f`, always, whatever the other tools are
 called. The description of the namespace comes before that of its first function. A call has `"name": "f"` and
-`"namespace": "ns"`, in the answer and in `input`. `tool_choice` names the function `ns__f`.
+`"namespace": "ns"`, in the answer and in `input`. `tool_choice` names the function `ns__f`. So a request with this
+function and another one that would be `ns__f` too, a plain function or `b__c` in `a` beside `c` in `a__b`, is refused with
+400 `invalid_value`, which names both and their places.
 
 **An output without a call.** A `function_call_output` without `call_id` has a `name` (and a `namespace`): the client ran
 the function by itself. The model reads it as the result of a call without arguments.
@@ -1368,7 +1370,7 @@ headers are ignored.
 | `system` | a string, or `text` blocks |
 | blocks of the user | `text`; `image` with `serve --vision` (§6.16): `"source": {"type": "base64", "media_type": …, "data": …}`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, with `serve --vision` also `image`; `is_error`), which come before the texts of their message and answer calls of the message before, all of them (Mistral's format only). An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
-| `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), `defer_loading` (see below), with or without `"type": "custom"` |
+| `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), `defer_loading` (see below), with or without `"type": "custom"`. Two of one name are refused with 400 `invalid_value`, as at Anthropic |
 | `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
 | `thinking` | an effort, since the model has no budget of tokens to think with. Absent or `disabled`: `reasoning_effort` `none`, whatever `--default-reasoning-effort` says; Muse-Glimmer always thinks, so there it is `low`. In Mistral's format `none` only leaves the effort out of the prompt: NemoChonk-Nano may think all the same, and then the answer has the `thinking` block. `adaptive`: the default. `enabled` with `budget_tokens` (≥ 1024 and below `max_tokens`): `low` below 4,096 tokens, `high` below 32,768, else `max`. `output_config.effort` decides instead where thinking is on. An effort that the model's format does not have becomes the nearest: `medium` is `low` except with Muse-Glimmer; `xhigh` is `max` in Mistral's format, `max` is `xhigh` in the other two. `display` is ignored: the thinking is always there in full |
 | `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
