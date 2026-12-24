@@ -66,6 +66,7 @@ fn only_weights_are_loaded_by_nc() {
         ("k05_router.cu", "at p.bias w wr"),
         ("k06_batch.cu", "cl sl"),
         ("k06_experts.cu", "cl codes ph pl sc scales sl"),
+        ("k08_columns.cu", "c far_row plane rec row"),
         ("k08_s2.cu", "ch cl o plane r.far rec"),
         ("k11_dsa.cu", "w"),
         ("k13_screen.cu", "at cw pw"),

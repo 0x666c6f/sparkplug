@@ -441,6 +441,14 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     ) -> Result<Option<sparkplug_core::backend::SpkS2Stats>, BackendError> {
         self.inner.s2_pack(experts, image, install)
     }
+    fn w2_columns(
+        &mut self,
+        experts: &sparkplug_core::backend::SpkWeight,
+        image: sparkplug_core::backend::Dev,
+        image_bytes: u64,
+    ) -> Result<Option<sparkplug_core::backend::SpkColumnsStats>, BackendError> {
+        self.inner.w2_columns(experts, image, image_bytes)
+    }
 }
 
 #[cfg(feature = "cuda")]

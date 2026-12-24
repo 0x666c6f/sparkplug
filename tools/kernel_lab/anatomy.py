@@ -28,7 +28,8 @@ from exports import STEP_BOUNDARY, BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
 from plan import Reading  # noqa: E402
 
-SIDE_KERNELS = "k_router_", "k_expert", "k_s2_"  # how the names of the routed experts' kernels start; k_s2_: --packed-scales
+# How the names of the routed experts' kernels start; k_s2_: --packed-scales; the last two: W2 by column.
+SIDE_KERNELS = "k_router_", "k_expert", "k_s2_", "k_w2_columns", "k_columns_"
 STEADY = 0.12
 
 # One step: its kernels in program order, the lane of each, the plan's call of each, and its plan (None without one).

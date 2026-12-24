@@ -32,6 +32,7 @@ TINY = Geometry(64, 512, 256, 128, 2, 32, 2, 16, 16, 4, 16, 8, 3, 8, 2, 128, 64)
 RECORDER = r'''
 #include "rt_internal.h"
 #include "sparkplug_m2.h"
+#include "sparkplug_columns.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -121,7 +122,8 @@ static SpkHeadArgs head(uint32_t v, uint32_t d, uint32_t rows, uint32_t entry_ro
   return a;
 }
 
-/* K08's experts: 0, MXFP4; 1, with S2 planes in place of their W1 scales; 2, MXFP4_S2, whose records have both. */
+/* K08's experts: 0, MXFP4; 1, with S2 planes in place of their W1 scales; 2, MXFP4_S2, whose records have both; 3, W2 by
+ * column. */
 static int packed;
 
 static SpkStatus call(SpkRt* rt, const char* op) {
@@ -174,8 +176,8 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     a.bias = mem(), a.x = mem(), a.logits = mem(), a.ids = mem(), a.weights = mem(), a.groups = mem(), a.row_sel = SPK_ROWS_ALL;
     return spk_k_router_topk(rt, &a);
   }
-  if (!std::strcmp(op, "packed") || !std::strcmp(op, "format22")) {
-    packed = op[0] == 'p' ? 1 : 2;
+  if (!std::strcmp(op, "packed") || !std::strcmp(op, "format22") || !std::strcmp(op, "columns") || !std::strcmp(op, "crowded")) {
+    packed = op[0] == 'p' ? 1 : op[0] == 'f' ? 2 : op[1] == 'o' ? 3 : 4;
     const SpkStatus st = call(rt, "experts");
     packed = 0;
     return st;
@@ -188,6 +190,7 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     const uint64_t codes = (uint64_t)nm * kl / (w25 ? 4 : 2), s = w25 ? (uint64_t)nm * (kl / 64) * 2 + (uint64_t)kl * (nm / 64) * 2 : (uint64_t)nm * (kl / 32) + (uint64_t)kl * (nm / 32);
     a.experts = weight(w25 ? SPK_FMT_W25Q2 : SPK_FMT_MXFP4, nm, kl);
     a.experts.stride_bytes = 2 * codes + s;
+    if (packed > 2) a.experts.aux = packed == 3 ? SPK_AUX_W2_COLUMNS : SPK_AUX_W2_CROWDED;
     if (packed == 1) a.experts.aux = (uint64_t)(uintptr_t)a.experts.dev + codes;
     if (packed == 2) a.experts.format = SPK_FMT_MXFP4_S2, a.experts.aux = 2 * codes + s, a.experts.stride_bytes = up(2 * codes + s + 8ull * nm + 33ull * kl, 4096);
     if (family == 0) a.experts.format = SPK_M2_FMT_MXFP4_W2T, a.experts.stride_bytes = codes + (uint64_t)(nm / 32) * kl;
@@ -389,6 +392,8 @@ def step_calls(g):
         yield f"experts 6 {moe} {rows} {g.top_k}", lambda r=rows: limits.k06(g, r)
         yield f"experts 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r)
         yield f"packed 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r, packed=True)
+        yield f"columns 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r, columns=1)
+        yield f"crowded 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r, columns=2)
         yield f"format22 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r, fmt=limits.MXFP4_S2)
         for window in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
             if window and (rows % window or rows // window > MOST_STREAMS):
@@ -430,6 +435,8 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
         yield f"embed {rows} {g.d_model} 0 0", lambda r=rows: limits.k01(g, r)
         yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0 0", lambda r=rows: limits.k05(g, r, steps=False)
         yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
+        for kind, columns in (("experts", 0), ("columns", 1), ("crowded", 2)):
+            yield f"{kind} 8 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows, c=columns: limits.k08(g, r, columns=c)
         yield f"ring {limits.ring_rows(g)} 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.expert_ring(g, r)
         yield f"gdp_prefill {rows} {gdp}", lambda r=rows: limits.k10(g, r)
         yield f"dsa 0 {rows} 0 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
@@ -594,16 +601,16 @@ class AgainstTheLaunchers(unittest.TestCase):
         """limits.py launched experts of any size, which the launchers read in groups of 32 or 64 columns and rows, and any
         number of routes a row."""
         w25, mxfp4, sparse, ring = "experts 6", ("experts 8", "format22 "), "sparse ", "ring "
-        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", sparse, expert_hidden=4112)
-        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", sparse, expert_latent=784)
-        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", sparse, expert_latent=8256)
-        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", top_k=33)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", "columns ", "crowded ", sparse, expert_hidden=4112)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", "columns ", "crowded ", sparse, expert_latent=784)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", "columns ", "crowded ", sparse, expert_latent=8256)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", "columns ", "crowded ", top_k=33)
         self.refuse(w25, "experts 7", ring, expert_hidden=4128)  # W25's groups are 64 wide
         self.refuse(sparse, top_k=65)
         self.refuse(sparse, expert_hidden=4128)
         for other in (dict(expert_hidden=2080), dict(expert_latent=8192), dict(top_k=32), dict(experts=2700), dict(expert_hidden=64, expert_latent=64)):
             with self.subTest(**other):
-                self.compare(calls_of(replace(NANO, **other), "experts ", "format22 ", "packed ", sparse, ring))
+                self.compare(calls_of(replace(NANO, **other), "experts ", "format22 ", "packed ", "columns ", "crowded ", sparse, ring))
 
     def test_values_of_an_odd_dimension(self):
         """K10 takes them and K09 does not. limits.py refused both."""
@@ -677,6 +684,8 @@ class Constants(unittest.TestCase):
         (limits.K08_GEMM_SHAPE[1], "sparkplug-cuda/kernels/k08_prefill.cu", r" kPfLat = (\d+)"),
         (limits.K08_GEMM_GROUPS, "sparkplug-cuda/kernels/k08_prefill.cu", r"maxg <= (\d+)u"),
         (limits.K08_GEMM_CTL, "sparkplug-cuda/kernels/k08_prefill.cu", r"pre = ctl \+ (\d+)u"),
+        (limits.K08_GEMM_CTL, "sparkplug-cuda/kernels/k08_columns.cu", r"pre = ctl \+ (\d+)u"),
+        (limits.K08_COLUMNS_ROWS, "sparkplug-cuda/kernels/k08_columns.cu", r" kPassRows = (\d+)"),
         (limits.SCAN_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kScanRows = (\d+)"),
         (limits.SCAN_SHAPE[0], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileHeads = (\d+)"),
         (limits.SCAN_SHAPE[1], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileDim = (\d+)"),
@@ -899,7 +908,7 @@ class Model(unittest.TestCase):
             lines = limits.step_table(g, streams, window).splitlines()
             return {line.partition("  ")[0]: re.search(r"its (\w+) can depend on its company", line)[1] for line in lines if "company" in line}
 
-        k08 = dict.fromkeys(("k08 MXFP4 experts", "k08 packed scales", "k08 MXFP4_S2 experts"), "drafts")
+        k08 = dict.fromkeys(("k08 MXFP4 experts", "k08 W2 by column", "k08 packed scales", "k08 MXFP4_S2 experts"), "drafts")
         for streams, window in [(1, 1), (1, 8), (4, 8), (8, 4), (16, 1), (16, 2)]:
             self.assertEqual(warned(NANO, streams, window), {}, (streams, window))
         self.assertEqual(warned(NANO, 17, 1), k08)
@@ -908,6 +917,7 @@ class Model(unittest.TestCase):
         self.assertEqual([warned(narrow, *step) for step in [(1, 1), (1, 8), (8, 1), (16, 1)]], [{}, {}, {}, {"k06 W25 experts": "text"}])
         budget = json.loads((LAB / "budget.json").read_text())["kernels"]
         kernels = {name.partition("<")[0] for source in ("k06_experts.cu", "k06_batch.cu", "k08_prefill.cu", "k08_s2.cu") for name in budget[source]}
+        kernels |= {name for name in budget["k08_columns.cu"] if name.startswith("k_w2_")}  # its order is its first parameter
         self.assertEqual(kernels - {"k_expert_reduce", "k_s2_pack", "k_s2_check"}, limits.SUMS.keys())  # of one unknown it would say nothing
 
     def test_a_kernel_newer_than_the_budget(self):

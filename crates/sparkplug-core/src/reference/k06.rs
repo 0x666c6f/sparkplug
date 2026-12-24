@@ -23,7 +23,9 @@ fn record_of(w: &SpkWeight, g: ExpertGeom, kind: Kind) -> Result<(u64, Decode), 
     let format = u16::try_from(w.format).ok().and_then(TensorFormat::from_u16);
     Ok(match (kind, format) {
         (Kind::W25, Some(TensorFormat::W25Q2)) => (g.w25_sub_offsets().1, |record, g| Ok(w25_expert_decode(record, g))),
-        (Kind::Mxfp4, Some(TensorFormat::Mxfp4)) if w.aux != 0 => return invalid("MXFP4 experts with S2 planes: a device's (`Backend::s2_pack`)"),
+        (Kind::Mxfp4, Some(TensorFormat::Mxfp4)) if w.aux != 0 => {
+            return invalid("MXFP4 experts with S2 planes or W2 by column: a device's (`Backend::s2_pack`, `Backend::w2_columns`)")
+        }
         (Kind::Mxfp4, Some(TensorFormat::Mxfp4)) => {
             mxfp4_geometry(g)?;
             (g.mxfp4_sub_offsets().1, |record, g| Ok(mxfp4_expert_decode(record, g)))

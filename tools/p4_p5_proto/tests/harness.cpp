@@ -18,6 +18,8 @@ SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
   return st;
 }
 SpkStatus spk_launched(SpkRt*, const char*) { return SPK_OK; }
+/* k08_columns.cu's one, which no tree has: k06_experts.cu calls it for experts whose W2 is stored by column. */
+SpkStatus spk_columns_w2(SpkRt* rt, const SpkExpertArgs*, bool, bool) { return spk_fail(rt, SPK_E_UNSUPPORTED, "no kernels for W2 by column here"); }
 
 void ok(const char* fmt, ...) {
   char line[512];

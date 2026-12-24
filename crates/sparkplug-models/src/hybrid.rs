@@ -37,6 +37,8 @@ pub const MAX_CONTEXT_CAP: u32 = 524_288;
 pub const RING_ENTRIES: u8 = WindowLimits::V1.ring_entries;
 /// The most candidates per row the Q2 screen hands to the exact rescore (scratch is sized for it).
 pub const SCREEN_CAP: u32 = 512;
+/// The most experts whose W2 is in the image at once while it is reordered: 53 MB of the nano's.
+const W2_AT_ONCE: u64 = 32;
 /// Candidates the screen keeps whatever the margin (CUDA_KERNELS.md K13).
 pub const SCREEN_MIN_RANK: u32 = 16;
 
@@ -2157,6 +2159,38 @@ impl BoundArch for BoundHybrid {
                     sum.packed += 1;
                     // The planes took the place of the W1 scale planes.
                     w.aux = w.dev + w.sub_offsets[1];
+                }
+            }
+            Ok(sum)
+        });
+        backend.free(image);
+        done
+    }
+
+    /// The trunk's experts and the drafter's, one tensor after the other through one image, unless the trunk has
+    /// others than MXFP4: the drafter's alone do not pay for the reordering, and recipe `w25` stays as it is.
+    fn store_w2_columns(&mut self, backend: &mut dyn Backend) -> Result<W2Columns, ArchError> {
+        let trunk = self.blocks.iter_mut().filter_map(|b| if let FfnW::Moe(m) = &mut b.ffn { Some(&mut m.experts) } else { None });
+        let mut experts: Vec<&mut SpkWeight> = trunk.collect();
+        if experts.is_empty() || experts.iter().any(|w| w.format != TensorFormat::Mxfp4 as u32) {
+            return Ok(W2Columns::default());
+        }
+        // W2 lies in another order: the gate has to see the experts again.
+        self.passed.get_mut().clear();
+        experts.extend(self.mtp.iter_mut().map(|m| &mut m.moe.experts));
+        experts.retain(|w| w.format == TensorFormat::Mxfp4 as u32 && w.aux == 0);
+        let w2 = |w: &SpkWeight| w.stride_bytes - w.sub_offsets[2];
+        let Some(bytes) = experts.iter().map(|w| w2(w) * (w.bytes / w.stride_bytes.max(1)).min(W2_AT_ONCE)).max() else { return Ok(W2Columns::default()) };
+        let image = backend.alloc(bytes, MemClass::Scratch)?;
+        let done = experts.into_iter().try_fold(W2Columns::default(), |mut sum, w| {
+            if let Some(s) = backend.w2_columns(w, image.dev, bytes)? {
+                sum.tensors += 1;
+                sum.experts += s.experts as u64;
+                sum.far_rows += s.far_rows as u64;
+                sum.crowded += s.crowded as u64;
+                if s.aux != 0 {
+                    sum.stored += 1;
+                    w.aux = s.aux as u64;
                 }
             }
             Ok(sum)

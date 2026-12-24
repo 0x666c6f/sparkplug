@@ -96,6 +96,16 @@
     "k07_ring.cu": {
       "k_expert_ring": {"registers": 80, "stack": 56, "spill_stores": 112, "spill_loads": 80, "static_smem": 0, "dynamic_smem": 80912}
     },
+    "k08_columns.cu": {
+      "k_columns_codes": {"registers": 27, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 32768, "dynamic_smem": null},
+      "k_columns_scales<0>": {"registers": 23, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": null},
+      "k_columns_scales<1>": {"registers": 52, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 33024, "dynamic_smem": null},
+      "k_w2_columns<0,4,0>": {"registers": 119, "stack": 64, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 38568},
+      "k_w2_columns<0,4,1>": {"registers": 120, "stack": 64, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_w2_columns<1,2,0>": {"registers": 166, "stack": 128, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 69704},
+      "k_w2_columns<1,2,1>": {"registers": 168, "stack": 128, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_w2_columns_gemm": {"registers": 128, "stack": 8, "spill_stores": 8, "spill_loads": 36, "static_smem": 0, "dynamic_smem": 71960}
+    },
     "k08_prefill.cu": {
       "k_expert_mxfp4_gemm<1>": {"registers": 80, "stack": 56, "spill_stores": 68, "spill_loads": 52, "static_smem": 0, "dynamic_smem": 87448},
       "k_expert_mxfp4_gemm<2>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 81112}

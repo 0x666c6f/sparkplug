@@ -552,6 +552,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     };
     cfg.head = head_config(e);
     cfg.packed_scales = e.packed_scales;
+    cfg.w2_columns = !e.no_w2_columns;
     cfg.dual_stream = !e.no_dual_stream;
     cfg.step_batch = e.step_batch;
     cfg.full_k_batch = e.mtp_full_batch;
@@ -595,6 +596,17 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
             w2_far_rows = s.w2_far,
             most_w1_far_rows = s.most_w1_far,
             "expert scales packed"
+        );
+    }
+    let s = engine.stats().w2_columns;
+    if s.tensors > 0 {
+        tracing::info!(
+            tensors = s.tensors,
+            stored = s.stored,
+            experts = s.experts,
+            far_rows = s.far_rows,
+            crowded_tiles = s.crowded,
+            "W2 of the experts stored by column"
         );
     }
     // Binding and the engine's own start, with the step graphs of `--precapture`; the others are captured when their shape first runs.

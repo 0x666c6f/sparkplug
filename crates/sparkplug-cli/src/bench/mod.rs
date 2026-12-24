@@ -138,6 +138,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
     config["engine"]["ssd_cache_budget"] = json!(dir.as_ref().map(|_| e.ssd_cache.budget));
     config["engine"]["on_demand_kv"] = json!(e.on_demand_kv);
     config["engine"]["vision"] = json!(e.vision.vision);
+    config["engine"]["no_w2_columns"] = json!(e.no_w2_columns);
     config["engine"]["prefill_fp8"] = json!((!e.prefill_fp8.is_empty()).then(|| e.prefill_fp8.to_string()));
     config
 }
@@ -160,6 +161,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--router-unpruned-blocks", e.router_unpruned_blocks != [27]),
         ("--no-router-pruning", e.no_router_pruning),
         ("--packed-scales", e.packed_scales),
+        ("--no-w2-columns", e.no_w2_columns),
         ("--no-head-screen", e.no_head_screen),
         ("--no-draft-screen", e.no_draft_screen),
         ("--no-dual-stream", e.no_dual_stream),

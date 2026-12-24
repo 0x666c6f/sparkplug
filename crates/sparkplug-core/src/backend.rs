@@ -174,8 +174,8 @@ pub struct SpkWeight {
     pub stride_bytes: u64,
     pub sub_offsets: [u64; 4],
     /// The WHT64 sign mask of W25 experts. For MXFP4 experts 0, or the device address of their S2
-    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those. For MXFP4_S2 experts, whose
-    /// records have the packed scales in them, the offset of those in a record.
+    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those; or `SPK_AUX_W2_*`. For
+    /// MXFP4_S2 experts, whose records have the packed scales in them, the offset of those in a record.
     pub aux: u64,
 }
 
@@ -195,6 +195,25 @@ pub struct SpkS2Stats {
     pub usable: u32,
 }
 const _: () = assert!(std::mem::size_of::<SpkS2Stats>() == 24);
+
+/// [`SpkWeight::aux`] of MXFP4 experts whose W2 is stored by column ([`Backend::w2_columns`]): of a tensor without a
+/// crowded tile, and of one that has some.
+pub const SPK_AUX_W2_COLUMNS: u64 = 1;
+pub const SPK_AUX_W2_CROWDED: u64 = 2;
+
+/// What [`Backend::w2_columns`] found in a tensor of MXFP4 experts (`SpkColumnsStats` of sparkplug_columns.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpkColumnsStats {
+    pub experts: u32,
+    /// Rows of W2 whose exponents span more than 3: they keep them as bytes.
+    pub far_rows: u32,
+    /// Tiles of 256 rows with so many of those that all their rows keep them as bytes.
+    pub crowded: u32,
+    /// `SPK_AUX_W2_*`, what the tensor is now. 0: nothing was written.
+    pub aux: u32,
+}
+const _: () = assert!(std::mem::size_of::<SpkColumnsStats>() == 16);
 
 /// The 512-byte step control block (ARCHITECTURE.md §5.3).
 #[repr(C)]
@@ -1826,6 +1845,18 @@ pub trait Backend: Send {
     /// nothing written, when the backend packs no such tensor.
     fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
         let _ = (experts, image, install);
+        Ok(None)
+    }
+    /// Stores W2 of a tensor of MXFP4 experts by column (CUDA_KERNELS.md K08), where it is: K08 then leaves out the
+    /// columns that a zero of W1's output multiplies, and computes the same bits. Unless the result's `aux` is 0, and
+    /// the tensor as it was, it is one only for calls whose [`SpkWeight::aux`] is that.
+    /// `image`: `image_bytes` of line-aligned backend memory, room for W2 of one expert at least
+    /// (`stride_bytes - sub_offsets[2]`); more go through it at once if it holds them.
+    ///
+    /// The experts are the caller's own copy, never a mapped artifact. `None`, and nothing written, when
+    /// the backend has no such kernel for the tensor.
+    fn w2_columns(&mut self, experts: &SpkWeight, image: Dev, image_bytes: u64) -> Result<Option<SpkColumnsStats>, BackendError> {
+        let _ = (experts, image, image_bytes);
         Ok(None)
     }
     /// Whether [`Backend::launch_dense`] runs the dense GQA families K15 and K16.

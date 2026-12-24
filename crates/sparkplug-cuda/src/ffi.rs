@@ -1,5 +1,6 @@
 //! CUDA runtime and kernel entry points from `include/sparkplug_cuda.h`,
-//! including the EAGLE-3 specializations, and the scale packer from `include/sparkplug_s2.h`.
+//! including the EAGLE-3 specializations, the scale packer from `include/sparkplug_s2.h`, and what stores
+//! W2 of experts by column from `include/sparkplug_columns.h`.
 #![allow(non_camel_case_types)]
 use std::ffi::{c_char, c_void};
 
@@ -68,6 +69,7 @@ unsafe extern "C" {
     ) -> SpkStatus;
     pub fn spk_rt_crc32c(rt: *mut SpkRt, dev: *const c_void, bytes: u64, crc: *mut u32) -> SpkStatus;
     pub fn spk_rt_s2_pack(rt: *mut SpkRt, experts: *const SpkWeight, image: *mut c_void, install: u32, out: *mut SpkS2Stats) -> SpkStatus;
+    pub fn spk_rt_w2_columns(rt: *mut SpkRt, experts: *const SpkWeight, image: *mut c_void, image_bytes: u64, out: *mut SpkColumnsStats) -> SpkStatus;
 
     pub fn spk_k_embed_gather(rt: *mut SpkRt, a: *const SpkEmbedGatherArgs) -> SpkStatus;
     pub fn spk_k_eagle3_tap(rt: *mut SpkRt, a: *const SpkResidNormArgs) -> SpkStatus;

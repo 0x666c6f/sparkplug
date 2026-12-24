@@ -150,6 +150,12 @@ pub struct EngineArgs {
     /// one. The tokens are the same either way. Without effect unless the weights are in device memory.
     #[arg(long, env = "SPARKPLUG_PACKED_SCALES", value_parser = boolean())]
     pub packed_scales: bool,
+    /// Leave W2 of the trunk's MXFP4 experts by row, as the artifact has it. Without the flag it is reordered by
+    /// column in device memory at start-up, and a step reads only the columns that W1's output does not
+    /// multiply by zero. The tokens are the same either way. Without effect in recipe `w25`, and unless the
+    /// weights are in device memory.
+    #[arg(long, env = "SPARKPLUG_NO_W2_COLUMNS", value_parser = boolean())]
+    pub no_w2_columns: bool,
     /// Not a flag. The LM head in full and the draft head left on its screen: the heads of gate G-X1,
     /// which `bench --suite exactness` asks for. `--no-head-screen` would turn both screens off.
     #[arg(skip)]
