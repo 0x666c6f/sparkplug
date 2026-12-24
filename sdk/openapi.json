@@ -327,7 +327,7 @@
           "Text"
         ],
         "summary": "Answers a conversation, by Anthropic's Messages API",
-        "description": "A chat in the form of Anthropic's API, for its SDKs and for Claude Code. `min_p`, `seed`, `ignore_eos`, `logit_bias`, the penalties, `x_mtp_k` and `x_cache` are only here. Images, documents and the tools that Anthropic's servers run are refused.",
+        "description": "A chat in the form of Anthropic's API, for its SDKs and for Claude Code. `min_p`, `seed`, `ignore_eos`, `logit_bias`, the penalties, `x_mtp_k` and `x_cache` are only here. Images without `serve --vision`, documents, and the tools that Anthropic's servers run are refused.",
         "security": [
           {},
           {
@@ -3715,7 +3715,7 @@
           "name": {
             "type": "string",
             "minLength": 1,
-            "description": "The model reads it before the name of each function: `NAMESPACE__NAME`, which has 128 characters at most."
+            "description": "The model reads it before the name of each function: `NAMESPACE__NAME`, which has 128 characters at most. Two different functions that would have one such name are refused."
           },
           "description": {
             "type": [
@@ -6169,7 +6169,8 @@
           },
           "name": {
             "type": "string",
-            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+            "description": "No two tools of a request have the same."
           },
           "description": {
             "type": [

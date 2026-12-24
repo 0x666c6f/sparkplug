@@ -129,6 +129,9 @@ pub struct ServeArgs {
     pub guard: guard::GuardArgs,
     #[command(flatten)]
     pub engine: EngineArgs,
+    /// Not a flag. What all of them were given, for `/debug/config`: [`crate::config`] writes it.
+    #[arg(skip)]
+    pub flags: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `--anchor-interval`: a multiple of 64 (0 disables anchors).

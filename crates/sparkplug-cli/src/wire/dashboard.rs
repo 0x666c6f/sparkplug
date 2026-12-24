@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 
 use crate::cli::ServeArgs;
 use crate::fail::{Fail, Result, IO, UNCLASSIFIED};
+use crate::flags::shortest;
 use crate::model::Loaded;
 
 /// Viewers of a server that stops have this long to take the last event. Then their connections are closed.
@@ -155,7 +156,8 @@ fn routes(artifact: &dyn WeightStore) -> u32 {
     params.and_then(|p| p["moe"]["num_experts_per_tok"].as_u64()).unwrap_or(0) as u32
 }
 
-/// The settings in force, for `/debug/config` and the bundle. No path, no name of a machine and no key.
+/// The settings in force and what every flag was given, for `/debug/config` and the bundle. No path, no name of a machine
+/// and no key.
 fn settings(m: &Loaded, a: &ServeArgs) -> String {
     let (cfg, info, e, set) = (m.engine.config(), m.engine.info(), &a.engine, |given: bool| given.then_some("set"));
     json!({
@@ -175,12 +177,12 @@ fn settings(m: &Loaded, a: &ServeArgs) -> String {
             "dual_stream": cfg.dual_stream, "packed_scales": cfg.packed_scales, "expert_ring": cfg.expert_ring,
             "w2_columns": cfg.w2_columns, "prefill_fp8": e.prefill_fp8.to_string(), "on_demand_kv": e.on_demand_kv,
             "head_screen": !e.no_head_screen, "draft_screen": !e.no_draft_screen, "head_audit": e.head_audit,
-            "router_pruning": !e.no_router_pruning, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
+            "router_pruning": !e.no_router_pruning, "router_min_k": e.router_min_k, "router_cum_mass": shortest(e.router_cum_mass),
             "telemetry": cfg.telemetry.enabled,
         },
         "cache": {
             "checkpoint_budget": a.checkpoint_budget, "anchor_interval": a.anchor_interval, "turn_keep": a.turn_keep,
-            "fork_threshold": a.fork_threshold, "retention_max_s": a.cache_retention_max, "ram_tier": e.ram_tier,
+            "fork_threshold": shortest(a.fork_threshold), "retention_max_s": a.cache_retention_max, "ram_tier": e.ram_tier,
             "ssd_cache": set(m.ssd.is_some()),
         },
         "server": {
@@ -189,6 +191,7 @@ fn settings(m: &Loaded, a: &ServeArgs) -> String {
             "api_key": set(a.api_key.is_some()),
             "dashboard_allow_other_machines": a.dashboard_allow_other_machines,
         },
+        "flags": a.flags,
     })
     .to_string()
 }

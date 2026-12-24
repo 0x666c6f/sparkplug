@@ -104,7 +104,10 @@ fn resolve(mut argv: Vec<OsString>) -> std::result::Result<Parsed, Stop> {
     }
     let mut command = root.mut_subcommands(|c| c.mut_args(|flag| if turned_off(&flag) { flag.env(None::<&str>) } else { flag }));
     let matches = command.try_get_matches_from_mut(argv)?;
-    let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut command))?;
+    let mut cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut command))?;
+    if let (crate::cli::Command::Serve(a), Some((name, given))) = (&mut cli.command, matches.subcommand()) {
+        a.flags = crate::flags::flags(&command, name, given);
+    }
     Ok(Parsed { cli, file })
 }
 
@@ -137,7 +140,7 @@ fn tables(root: &Command) -> impl Iterator<Item = &Command> {
 }
 
 /// `--max-context` is `max_context`; a positional argument goes by its name (`artifact`).
-fn key_of(arg: &Arg) -> String {
+pub fn key_of(arg: &Arg) -> String {
     arg.get_long().unwrap_or(arg.get_id().as_str()).replace('-', "_")
 }
 

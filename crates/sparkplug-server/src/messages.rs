@@ -12,6 +12,7 @@
 //! - [`Messages`]: the answer as content blocks, in one piece or as named events.
 //!
 //! The server keeps nothing between requests and runs no tools: a tool is one of the client's.
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -722,6 +723,14 @@ fn tools(body: &mut Fields, cache: &mut CacheControlHints) -> Result<Option<Vec<
         Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
     };
     let tools = list.into_iter().enumerate().map(|(i, t)| tool(i, t, cache)).collect::<Result<Vec<_>, _>>()?;
+    let mut known = HashMap::new();
+    for (i, tool) in tools.iter().enumerate() {
+        if let Some(other) = known.insert(tool.name.as_str(), i) {
+            let message =
+                format!("`tools[{other}]` and `tools[{i}]` are both called {:?}: tool names must be unique, or a call would not say which it is of", tool.name);
+            return Err(ApiError::invalid_value("tools", message));
+        }
+    }
     if !tools.is_empty() && tools.iter().all(|tool| tool.deferred) {
         return Err(ApiError::invalid_value("tools", "at least one tool must have defer_loading=false: all tools cannot be deferred"));
     }

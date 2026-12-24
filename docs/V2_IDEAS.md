@@ -335,9 +335,8 @@ MLPs of 14,336 and 28,672; vocabulary 128,256; 8.03 B and 70.55 B parameters.
 - **The encoder's structure** was unknown when this was written. Since #123
   [P6_PIXTRAL_VISION_SPEC.md](P6_PIXTRAL_VISION_SPEC.md) has it, read from the checkpoint: the blocks, the widths,
   the patch size, the tensors and the preprocessing. A reference of the encoder and of the preprocessing runs on the
-  CPU (`sparkplug_core::reference::vision`, `vision_preprocess`), as the oracle a device encoder would be tested
-  against, and its tests run on synthetic weights. Nothing in the engine calls it, and the engine does not read
-  images yet: there is no converter change and no server change. The encoder also runs on the GPU, on its own
+  CPU (`sparkplug_core::reference::vision`, `vision_preprocess`), as the oracle the device's encoder is tested against.
+- **Built since**, as `serve --vision`: the encoder on the GPU, its weights in the artifact, and pictures in requests
   ([P6_VISION_GPU.md](P6_VISION_GPU.md)).
 - It ranks after the adapters because it shares their one missing kernel family and adds no tok/s.
 

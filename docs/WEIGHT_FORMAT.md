@@ -319,7 +319,7 @@ The W25 file's directory lists exactly the 28 latent-MoE mixer sublayers
 
 "Pure MXFP4" in the locked decisions is read here as *routed experts in the checkpoint's native MXFP4*;
 the dense trunk keeps the same formats in both recipes. The vision encoder (3,339.2 MB in the baseline
-`[STUDY §2.1]`) is not stored: version 1 is text-only ([SPEC.md](SPEC.md) §11).
+`[STUDY §2.1]`) belongs to no recipe: `convert` stores it only when it is asked to, as published (§4.7).
 
 ### 4.4 Dense GQA artifacts (`dense_gqa`, recipe `int4`)
 

@@ -1,7 +1,8 @@
 //! The Pixtral-family vision encoder in scalar FP32: patch convolution, RMSNorm, transformer blocks
 //! with a two-dimensional RoPE and attention that stays inside each picture, the 2 by 2 patch
 //! merger and the adapter into the text model's width. It is the oracle a device encoder is tested
-//! against, as [`super::ReferenceBackend`] is for the text kernels; nothing in the engine calls it.
+//! against, as [`super::ReferenceBackend`] is for the text kernels, and what that backend runs for
+//! `serve --vision`.
 //!
 //! The steps and their order are those of `mistral_inference` (`vision_encoder.py`, `rope.py`,
 //! `transformer_layers.py`, `transformer.py`) for a checkpoint in Mistral's own layout:

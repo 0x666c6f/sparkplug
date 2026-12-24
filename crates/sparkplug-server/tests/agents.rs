@@ -157,6 +157,24 @@ async fn claude_code_finds_a_tool_and_the_prompt_goes_on_from_where_it_was() {
     assert_eq!(refused(&rig, MESSAGES, &all).await, "at least one tool must have defer_loading=false: all tools cannot be deferred");
 }
 
+/// As Anthropic refuses them. The definition of a tool is found by its name, so a deferred one that a
+/// `tool_reference` names would take a plain one that is called the same out of the prompt.
+#[tokio::test]
+async fn two_tools_of_one_name_are_refused_with_the_place_of_both() {
+    let rig = rig();
+    let ask = |tools: Value| claude_code(json!([{"role": "user", "content": "q"}]), tools);
+    let (f, g, later) = (claude_tool("f", json!({})), claude_tool("g", json!({})), claude_tool("f", json!({"defer_loading": true})));
+    for path in [MESSAGES, COUNT] {
+        for tools in [json!([f, g, f]), json!([f, g, later]), json!([later, g, f])] {
+            let says = "`tools[0]` and `tools[2]` are both called \"f\": tool names must be unique, or a call would not say which it is of";
+            assert_eq!(refused(&rig, path, &ask(tools)).await, says);
+        }
+    }
+    // A name is what it is, letter by letter.
+    let prompt = prompt_of(&rig, MESSAGES, &ask(json!([f, g, claude_tool("F", json!({}))]))).await;
+    assert!(prompt.contains("\"name\": \"f\"") && prompt.contains("\"name\": \"F\""), "{prompt}");
+}
+
 /// Claude Code looks for these words, sums its conversation up and goes on with that. With others it gives up.
 #[tokio::test]
 async fn claude_code_is_told_that_its_prompt_is_too_long_in_the_words_it_knows() {
@@ -494,6 +512,47 @@ async fn a_namespace_that_is_wrong_says_where() {
     let function = json!({"type": "function", "name": "f", "description": null, "parameters": null, "strict": null});
     let repeated = json!({"type": "namespace", "name": "goals", "description": "x", "tools": [function]});
     assert_eq!(rig.answer(RESPONSES, &request.to_string()).await["tools"], json!([codex_tool("f"), repeated]));
+}
+
+/// The model knows a function and its namespace as one name, and what it calls by that name is given back as the function of
+/// one tool. It must not be another one.
+#[tokio::test]
+async fn two_functions_that_the_model_would_know_by_one_name_are_refused() {
+    let rig = rig();
+    let space = |name: &str, functions: &[&str]| {
+        let functions: Vec<Value> = functions.iter().map(|name| codex_tool(name)).collect();
+        json!({"type": "namespace", "name": name, "description": "x", "tools": functions})
+    };
+    let end = |name: &str| format!(": the model knows both as {name:?}, so a call would not say which it is of; rename one of them");
+    for (tools, says, name) in [
+        (
+            json!([codex_tool("ns__f"), space("ns", &["g", "f"])]),
+            "`tools[0]` is the function \"ns__f\", and `tools[1].tools[1]` is the function \"f\" of the namespace \"ns\"",
+            "ns__f",
+        ),
+        (
+            json!([space("ns", &["f"]), codex_tool("g"), codex_tool("ns__f")]),
+            "`tools[0].tools[0]` is the function \"f\" of the namespace \"ns\", and `tools[2]` is the function \"ns__f\"",
+            "ns__f",
+        ),
+        // Without a plain function among them.
+        (
+            json!([space("a", &["b__c"]), space("a__b", &["c"])]),
+            "`tools[0].tools[0]` is the function \"b__c\" of the namespace \"a\", and `tools[1].tools[0]` is the function \"c\" of the namespace \"a__b\"",
+            "a__b__c",
+        ),
+    ] {
+        assert_eq!(refused(&rig, RESPONSES, &codex(json!("q"), tools)).await, format!("{says}{}", end(name)));
+    }
+    // Each of these has a name of its own, and what is called is what was meant. One that is there twice is the same function.
+    let tools = json!([codex_tool("f"), codex_tool("ns_f"), space("ns", &["f"]), space("other", &["f"]), space("ns", &["f"])]);
+    for (called, name, namespace) in [("f", "f", None), ("ns_f", "ns_f", None), ("ns__f", "f", Some("ns")), ("other__f", "f", Some("other"))] {
+        rig.say(&[&["[TOOL_CALLS]", called, "[ARGS]", "{}", "</s>"]]);
+        let mut request = codex(json!("q"), tools.clone());
+        request["stream"] = json!(false);
+        let call = rig.answer(RESPONSES, &request.to_string()).await["output"][0].clone();
+        assert_eq!((call["name"].as_str(), call["namespace"].as_str()), (Some(name), namespace), "{call}");
+    }
 }
 
 /// Codex keeps the items of an answer that it has whole. When the stream breaks off behind them, because the server is
