@@ -165,6 +165,8 @@ All notable changes to this project are documented in this file. The format is b
   commit, nothing of it is in the repository) against two servers by turns and compares TTFT, the share of the input read from
   the prefix cache and what became of each conversation's beginning. The prompts are random ids: it says nothing about drafts,
   decode speed or answers, and what it prints is not a TraceBench score.
+- `cargo run -p sparkplug-server --example scripted`: a server whose answers come from a file, for trying a client without a
+  model. No program that is built for use has any of it.
 
 ### Changed
 
