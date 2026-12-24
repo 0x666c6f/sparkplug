@@ -251,6 +251,15 @@ pub fn render(s: &AppState) -> String {
         p.counter("picture_cache_hits_total", hits, st.picture_cache_hits);
         p.counter("picture_cache_misses_total", "Pictures that a prompt needed and whose rows were not kept.", st.picture_cache_misses);
         p.gauge("picture_cache_bytes", "Rows of pictures that are kept now, in host memory.", st.picture_cache_bytes);
+        p.gauge("picture_cache_budget_bytes", "The most that these rows may take (--vision-cache-budget).", s.engine().config().picture_cache);
+        let spec = s.engine().info().pictures;
+        let pixels = spec.map_or(0, |p| p.max_tokens as u64 * (p.stride as u64).pow(2));
+        p.gauge("picture_max_pixels", "Pixels of a picture that the image encoder reads; a larger one is scaled down (--vision-max-pixels).", pixels);
+        let most = s.engine().config().max_new_pictures as u64;
+        p.gauge("picture_max_new", "Pictures that the image encoder reads for one request at most (--vision-max-new-pictures).", most);
+        let (held, most) = s.picture_bytes().unwrap_or_default();
+        p.gauge("picture_request_bytes", "What requests that wait or are being read hold for their pictures now, in host memory.", held);
+        p.gauge("picture_request_budget_bytes", "The most that this may be (--vision-request-budget).", most);
     }
     let memory = |of: fn(&guard::Memory) -> u64| s.guard().memory().map_or(0, of);
     p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));

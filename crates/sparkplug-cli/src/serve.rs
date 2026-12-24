@@ -133,6 +133,7 @@ pub fn server_config(a: &ServeArgs) -> ServerConfig {
         served_model_names: a.served_model_name.clone(),
         api_key: a.api_key.clone(),
         max_body_bytes: a.max_body_bytes as usize,
+        picture_budget: a.engine.vision.vision_request_budget,
         git_sha: env!("SPARKPLUG_GIT_SHA").into(),
         tcp_nodelay: !a.no_tcp_nodelay,
         max_concurrency: a.max_concurrency,

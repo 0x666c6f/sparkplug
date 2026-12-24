@@ -2,15 +2,16 @@
 //! the prompt has them, and the encoder's pass is cut between the steps of the other streams.
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{armed, decode_start, fixed, prefill_start, rig_with, DraftScript, Rig, RigOptions};
 use sparkplug_core::backend::{Backend, KernelCall};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, Health, HostDraftConfig, HostDrafter, TokenLogprobs};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes};
-use sparkplug_core::picture::{Picture, PictureInput};
+use sparkplug_core::picture::{Picture, PictureFile, PictureInput};
 use sparkplug_core::reference::vision::{encode_images, inject_image_embeddings, VisionEncoderWeights, VisionImageInput};
 use sparkplug_core::telemetry::{PauseCause, Pauses, SpanKind};
 use sparkplug_core::{EngineError, Rejected};
@@ -195,6 +196,45 @@ fn a_turn_of_the_encoder_is_a_part_of_reading_its_prompt() {
     let (longest, mut pauses) = (turns.iter().map(|s| s.dur_us).max().unwrap(), Pauses::default());
     let told: Vec<_> = spans.iter().filter_map(|s| pauses.apply(s)).filter(|p| p.by[PauseCause::Prompt as usize] >= longest).collect();
     assert!(!told.is_empty(), "no gap says that a prompt was read for {longest} µs");
+}
+
+/// Beside a stream a picture's file is read in a turn of its own, in front of the encoder's first. It leaves a span as those
+/// do, also where the file gives nothing, and the stream is told why it stood still.
+#[test]
+fn a_file_that_is_read_beside_a_stream_is_a_part_of_reading_its_prompt() {
+    const TAKES: Duration = Duration::from_millis(20);
+    struct Slow(Result<Vec<f32>, String>);
+    impl PictureFile for Slow {
+        fn pixels(&self) -> Result<Vec<f32>, String> {
+            std::thread::sleep(TAKES);
+            self.0.clone()
+        }
+    }
+    let image = picture(1, 8, 8);
+    for (pixels, encoded) in [(Ok(image.chw().to_vec()), 1), (Err("gone".to_string()), 0)] {
+        let on = Arc::new(AtomicBool::new(true));
+        let r = rig_with(RigOptions { slots: 2, pause_on: Some(armed(&on, decode_start())), ..options() });
+        let stream = r.engine.submit(fixed(&[1, 40, 41], 60)).unwrap();
+        r.gate.wait_paused();
+        let file = PictureInput::in_file(*image.digest(), (image.width(), image.height()), Arc::new(Slow(pixels)));
+        let asks = r.engine.submit(ask(&[text(1, 30), text(2, 20)], &[Arc::new(file)], 4)).unwrap();
+        let id = asks.id.0;
+        on.store(false, Ordering::SeqCst);
+        r.gate.release();
+        let failed = matches!(asks.collect_blocking().last(), Some(Event::Failed(EngineError::Config(_))));
+        assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+        let stats = r.engine.stats();
+        assert_eq!((stats.pictures_encoded, failed), (encoded, encoded == 0));
+        let mut spans = vec![];
+        assert_eq!(r.engine.telemetry().ring.read_from(&mut 0, &mut spans), 0);
+        let turns: Vec<_> = spans.iter().filter(|s| s.kind == SpanKind::PrefillChunk && s.request == id && s.args[1] == 0).collect();
+        assert_eq!(turns.len() as u64, stats.picture_turns + 1, "{turns:?}");
+        let takes = TAKES.as_micros() as u64;
+        assert!(turns[0].dur_us >= takes, "{turns:?}");
+        let mut pauses = Pauses::default();
+        let told = spans.iter().filter_map(|s| pauses.apply(s)).any(|p| p.by[PauseCause::Prompt as usize] >= takes);
+        assert!(told, "no gap of the stream says that a prompt was read");
+    }
 }
 
 /// A request that goes while its picture is under way, or lies in the buffer, leaves both to the next.
@@ -511,4 +551,151 @@ fn a_picture_that_cannot_be_taken_is_refused_before_it_is_queued() {
     // Nothing of it reached the engine.
     assert_eq!(r.engine.stats().submitted, 0);
     assert_eq!(answer(&r.run(q)).len(), 8);
+}
+
+/// A question about these pictures, in this order, with a few tokens of text between them.
+fn about(images: &[Arc<PictureInput>], n: u32) -> GenerateRequest {
+    let texts: Vec<_> = (0..=images.len() as u32).map(|i| text(100 + i, 5)).collect();
+    ask(&texts, images, n)
+}
+
+/// Only what the encoder has to read counts: not a picture that is there twice, one in the restored prefix, or one whose
+/// rows are kept. A request beyond the limit ends before the encoder runs, and nobody else notices.
+#[test]
+fn a_request_with_too_many_new_pictures_ends_before_the_encoder_runs() {
+    let images: Vec<_> = (0..12).map(|n| picture(n, 1, 2)).collect();
+    let refused = |events: &[Event]| match events.last() {
+        Some(Event::Failed(EngineError::TooManyPictures { new, most })) => (*new, *most),
+        _ => panic!("{events:?}"),
+    };
+    let r = rig_with(RigOptions { max_new_pictures: 3, slots: 2, ..options() });
+    let stream = r.engine.submit(fixed(&[1, 40, 41], 60)).unwrap();
+    assert_eq!(refused(&r.run(about(&images[..4], 2))), (4, 3));
+    assert_eq!((counted(&r), r.engine.stats().refused), ([0; 4], 1));
+    let twice = [&images[..3], &images[..3]].concat();
+    for (n, request) in
+        [about(&twice, 2), about(&images[..3], 2), about(&images[..6], 2), about(&[&images[3..6], &images[..1]].concat(), 2)].into_iter().enumerate()
+    {
+        let want = answer(&rig_with(options()).run(request.clone()));
+        assert_eq!(answer(&r.run(request)), want, "request {n}");
+    }
+    assert_eq!(counted(&r)[0], 6);
+    // A growing conversation passes the limit without being held to it, and a jump does not.
+    assert_eq!(refused(&r.run(about(&images[..10], 2))), (4, 3));
+    answer(&r.run(about(&images[..9], 2)));
+    answer(&r.run(about(&images, 2)));
+    assert_eq!(counted(&r)[0], 12);
+    assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+    assert_ne!(r.engine.health(), Health::Failed);
+
+    // A request that looks nothing up finds nothing, whatever there is.
+    let cold = GenerateRequest { cache: sparkplug_core::CachePolicy::Bypass, ..about(&images[..4], 2) };
+    assert_eq!(refused(&r.run(cold)), (4, 3));
+}
+
+/// Pixels that are in a file, and how often somebody asked for them.
+struct Counted {
+    pixels: Result<Vec<f32>, String>,
+    asked: Arc<AtomicU64>,
+}
+
+impl PictureFile for Counted {
+    fn pixels(&self) -> Result<Vec<f32>, String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.pixels.clone()
+    }
+}
+
+/// A conversation whose pictures stay in their files gets the answers of one that has their pixels, and the files are
+/// read for the encoder only: none of a picture that the slot has, or whose rows are kept.
+#[test]
+fn a_picture_in_a_file_is_read_when_the_encoder_wants_it() {
+    let images: Vec<_> = (0..6).map(|n| picture(n, 2, 3)).collect();
+    let asked = Arc::new(AtomicU64::new(0));
+    let filed = |image: &Arc<PictureInput>, pixels| {
+        let file = Counted { pixels, asked: asked.clone() };
+        Arc::new(PictureInput::in_file(*image.digest(), (image.width(), image.height()), Arc::new(file)))
+    };
+    let in_files: Vec<_> = images.iter().map(|i| filed(i, Ok(i.chw().to_vec()))).collect();
+    for picture_cache in [RigOptions::default().picture_cache, 0] {
+        let r = rig_with(RigOptions { slots: 2, picture_cache, ..options() });
+        asked.store(0, Ordering::SeqCst);
+        // With a stream beside it, and without.
+        let stream = r.engine.submit(fixed(&[1, 40, 41], 60)).unwrap();
+        for n in 1..=6 {
+            let want = answer(&rig_with(options()).run(about(&images[..n], 3)));
+            assert_eq!(answer(&r.run(about(&in_files[..n], 3))), want, "{n} pictures");
+            assert_eq!((counted(&r)[0], asked.load(Ordering::SeqCst)), (n as u64, n as u64));
+        }
+        assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+    }
+
+    // A file that gives nothing any more, or another picture, ends the request that has it.
+    let r = rig_with(RigOptions { slots: 2, ..options() });
+    for (pixels, why) in [(Err("gone".to_string()), "gone"), (Ok(images[1].chw().to_vec()), "other pixels")] {
+        let bad = [in_files[2].clone(), filed(&images[0], pixels)];
+        let events = r.run(about(&bad, 3));
+        assert!(matches!(events.last(), Some(Event::Failed(EngineError::Config(e))) if e.contains(why)), "{events:?}");
+        assert_ne!(r.engine.health(), Health::Failed);
+    }
+    let good = about(&images[2..4], 3);
+    assert_eq!(answer(&r.run(good.clone())), answer(&rig_with(options()).run(good)));
+}
+
+/// Requests take turns at the encoder: one with a single picture has it after one more of a request with many, not after
+/// all of them.
+#[test]
+fn a_single_picture_does_not_wait_for_all_of_a_long_conversation() {
+    let many: Vec<_> = (0..10).map(|n| picture(n, 2, 3)).collect();
+    let requests = [about(&many, 3), about(&[picture(50, 2, 3)], 3)];
+    let want = requests.each_ref().map(|q| answer(&rig_with(options()).run(q.clone())));
+    let on = Arc::new(AtomicBool::new(true));
+    let r = rig_with(RigOptions { slots: 2, pause_on: Some(armed(&on, prefill_start())), ..options() });
+    let long = r.engine.submit(requests[0].clone()).unwrap();
+    r.gate.wait_paused();
+    let short = r.engine.submit(requests[1].clone()).unwrap();
+    on.store(false, Ordering::SeqCst);
+    // The long one is paused at a pass over its first picture. What the encoder has read when the short one is answered:
+    r.gate.release();
+    let got = answer(&short.collect_blocking());
+    let read = r.engine.stats().pictures_encoded;
+    assert_eq!(got, want[1]);
+    assert_eq!(answer(&long.collect_blocking()), want[0]);
+    assert!(read < 9, "{read} pictures were read when the single one was answered");
+    assert_eq!(counted(&r)[0], 11);
+}
+
+/// Of ten pictures the rows of six are kept. A prompt that reads all ten again has four encoded: what it still needs is not
+/// pushed out by what it has read.
+#[test]
+fn a_conversation_larger_than_the_budget_is_not_encoded_all_over_again() {
+    let images: Vec<_> = (0..10).map(|n| picture(n, 2, 3)).collect();
+    let rows = rows_bytes(&images[0]);
+    let request = about(&images, 3);
+    let want = answer(&rig_with(options()).run(request.clone()));
+    for (room, again) in [(10, 0), (6, 4), (1, 9), (0, 10)] {
+        let r = rig_with(RigOptions { slots: 2, picture_cache: room * rows, ..options() });
+        // Behind another text, so that the prefix is of no use.
+        let other = GenerateRequest { prompt: [&[1, 77][..], &request.prompt[2..]].concat(), ..request.clone() };
+        r.run(other);
+        assert_eq!(answer(&r.run(request.clone())), want, "room for {room}");
+        assert_eq!(counted(&r)[0], 10 + again, "room for {room}");
+        assert_eq!(r.engine.stats().picture_cache_bytes, room * rows);
+    }
+}
+
+/// What the engine takes for pictures beside the encoder, to the byte: `VisionArgs::memory` of the command line counts the
+/// rows of the largest picture in BF16, and a number for each.
+#[test]
+fn the_buffers_for_pictures_are_what_the_plan_counts() {
+    let taken = |o: RigOptions| {
+        let r = rig_with(o);
+        r.run(fixed(&[1, 40, 41], 2));
+        let backend = r.backend.0.lock().unwrap();
+        backend.mem().allocated_bytes()
+    };
+    let (tokens, width) = (256 / 4, D as u64);
+    // The encoder of the reference backend has one buffer there, for its rows in FP32: a part of the scratch.
+    let encoder = tokens * 4 * width;
+    assert_eq!(taken(options()) - taken(RigOptions { pictures: None, ..options() }), encoder + tokens * (2 * width + 4));
 }

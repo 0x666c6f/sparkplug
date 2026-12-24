@@ -43,6 +43,7 @@ pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, Predicted, Pro
 pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
 pub use picture_cache::DEFAULT_PICTURE_CACHE;
+pub use pictures::DEFAULT_MAX_NEW_PICTURES;
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
 pub use step::control_bytes;
@@ -198,6 +199,10 @@ pub struct EngineConfig {
     /// them (`--vision-cache-budget`). 0 keeps none, and an engine without an encoder has none. The tokens are the same
     /// either way.
     pub picture_cache: u64,
+    /// The most different pictures that the image encoder reads for one request (`--vision-max-new-pictures`): those
+    /// beyond the prefix that was restored whose rows are not kept either. One that needs more ends with
+    /// [`EngineError::TooManyPictures`]. How many a prompt may have in all is up to the context.
+    pub max_new_pictures: u32,
 }
 
 impl EngineConfig {
@@ -234,6 +239,7 @@ impl Default for EngineConfig {
             dual_stream: true,
             engine_cpus: None,
             picture_cache: DEFAULT_PICTURE_CACHE,
+            max_new_pictures: DEFAULT_MAX_NEW_PICTURES,
         }
     }
 }

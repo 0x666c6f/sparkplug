@@ -8,9 +8,11 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use common::*;
 use serde_json::{json, Value};
+use sparkplug_core::engine::DEFAULT_PICTURE_CACHE;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::reference::vision_preprocess::{preprocess_rgb, VisionPreprocessConfig};
 use sparkplug_format::fixture::vision::{BREAK, END, IMG};
+use sparkplug_server::ServerConfig;
 
 const MESSAGES: &str = "/v1/messages";
 const COUNT: &str = "/v1/messages/count_tokens";
@@ -167,7 +169,7 @@ async fn every_api_brings_the_same_picture_to_the_same_place() {
         assert_eq!(request.pictures.len(), 2);
         for (p, want) in request.pictures.iter().zip(&want) {
             assert_eq!((p.image.width() as usize, p.image.height() as usize), (want.width, want.height));
-            assert!(p.image.chw() == want.chw, "the values of the encoder's input");
+            assert!(p.image.with_pixels().unwrap().chw() == want.chw, "the values of the encoder's input");
         }
         // The same count where nothing is answered.
         let n = request.prompt.len();
@@ -334,7 +336,6 @@ async fn what_cannot_be_read_is_refused_and_says_why() {
         (link(&format!("data:image/png;base64,{}", STANDARD.encode(&animal))), "invalid_value", "cannot be read"),
         (part(json!({"type": "image_url"})), "invalid_value", "needs an `image_url`"),
         (part(json!({"type": "input_audio", "input_audio": {}})), "unsupported_content", "not served"),
-        (user(Value::Array(vec![url(&good); 9])), "invalid_value", "9 pictures in one request: 8 are the most"),
         // The published template has pictures in the messages of the user and the results of tools, and nowhere else.
         (json!([{"role": "system", "content": [url(&good)]}, {"role": "user", "content": "hi"}]), "unsupported_content", "not served"),
         (
@@ -390,7 +391,6 @@ async fn what_cannot_be_read_is_refused_and_says_why() {
         (out(json!({"type": "input_file", "file_id": "file_1"})), "unsupported_content", "`output[0]` is of type \"input_file\""),
         (said("system", input(&good)), "unsupported_content", "`content[0]` is of type \"input_image\""),
         (said("assistant", input(&good)), "unsupported_content", "`content[0]` is of type \"input_image\""),
-        (json!([{"role": "user", "content": vec![input(&good); 9]}]), "invalid_value", "9 pictures in one request: 8 are the most"),
     ] {
         let (status, v) = post(&rig, RESPONSES, &body(json!({"input": items}))).await;
         assert_eq!((status.as_u16(), error_code(&v).as_str(), v["error"]["param"].as_str()), (400, code, Some("input")), "{v}");
@@ -478,4 +478,217 @@ async fn the_answer_is_about_the_picture_that_was_sent() {
     let of = |name: &str| metric(&metrics, &format!("sparkplug_{name}"));
     let counted = ["pictures_encoded_total", "picture_cache_misses_total", "picture_cache_hits_total", "picture_cache_bytes"].map(of);
     assert_eq!(counted, [2.0, 2.0, 2.0, (2 * 20 * 2 * sparkplug_format::fixture::D) as f64].map(Some), "{metrics}");
+}
+
+/// The turns of a session as an agent has it: the user shows the first picture, and tools give back the others. What the
+/// model says between them is not what the toy model said, so nothing behind a prompt's end is found again.
+fn turn(path: &str, id: u32, first: bool) -> Vec<Value> {
+    let (picture, call) = (file(id, 16, 8), format!("call{id:05}"));
+    if first {
+        let parts = match path {
+            CHAT => json!([url(&picture), text("Look.")]),
+            MESSAGES => json!([block(&picture), text("Look.")]),
+            _ => json!([input(&picture), {"type": "input_text", "text": "Look."}]),
+        };
+        return vec![json!({"role": "user", "content": parts})];
+    }
+    match path {
+        CHAT => vec![
+            json!({"role": "assistant", "tool_calls": [{"id": call, "type": "function", "function": {"name": "look", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": call, "content": [url(&picture)]}),
+        ],
+        MESSAGES => vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": call, "name": "look", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": [block(&picture)]}]}),
+        ],
+        _ => vec![
+            json!({"type": "function_call", "call_id": call, "name": "look", "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": call, "output": [input(&picture)]}),
+        ],
+    }
+}
+
+/// The request with the pictures `ids`, one a turn.
+fn session(path: &str, ids: std::ops::Range<u32>) -> String {
+    let first = ids.start;
+    let items: Vec<Value> = ids.flat_map(|id| turn(path, id, id == first)).collect();
+    body(match path {
+        CHAT => json!({"messages": items, "max_tokens": 2, "temperature": 0}),
+        MESSAGES => json!({"messages": items, "max_tokens": 2, "temperature": 0, "tools": [{"name": "look", "input_schema": {"type": "object"}}]}),
+        _ => json!({"input": items, "max_output_tokens": 16, "temperature": 0}),
+    })
+}
+
+/// How many pictures the encoder has read so far.
+fn encoded(rig: &Rig) -> u64 {
+    rig.engine.stats().pictures_encoded
+}
+
+/// A server with the toy engine, whose context has room for sessions of forty pictures.
+fn long(o: EngineOptions) -> Rig {
+    real(server_config(), EngineOptions { max_context: 4096, ..o })
+}
+
+/// Bytes of the rows of one picture of a session: 2 by 1 tokens.
+const ROWS: u64 = 2 * 2 * sparkplug_format::fixture::D as u64;
+
+/// A session with one picture more each turn: the encoder reads that one, and never one of those before it, whether their
+/// rows are kept or not, for they are in the state that the last turn left.
+#[tokio::test]
+async fn a_session_goes_on_past_any_number_of_pictures_and_each_is_read_once() {
+    for path in [CHAT, MESSAGES, RESPONSES] {
+        for picture_cache in [DEFAULT_PICTURE_CACHE, 3 * ROWS, 0] {
+            let rig = long(EngineOptions { slots: 1, max_concurrency: 1, picture_cache, ..seeing(WHOLE) });
+            for n in 1..=40 {
+                let (status, v) = post(&rig, path, &session(path, 0..n)).await;
+                assert_eq!(status, 200, "{path}, turn {n}: {v}");
+                assert_eq!(encoded(&rig), n as u64, "{path}, turn {n}, {picture_cache} bytes of rows");
+            }
+            assert_eq!(metric(&rig.metrics().await, "sparkplug_picture_request_bytes"), Some(0.0), "a request that has ended holds nothing");
+        }
+    }
+}
+
+/// Without the state of the turns before, all pictures are new, up to the most that one request may have of them. The
+/// next turn has one again.
+#[tokio::test]
+async fn a_session_that_the_server_has_never_seen_is_read_once_too() {
+    for path in [CHAT, MESSAGES, RESPONSES] {
+        for n in [8, 9, 20, 40] {
+            let rig = long(EngineOptions { slots: 1, max_concurrency: 1, max_new_pictures: 40, ..seeing(WHOLE) });
+            for turn in 0..3 {
+                let (status, v) = post(&rig, path, &session(path, 0..n + turn)).await;
+                assert_eq!((status.as_u16(), encoded(&rig)), (200, (n + turn) as u64), "{path}, {n} pictures and {turn}: {v}");
+            }
+        }
+    }
+}
+
+/// The state of a session goes when others need its place. Then its rows are what saves the encoder the work: all of
+/// it while they fit, and the part that fits if they do not.
+#[tokio::test]
+async fn a_session_whose_state_is_gone_is_read_from_the_rows_that_are_kept() {
+    // Another prompt takes the only slot, and checkpoints have no room.
+    let options = |rows: u64| EngineOptions { slots: 1, max_concurrency: 1, checkpoints: 0, picture_cache: rows * ROWS, ..seeing(WHOLE) };
+    let other = body(json!({"messages": user(json!("Something else, and long enough to matter.")), "max_tokens": 2}));
+    for (rows, again) in [(20, 0), (12, 8), (1, 19), (0, 20)] {
+        let rig = long(options(rows));
+        rig.complete(&session(CHAT, 0..19)).await;
+        let want = rig.complete(&session(CHAT, 0..20)).await;
+        assert_eq!(encoded(&rig), 20);
+        rig.complete(&other).await;
+        let v = rig.complete(&session(CHAT, 0..20)).await;
+        assert_eq!(v["choices"], want["choices"], "{rows} rows");
+        assert_eq!(encoded(&rig) - 20, again, "room for the rows of {rows} pictures");
+    }
+}
+
+/// Sessions side by side, each with pictures of its own and more than one new one a turn: every answer is the one that
+/// the session gets alone, and each picture is read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_with_many_pictures_go_on_side_by_side() {
+    const SESSIONS: u32 = 4;
+    let of = |s: u32, turns: u32| session([CHAT, MESSAGES, RESPONSES][s as usize % 3], s * 100..s * 100 + turns * 4);
+    let path = |s: u32| [CHAT, MESSAGES, RESPONSES][s as usize % 3];
+    let said = |path: &str, v: &Value| match path {
+        CHAT => v["choices"][0]["message"].clone(),
+        MESSAGES => v["content"].clone(),
+        _ => v["output"][0]["content"].clone(),
+    };
+    let options = || EngineOptions { slots: SESSIONS, max_concurrency: SESSIONS, ..seeing(WHOLE) };
+    let rig = long(options());
+    let together: Vec<Vec<Value>> = {
+        let one = |s: u32| {
+            let rig = &rig;
+            async move {
+                let mut out = vec![];
+                for turns in 1..=5 {
+                    let (status, v) = post(rig, path(s), &of(s, turns)).await;
+                    assert_eq!(status, 200, "session {s}, turn {turns}: {v}");
+                    out.push(said(path(s), &v));
+                }
+                out
+            }
+        };
+        let (a, b, c, d) = tokio::join!(one(0), one(1), one(2), one(3));
+        vec![a, b, c, d]
+    };
+    assert_eq!(encoded(&rig), SESSIONS as u64 * 20);
+    for (s, got) in together.iter().enumerate() {
+        let alone = long(options());
+        for (turns, got) in (1..).zip(got) {
+            let (_, v) = post(&alone, path(s as u32), &of(s as u32, turns)).await;
+            assert_eq!(*got, said(path(s as u32), &v), "session {s}, turn {turns}");
+        }
+    }
+}
+
+/// The message of a refusal, in any of the APIs.
+fn why(v: &Value) -> &str {
+    v["error"]["message"].as_str().unwrap_or_default()
+}
+
+/// Each limit is refused by its name, with the option that sets it, and what fits it is served.
+#[tokio::test]
+async fn a_request_over_a_limit_hears_which_one_and_what_sets_it() {
+    for path in [CHAT, MESSAGES, RESPONSES] {
+        // New pictures, which the server counts before it reads one.
+        let rig = long(EngineOptions { max_new_pictures: 5, ..seeing(WHOLE) });
+        let (status, v) = post(&rig, path, &session(path, 0..6)).await;
+        assert_eq!(status, 400, "{v}");
+        let want = "the image encoder would have to read 6 pictures for this request, and 5 are the most: `--vision-max-new-pictures` sets that";
+        assert_eq!(why(&v), want);
+        assert_eq!(encoded(&rig), 0);
+        for n in [5, 10, 15] {
+            let (status, v) = post(&rig, path, &session(path, 0..n)).await;
+            assert_eq!(status, 200, "{path}, {n} pictures: {v}");
+        }
+        assert_eq!(encoded(&rig), 15);
+
+        // Bytes: of the files of one request, and of those that others have.
+        let size = STANDARD.decode(file(0, 16, 8)).unwrap().len() as u64;
+        let rig = real(ServerConfig { picture_budget: size * 12, ..server_config() }, EngineOptions { max_context: 4096, ..seeing(WHOLE) });
+        assert_eq!(post(&rig, path, &session(path, 0..4)).await.0, 200);
+        let (status, v) = post(&rig, path, &session(path, 0..9)).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(why(&v).contains("bytes of files") && why(&v).ends_with("half of what `--vision-request-budget` sets"), "{v}");
+
+        // The context, which is what bounds a session in the end, and the size of a request.
+        let rig = real(server_config(), EngineOptions { max_context: 256, ..seeing(WHOLE) });
+        let (status, v) = post(&rig, path, &session(path, 0..40)).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(why(&v).contains("256"), "{v}");
+        let rig = real(ServerConfig { max_body_bytes: 5_000, ..server_config() }, EngineOptions { max_context: 4096, ..seeing(WHOLE) });
+        let (status, v) = post(&rig, path, &session(path, 0..40)).await;
+        assert_eq!(status, 413, "{v}");
+        assert!(why(&v).contains("5000 bytes") && why(&v).contains("`--max-body-bytes`"), "{v}");
+    }
+}
+
+/// The server knows the pictures of the session, but the engine has lost its state and their rows: then it is the engine
+/// that would have to read them all, and says so before it reads one.
+#[tokio::test]
+async fn an_engine_that_has_lost_a_session_refuses_to_read_too_many_pictures_again() {
+    let options = EngineOptions { slots: 1, max_concurrency: 1, checkpoints: 0, picture_cache: 3 * ROWS, max_new_pictures: 5, ..seeing(WHOLE) };
+    let rig = long(options);
+    for n in 1..=9 {
+        rig.complete(&session(CHAT, 0..n)).await;
+    }
+    let other = body(json!({"messages": user(json!("Something else, and long enough to matter.")), "max_tokens": 2}));
+    rig.complete(&other).await;
+    // Three of the ten are among the rows, and the tenth is new.
+    let request = session(CHAT, 0..10);
+    let want = "the image encoder would have to read 7 pictures for this request, and 5 are the most: `--vision-max-new-pictures` sets that";
+    let (status, v) = post(&rig, CHAT, &request).await;
+    assert_eq!((status.as_u16(), error_code(&v).as_str(), why(&v)), (400, "invalid_value", want), "{v}");
+    let mut streamed: Value = serde_json::from_str(&request).unwrap();
+    streamed["stream"] = json!(true);
+    let events = rig.stream_of(CHAT, &streamed.to_string()).await;
+    assert!(events.contains(want), "{events}");
+    assert_eq!(encoded(&rig), 9);
+    assert_eq!(metric(&rig.metrics().await, "sparkplug_picture_request_bytes"), Some(0.0));
+    // It is this request alone that was turned away.
+    rig.complete(&other).await;
+    rig.complete(&session(CHAT, 100..105)).await;
+    assert_eq!(encoded(&rig), 14);
 }

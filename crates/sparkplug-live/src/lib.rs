@@ -51,7 +51,7 @@ use sampler::{Fixed, Input, Mapped, Sampler, Sensed};
 use schema::{EngineFacts, EngineState, Request, RequestDetail, Weights, SCHEMA};
 
 pub use history::Resolution;
-pub use ledger::{FileRow, MemoryPlan};
+pub use ledger::{FileRow, MemoryPlan, PictureBudgets};
 pub use model::{GB10_PEAK_BYTES_PER_S, GB10_SUSTAINED_BYTES_PER_S};
 pub use watch::TokenWatch;
 

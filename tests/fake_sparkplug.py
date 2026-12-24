@@ -168,7 +168,7 @@ class Server:
         if path == "/selfcheck":
             return self.check()
         if request.body is Mock.TOO_LARGE:
-            raise Refused("request_too_large", f"the body exceeds {self.most} bytes")
+            raise Refused("request_too_large", f"the body exceeds {self.most} bytes: `--max-body-bytes` sets that")
         if path == "/tokenize":
             return self.tokenize(fields(request.body))
         if self.state != "ready":

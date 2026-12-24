@@ -16,7 +16,7 @@ use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, CTL_NUMERIC_FAULT
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{
     Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDrafterFactory, KPolicy, Predicted, RouterConfig,
-    Timings,
+    Timings, DEFAULT_MAX_NEW_PICTURES, DEFAULT_PICTURE_CACHE,
 };
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::numerics::bf16_slice_to_f32;
@@ -65,6 +65,11 @@ pub fn open_pictures(store: &MemStore, reference: &mut ReferenceBackend, max_pat
 pub struct EngineOptions {
     /// The model with its image encoder, open for so many patches a picture: four are a token.
     pub pictures: Option<usize>,
+    /// The bytes of rows that are kept of pictures, and the pictures that the encoder reads for one request.
+    pub picture_cache: u64,
+    pub max_new_pictures: u32,
+    /// The bytes that the prefix cache has for checkpoints.
+    pub checkpoints: u64,
     pub slots: u32,
     pub max_context: u32,
     pub max_concurrency: u32,
@@ -86,6 +91,9 @@ impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions {
             pictures: None,
+            picture_cache: DEFAULT_PICTURE_CACHE,
+            max_new_pictures: DEFAULT_MAX_NEW_PICTURES,
+            checkpoints: 8 << 20,
             slots: 2,
             max_context: 1024,
             max_concurrency: 2,
@@ -138,7 +146,7 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
     if let Some(max_patches) = o.pictures {
         open_pictures(&store, &mut reference, max_patches);
     }
-    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: 8 << 20, turn_keep: 4 };
+    let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoints, turn_keep: 4 };
     let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference).unwrap().with_retention(o.retention);
     let mut backend = InterposedBackend::new(reference);
     if let Some(f) = o.pause_on {
@@ -160,6 +168,8 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
         queue_capacity: o.queue_capacity,
         default_k: o.k,
         k_policy: o.k_policy,
+        picture_cache: o.picture_cache,
+        max_new_pictures: o.max_new_pictures,
         head: HeadConfig { screen: false, ..Default::default() },
         ..Default::default()
     };

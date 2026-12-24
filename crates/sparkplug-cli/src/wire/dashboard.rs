@@ -135,8 +135,10 @@ fn sources(m: &Loaded, a: &ServeArgs, state: &AppState, available_before: Option
     }
     let mut plan = MemoryPlan::new(arch, m.payload_bytes(), on_device, slots, a.checkpoint_budget, m.limits);
     plan.available_before = available_before;
-    // The rows of pictures that are kept lie in the process, and come with use.
-    plan.image_encoder = m.plan.vision.saturating_sub(a.engine.vision.vision_cache_budget);
+    // `m.plan.vision` is all of it in one sum. What there is of pictures lies in the process, and comes with use.
+    if let Some((encoder, pictures)) = a.engine.vision.memory(m.store()) {
+        (plan.image_encoder, plan.pictures) = (encoder, Some(pictures));
+    }
     plan.files.push(FileRow { id: "artifact_cache".into(), path: artifact.into(), range: 0..file_bytes });
     let state = state.clone();
     Ok(Sources { engine: engine.clone(), exposition: Box::new(move |out| out.push_str(&metrics::render(&state))), facts, weights, plan })
@@ -185,6 +187,10 @@ fn settings(m: &Loaded, a: &ServeArgs) -> String {
             "fork_threshold": shortest(a.fork_threshold), "retention_max_s": a.cache_retention_max, "ram_tier": e.ram_tier,
             "ssd_cache": set(m.ssd.is_some()),
         },
+        "vision": e.vision.vision.then(|| json!({
+            "max_pixels": e.vision.vision_max_pixels, "cache_budget": e.vision.vision_cache_budget,
+            "max_new_pictures": e.vision.vision_max_new_pictures, "request_budget": e.vision.vision_request_budget,
+        })),
         "server": {
             "queue_capacity": a.queue_capacity, "queue_timeout_s": a.guard.queue_timeout, "client_timeout_s": a.client_timeout,
             "shutdown_grace_s": a.shutdown_grace, "max_body_bytes": a.max_body_bytes, "strict_requests": a.strict_requests,

@@ -182,7 +182,7 @@ impl ChatRequest {
         let Some(raw_messages) = request.get("messages").and_then(Value::as_array) else {
             return fail(ErrorKind::Malformed, "messages must be a list");
         };
-        pictures.map_or(Ok(()), |p| p.count(raw_messages))?;
+        pictures.map_or(Ok(()), |p| p.check(raw_messages))?;
         let mut messages = raw_messages.iter().map(|m| message(m, pictures)).collect::<Result<Vec<_>>>()?;
 
         match request.get("continue_final_message") {

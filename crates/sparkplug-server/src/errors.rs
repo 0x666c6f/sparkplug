@@ -107,7 +107,12 @@ impl ApiError {
 
     /// 413.
     pub fn request_too_large(limit: usize) -> ApiError {
-        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request_too_large", format!("the body exceeds {limit} bytes"))
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "request_too_large",
+            format!("the body exceeds {limit} bytes: `--max-body-bytes` sets that"),
+        )
     }
 
     /// 429, with `Retry-After: 1`. While a request is refused for want of memory, that instead.

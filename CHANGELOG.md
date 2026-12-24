@@ -221,6 +221,10 @@ All notable changes to this project are documented in this file. The format is b
 - With `--vision`, pictures in the results of tools, in `/v1/messages`, `/v1/responses` and `/v1/chat/completions`,
   and `input_image` in `/v1/responses`. So the model sees a picture file that Claude Code reads, one that Codex looks
   at with `view_image`, and one that is attached with `codex exec -i`.
+- The live page of `serve --dashboard --vision` has a card for pictures: what the rows that are kept and the pictures of
+  requests take and may take, and the settings that they go by. The two have rows of their own in the plan of memory, and
+  the row of the process's memory (`host_anon`) has the rest. `/debug/config` has these settings, and `/metrics` has them as
+  `picture_…` gauges, with `picture_request_bytes` for what requests hold now.
 
 ### Changed
 
@@ -344,6 +348,12 @@ All notable changes to this project are documented in this file. The format is b
   medians of 4 pairs on the GB10 `[MEASURED]`: a step reads the first matrix of an expert once for up to eight of the rows that
   chose it, and not for three. What a row computes does not depend on which rows share its step
   ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md), K08).
+- With `--vision`, a request may have as many pictures as the context has room for. It was 8, those of earlier turns
+  included, so an agent's session was refused from its ninth picture on. What is limited now are the pictures that the image
+  encoder has to read for one request (`--vision-max-new-pictures`, 100) and the memory for the pictures of all requests
+  (`--vision-request-budget`, 512 MiB, in the memory plan). A refusal names the option that sets its limit, that of
+  a request larger than `--max-body-bytes` too. A picture that the server has seen before is not decoded again, and
+  requests with new pictures take turns at the encoder ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.16).
 
 ### Fixed
 
@@ -618,6 +628,8 @@ All notable changes to this project are documented in this file. The format is b
 - With an artifact of the recipe `mxfp4`, a step of 17 to 32 rows gives every row the bits it has alone, as a step of up to
   16 rows did. K08 changed to a kernel that adds in another order there, so what a stream got depended on how many others
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
+- With `--vision`, a long conversation that was read anew had every picture encoded again once its pictures took more than
+  `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
 
 ## [0.1.0] - 2026-12-22
 

@@ -853,6 +853,10 @@ impl Run {
                     // No fault either: the machine had no memory for this one's state (`--on-demand-kv`). It is
                     // refused, though it has begun, and the engine goes on with the others.
                     EngineError::OutOfMemory(why) => (Outcome::Rejected, ApiError::memory_full(why)),
+                    // The request's own: what its conversation had in the caches is gone, and that is too much to make again.
+                    EngineError::TooManyPictures { new, most } => {
+                        (Outcome::Rejected, ApiError { param: None, ..ApiError::invalid_value("", crate::pictures::too_many_new(new, most)) })
+                    }
                     // No fault: it drains, and does not take a further choice.
                     EngineError::Stopped => (Outcome::Cancelled, ApiError::shutting_down()),
                     // Nor is this, or the request's own: it is refused, though it has begun.

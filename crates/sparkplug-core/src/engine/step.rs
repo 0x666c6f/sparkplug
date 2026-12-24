@@ -1487,6 +1487,13 @@ impl Runner {
         self.end_failed(sh, &a, &EngineError::Config("the request's constraint allows no token after the text so far".into()), true);
     }
 
+    /// Ends a request that asks for what this engine does not do, before it has said anything (`pictures`). What its slot
+    /// has of the prompt stays for the next one that begins with it.
+    pub(super) fn turn_away(&mut self, sh: &Shared, mut a: Active, e: &EngineError) {
+        self.vacate(sh, &mut a, Outcome::Cancelled);
+        self.end_failed(sh, &a, e, true);
+    }
+
     /// Ends a request for whose state the machine has no memory left (`grow`). What it has computed is sound and
     /// stays the pool's to keep or to give back; nobody else notices.
     pub(super) fn starve(&mut self, sh: &Shared, mut a: Active, e: &EngineError) {

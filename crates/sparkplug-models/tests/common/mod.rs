@@ -141,7 +141,7 @@ pub struct RigOptions {
     pub draft_rule: DraftRule,
     /// The backend opens this image encoder, with these weights and for pictures of so many patches.
     pub pictures: Option<(VisionEncoderConfig, VisionEncoderWeights, usize)>,
-    /// `EngineConfig::picture_cache`.
+    /// `EngineConfig::picture_cache` and `max_new_pictures`.
     pub picture_cache: u64,
     /// The router's flags, for the program and the engine. The tiny fixture's program keeps every route whatever they say.
     pub router: RouterConfig,
@@ -149,6 +149,7 @@ pub struct RigOptions {
     pub ram_tier: u64,
     /// `--on-demand-kv`: the bytes of a chunk, and the positions of slots that can have memory at once.
     pub on_demand: Option<(u64, u64)>,
+    pub max_new_pictures: u32,
 }
 
 impl Default for RigOptions {
@@ -200,6 +201,7 @@ impl Default for RigOptions {
             router: RouterConfig::default(),
             ram_tier: 0,
             on_demand: None,
+            max_new_pictures: EngineConfig::default().max_new_pictures,
         }
     }
 }
@@ -317,6 +319,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         draft_rule: o.draft_rule,
         picture_cache: o.picture_cache,
         router: o.router,
+        max_new_pictures: o.max_new_pictures,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

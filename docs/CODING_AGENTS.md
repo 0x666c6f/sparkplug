@@ -114,8 +114,9 @@ prompt tokens had been in the prompt before. Codex leaves the tools out, and the
 
 - Text, and with `serve --vision` pictures as PNG or JPEG files ([API_AND_CLI.md](API_AND_CLI.md) §6.16): those that a
   client attaches, those that Claude Code reads with its `Read` tool, and those that Codex looks at with `view_image`.
-  A request has 8 at most, those of earlier turns included, and one with more is refused. Without `--vision` every
-  picture is refused, and the tools that Anthropic's or OpenAI's servers run always are.
+  A session may have as many as the context has room for: one takes up to 1,406 tokens. Its files are sent again with every
+  turn, so `--max-body-bytes` is the other limit: 32 MiB are 24 MiB of files. Without `--vision` every picture is refused,
+  and the tools that Anthropic's or OpenAI's servers run always are.
 - Codex runs commands in a sandbox that needs unprivileged user namespaces. Where Ubuntu forbids them
   (`kernel.apparmor_restrict_unprivileged_userns = 1`) every command fails with `bwrap: loopback: Failed RTM_NEWADDR`. That
   has nothing to do with the server. `--sandbox danger-full-access` runs the commands without any protection: only where

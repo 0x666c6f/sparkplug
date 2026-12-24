@@ -11,8 +11,7 @@ use crate::weights::{MetaKind, TensorRole, WeightStore};
 
 /// What an engine keeps if [`EngineConfig::picture_cache`](super::EngineConfig::picture_cache) does not say. A picture
 /// of 1,036 by 1,036 pixels, the largest that is not scaled down by default, has 1,369 rows of 6,144 bytes, 8.0 MiB:
-/// this holds 31 of them, or nearly four requests with the eight pictures that one may have, all of the largest. Of the
-/// largest that the encoder can take at all, 17.7 MiB, it holds 14.
+/// this holds 31 of them. Of the largest that the encoder can take at all, 17.7 MiB, it holds 14.
 pub const DEFAULT_PICTURE_CACHE: u64 = 256 << 20;
 
 /// All that decides the rows of a picture. Whatever is left out of it gives one picture the rows of another.
@@ -92,9 +91,13 @@ impl PictureCache {
         Some(rows.clone())
     }
 
-    /// Keeps the rows of `image`, and lets go of those used longest ago until there is room. Rows that would not fit
-    /// into the whole budget are not kept, and cost no other picture its place.
-    pub fn put(&mut self, image: &PictureInput, rows: Arc<Vec<u8>>) {
+    /// Keeps the rows of `image`, and lets go of those used longest ago until there is room, but of none that is
+    /// `awaited`: by a prompt that has yet to read them. Rows for which that leaves no room, or that would not fit into
+    /// the whole budget, are not kept, and cost no other picture its place.
+    ///
+    /// A long conversation that is read again needs its pictures in the order they were used in. If each new one pushed
+    /// out the oldest, that would always be the one needed next, and none that was kept would be of use.
+    pub fn put(&mut self, image: &PictureInput, rows: Arc<Vec<u8>>, awaited: impl Fn(&PictureDigest) -> bool) {
         let bytes = rows.len() as u64;
         if bytes > self.budget {
             return;
@@ -104,10 +107,24 @@ impl PictureCache {
             self.order.remove(&used);
             self.held -= old.len() as u64;
         }
-        while self.held + bytes > self.budget {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
-            self.held -= self.rows.remove(&oldest).map_or(0, |(_, rows)| rows.len() as u64);
+        let (mut left, mut out) = (self.held, vec![]);
+        for (&used, oldest) in &self.order {
+            if left + bytes <= self.budget {
+                break;
+            }
+            if !awaited(&oldest.pixels) {
+                left -= self.rows.get(oldest).map_or(0, |(_, rows)| rows.len() as u64);
+                out.push((used, *oldest));
+            }
         }
+        if left + bytes > self.budget {
+            return;
+        }
+        for (used, oldest) in out {
+            self.order.remove(&used);
+            self.rows.remove(&oldest);
+        }
+        self.held = left;
         self.uses += 1;
         self.held += bytes;
         self.order.insert(self.uses, key);
@@ -127,10 +144,15 @@ mod tests {
         Arc::new(vec![n; bytes])
     }
 
+    /// No prompt waits for a picture.
+    fn nobody(_: &PictureDigest) -> bool {
+        false
+    }
+
     #[test]
     fn rows_come_back_for_their_own_picture_only() {
         let mut c = PictureCache::new([1; 32], 100);
-        c.put(&picture(16, 8, 0.5), rows(1, 10));
+        c.put(&picture(16, 8, 0.5), rows(1, 10), nobody);
         assert_eq!(c.get(&picture(16, 8, 0.5)), Some(rows(1, 10)));
         // Other pixels in the same size, and the same values in another.
         for other in [picture(16, 8, 0.25), picture(8, 16, 0.5), picture(32, 4, 0.5)] {
@@ -145,39 +167,69 @@ mod tests {
     fn the_picture_used_longest_ago_goes_first_and_the_budget_holds() {
         let of = |n: u32| picture(8, 8, n as f32);
         let mut c = PictureCache::new([1; 32], 100);
-        (0..3).for_each(|n| c.put(&of(n), rows(n as u8, 30)));
+        (0..3).for_each(|n| c.put(&of(n), rows(n as u8, 30), nobody));
         assert_eq!(c.held(), 90);
         c.get(&of(0)).unwrap();
-        c.put(&of(3), rows(3, 30));
+        c.put(&of(3), rows(3, 30), nobody);
         assert_eq!([0, 1, 2, 3].map(|n| c.has(&of(n))), [true, false, true, true]);
         // One that takes the room of two.
-        c.put(&of(4), rows(4, 65));
+        c.put(&of(4), rows(4, 65), nobody);
         assert_eq!(([0, 2, 3, 4].map(|n| c.has(&of(n))), c.held()), ([false, false, true, true], 95));
         // To ask whether it is there is no use of it.
         assert!(c.has(&of(3)));
-        c.put(&of(5), rows(5, 5));
+        c.put(&of(5), rows(5, 5), nobody);
         assert_eq!(c.held(), 100);
-        c.put(&of(6), rows(6, 1));
+        c.put(&of(6), rows(6, 1), nobody);
         assert_eq!(([3, 4, 5, 6].map(|n| c.has(&of(n))), c.held()), ([false, true, true, true], 71));
         // The same picture again takes its own place, and one larger than everything takes nobody's.
-        c.put(&of(4), rows(4, 65));
-        c.put(&of(7), rows(7, 101));
+        c.put(&of(4), rows(4, 65), nobody);
+        c.put(&of(7), rows(7, 101), nobody);
         assert_eq!((c.held(), c.has(&of(7)), c.rows.len(), c.order.len()), (71, false, 3, 3));
-        c.put(&of(8), rows(8, 100));
+        c.put(&of(8), rows(8, 100), nobody);
         assert_eq!((c.held(), c.rows.len(), c.order.len()), (100, 1, 1));
         c.clear();
         assert_eq!((c.held(), c.has(&of(8)), c.order.len()), (0, false, 0));
-        c.put(&of(8), rows(8, 100));
+        c.put(&of(8), rows(8, 100), nobody);
         assert!(c.has(&of(8)));
+    }
+
+    /// Of ten pictures the last six are there, and a prompt reads all ten from the first on.
+    #[test]
+    fn what_a_prompt_waits_for_is_not_pushed_out_by_what_it_has_read() {
+        let of = |n: u32| picture(8, 8, n as f32);
+        let read = |keeps: bool| {
+            let mut c = PictureCache::new([1; 32], 60);
+            (0..10).for_each(|n| c.put(&of(n), rows(n as u8, 10), nobody));
+            let made: Vec<u32> = (0..10u32)
+                .filter(|&n| {
+                    let there = c.get(&of(n)).is_some();
+                    if !there {
+                        c.put(&of(n), rows(n as u8, 10), |d| keeps && (n + 1..10).any(|m| of(m).digest() == d));
+                    }
+                    assert_eq!(c.held(), 60);
+                    !there
+                })
+                .collect();
+            made
+        };
+        assert_eq!(read(true), [0, 1, 2, 3]);
+        assert_eq!(read(false), (0..10).collect::<Vec<_>>(), "by the order of use alone every one is made again");
+        // One that finds no room leaves everything as it was, and those that nobody waits for go all the same.
+        let mut c = PictureCache::new([1; 32], 60);
+        (0..3).for_each(|n| c.put(&of(n), rows(n as u8, 20), nobody));
+        c.put(&of(3), rows(3, 50), |d| d == of(1).digest());
+        assert_eq!(([0, 1, 2, 3].map(|n| c.has(&of(n))), c.held()), ([true, true, true, false], 60));
+        c.put(&of(3), rows(3, 40), |d| d == of(1).digest());
+        assert_eq!(([0, 1, 2, 3].map(|n| c.has(&of(n))), c.held(), c.order.len()), ([false, true, false, true], 60, 2));
     }
 
     /// Whoever has the rows keeps them, whatever the cache does.
     #[test]
     fn rows_in_use_outlive_their_place() {
         let mut c = PictureCache::new([1; 32], 10);
-        c.put(&picture(8, 8, 1.0), rows(1, 10));
+        c.put(&picture(8, 8, 1.0), rows(1, 10), nobody);
         let mine = c.get(&picture(8, 8, 1.0)).unwrap();
-        c.put(&picture(8, 8, 2.0), rows(2, 10));
+        c.put(&picture(8, 8, 2.0), rows(2, 10), nobody);
         assert!(!c.has(&picture(8, 8, 1.0)));
         assert_eq!(*mine, [1; 10]);
     }
@@ -185,7 +237,7 @@ mod tests {
     #[test]
     fn without_a_budget_nothing_is_kept() {
         let mut c = PictureCache::new([1; 32], 0);
-        c.put(&picture(8, 8, 1.0), rows(1, 1));
+        c.put(&picture(8, 8, 1.0), rows(1, 1), nobody);
         assert!(!c.is_on() && c.held() == 0 && c.get(&picture(8, 8, 1.0)).is_none());
     }
 }

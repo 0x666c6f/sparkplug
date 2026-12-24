@@ -83,6 +83,9 @@ pub enum EngineError {
     /// The machine had no memory left for the state of this request. It ends the request and nothing else: the
     /// engine and the other requests go on.
     OutOfMemory(String),
+    /// The image encoder would have to read more pictures for this request than it does for one
+    /// (`EngineConfig::max_new_pictures`). It ends the request and nothing else.
+    TooManyPictures { new: u32, most: u32 },
     /// The configuration cannot be served.
     Config(String),
     /// Binding the architecture failed.

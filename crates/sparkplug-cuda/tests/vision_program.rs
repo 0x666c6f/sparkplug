@@ -96,6 +96,7 @@ fn an_encoder_leaves_no_memory_behind() {
     let mut b = ReferenceBackend::new();
     let encoder = open(&mut b, &cfg, &w, 16).unwrap();
     assert_eq!(encoder.memory(), VisionMemory::of(&cfg, 16));
+    assert_eq!(b.mem().allocated_bytes(), encoder.memory().total(), "what the plan of `serve --vision` counts is what it takes");
     let rows = encoder.encode(&mut b, &pictures(&cfg, &[(1, 1)])[0]).unwrap();
     assert!(live(&mut b, rows.dev));
     encoder.close(&mut b);

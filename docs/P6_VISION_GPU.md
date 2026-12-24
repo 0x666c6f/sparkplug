@@ -232,8 +232,8 @@ tree, the RAM tier and the drive, and with the digests left out of the keys of t
   the last section served, so a text server's range does not grow.
 - An older server serves such a file as a text model: by the version rules a reader ignores sections it does not know.
 - `serve --vision` opens the encoder from the artifact, each tensor against its checksum. The plan of memory counts
-  `VisionMemory::of(cfg, max_patches)`, the buffer of 6.2 and the budget of 6.5 as its part `vision` before the KV pool is
-  sized.
+  `VisionMemory::of(cfg, max_patches)`, the buffer of 6.2 and the budgets of 6.5 and 6.8 as its part `vision` before the KV
+  pool is sized.
   `--vision-max-pixels` caps `max_patches`, and with it the scratch and the time of the largest picture.
 - `open` copies the tensors to the device. Reading them in place from the registered file would save 3.34 GB; whether it
   costs time has not been measured.
@@ -261,9 +261,11 @@ encoder's rows are kept (`engine/picture_cache.rs`).
   the prompt it is for has read all of it, or is gone. An entry that is pushed out while it is copied lives until the
   copy is made.
 - **The budget** is `--vision-cache-budget`, 256 MiB unless said otherwise. A picture of the default size has 1,369
-  rows of 6,144 bytes, 8,411,136 in all, so that is 31 pictures: nearly four requests with the 8 pictures a request
-  may have. Of the largest pictures, 18,585,600 bytes each, it is 14. The least recently used goes first, and a
-  picture that is larger than the whole budget is not kept.
+  rows of 6,144 bytes, 8,411,136 in all, so that is 31 pictures. Of the largest pictures, 18,585,600 bytes each, it is
+  14. The least recently used goes first, and a picture that is larger than the whole budget is not kept.
+- **What a prompt still needs is not pushed out** by what it has read. A conversation that is read anew needs its pictures
+  in the order they were used in. If each new one pushed out the oldest, that would always be the one needed next: of ten
+  pictures with room for six, all ten would be encoded again. Now it is four `[MEASURED-CPU]`.
 - **Two requests with the same new picture** encode it once: the second waits, and then the rows are there. A picture
   that is kept passes one that the encoder is at, since it needs no encoder. A new picture is not passed for ever: the
   encoder begins with it beside the first picture that was kept.
@@ -300,8 +302,8 @@ lies in the scratch. The bits do not depend on where it stops.
   | 532 × 532 | 4 | 136 ms | 138 ms | 452 ms | 476 ms |
   | 1036 × 784 | 12 | 134 ms | 146 ms | 1.51 s | 1.52 s |
   | 1036 × 1036 | 16 | 143 ms | 151 ms | 2.17 s | 2.16 s |
-- **One picture at a time.** The scratch holds one. Pictures wait in the order of their requests, and a prompt with
-  several is encoded picture by picture.
+- **One picture at a time.** The scratch holds one. Requests take turns, a picture each, so that one with a single picture
+  does not wait for all of a long conversation.
 - A request holds its slot while it waits, since the lookup has pinned its prefix. The text in front of a picture is read
   meanwhile if it is long enough to be worth a pass; a few rows wait and go with the picture.
 - **Cancelling** drops the list; what was enqueued has ended by then.
@@ -368,7 +370,53 @@ cache had all but the last tokens of the picture either way, which is why it alo
 | The photograph | 1,406 | 2,384 (2,339 to 2,641) | 139 (137 to 171) |
 
 A short question without a picture took 65 to 71 ms in the same runs. What the rest goes to has not been
-measured apart: the file is decoded and scaled again for its digest, the rows are copied, and the prompt is longer.
+measured apart: the file is decoded and scaled again for its digest, the rows are copied, and the prompt is longer. Since
+these runs the server knows a file that comes again (6.8) and does not decode it. I have not measured the first token again.
+
+### 6.8 How many pictures a request may bring
+
+At first it was 8, counted over the whole conversation. A client sends that with every turn, so a session of an agent was
+refused from its ninth picture on. This is what the 8 stood for, and what does it now:
+
+| What | How much | Its limit |
+|---|---|---|
+| time of the encoder, for the request and in front of others | 2.17 s a picture of the default size `[MEASURED]` (6.6) | `--vision-max-new-pictures`, 100: only pictures that it has to read. Requests take turns |
+| time of a core to decode, scale and digest a file | 32.5 ms for 1,036 × 1,036 pixels, 104 ms for the largest that is taken, 4,096 × 4,096 `[MEASURED-CPU]` | the same, before one is decoded: a file that the server has seen is known by a digest of its base64, which takes 0.7 ms |
+| host memory of the pictures of requests | 12 bytes a pixel after scaling, 12.9 MB for the default size | `--vision-request-budget`, 512 MiB for all requests together, which the plan of memory counts |
+| size of a request | the files in base64 | `--max-body-bytes` |
+| positions, and with them KV rows | 1,406 for the default size | the context |
+
+The memory of the encoder does not depend on the number: it has room for one picture.
+
+- **Two places count new pictures.** The server does before it decodes one: files that it has not seen. The engine does when
+  it knows which prefix it can restore: pictures behind that whose rows are not kept. The second is what the encoder has to
+  read, and the first keeps a request from costing minutes of a core before anybody knows.
+- **The default of 100** is more than the 93 pictures of the default size that a context of 131,072 tokens has room for. So
+  a conversation with such pictures goes on also where all of its state was lost.
+- **Pixels stay in the file** until the encoder wants them (`PictureInput::in_file`). A request has the pixels of its new
+  pictures, which the encoder is about to read, as long as they take no more than half of the budget, and the files of the
+  others. A picture that is read from its file is held against its digest, so no other pixels can take its place.
+
+The tests grow a conversation of the toy model to 40 pictures, one a turn, over the three endpoints
+(`crates/sparkplug-server/tests/pictures.rs`): the encoder reads one picture a turn, with room for all rows, for three and
+for none `[MEASURED-CPU]`. A conversation whose state is gone and whose 20 pictures have room for the rows of 12 has 8
+encoded again.
+
+**With the real model** `[MEASURED]`: a conversation over `/v1/chat/completions` with the 2.25-bit artifact, greedy, 12 turns, and
+with each a new picture of 672 × 672 pixels, a shape in one colour, and the question which. Twice, each time in a server just
+started, with nothing else on the GPU. All 24 answers were right, the encoder read one picture a turn, and the prefix cache had
+all but one of the tokens of the turn before. Milliseconds to the first token:
+
+| Turn | Tokens of the prompt | From the prefix cache | First run | Second run |
+|---:|---:|---:|---:|---:|
+| 1 | 641 | 0 | 955 | 951 |
+| 2 | 1,272 | 640 | 942 | 944 |
+| 8 | 5,058 | 4,426 | 921 | 923 |
+| 9 | 5,689 | 5,057 | 942 | 945 |
+| 12 | 7,582 | 6,950 | 937 | 930 |
+
+The other turns took 925 to 959, but for the fourth of the second run, 1,051. So the pictures of earlier turns add nothing that
+shows. Clear shapes say that each picture is where it belongs, and nothing about how well the model sees.
 
 ## 7. What is not known, and not built
 

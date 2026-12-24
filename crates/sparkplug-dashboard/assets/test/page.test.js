@@ -316,6 +316,35 @@ test('the tokens that were drawn again are shown as soon as the server counts th
   assert.deepEqual(page.errors, []);
 });
 
+test('a server that takes pictures shows its settings and the memory of its encoder', async () => {
+  const row = (id, place, reserved_bytes, used_bytes) => ({ id, place, reserved_bytes, used_bytes });
+  const rows = [
+    ...frame.memory.rows, row('image_encoder', 'device', 3 * 2 ** 30, 3 * 2 ** 30), row('picture_rows', 'host', 2 ** 28, 2 ** 26), row('picture_requests', 'host', 600 * 2 ** 20, 2 ** 20),
+  ];
+  const series = Object.fromEntries(Object.entries({
+    picture_max_pixels: 1_073_296, picture_max_new: 100, pictures_encoded_total: 12, picture_cache_hits_total: 0, picture_cache_misses_total: 0,
+    picture_cache_bytes: 2 ** 26, picture_cache_budget_bytes: 2 ** 28, picture_request_bytes: 2 ** 20, picture_request_budget_bytes: 2 ** 29,
+  }).map(([name, v]) => [`sparkplug_${name}`, v]));
+  const sees = more => snapshot({ frame: { ...frame, memory: { ...frame.memory, rows } }, series: { sparkplug_telemetry_enabled: 1, ...series, ...more } });
+  const page = await open({ snapshot: sees({}) });
+  await page.go('#memory');
+  const text = page.text('#m-pictures');
+  assert.match(text, /Image encoder3(\.0+)? GiB3(\.0+)? GiB--vision/);
+  assert.match(text, /Rows of pictures seen before64(\.0+)? MiB256(\.0+)? MiB--vision-cache-budget/);
+  assert.match(text, /Pictures of requests1(\.0+)? MiB512(\.0+)? MiB--vision-request-budget/);
+  assert.match(text, /The encoder has read 12 pictures since the start\.One request/, 'and nothing of a share of no pictures');
+  assert.match(text, /may have 100 new pictures \(--vision-max-new-pictures\).* more than 1,073,296 pixels is scaled down \(--vision-max-pixels\)/);
+  assert.match(page.text('#m-rows'), /Image encoder3(\.0+)? GiB, all used.*Pictures of requests, in host memory1(\.0+)? MiB of 600 MiB.*Kept rows of pictures, in host memory64(\.0+)? MiB of 256 MiB/);
+
+  const seen = await open({ snapshot: sees({ sparkplug_picture_cache_hits_total: 9, sparkplug_picture_cache_misses_total: 3, sparkplug_pictures_encoded_total: 1, sparkplug_picture_max_new: 1 }) });
+  await seen.go('#memory');
+  assert.match(seen.text('#m-pictures'), /has read 1 picture since the start\. Of 12 pictures that a prompt needed, 75 % had their rows kept\.One request may have 1 new picture \(/);
+
+  const blind = await open({ snapshot: snapshot() });
+  await blind.go('#memory');
+  assert.ok(blind.find('#m-slots').shown && !blind.find('#m-pictures-card').shown);
+});
+
 test('another program has another page', async () => {
   for (const [before, after, reloads] of [
     // It was started again, and is the same.

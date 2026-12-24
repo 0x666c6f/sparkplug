@@ -1004,9 +1004,14 @@ impl World {
                 row("staging", Place::Host, 16_777_216.0, Some(16_777_216.0)),
                 // Taken whole at the start, with the slots.
                 row("prefix_ram", Place::Device, 8.0 * GIB, Some(self.series_of("ram_tier_used_bytes"))),
+                row("image_encoder", Place::Device, 3.04 * GIB, Some(3.04 * GIB)),
             ]
         };
         let device: f64 = rows.iter().map(|r| r.reserved_bytes as f64).sum();
+        if !dense {
+            rows.push(row("picture_rows", Place::Host, 0.25 * GIB, Some(self.series_of("picture_cache_bytes"))));
+            rows.push(row("picture_requests", Place::Host, 0.513 * GIB, Some(self.series_of("picture_request_bytes"))));
+        }
         rows.push(row("host_anon", Place::Host, 0.0, Some(host)));
         rows.push(row("artifact_cache", Place::PageCache, if dense { 8.99e9 } else { 31_794_925_568.0 }, None));
         if !dense {
@@ -1099,6 +1104,8 @@ impl World {
         match name {
             "ram_tier_used_bytes" => 6.71 * GIB,
             "ssd_prefix_cache_live_bytes" => 58.3 * GIB,
+            "picture_cache_bytes" => 14.0 * 8_411_136.0,
+            "picture_request_bytes" => 1_843_200.0,
             _ => 0.0,
         }
     }
@@ -1144,6 +1151,15 @@ impl World {
             set("ram_tier_used_bytes", self.series_of("ram_tier_used_bytes"));
             set("ssd_prefix_cache_budget_bytes", 200.0 * GIB);
             set("ssd_prefix_cache_live_bytes", self.series_of("ssd_prefix_cache_live_bytes"));
+            set("pictures_encoded_total", 14.0);
+            set("picture_cache_hits_total", 9.0);
+            set("picture_cache_misses_total", 14.0);
+            set("picture_cache_bytes", self.series_of("picture_cache_bytes"));
+            set("picture_cache_budget_bytes", 0.25 * GIB);
+            set("picture_request_bytes", self.series_of("picture_request_bytes"));
+            set("picture_request_budget_bytes", 0.5 * GIB);
+            set("picture_max_pixels", 1_073_296.0);
+            set("picture_max_new", 100.0);
         }
         set("telemetry_enabled", f64::from(u8::from(records)));
         set("telemetry_records_dropped_total", 0.0);
