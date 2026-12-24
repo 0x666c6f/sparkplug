@@ -199,6 +199,29 @@ fn a_budget_beyond_the_context_takes_no_more_scratch_than_the_context() {
     assert!(plan(16).total() < all.total());
 }
 
+/// The kernel is told in 32 bits how many floats the partial sums of the attention have. Heads and head size of a
+/// width that is counted, and a selection that is as long as the longest context, multiply to more: 4,362,076,160
+/// were bound as 67,108,864, with 16 GiB of memory behind them.
+#[test]
+fn partial_sums_that_32_bits_do_not_count_are_refused() {
+    let params = |heads: u32, topk: u32| {
+        let mut p = hybrid();
+        (p["n_heads"], p["head_dim"], p["dsa"]["topk"], p["max_position_embeddings"]) = (json!(heads), json!(128), json!(topk), json!(524_288));
+        p
+    };
+    let limits = Limits { max_prefill_rows: 1, max_step_rows: 3, max_step_entries: 16, max_program_rows: 32, max_context: 64 };
+    for (heads, topk) in [(63, 524_288), (64, 500_000)] {
+        let arch = made_of(&params(heads, topk), HYBRID, &RouterConfig::default()).unwrap();
+        let parts = arch.scratch_plan(&limits).buffers.into_iter().find(|b| b.0 == "attn_parts").unwrap().1;
+        assert!(parts / 4 <= u64::from(u32::MAX), "{heads} heads, {topk} positions: {parts} bytes");
+    }
+    let said = made_of(&params(64, 524_288), HYBRID, &RouterConfig::default()).map(|a| a.spec().clone());
+    assert!(
+        matches!(&said, Err(e) if e.contains("n_heads, head_dim and dsa.topk [64, 128, 524288]") && e.contains("more than this runtime counts")),
+        "{said:?}"
+    );
+}
+
 /// The draft head's row `i` is the token `shortlist[i]`. The drafts of a list that names no token of the model
 /// went into the next window: K01 fails there, or takes zeros for the embedding.
 #[test]

@@ -718,15 +718,15 @@ fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields, 
     let declared: Vec<&str> = tools.iter().flatten().map(|t| t.name.as_str()).collect();
     let tool_choice = tool_choice(body, &declared)?;
     // What a response cannot be the continuation of: the parser would have no call to attach the
-    // arguments to.
-    if let Some(Message::Assistant { tool_calls, prefix: true, .. }) = messages.last() {
-        let calls = |calls: &Option<Vec<_>>| calls.as_ref().is_some_and(|calls| !calls.is_empty());
-        if calls(tool_calls) {
+    // arguments to. The template makes one turn of what the assistant says in a row, with the calls at its end, and
+    // leaves it open if any of these messages is a prefix.
+    let turn = || messages.iter().rev().map_while(|m| if let Message::Assistant { tool_calls, prefix, .. } = m { Some((tool_calls, *prefix)) } else { None });
+    if turn().any(|(_, prefix)| prefix) {
+        let calls = |(calls, _): (&Option<Vec<_>>, bool)| calls.as_ref().is_some_and(|calls| !calls.is_empty());
+        if turn().next().is_some_and(calls) {
             return Err(ApiError::invalid_value("messages", "a prefix message cannot have `tool_calls`"));
         }
-        // The template makes one turn of what the assistant says in a row, with the calls at its end.
-        let turn = messages.iter().rev().map_while(|m| if let Message::Assistant { tool_calls, .. } = m { Some(tool_calls) } else { None });
-        if turn.into_iter().any(calls) {
+        if turn().any(calls) {
             let message = "the answer cannot go on with the last message: right before it the assistant has made a tool call that has no result";
             return Err(ApiError::invalid_value("messages", message));
         }

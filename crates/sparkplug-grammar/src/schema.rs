@@ -699,6 +699,10 @@ fn unescape_percent(text: &str) -> Option<String> {
             continue;
         }
         let (digits, after) = rest.split_at_checked(2)?;
+        // `from_str_radix` takes a sign for the first of the two.
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         out.push(u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?);
         rest = after;
     }
@@ -727,6 +731,11 @@ mod tests {
         for to in ["#/nowhere", "other.json", "#name", "http://json-schema.org/draft-07/schema#", "#/definitions/%zz", "#/definitions/01"] {
             let schema = format!(r#"{{"$ref": "{to}", "definitions": [1, 2]}}"#);
             assert_eq!(conforms(&schema, "1"), Err(SchemaError { pointer: "#".into(), reason: Reason::Reference(to.into()) }), "{to}");
+        }
+        // An escape has two digits, and a sign is none: `%+1` is no way to write the name U+0001.
+        for (to, holds) in [("#/$defs/%01", Ok(true)), ("#/$defs/%+1", Err(Reason::Reference("#/$defs/%+1".into())))] {
+            let schema = format!(r#"{{"$ref": "{to}", "$defs": {{"\u0001": {{"const": 1}}}}}}"#);
+            assert_eq!(conforms(&schema, "1").map_err(|e| e.reason), holds, "{to}");
         }
     }
 

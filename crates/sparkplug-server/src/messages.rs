@@ -1050,6 +1050,9 @@ struct Messages {
     begun: usize,
     /// What the last of them is, while it is open.
     open: Option<Block>,
+    /// The arguments of the last call as long as they are blanks: alone these are no JSON to a client, and in one
+    /// piece they are `{}`. They go out with what comes behind them.
+    blanks: Option<String>,
 }
 
 impl Messages {
@@ -1121,15 +1124,28 @@ impl Shape for Messages {
         for piece in pieces {
             // A block ends where another kind of piece comes, or another call: the turn makes its items by the
             // same rule.
+            let led;
             let (block, kind, field, text) = match piece {
                 Piece::Reasoning(text) => (Block::Thinking, "thinking_delta", "thinking", text),
                 Piece::Content(text) => (Block::Text, "text_delta", "text", text),
-                Piece::ToolArgs { text, .. } if self.open == Some(Block::ToolUse) => (Block::ToolUse, "input_json_delta", "partial_json", text),
+                Piece::ToolArgs { text, .. } if self.open == Some(Block::ToolUse) => {
+                    let mut text = text;
+                    if let Some(blanks) = self.blanks.take() {
+                        led = blanks + text;
+                        if led.trim().is_empty() {
+                            self.blanks = Some(led);
+                            continue;
+                        }
+                        text = &led;
+                    }
+                    (Block::ToolUse, "input_json_delta", "partial_json", text)
+                }
                 // Arguments belong to the call announced last.
                 Piece::ToolArgs { .. } => continue,
                 Piece::ToolCall { id, name, .. } => {
                     let call = [("type", "tool_use".into()), ("id", id.as_str().into()), ("name", name.as_str().into()), ("input", Json::Object(vec![]))];
                     self.start_block(Block::ToolUse, Json::object(call), out);
+                    self.blanks = Some(String::new());
                     continue;
                 }
             };
@@ -1182,7 +1198,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let to_the_end = budget > s.engine().info().max_context - tokens.len() as u32;
     let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
-    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, begun: 0, open: None };
+    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, begun: 0, open: None, blanks: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })

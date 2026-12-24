@@ -556,7 +556,7 @@ Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 ## 6. How it was tested
 
-The crate has 219 tests, four examples in its documentation, and six more tests with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
+The crate has 223 tests, four examples in its documentation, and six more tests with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
 about 20 seconds. The judge in the random tests is
 a JSON reader and a validator in `tests/common` that share no code with the crate. The schemas are random
 too: nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes,
@@ -613,6 +613,18 @@ two, which turned out to change nothing, and some only since a test was added.
 number of cases all passing. It showed five mistakes, all in tools that few people write: a panic, two kinds of text
 that the reader took for something else, calls refused that conform, and a place without a way out. Each has a test of
 its own now. So a change to this crate is worth a long run.
+
+**Schemas as a stranger writes them.** Those above are made of values, so they have one spelling for each number and no
+name twice. `schema_texts.rs` writes its schemas as text: repeated keywords, references with escapes into odd places,
+numbers of thirty digits, and now and then something that is no schema at all. Each has to get a grammar or a reason
+that holds, and the judge of the values is one of its own. The masks are asked for with tokens of any bytes, up to
+64 KB long. `schema_growth.rs` writes 34 kinds of long schemas and seven kinds of long answers, and fails where time or
+memory grow faster than the length. One cost does by design: a name that no property declares is held against all those
+that the object already has. `GRAMMAR_FUZZ` and `GRAMMAR_SEED` are for these too.
+
+A long run with 23 seeds and 100 times as many cases compiled 4,173,739 schemas and refused 1,576,261. Of the texts,
+33,316,596 were accepted and 28,514,475 were not, and the judge agreed on each. 6,625,359 masks had the tokens that can
+follow and no others `[MEASURED-CPU]`.
 
 **Through the server.** `response_format_fuzz.rs` asks over HTTP, with the real engine and scheduler on the reference
 backend, for answers held to random schemas: as `response_format`, or as the arguments of strict tools. The samplers are
@@ -694,7 +706,9 @@ What a step does with it:
   refuses schemas that have such places (§3.1).
 - **A token that was not allowed never comes to `commit`.** Should the engine break that promise all the same, the
   session allows nothing from there on, so that request ends with an error, and the engine and the others go on.
-- **`ignore_eos` and a constraint** exclude each other, since a constrained text ends with a stop token.
+- **`ignore_eos` and a grammar** exclude each other, since a text under a grammar ends with a stop token. The one
+  constraint that `ignore_eos` goes with is a `Dictation` (`GenerateRequest::dictated` is not 0), with which
+  `/v1/completions` lists the tokens of an echoed prompt: behind the dictated text anything may come.
 - **`EngineStats`** counts the tokens drawn again (`redrawn`) and the drafts of certain text by themselves
   (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
   drafters achieve. `/metrics` has `redrawn` as `constraint_redrawn_total` since #112. It has the drafts of a window

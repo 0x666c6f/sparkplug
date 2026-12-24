@@ -614,6 +614,21 @@ All notable changes to this project are documented in this file. The format is b
   `"set"` ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
 - `/v1/responses` refuses two functions that the model would know by one name, such as `f` of the namespace `ns` beside a
   plain `ns__f`, with a 400 that names both. A call of the plain one came back as one of the other.
+- A model whose `n_heads`, `head_dim` and `dsa.topk` need more floats for the partial sums of the attention than 32
+  bits count is refused when it is opened. 64 heads of 128 with a `topk` of 524,288 need 4,362,076,160, and the kernel
+  was told 67,108,864. Models that run on the device are not affected: that kernel takes at most 16 heads.
+- A stream of `/v1/messages` sends no `partial_json` for a call whose arguments are blanks alone. The same answer in
+  one piece has `{}`, but blanks are no JSON to a client that puts the pieces together.
+- A `$ref` in a schema with an escape such as `%+1` is refused as no reference. A sign was taken for a hexadecimal
+  digit, and `%+1` for U+0001.
+- A piece of text of 256 bytes or more that is a token of the vocabulary is encoded as that token, as shorter ones
+  were. It was cut into the tokens that merges come to.
+- A tokenizer with a token of 64 KB is refused when it is opened. A server started with it, but had no index of its tokens
+  for structured output: making one panics.
+- `/v1/chat/completions` also refuses a conversation with 400 if its last messages are all the assistant's, `prefix`
+  stands on an earlier one than the last, and one of them has `tool_calls`. The template leaves such a turn open, but
+  the check looked for `prefix` in the last message alone. The answer was a call that the model had not made, or a 500
+  if the request had `tools` and the one called was not among them.
 - `/v1/messages` refuses two tools of one name, as Anthropic does. A `tool_reference` to the first, one with
   `defer_loading`, took the definition of the other out of the prompt.
 - A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that

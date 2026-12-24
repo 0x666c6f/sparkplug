@@ -444,6 +444,10 @@ impl Tekken {
         if let Some(b) = ranks.bytes.iter().position(|r| *r == Ranks::NONE) {
             return Err(FormatError::Invalid(format!("tokenizer has no token for byte {b:#04x}")));
         }
+        // More than the index of the tokens for structured output has bits for (`VocabMaskIndex`).
+        if tab.max_token_bytes() > u16::MAX.into() {
+            return Err(FormatError::Invalid(format!("tokenizer has a token of {} bytes (at most {})", tab.max_token_bytes(), u16::MAX)));
+        }
         let specials = tab.specials.iter().map(|s| (s.text.clone(), s.id)).collect();
         let texts = tab.specials.iter().filter(|s| s.is_text).map(|s| (s.id, s.text.clone())).collect();
         Ok(Tekken { inner: Arc::new(Inner { first: tab.first_regular(), tab, ranks, split, specials, texts }) })
@@ -497,6 +501,10 @@ impl Tekken {
         const NONE: u32 = Ranks::NONE;
         let n = piece.len();
         assert!(n < NONE as usize, "a piece of {n} bytes");
+        if let Some(r) = self.inner.rank(piece) {
+            out.push(self.inner.first + r);
+            return;
+        }
         // The part that starts at `s` ends where the next one starts, at `next[s]`; the last ends at `n`.
         let mut next: Vec<u32> = (1..=n as u32).collect();
         let mut prev: Vec<u32> = (0..n as u32).map(|s| s.wrapping_sub(1)).collect();
@@ -678,6 +686,31 @@ mod tests {
         assert_eq!(t.special("<s>"), Some(1));
         assert!(t.is_special(1) && !t.is_special(2));
         assert_eq!(t.vocab_size(), 262);
+    }
+
+    /// The masks of structured output have 16 bits for the length of a token, and making their index panics.
+    #[test]
+    fn a_token_of_64_kb_is_refused() {
+        let with = |len: usize| {
+            let mut tab = tiny().toktab().clone();
+            tab.bytes.extend(vec![b'x'; len]);
+            tab.offsets.push(tab.bytes.len() as u32);
+            Tekken::from_toktab(tab).map(|t| t.vocab_size())
+        };
+        assert_eq!(with(65_535).unwrap(), 263);
+        assert!(matches!(with(65_536), Err(FormatError::Invalid(why)) if why == "tokenizer has a token of 65536 bytes (at most 65535)"));
+    }
+
+    /// A long piece is merged in another way than a short one, and may be a token that no merge comes to all the same.
+    #[test]
+    fn a_piece_that_is_a_token_is_that_token_at_any_length() {
+        for len in [LARGE_PIECE - 1, LARGE_PIECE] {
+            let mut tab = tiny().toktab().clone();
+            tab.bytes.extend(vec![b'x'; len]);
+            tab.offsets.push(tab.bytes.len() as u32);
+            let t = Tekken::from_toktab(tab).unwrap();
+            assert_eq!(enc(&t, &"x".repeat(len)), [260 + 2], "{len} bytes");
+        }
     }
 
     /// The tokenizer of the T-TOK corpus: Tekken's pattern, 256 bytes and 765 merges.
