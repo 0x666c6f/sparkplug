@@ -647,11 +647,11 @@ async fn a_request_over_a_limit_hears_which_one_and_what_sets_it() {
 
         // Bytes: of the files of one request, and of those that others have.
         let size = STANDARD.decode(file(0, 16, 8)).unwrap().len() as u64;
-        let rig = real(ServerConfig { picture_budget: size * 6, ..server_config() }, EngineOptions { max_context: 4096, ..seeing(WHOLE) });
+        let rig = real(ServerConfig { picture_budget: size * 12, ..server_config() }, EngineOptions { max_context: 4096, ..seeing(WHOLE) });
         assert_eq!(post(&rig, path, &session(path, 0..4)).await.0, 200);
         let (status, v) = post(&rig, path, &session(path, 0..9)).await;
         assert_eq!(status, 400, "{v}");
-        assert!(why(&v).contains("bytes of files") && why(&v).ends_with("`--vision-request-budget` sets that"), "{v}");
+        assert!(why(&v).contains("bytes of files") && why(&v).ends_with("half of what `--vision-request-budget` sets"), "{v}");
 
         // The context, which is what bounds a session in the end, and the size of a request.
         let rig = real(server_config(), EngineOptions { max_context: 256, ..seeing(WHOLE) });

@@ -1542,7 +1542,7 @@ A PNG file with an alpha channel is laid on white. The orientation that a camera
 |---|---|---|
 | pictures in a request | as many as the context has room for: 93 of the default size in 131,072 tokens | 400 `context_length_exceeded` |
 | of them new ones, which the encoder has to read | `--vision-max-new-pictures`, 100 | 400 `invalid_value` |
-| the files of a request together | `--vision-request-budget`, 512 MiB | 400 `invalid_value` |
+| the files of a request together | half of `--vision-request-budget`, 256 MiB | 400 `invalid_value` |
 | bytes of a file | 10 MiB, and the request within `--max-body-bytes` | 400 `invalid_value`, 413 |
 | pixels of a file | 16,777,216 (4,096 x 4,096); the file says its size before its pixels | 400 `invalid_value` |
 | pictures of all requests that wait or are being read | `--vision-request-budget`, 512 MiB | 429 `memory_full` |
@@ -1559,7 +1559,8 @@ next to nothing:
   files, so a file that comes again is not decoded: 0.7 ms instead of 32.5 ms for one of 1,036 x 1,036 pixels
   `[MEASURED-CPU]`. If the encoder needs its pixels after all, it is decoded then.
 - *Memory:* a request holds the pixels of a new picture, 12 bytes each, as long as half of `--vision-request-budget` is
-  enough for all of them. Of every other picture it holds the file.
+  enough for those of all requests. Of every other picture it holds the file. So a request within the limits always
+  finds room on a server that has no other.
 
 If the state of a conversation is gone, after a restart or because others needed the room, its pictures are looked for
 among the rows that are kept, and the encoder reads the others: all of them count as new then. If there are more than

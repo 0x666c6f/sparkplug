@@ -46,7 +46,7 @@ pub struct VisionArgs {
           value_parser = clap::value_parser!(u32).range(1..))]
     pub vision_max_new_pictures: u32,
     /// With `--vision`: the RAM that the pictures of all requests together may take until the encoder has read them. A
-    /// request whose files are larger than this is refused; one for which others leave no room is told to come again.
+    /// request whose files are larger than half of it is refused; one for which others leave no room is told to come again.
     #[arg(long, env = "SPARKPLUG_VISION_REQUEST_BUDGET", value_name = "SIZE", default_value = "512MiB", value_parser = parse_size)]
     pub vision_request_budget: u64,
 }

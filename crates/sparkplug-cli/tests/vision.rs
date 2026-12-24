@@ -140,7 +140,7 @@ fn the_plan_the_page_and_the_refusals_go_by_the_flags() {
     assert!(status == 400 && answer.contains("read 2 pictures") && answer.contains("`--vision-max-new-pictures`"), "{answer}");
     let small = start(&["--vision-request-budget", "100"]);
     let (status, answer) = http_post(&small.addr, "/v1/chat/completions", &both);
-    assert!(status == 400 && answer.contains("may be 100") && answer.contains("`--vision-request-budget`"), "{answer}");
+    assert!(status == 400 && answer.contains("50 are the most for one") && answer.contains("`--vision-request-budget`"), "{answer}");
 
     // Without the flag nothing of it is there.
     let blind = Server::try_start_on(&m.whole, &["--dashboard"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));

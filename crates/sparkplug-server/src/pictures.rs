@@ -203,11 +203,14 @@ impl Pictures {
         let parts = messages.iter().filter_map(|m| m.get("content")?.as_array()).flatten().filter(|part| is_picture(part));
         // What is wrong with a part is said where it is read.
         let files: Vec<&str> = parts.filter_map(|part| base64_of(part).ok()).collect();
-        let bytes: u64 = files.iter().map(|base64| base64.len() as u64 / 4 * 3).sum();
-        if bytes > self.budget {
+        let padding = |base64: &str| base64.bytes().rev().take(2).filter(|&b| b == b'=').count();
+        let bytes: u64 = files.iter().map(|base64| (base64.len() / 4 * 3).saturating_sub(padding(base64)) as u64).sum();
+        // Pixels take no more than the other half. So a request that is alone always finds room, and one that is told to
+        // come again does not do so in vain.
+        let most = self.budget / 2;
+        if bytes > most {
             let why = format!(
-                "the pictures of this request are {bytes} bytes of files, and those of all requests together may be {}: `--vision-request-budget` sets that",
-                self.budget
+                "the pictures of this request are {bytes} bytes of files, and {most} are the most for one: half of what `--vision-request-budget` sets"
             );
             return refuse(ErrorKind::Malformed, why);
         }
@@ -727,10 +730,19 @@ mod tests {
         assert_eq!(pictures.bytes(), (0, budget));
 
         // A request that could never be served hears that, and does not try again.
-        let small = Pictures::new(SPEC, all - 1, 100);
+        let small = Pictures::new(SPEC, 2 * all - 1, 100);
         let (kind, why) = refusal(small.check(conversation(&files).as_array().unwrap()));
         assert!(kind == ErrorKind::Malformed && why.contains("`--vision-request-budget`"), "{why}");
         assert_eq!(small.check(conversation(&files[..50]).as_array().unwrap()), Ok(()));
+        // And one that is not refused there is not told to come again where nobody else is.
+        for budget in [2 * all, 2 * all + PIXELS] {
+            let enough = Pictures::new(SPEC, budget, 100);
+            assert_eq!(enough.check(conversation(&files).as_array().unwrap()), Ok(()));
+            for _ in 0..2 {
+                let held: Vec<_> = files.iter().map(|file| enough.decode(file).unwrap()).collect();
+                assert!(held.len() == 100 && enough.bytes().0 <= budget);
+            }
+        }
     }
 
     /// Any number of requests at a time.
