@@ -497,6 +497,10 @@ impl Tekken {
         const NONE: u32 = Ranks::NONE;
         let n = piece.len();
         assert!(n < NONE as usize, "a piece of {n} bytes");
+        if let Some(r) = self.inner.rank(piece) {
+            out.push(self.inner.first + r);
+            return;
+        }
         // The part that starts at `s` ends where the next one starts, at `next[s]`; the last ends at `n`.
         let mut next: Vec<u32> = (1..=n as u32).collect();
         let mut prev: Vec<u32> = (0..n as u32).map(|s| s.wrapping_sub(1)).collect();
@@ -678,6 +682,18 @@ mod tests {
         assert_eq!(t.special("<s>"), Some(1));
         assert!(t.is_special(1) && !t.is_special(2));
         assert_eq!(t.vocab_size(), 262);
+    }
+
+    /// A long piece is merged in another way than a short one, and may be a token that no merge comes to all the same.
+    #[test]
+    fn a_piece_that_is_a_token_is_that_token_at_any_length() {
+        for len in [LARGE_PIECE - 1, LARGE_PIECE] {
+            let mut tab = tiny().toktab().clone();
+            tab.bytes.extend(vec![b'x'; len]);
+            tab.offsets.push(tab.bytes.len() as u32);
+            let t = Tekken::from_toktab(tab).unwrap();
+            assert_eq!(enc(&t, &"x".repeat(len)), [260 + 2], "{len} bytes");
+        }
     }
 
     /// The tokenizer of the T-TOK corpus: Tekken's pattern, 256 bytes and 765 merges.

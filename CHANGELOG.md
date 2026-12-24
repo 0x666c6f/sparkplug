@@ -625,6 +625,8 @@ All notable changes to this project are documented in this file. The format is b
   one piece has `{}`, but blanks are no JSON to a client that puts the pieces together.
 - A `$ref` in a schema with an escape such as `%+1` is refused as no reference. A sign was taken for a hexadecimal
   digit, and `%+1` for U+0001.
+- A piece of text of 256 bytes or more that is a token of the vocabulary is encoded as that token, as shorter ones
+  were. It was cut into the tokens that merges come to.
 
 ## [0.1.0] - 2026-12-22
 
