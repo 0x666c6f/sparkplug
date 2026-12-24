@@ -38,9 +38,17 @@ pub fn unmarked(id: TokenId, img: TokenId) -> TokenId {
 /// What tells one picture from another: a cryptographic digest of what the encoder reads, its size and its pixels.
 pub type PictureDigest = [u8; 32];
 
+/// The file of a picture whose digest is known, for the pixels once somebody needs them. It gives the same ones each time.
+pub trait PictureFile: Send + Sync {
+    /// Normalized, `[3, height, width]`, as [`PictureInput::new`] takes them.
+    fn pixels(&self) -> Result<Vec<f32>, String>;
+}
+
 /// One picture as the encoder reads it: normalized pixels, `[3, height, width]`. Two are equal if their digests are.
 pub struct PictureInput {
+    /// Empty while they are in `file`.
     chw: Vec<f32>,
+    file: Option<Arc<dyn PictureFile>>,
     width: u32,
     height: u32,
     digest: PictureDigest,
@@ -78,9 +86,32 @@ impl PictureInput {
             }
             h.update(&bytes[..4 * some.len()]);
         }
-        Ok(PictureInput { chw, width, height, digest: *h.finalize().as_bytes() })
+        Ok(PictureInput { chw, file: None, width, height, digest: *h.finalize().as_bytes() })
     }
 
+    /// A picture that was read before, which had this digest and size, without its 12 bytes a pixel: they stay in
+    /// `file` until somebody asks for [`with_pixels`](PictureInput::with_pixels).
+    pub fn in_file(digest: PictureDigest, (width, height): (u32, u32), file: Arc<dyn PictureFile>) -> Self {
+        PictureInput { chw: vec![], file: Some(file), width, height, digest }
+    }
+
+    /// Whether the pixels have to be read from a file first.
+    pub fn is_in_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// The picture with its pixels. Those from a file are held against the digest: another picture's would be given its
+    /// place in the prefix cache.
+    pub fn with_pixels(self: &Arc<Self>) -> Result<Arc<PictureInput>, String> {
+        let Some(file) = &self.file else { return Ok(self.clone()) };
+        let read = PictureInput::new(file.pixels()?, self.width, self.height)?;
+        if read.digest != self.digest {
+            return Err("the file of a picture gave other pixels than before".into());
+        }
+        Ok(Arc::new(read))
+    }
+
+    /// The pixels, if they are not in a file ([`PictureInput::with_pixels`]).
     pub fn chw(&self) -> &[f32] {
         &self.chw
     }
@@ -255,6 +286,27 @@ mod tests {
         assert!(format!("{base:?}").len() < 60, "{base:?}");
         assert!(PictureInput::new(vec![0.0; 5], 8, 8).is_err());
         assert!(PictureInput::new(vec![], 0, 8).is_err());
+    }
+
+    #[test]
+    fn a_picture_in_a_file_is_the_same_one_and_gives_only_its_own_pixels() {
+        struct Gives(Result<Vec<f32>, String>);
+        impl PictureFile for Gives {
+            fn pixels(&self) -> Result<Vec<f32>, String> {
+                self.0.clone()
+            }
+        }
+        let base = picture(16, 8, 0.5);
+        assert!(!base.is_in_file() && Arc::ptr_eq(&base.with_pixels().unwrap(), &base));
+        let from = |gives: Result<Vec<f32>, String>| Arc::new(PictureInput::in_file(*base.digest(), (16, 8), Arc::new(Gives(gives))));
+        let kept = from(Ok(base.chw().to_vec()));
+        assert!(kept == base && kept.is_in_file() && kept.chw().is_empty());
+        assert_eq!((kept.width(), kept.height(), SPEC.grid(&kept)), (16, 8, Ok((1, 2))));
+        let read = kept.with_pixels().unwrap();
+        assert!(read == base && !read.is_in_file() && read.chw() == base.chw());
+        assert!(from(Ok(vec![0.25; 3 * 16 * 8])).with_pixels().unwrap_err().contains("other pixels"));
+        assert!(from(Ok(vec![0.5; 7])).with_pixels().is_err());
+        assert_eq!(from(Err("gone".into())).with_pixels(), Err("gone".into()));
     }
 
     #[test]

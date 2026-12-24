@@ -123,6 +123,7 @@ impl From<SsdCacheError> for Fail {
 pub fn message_of(e: &EngineError) -> &str {
     match e {
         EngineError::Device(why) | EngineError::Numeric(why) | EngineError::Config(why) | EngineError::Arch(why) | EngineError::OutOfMemory(why) => why,
+        EngineError::TooManyPictures { .. } => "more pictures than --vision-max-new-pictures lets one request have the image encoder read",
         EngineError::Stopped => "the engine has stopped",
     }
 }
@@ -130,7 +131,7 @@ pub fn message_of(e: &EngineError) -> &str {
 impl From<EngineError> for Fail {
     fn from(e: EngineError) -> Fail {
         let code = match &e {
-            EngineError::Config(_) => USAGE,
+            EngineError::Config(_) | EngineError::TooManyPictures { .. } => USAGE,
             // A numeric fault ends its request and not the engine. But whoever hears of it here has asked for nothing else.
             EngineError::Device(_) | EngineError::Numeric(_) => DEVICE_FAULT,
             EngineError::Arch(_) => INVALID_ARTIFACT,

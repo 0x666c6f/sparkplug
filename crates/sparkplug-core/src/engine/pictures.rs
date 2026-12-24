@@ -6,6 +6,11 @@
 //! them into the slot has run, and then the next one may begin.
 //!
 //! What the encoder has made is kept ([`PictureCache`]), and a picture that is there goes into the buffer without it.
+//!
+//! A conversation sends all of its pictures with every turn. Those in the part of the prompt that the slot has cost
+//! nothing here; how many of the others a request may have the encoder read is
+//! [`EngineConfig::max_new_pictures`](super::EngineConfig::max_new_pictures).
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -19,9 +24,15 @@ use crate::arch::{ArchSpec, PictureRows, PrefillPass};
 use crate::backend::{Dev, MemClass};
 use crate::ids::{Position, TokenId};
 use crate::numerics::f32_to_bf16;
-use crate::picture::{put_marks, run_tokens, Marks, Picture};
+use crate::picture::{put_marks, run_tokens, Marks, Picture, PictureDigest};
 use crate::state::CachePolicy;
 use crate::weights::WeightStore;
+
+/// The pictures that the encoder reads for one request at most, if
+/// [`EngineConfig::max_new_pictures`](super::EngineConfig::max_new_pictures) does not say. Of the size that takes the
+/// most tokens by default, 1,406 with the breaks, a context of 131,072 tokens has room for 93: a conversation whose
+/// state was lost, by a restart say, can go on whatever its pictures are.
+pub const DEFAULT_MAX_NEW_PICTURES: u32 = 100;
 
 /// A picture that a prompt waits for: its number among those of the request.
 type Wanted = (RequestId, usize);
@@ -43,6 +54,8 @@ pub(super) struct Desk {
     pub kept: PictureCache,
     /// The encoder had the last turn: a prompt that can be read is next.
     prompts_next: bool,
+    /// Whose picture came last: those behind that request are next.
+    last: Option<RequestId>,
 }
 
 impl Desk {
@@ -55,7 +68,7 @@ impl Desk {
         let counting = backend.alloc(spec.max_tokens as u64 * 4, MemClass::Scratch)?.dev;
         backend.write(counting, &(0..spec.max_tokens).flat_map(u32::to_le_bytes).collect::<Vec<u8>>())?;
         let kept = PictureCache::new(encoder_id(weights), keep);
-        Ok(Desk { spec, marks: Marks::default(), rows, counting, encoding: None, ready: None, waiting: None, kept, prompts_next: false })
+        Ok(Desk { spec, marks: Marks::default(), rows, counting, encoding: None, ready: None, waiting: None, kept, prompts_next: false, last: None })
     }
 
     /// The position behind the last `[IMG]` of `p`.
@@ -92,10 +105,34 @@ impl Desk {
         }
     }
 
-    /// The first of `active` that waits for a picture `such` is true of, and which picture.
+    /// The first of `active` that waits for a picture `such` is true of, and which picture. They take turns: whoever had
+    /// the last one comes after all others, or a request with forty would keep one with a single picture waiting for
+    /// minutes.
     fn first(&self, active: &[Active], such: impl Fn(&Active, usize) -> bool) -> Option<(usize, usize)> {
         let waits = |a: &Active| (a.phase == Phase::Prefill).then(|| self.wanted(a)).flatten().filter(|&n| such(a, n));
-        active.iter().enumerate().find_map(|(i, a)| Some((i, waits(a)?)))
+        let behind = active.iter().position(|a| Some(a.q.id) == self.last).map_or(0, |i| i + 1);
+        (behind..active.len()).chain(0..behind).find_map(|i| Some((i, waits(&active[i])?)))
+    }
+
+    /// Lets go of the pictures of `a` whose rows the slot has: nobody needs their pixels any more. Returns how many
+    /// different ones of the others the encoder would have to read. To be called once, when the prefix is restored.
+    pub fn restored(&self, a: &mut Active) -> u32 {
+        let first = self.wanted(a).unwrap_or(a.q.req.pictures.len());
+        a.q.req.pictures.drain(..first);
+        let new = a.q.req.pictures.iter().filter(|p| !(looks_up(a) && self.kept.has(&p.image)));
+        new.map(|p| p.image.digest()).collect::<HashSet<_>>().len() as u32
+    }
+
+    /// The pictures that prompts have yet to read and may find among the rows that are kept, but for picture `n` of
+    /// request `id`. None if that one is among them itself: then it is worth as much as they are.
+    fn awaited(&self, active: &[Active], (id, n): Wanted, digest: &PictureDigest) -> HashSet<PictureDigest> {
+        let reading = active.iter().filter(|a| a.phase == Phase::Prefill && looks_up(a));
+        let others = reading.flat_map(|a| a.q.req.pictures.iter().enumerate().filter(move |(m, p)| (a.q.id, *m) != (id, n) && a.read < self.end(p)));
+        let awaited: HashSet<_> = others.map(|(_, p)| *p.image.digest()).collect();
+        if awaited.contains(digest) {
+            return HashSet::new();
+        }
+        awaited
     }
 
     /// Rows for the buffer, and whose they are: what the encoder has made meanwhile, or those that are kept of the first
@@ -135,6 +172,14 @@ impl Desk {
     }
 }
 
+/// Refuses a request for which the encoder would have to read more than `most` pictures.
+pub(super) fn may_encode(new: u32, most: u32) -> Result<(), EngineError> {
+    if new > most {
+        return Err(EngineError::TooManyPictures { new, most });
+    }
+    Ok(())
+}
+
 /// Whether the request takes rows that are kept: a cold start (`x_cache: bypass`) is one for its pictures too.
 fn looks_up(a: &Active) -> bool {
     a.q.req.cache != CachePolicy::Bypass
@@ -168,7 +213,7 @@ impl Runner {
         if may_begin {
             if let Some((whose, rows, kept)) = desk.at_hand(active) {
                 self.backend.write(desk.rows, &rows)?;
-                (desk.ready, may_begin) = (Some(whose), kept);
+                (desk.ready, may_begin, desk.last) = (Some(whose), kept, Some(whose.0));
                 sh.stat(|s| s.picture_cache_hits += kept as u64);
             }
         }
@@ -188,10 +233,25 @@ impl Runner {
         let q = &active[i].q;
         let image = &q.req.pictures[n].image;
         if begun.is_none() {
-            self.backend.encode_picture(image)?;
-            desk.encoding = Some((q.id, n));
+            let in_file = image.is_in_file();
+            let image = match image.with_pixels() {
+                Ok(image) => image,
+                Err(why) => {
+                    turn(&active[i]);
+                    let a = active.remove(i);
+                    self.turn_away(sh, a, &EngineError::Config(format!("a picture cannot be read again: {why}")));
+                    return Ok(true);
+                }
+            };
+            self.backend.encode_picture(&image)?;
+            (desk.encoding, desk.last) = (Some((q.id, n)), Some(q.id));
             let missed = desk.kept.is_on() && looks_up(&active[i]);
             sh.stat(|s| s.picture_cache_misses += missed as u64);
+            if in_file && streams {
+                // To read a file took the time of a turn.
+                turn(&active[i]);
+                return Ok(true);
+            }
         }
         let most = self.cfg.max_prefill_rows;
         let done = self.backend.encode_more(if streams { most.min(self.cfg.interleaved_prefill_rows) } else { most })?;
@@ -215,7 +275,8 @@ impl Runner {
         };
         let narrow = Arc::new(narrow);
         if q.req.cache == CachePolicy::UseAndStore {
-            desk.kept.put(image, narrow.clone());
+            let awaited = desk.awaited(active, (q.id, n), image.digest());
+            desk.kept.put(image, narrow.clone(), |other| awaited.contains(other));
             sh.stat(|s| s.picture_cache_bytes = desk.kept.held());
         }
         // Another prompt may still read the rows of a picture that was kept.

@@ -8,6 +8,7 @@ use std::time::Instant;
 use smallvec::SmallVec;
 
 use super::grow::starved;
+use super::pictures::may_encode;
 use super::prefill::{pass_rows, Reading};
 use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
@@ -226,6 +227,11 @@ impl Runner {
                     let a = active.remove(i);
                     self.starve(sh, a, &e);
                 }
+                Err(Stop::Fatal(e @ EngineError::TooManyPictures { .. })) => {
+                    i -= 1;
+                    let a = active.remove(i);
+                    self.turn_away(sh, a, &e);
+                }
                 Err(Stop::Fatal(e)) => return Err(e),
             }
         }
@@ -291,6 +297,9 @@ impl Runner {
         sh.tel.span(SpanKind::Restore, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [restored, a.tr.shared_prefix, l, note.pack()]);
         self.publish_state(sh);
         a.check(sh)?;
+        if let Some(desk) = &self.desk {
+            may_encode(desk.restored(a), self.cfg.max_new_pictures)?;
+        }
         a.state(sh, RequestState::Prefilling);
         a.phase = Phase::Prefill;
         if a.prefill_left() == 0 {
