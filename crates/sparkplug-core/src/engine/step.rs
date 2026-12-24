@@ -562,7 +562,7 @@ impl Runner {
         let outputs = bound.outputs();
         let desk = match backend.pictures() {
             Some(_) if !bound.takes_pictures() => return Err(EngineError::Config(format!("{} takes no pictures", spec.name))),
-            Some(pictures) => Some(Desk::open(pictures, &spec, backend.as_mut())?),
+            Some(pictures) => Some(Desk::open(pictures, &spec, weights.as_ref(), cfg.picture_cache, backend.as_mut())?),
             None => None,
         };
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
@@ -1500,6 +1500,11 @@ impl Runner {
     /// whether there have been too many of these lately ([`Faults`]).
     pub(super) fn isolate(&mut self, sh: &Shared, mut a: Active) -> bool {
         self.vacate(sh, &mut a, Outcome::Faulted);
+        if let Some(desk) = &mut self.desk {
+            // Nor from the rows of a picture that it may have read.
+            desk.kept.clear();
+            sh.stat(|s| s.picture_cache_bytes = 0);
+        }
         sh.count_numeric_fault();
         self.fail(sh, &a, &numeric_fault());
         self.faults.one_too_many(a.t_admit, Instant::now())

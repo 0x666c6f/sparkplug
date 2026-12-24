@@ -13,7 +13,7 @@ use sparkplug_format::convert::vision::{config, roles};
 use sparkplug_format::reader::MmapStore;
 use sparkplug_format::tables::SectionKind;
 
-use crate::cli::boolean;
+use crate::cli::{boolean, parse_size};
 use crate::fail::{Fail, Result, INVALID_ARTIFACT};
 
 /// Pixels of the largest picture that is encoded as it comes unless `--vision-max-pixels` says otherwise: 1,036 by
@@ -32,6 +32,11 @@ pub struct VisionArgs {
     /// the scratch memory grow with it.
     #[arg(long, env = "SPARKPLUG_VISION_MAX_PIXELS", value_name = "PIXELS", default_value_t = DEFAULT_MAX_PIXELS)]
     pub vision_max_pixels: u32,
+    /// With `--vision`: keep what the encoder makes of the pictures seen last in this much RAM, so that another question
+    /// about one of them does not have it encoded again; 0 keeps nothing. A picture takes 6 KiB for each image token,
+    /// 8 MiB at the default --vision-max-pixels: the default holds 31 of these.
+    #[arg(long, env = "SPARKPLUG_VISION_CACHE_BUDGET", value_name = "SIZE", default_value = "256MiB", value_parser = parse_size)]
+    pub vision_cache_budget: u64,
 }
 
 impl VisionArgs {
@@ -69,12 +74,13 @@ impl VisionArgs {
         Ok(())
     }
 
-    /// What the encoder takes of the machine's memory: with it the rows of a picture on their way into the prompt, and
-    /// the numbers they are taken by.
+    /// What the encoder takes of the machine's memory: with it the rows of a picture on their way into the prompt, the
+    /// numbers they are taken by, and the budget for the rows that are kept.
     pub fn memory(&self, store: &MmapStore) -> u64 {
         let Ok(Some((cfg, max_patches))) = self.encoder(store) else { return 0 };
         let spec = PictureSpec::of(&cfg, max_patches);
-        VisionMemory::of(&cfg, max_patches).total() + spec.max_tokens as u64 * (2 * spec.width as u64 + 4)
+        let encoder = VisionMemory::of(&cfg, max_patches).total() + spec.max_tokens as u64 * (2 * spec.width as u64 + 4);
+        encoder.saturating_add(self.vision_cache_budget)
     }
 
     /// Opens the encoder with `open`, which asks for the tensors one by one. Each is held against its checksum.
@@ -108,5 +114,28 @@ impl VisionArgs {
             let weights = VisionEncoderWeights::of(cfg, tensors).map_err(BackendError::Invalid)?;
             backend.open_pictures(*cfg, weights, max_patches)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The words of the help and of the engine's constant: what a picture of the default size takes, and how many the
+    /// default holds.
+    #[test]
+    fn the_default_budget_is_the_engines_and_holds_what_the_help_says() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            vision: VisionArgs,
+        }
+        let vision = <Cli as clap::Parser>::parse_from(["x"]).vision;
+        assert_eq!(vision.vision_cache_budget, sparkplug_core::engine::DEFAULT_PICTURE_CACHE);
+        let cfg = VisionEncoderConfig::nemochonk_nano();
+        let rows = |pixels: usize| (pixels / 28 / 28) as u64 * 2 * cfg.text_hidden_size as u64;
+        let default = rows(DEFAULT_MAX_PIXELS as usize);
+        assert_eq!((default, default >> 20, vision.vision_cache_budget / default), (8_411_136, 8, 31));
+        assert_eq!(vision.vision_cache_budget / rows(cfg.max_image_size.pow(2)), 14);
     }
 }

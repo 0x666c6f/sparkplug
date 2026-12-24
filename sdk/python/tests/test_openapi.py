@@ -317,7 +317,7 @@ RULES = (
     "Tool reference '.*' not found in available tools",
     # The tiny model of the tests has no image encoder, and the file describes pictures for a server that has one.
     "image(_url)? content parts are not served: text only",
-    'is of type "image": the model is served for text only',
+    'is of type "(input_)?image": the model is served for text only',
 )
 
 

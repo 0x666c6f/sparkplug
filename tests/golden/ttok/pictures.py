@@ -30,8 +30,19 @@ def picture(width, height):
     return {"type": "picture", "size": [width, height]}
 
 
+def called(*ids):
+    """The assistant calls a tool, once for each id."""
+    function = {"name": "look", "arguments": "{}"}
+    return {"role": "assistant", "tool_calls": [{"id": id, "type": "function", "function": function} for id in ids]}
+
+
+def result(id, *parts):
+    return {**user(*parts), "role": "tool", "tool_call_id": id}
+
+
 SMALL, WIDE, TALL = picture(8, 8), picture(40, 16), picture(16, 24)
 ANSWER = {"role": "assistant", "content": "A cat."}
+ASK = {"role": "user", "content": "Look at the chart."}
 CASES = [
     ("picture-text", [user(WIDE, "What is this?")]),
     ("text-picture", [user("What is this?", WIDE)]),
@@ -55,6 +66,16 @@ CASES = [
     ("rounded-up-to-whole-tokens", [user(picture(9, 17), "?")]),
     ("one-pixel", [user(picture(1, 1), "?")]),
     ("very-long", [user(picture(1000, 3), "?")]),
+    ("tool-picture", [ASK, called("call00001"), result("call00001", WIDE)]),
+    ("tool-text-picture", [ASK, called("call00001"), result("call00001", "chart.png", WIDE)]),
+    ("tool-picture-text", [ASK, called("call00001"), result("call00001", WIDE, "chart.png")]),
+    ("tool-text-text-picture", [ASK, called("call00001"), result("call00001", "One ", "file:", WIDE)]),
+    ("tool-text-picture-text", [ASK, called("call00001"), result("call00001", "One:", WIDE, "and no other")]),
+    ("tool-text-picture-picture", [ASK, called("call00001"), result("call00001", "Two:", WIDE, SMALL)]),
+    ("tool-empty-text-picture", [ASK, called("call00001"), result("call00001", "", WIDE)]),
+    ("two-tools-with-pictures", [ASK, called("call00001", "call00002"), result("call00002", "b", TALL), result("call00001", "a", WIDE)]),
+    ("tool-picture-then-the-user", [ASK, called("call00001"), result("call00001", WIDE), user("Like this?", SMALL)]),
+    ("tool-picture-then-an-answer", [user(SMALL, "Another?"), called("call00001"), result("call00001", TALL), ANSWER, ASK]),
     ("picture-in-the-system-prompt-refused", [{"role": "system", "content": [WIDE]}, user("hi")]),
     ("picture-of-the-assistant-refused", [user("hi"), {"role": "assistant", "content": [WIDE]}, user("hi")]),
 ]
@@ -64,7 +85,7 @@ def sent(content):
     """The content as a client sends it."""
     from PIL import Image
 
-    if isinstance(content, str):
+    if content is None or isinstance(content, str):
         return content
     parts = []
     for part in content:
@@ -93,7 +114,7 @@ def rendered():
     lines = []
     for name, messages in CASES:
         line = {"id": name, "messages": messages}
-        request = {"messages": [{**message, "content": sent(message["content"])} for message in messages]}
+        request = {"messages": [{**message, "content": sent(message.get("content"))} for message in messages]}
         try:
             line["tokens"] = tokenizer.encode_chat_completion(
                 ChatCompletionRequest.from_openai(**request), media_encoding_policy=MediaEncodingPolicy.TOKENIZED

@@ -73,18 +73,25 @@ fn an_encoder_that_was_added_is_the_one_that_is_written_with_the_model() {
     assert!(whole > plain && added > plain);
     // The provenance of the two files differs; what they say about the pictures does not.
     // With one slot, so that every picture comes to the place of the one before.
-    let serve = |artifact: &PathBuf| {
-        Server::try_start_on(artifact, &["--vision", "--slots", "1", "--max-concurrency", "1"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"))
+    let serve = |artifact: &PathBuf, budget: &str| {
+        let flags = ["--vision", "--vision-cache-budget", budget, "--slots", "1", "--max-concurrency", "1"];
+        Server::try_start_on(artifact, &flags).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"))
     };
-    let (one, other) = (serve(&m.whole), serve(&m.added));
+    // The second has every picture encoded, however often it comes.
+    let (one, other) = (serve(&m.whole, "1MiB"), serve(&m.added, "0"));
     let answers = [0, 1].map(|picture| choice(&one, picture));
     assert_eq!(answers, [0, 1].map(|picture| choice(&other, picture)));
     assert_ne!(answers[0], answers[1], "two pictures of one size");
     // The first again, right behind the second in the same place.
-    assert_eq!(choice(&one, 0), answers[0]);
-    let page = one.get("/metrics").1;
-    assert!(metric(&page, "sparkplug_memory_plan_bytes{part=\"vision\"}").unwrap() > 0.0, "{page}");
-    assert_eq!(metric(&page, "sparkplug_pictures_encoded_total"), Some(3.0));
+    assert_eq!([choice(&one, 0), choice(&other, 0)], [answers[0].clone(), answers[0].clone()]);
+    let pages = [&one, &other].map(|srv| srv.get("/metrics").1);
+    let of = |name: &str| pages.each_ref().map(|page| metric(page, &format!("sparkplug_{name}")).unwrap_or_else(|| panic!("no {name}: {page}")));
+    assert_eq!(of("pictures_encoded_total"), [2.0, 3.0]);
+    assert_eq!((of("picture_cache_hits_total"), of("picture_cache_misses_total")), ([1.0, 0.0], [2.0, 0.0]));
+    // Four rows of BF16 for each of the two.
+    assert_eq!(of("picture_cache_bytes"), [(2 * 4 * 2 * sparkplug_format::fixture::D) as f64, 0.0]);
+    let plan = of("memory_plan_bytes{part=\"vision\"}");
+    assert!(plan[1] > 0.0 && plan[0] - plan[1] == (1 << 20) as f64, "the budget is in the plan: {plan:?}");
 }
 
 #[test]

@@ -82,6 +82,7 @@ sparkplug/
     │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer                    chat.rs  # prompts without tools
     │       ├── engine/              # mod.rs fifo.rs admit.rs request.rs prefix.rs prefill.rs batch.rs k.rs costs.rs
     │       │                        # draft.rs window.rs constraint.rs dictation.rs step.rs host.rs workers.rs fault.rs metrics.rs pictures.rs
+    │       │                        # picture_cache.rs
     │       ├── telemetry/           # the span ring, histograms, the JSONL sink
     │       ├── reference/           # ReferenceBackend: k01.rs … k16.rs tree.rs v3/ guard.rs
     │       └── testing.rs           # adapters that watch or disturb a real one

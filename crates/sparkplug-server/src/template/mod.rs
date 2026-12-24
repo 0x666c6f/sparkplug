@@ -346,10 +346,7 @@ impl MistralV15 {
                         }
                     }
                     out.special("[INST]");
-                    match picture_first(content) {
-                        Some(content) => content_segments(&mut out, &content, false),
-                        None => content_segments(&mut out, content, false),
-                    }
+                    content_segments(&mut out, picture_first(content).as_ref().unwrap_or(content), false);
                     out.special("[/INST]");
                 }
                 Agg::Assistant { content, tool_calls, prefix } => {
@@ -367,7 +364,7 @@ impl MistralV15 {
                 }
                 Agg::Tool { content, .. } => {
                     out.special("[TOOL_RESULTS]");
-                    content_segments(&mut out, content, false);
+                    content_segments(&mut out, picture_first(content).as_ref().unwrap_or(content), false);
                     out.special("[/TOOL_RESULTS]");
                 }
             }

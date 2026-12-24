@@ -213,6 +213,14 @@ All notable changes to this project are documented in this file. The format is b
 - `sparkplug convert --vision` writes the image encoder into the artifact, and `--base FILE --vision-from DIR` adds it to
   an artifact that is there. Without them an artifact has the bytes it always had
   ([docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) §4.7).
+- With `--vision`, another question about a recent picture does not encode it again. What the encoder made of it is
+  kept in host memory, up to `--vision-cache-budget`, 256 MiB unless said otherwise, which is 31 pictures of the
+  default size. Several requests that bring the same new picture at once have it encoded once.
+  `picture_cache_hits_total`, `picture_cache_misses_total` and `picture_cache_bytes` in `/metrics` say what that
+  brings ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.16).
+- With `--vision`, pictures in the results of tools, in `/v1/messages`, `/v1/responses` and `/v1/chat/completions`,
+  and `input_image` in `/v1/responses`. So the model sees a picture file that Claude Code reads, one that Codex looks
+  at with `view_image`, and one that is attached with `codex exec -i`.
 
 ### Changed
 

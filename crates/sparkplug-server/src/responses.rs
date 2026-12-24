@@ -16,7 +16,7 @@ use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
 use crate::prompt::Prompt;
 use crate::response_format::{hold, is_held};
-use crate::schema::{article, conversation, unanswered, Common, Fields, Limits, NATIVE_FIELDS};
+use crate::schema::{article, conversation, unanswered, Common, Fields, NATIVE_FIELDS};
 use crate::template::is_media;
 use crate::template::pyjson::Value;
 use crate::AppState;
@@ -377,13 +377,34 @@ fn texts(name: &str, parts: Vec<Value>) -> Result<Vec<Value>, ApiError> {
     parts.into_iter().enumerate().map(|(i, part)| text_of(&format!("{name}[{i}]"), part)).collect()
 }
 
-/// A content: a text, or a list of parts, as a message of a chat has them.
-fn content(item: &mut Fields, name: &str) -> Result<Value, ApiError> {
+/// A picture as a part of the content of a chat message. Its `detail` says nothing to an encoder that has one way to
+/// look.
+fn picture(place: &str, part: Value) -> Result<Value, ApiError> {
+    let Value::Object(members) = part else { return invalid(format!("`{place}` must be an object, not {}", article(&part))) };
+    let mut part = Fields::of(members);
+    match (part.take("image_url"), part.get("file_id")) {
+        (Some(url @ Value::Str(_)), _) => Ok(object([("type", string("image_url")), ("image_url", url)])),
+        (None, Some(_)) => {
+            let message = format!("`{place}` has a `file_id`: a picture has to come with the request, as a `data:` URL in base64; this server keeps no files");
+            Err(ApiError::unsupported_content("input", message))
+        }
+        _ => invalid(format!("`{place}.image_url` must be a string")),
+    }
+}
+
+/// A content: a text, or a list of parts, as a message of a chat has them. `pictures`: some of them may be one.
+fn content(item: &mut Fields, name: &str, pictures: bool) -> Result<Value, ApiError> {
     match item.take(name) {
         Some(text @ Value::Str(_)) => Ok(text),
         Some(Value::Array(parts)) => {
-            let texts = texts(name, parts)?;
-            Ok(Value::Array(texts.into_iter().map(|text| object([("type", string("text")), ("text", text)])).collect()))
+            let part = |(i, part): (usize, Value)| {
+                let place = format!("{name}[{i}]");
+                match part.get("type").and_then(Value::as_str) {
+                    Some("input_image") if pictures => picture(&place, part),
+                    _ => Ok(object([("type", string("text")), ("text", text_of(&place, part)?)])),
+                }
+            };
+            Ok(Value::Array(parts.into_iter().enumerate().map(part).collect::<Result<_, _>>()?))
         }
         Some(other) => invalid(format!("`{name}` must be a string or an array of parts, not {}", article(&other))),
         None => invalid(format!("`{name}` is required")),
@@ -433,6 +454,8 @@ struct Messages {
     turn: AssistantTurn,
     /// Whether the last item is one the assistant did not get to the end of.
     unfinished: bool,
+    /// The model is served with its image encoder.
+    pictures: bool,
 }
 
 impl Messages {
@@ -482,12 +505,15 @@ impl Messages {
             None | Some("message") => {
                 let role = item.string("role")?.unwrap_or_default().to_owned();
                 match role.as_str() {
-                    "user" | "system" | "developer" => self.push(&role, content(&mut item, "content")?),
+                    "user" | "system" | "developer" => {
+                        let pictures = self.pictures && role == "user";
+                        self.push(&role, content(&mut item, "content", pictures)?);
+                    }
                     "assistant" => {
                         if self.turn.content.is_some() || !self.turn.calls.is_empty() {
                             self.end_turn(false);
                         }
-                        self.turn.content = Some(content(&mut item, "content")?);
+                        self.turn.content = Some(content(&mut item, "content", false)?);
                         self.unfinished = unfinished;
                     }
                     _ => return invalid("the `role` of a message must be \"user\", \"assistant\", \"system\" or \"developer\""),
@@ -519,7 +545,7 @@ impl Messages {
                     }
                     None => return invalid("`call_id` is required, or the `name` of a function that ran without a call"),
                 };
-                let output = content(&mut item, "output")?;
+                let output = content(&mut item, "output", self.pictures)?;
                 self.end_turn(false);
                 self.done.push(object([("role", string("tool")), ("tool_call_id", id), ("content", output)]));
             }
@@ -533,8 +559,8 @@ impl Messages {
 }
 
 /// `instructions` and `input` as the messages of a chat.
-fn messages(body: &mut Fields) -> Result<Messages, ApiError> {
-    let mut messages = Messages::default();
+fn messages(body: &mut Fields, pictures: bool) -> Result<Messages, ApiError> {
+    let mut messages = Messages { pictures, ..Messages::default() };
     if let Some(text) = body.string("instructions")?.filter(|text| !text.is_empty()) {
         messages.push("system", string(text));
     }
@@ -793,8 +819,7 @@ fn shortest(x: f32) -> Json {
 }
 
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
-    // This endpoint has no pictures.
-    let limits = Limits { pictures: None, ..s.limits() };
+    let limits = s.limits();
     let mut body = Fields::read(body)?;
     let common = Common::read(&body, &limits, &[RESPONSE_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
     // What it takes is always said; the field only has to be what it should be.
@@ -807,7 +832,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
 
     // The chat.
     let mut fields = vec![];
-    let mut messages = messages(&mut body)?;
+    let mut messages = messages(&mut body, limits.pictures.is_some())?;
     if messages.unfinished && limits.grammar.is_some() {
         let message = "the last item is not complete, and the chat format of this model has no message that the model continues";
         return Err(ApiError::unsupported_parameter("input", message));
@@ -833,9 +858,9 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
-    let Prompt { tokens, start, markup, .. } = rendered;
+    let Prompt { tokens, pictures, start, markup } = rendered;
 
-    let generate = GenerateRequest { constraint, ..s.generate(tokens, budget, logprobs, &common) };
+    let generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, budget, logprobs, &common) };
     let p = &generate.sampling;
     for (name, value) in
         [("temperature", p.temperature), ("top_p", p.top_p), ("presence_penalty", p.presence_penalty), ("frequency_penalty", p.frequency_penalty)]

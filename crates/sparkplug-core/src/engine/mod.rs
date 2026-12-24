@@ -18,6 +18,7 @@ mod grow;
 mod host;
 pub mod k;
 mod metrics;
+mod picture_cache;
 mod pictures;
 mod prefill;
 mod prefix;
@@ -41,6 +42,7 @@ pub use dictation::Dictation;
 pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, Predicted, Proposal, MAX_PROPOSALS};
 pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
+pub use picture_cache::DEFAULT_PICTURE_CACHE;
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
 pub use step::control_bytes;
@@ -192,6 +194,10 @@ pub struct EngineConfig {
     /// The CPUs the engine thread runs on (`--cpu-affinity`). `None` leaves it those of the thread that
     /// opens the engine. The tokens are the same either way.
     pub engine_cpus: Option<CpuSet>,
+    /// Bytes of host memory for the rows of pictures that the image encoder has read, for the next prompt with one of
+    /// them (`--vision-cache-budget`). 0 keeps none, and an engine without an encoder has none. The tokens are the same
+    /// either way.
+    pub picture_cache: u64,
 }
 
 impl EngineConfig {
@@ -227,6 +233,7 @@ impl Default for EngineConfig {
             w2_columns: true,
             dual_stream: true,
             engine_cpus: None,
+            picture_cache: DEFAULT_PICTURE_CACHE,
         }
     }
 }

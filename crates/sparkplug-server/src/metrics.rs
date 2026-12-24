@@ -243,10 +243,14 @@ pub fn render(s: &AppState) -> String {
     if s.engine().info().pictures.is_some() {
         p.counter(
             "pictures_encoded_total",
-            "Pictures that the image encoder has read (--vision). One in the prefix cache is not read again.",
+            "Pictures that the image encoder has read (--vision). One in the prefix cache or the picture cache is not read again.",
             st.pictures_encoded,
         );
         p.counter("picture_turns_total", "Turns of the engine in which the image encoder ran.", st.picture_turns);
+        let hits = "Pictures that a prompt needed and whose rows were kept from an earlier one (--vision-cache-budget).";
+        p.counter("picture_cache_hits_total", hits, st.picture_cache_hits);
+        p.counter("picture_cache_misses_total", "Pictures that a prompt needed and whose rows were not kept.", st.picture_cache_misses);
+        p.gauge("picture_cache_bytes", "Rows of pictures that are kept now, in host memory.", st.picture_cache_bytes);
     }
     let memory = |of: fn(&guard::Memory) -> u64| s.guard().memory().map_or(0, of);
     p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));
