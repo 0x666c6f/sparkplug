@@ -272,6 +272,11 @@ fn chat_body(rng: &mut Rng) -> J {
                 });
                 let calls = calls.collect();
                 messages.push(object(vec![("role", raw(json!("assistant"))), ("content", raw(Value::Null)), ("tool_calls", J::Array(calls))]));
+                // Calls that got no results, and what the assistant said behind them.
+                if rng.one_in(5) {
+                    messages.push(object(vec![("role", raw(json!("assistant"))), ("content", content(rng))]));
+                    continue;
+                }
                 for id in ids {
                     messages.push(object(vec![("role", raw(json!("tool"))), ("tool_call_id", raw(id)), ("content", content(rng))]));
                 }
@@ -365,11 +370,24 @@ fn message_body(rng: &mut Rng) -> J {
                 let id = raw(json!(format!("toolu_{turn}")));
                 let input = raw(rng.pick(&[json!({}), json!({"city": "Kyiv"}), json!({"n": [1.5, null, {"a": "é"}]})]).clone());
                 let call = object(vec![("type", raw(json!("tool_use"))), ("id", id.clone()), ("name", raw(json!(rng.pick(&TOOL_NAMES)))), ("input", input)]);
+                // A call that got no result, and what the assistant said behind it: in the same message, or in one more.
+                if rng.one_in(5) {
+                    let thought = object(vec![("type", raw(json!("thinking"))), ("thinking", text(rng)), ("signature", raw(json!("s")))]);
+                    let parts = if rng.one_in(2) { vec![vec![call, thought, block(rng)]] } else { vec![vec![call], vec![block(rng)]] };
+                    messages.extend(parts.into_iter().map(|blocks| object(vec![("role", raw(json!("assistant"))), ("content", J::Array(blocks))])));
+                    continue;
+                }
                 messages.push(object(vec![("role", raw(json!("assistant"))), ("content", J::Array(vec![call]))]));
                 let mut result = vec![("type", raw(json!("tool_result"))), ("tool_use_id", id)];
-                match rng.below(3) {
+                match rng.below(4) {
                     0 => {}
                     1 => result.push(("content", text(rng))),
+                    // What a search for tools finds: some that the request has, and some that it does not.
+                    2 => {
+                        let found = |rng: &mut Rng| raw(json!({"type": "tool_reference", "tool_name": rng.pick(&TOOL_NAMES)}));
+                        let found = (0..1 + rng.below(2)).map(|_| if rng.one_in(4) { block(rng) } else { found(rng) });
+                        result.push(("content", J::Array(found.collect())));
+                    }
                     _ => result.extend([("content", blocks(rng, 0)), ("is_error", raw(json!(rng.one_in(2))))]),
                 }
                 messages.push(object(vec![("role", raw(json!("user"))), ("content", J::Array(vec![object(result)]))]));
@@ -377,7 +395,13 @@ fn message_body(rng: &mut Rng) -> J {
         }
     }
     let tools = (0..1 + rng.below(3)).map(|_| {
-        object(vec![("name", raw(json!(rng.pick(&TOOL_NAMES)))), ("description", text(rng)), ("input_schema", raw(schema(rng))), ("strict", raw(json!(false)))])
+        object(vec![
+            ("name", raw(json!(rng.pick(&TOOL_NAMES)))),
+            ("description", text(rng)),
+            ("input_schema", raw(schema(rng))),
+            ("strict", raw(json!(false))),
+            ("defer_loading", raw(json!(rng.one_in(4)))),
+        ])
     });
     let tools: Vec<J> = tools.collect();
     let choice = [json!({"type": "auto"}), json!({"type": "any"}), json!({"type": "none"}), json!({"type": "tool", "name": rng.pick(&TOOL_NAMES)})];
