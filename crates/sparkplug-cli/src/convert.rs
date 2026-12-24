@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use sparkplug_core::ids::RecipeId;
 use sparkplug_eagle3::{FcFormat, GraftError, GraftOptions};
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
+use sparkplug_format::convert::vision::{self, AddVision};
 use sparkplug_format::convert::{stage, Staged};
 use sparkplug_format::{dry_run, verify_with_drafter, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
@@ -42,13 +43,15 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     if a.eagle3.is_some() {
         return graft(&a);
     }
+    if a.vision_from.is_some() {
+        return add_vision(&a);
+    }
     if a.json && !a.dry_run {
         return Err(Fail::usage("--json is for --inspect, --dry-run and --eagle3: a conversion says in words what it wrote"));
     }
-    let ckpt = a
-        .from_safetensors
-        .clone()
-        .ok_or_else(|| Fail::usage("convert needs --from-safetensors DIR, --base FILE --eagle3 FILE, or --verify / --inspect FILE"))?;
+    let ckpt = a.from_safetensors.clone().ok_or_else(|| {
+        Fail::usage("convert needs --from-safetensors DIR, --base FILE --eagle3 FILE, --base FILE --vision-from DIR, or --verify / --inspect FILE")
+    })?;
     let out = a.output.clone().ok_or_else(|| Fail::usage("convert needs -o/--output FILE.splug"))?;
     if out.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(Fail::usage(format!("output {} must end in .splug", out.display())));
@@ -70,6 +73,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     o.threads = a.threads;
     o.reproducible = a.reproducible;
     o.q2_screen = !a.no_q2_screen;
+    o.vision = a.vision;
     o.git_sha = env!("SPARKPLUG_GIT_SHA").into();
     (o.force, o.verify) = (a.force, !a.no_verify);
     if a.dry_run {
@@ -174,6 +178,34 @@ fn graft(a: &ConvertArgs) -> Result<u8> {
     text += &format!("wrote {} ({} bytes; convert {convert:.2} s, write {write:.2} s, verify {verify:.2} s)\n", out.display(), r.plan.file_bytes);
     let hex = sparkplug_format::checksum::hex;
     text += &format!("payload_blake3 {} (base {})\n", hex(&r.payload_blake3), hex(&r.base_payload_blake3));
+    if let Some(v) = &r.verify {
+        text += &format!("verified: {} tensors, {} sections, {} bytes read\n", v.tensors, v.sections, v.bytes_read);
+    }
+    print(text)?;
+    Ok(OK)
+}
+
+/// `--base FILE.splug --vision-from DIR`: the base with the image encoder's section behind its own.
+fn add_vision(a: &ConvertArgs) -> Result<u8> {
+    let (Some(base), Some(checkpoint)) = (&a.base, &a.vision_from) else { return Err(Fail::usage("--vision-from needs --base FILE.splug")) };
+    let output = a.output.clone().ok_or_else(|| Fail::usage("convert --vision-from needs -o/--output FILE.splug"))?;
+    if output.extension().and_then(|e| e.to_str()) != Some("splug") {
+        return Err(Fail::usage(format!("output {} must end in .splug", output.display())));
+    }
+    clean_up_when_interrupted(&output);
+    let r = vision::add(&AddVision {
+        base: base.clone(),
+        checkpoint: checkpoint.clone(),
+        output,
+        threads: a.threads,
+        force: a.force,
+        verify: !a.no_verify,
+        reproducible: a.reproducible,
+        git_sha: env!("SPARKPLUG_GIT_SHA").into(),
+    })?;
+    let mut text =
+        format!("wrote {} ({} bytes, {} tensors, {} of them the image encoder's)\n", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
+    text += &format!("payload_blake3 {}\n", sparkplug_format::checksum::hex(&r.payload_blake3));
     if let Some(v) = &r.verify {
         text += &format!("verified: {} tensors, {} sections, {} bytes read\n", v.tensors, v.sections, v.bytes_read);
     }

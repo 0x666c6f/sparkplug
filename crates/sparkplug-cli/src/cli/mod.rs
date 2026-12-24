@@ -95,7 +95,7 @@ pub enum Command {
 /// How a boolean flag reads its variable: `1`/`0` as well as `true`/`false` (API_AND_CLI.md §1.1),
 /// `yes`/`no` and `on`/`off`. Every boolean with an `env` needs it: clap's own parser for a plain
 /// `bool` knows `true` and `false` alone, and exits 2 on the `1` of an environment file.
-fn boolean() -> clap::builder::BoolishValueParser {
+pub(crate) fn boolean() -> clap::builder::BoolishValueParser {
     clap::builder::BoolishValueParser::new()
 }
 
@@ -197,7 +197,7 @@ mod tests {
         }
     }
 
-    /// A flag that another command shares with `serve` has its variable (API_AND_CLI.md §1.1). These differ: three
+    /// A flag that another command shares with `serve` has its variable (API_AND_CLI.md §1.1). These differ: four
     /// have only the name in common with one of `serve`, `bench` wants its artifact typed, and `--k` is its own.
     #[test]
     fn the_flags_of_the_other_commands_have_the_variables_of_serve() {
@@ -222,6 +222,7 @@ mod tests {
             ("bench", "max-concurrency", None),
             ("bench", "checkpoint-budget", None),
             ("convert", "drafter", None),
+            ("convert", "vision", None),
         ];
         assert_eq!(differ, want);
     }

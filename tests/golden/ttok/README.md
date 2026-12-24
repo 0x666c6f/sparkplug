@@ -15,6 +15,8 @@ renderer (`sparkplug_server::template`) and tokenizer (`sparkplug_format::tekken
 | `numbers.jsonl` | JSON number literals and `json.dumps(json.loads(literal))`: tool-call arguments go through that. |
 | `long.jsonl` | Long texts (up to 3 MB) as `(string, repetitions)` parts with, per tokenizer, the number of ids, their CRC-32 (ids as little-endian `u32`) and both ends. Two texts the reference cannot encode carry its error instead. |
 | `tekken_mini.json` | A small Tekken v15 tokenizer: 765 regular tokens (the 256 bytes, and 509 merges trained on the case texts), with the model's split pattern, 1,000 special tokens and settings builder. It makes the id checks hermetic. |
+| `pictures.py` | The conversations with pictures. Renders them and writes the file below. |
+| `pictures.jsonl` | One of them per line, each picture as its size, with the ids of `tekken_mini.json` or the exception. The encoder has the shape of the tiny fixture's. |
 | `manifest.json` | Versions of the reference, hash and size of the model's `tekken.json`, counts, hashes of the fixtures. |
 
 A line of `corpus.jsonl`:
@@ -53,6 +55,7 @@ PY=/path/to/venv/bin/python   # a Python that has mistral_common
 $PY -I -B tests/golden/ttok/generate.py                      # rewrite the fixtures
 $PY -I -B tests/golden/ttok/generate.py --check              # verify they are reproduced byte for byte
 $PY -I -B tests/golden/ttok/generate.py --check --mini-only  # the same without the model's tekken.json
+$PY -I -B tests/golden/ttok/pictures.py [--check]            # the prompts with pictures; needs mistral_common's `image` extra
 ```
 
 `--mini-only` compares everything but the ids that the model's tokenizer gives. For these it looks only whether

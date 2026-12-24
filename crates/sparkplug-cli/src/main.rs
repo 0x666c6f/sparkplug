@@ -22,6 +22,7 @@ mod run;
 mod selfcheck;
 mod serve;
 mod startup;
+mod vision;
 mod wire;
 
 use std::io::IsTerminal;

@@ -29,9 +29,11 @@ use std::collections::BTreeMap;
 use crate::backend::*;
 use crate::backend_v3::{OwnedV3, V3Call, V3Op};
 use crate::error::BackendError;
+use crate::picture::{PictureInput, PictureSpec};
 use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 pub use mem::Mem;
+use vision::{VisionEncoderConfig, VisionEncoderWeights, VisionImageInput};
 
 /// A recorded operation of a reference "graph".
 #[derive(Debug, Clone)]
@@ -71,6 +73,18 @@ pub struct ReferenceBackend {
     recording: Option<Vec<Op>>,
     graphs: Vec<Vec<Op>>,
     launches: BTreeMap<&'static str, u64>,
+    encoder: Option<Box<Encoder>>,
+}
+
+/// The image encoder of [`ReferenceBackend::open_pictures`].
+struct Encoder {
+    cfg: VisionEncoderConfig,
+    weights: VisionEncoderWeights,
+    spec: PictureSpec,
+    /// Where the rows of a picture go.
+    out: Dev,
+    /// The picture under way, and the calls of [`Backend::encode_more`] it still takes: one for each layer.
+    under_way: Option<(VisionImageInput, usize)>,
 }
 
 impl Default for ReferenceBackend {
@@ -95,7 +109,17 @@ impl ReferenceBackend {
             recording: None,
             graphs: vec![],
             launches: BTreeMap::new(),
+            encoder: None,
         }
+    }
+
+    /// Opens an image encoder for pictures of up to `max_patches` patches.
+    pub fn open_pictures(&mut self, cfg: VisionEncoderConfig, weights: VisionEncoderWeights, max_patches: usize) -> Result<(), BackendError> {
+        weights.validate(&cfg).map_err(BackendError::Invalid)?;
+        let spec = PictureSpec::of(&cfg, max_patches);
+        let out = self.mem.alloc(spec.max_tokens as u64 * spec.width as u64 * 4);
+        self.encoder = Some(Box::new(Encoder { cfg, weights, spec, out, under_way: None }));
+        Ok(())
     }
 
     /// Direct access to memory, for tests and verification.
@@ -244,6 +268,29 @@ impl Backend for ReferenceBackend {
     }
     fn sync(&mut self) -> Result<(), BackendError> {
         Ok(())
+    }
+    fn pictures(&self) -> Option<PictureSpec> {
+        self.encoder.as_ref().map(|e| e.spec)
+    }
+    fn encode_picture(&mut self, picture: &PictureInput) -> Result<(), BackendError> {
+        let Some(e) = &mut self.encoder else { return Err(BackendError::Unsupported("no image encoder".into())) };
+        e.spec.grid(picture).map_err(BackendError::Invalid)?;
+        let image = VisionImageInput { height: picture.height() as usize, width: picture.width() as usize, chw: picture.chw().to_vec() };
+        e.under_way = Some((image, e.cfg.num_hidden_layers));
+        Ok(())
+    }
+    /// All of the pass runs in its last call.
+    fn encode_more(&mut self, _rows: u32) -> Result<Option<Dev>, BackendError> {
+        let Some((e, (image, calls))) = self.encoder.as_mut().and_then(|e| e.under_way.take().map(|picture| (e, picture))) else {
+            return Err(BackendError::Invalid("no picture is under way".into()));
+        };
+        if calls > 1 {
+            e.under_way = Some((image, calls - 1));
+            return Ok(None);
+        }
+        let rows = vision::encode_images(&e.cfg, &e.weights, &[image]).map_err(BackendError::Invalid)?;
+        self.mem.write(e.out, &crate::numerics::f32_bytes(&rows))?;
+        Ok(Some(e.out))
     }
     fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
         if self.recording.is_some() {

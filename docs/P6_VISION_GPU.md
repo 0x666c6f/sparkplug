@@ -1,7 +1,7 @@
 # P6 — the image encoder on the GPU
 
-Status: **the encoder runs on the device and is checked on the published weights. Nothing in the engine calls it yet.**
-[§6](#6-what-is-left-before-a-user-can-send-a-picture) is the design of what is left; there is no code for it.
+Status: **`serve --vision` answers questions about pictures.** The encoder runs on the device and is checked on the
+published weights (§1 to §5); [§6](#6-a-picture-in-a-prompt) is how a picture gets into a prompt. It is off by default.
 The contract is [P6_PIXTRAL_VISION_SPEC.md](P6_PIXTRAL_VISION_SPEC.md) (tensors, forward pass, preprocessing), the oracle
 `sparkplug_core::reference::vision`. Machine: DGX Spark (GB10). Tags: `[MEASURED]` on the device, `[MEASURED-CPU]`,
 `[ESTIMATE]`.
@@ -20,7 +20,7 @@ The contract is [P6_PIXTRAL_VISION_SPEC.md](P6_PIXTRAL_VISION_SPEC.md) (tensors,
 | 1 + 1 + 1 | the norm before the projector, the merger's 2 by 2 cells as rows, the merger's product | norm, unfold, linear |
 | 2 | the adapter | linear |
 
-A request without a picture pays nothing: no kernel of the text model changed, none of its launchers calls one of these,
+A server without `--vision` pays nothing: no kernel of the text model changed, none of its launchers calls one of these,
 and nothing is allocated before somebody calls `open`. CUDA loads a kernel's code when it is first launched.
 
 ## 2. The kernels
@@ -137,15 +137,21 @@ half the side is a quarter of the tokens and, from 1540 to 784 pixels, about a s
 vision_encoder --weights <DIR> --time 532x532,1036x1036,1540x1540 --runs 3
 ```
 
-## 6. What is left before a user can send a picture
+## 6. A picture in a prompt
 
-In the order I would build it. Decoding a file and the API are in
-[spec §9](P6_PIXTRAL_VISION_SPEC.md#9-api-surface-proposal-unchanged-from-the-first-draft) and §11.2 and are not repeated.
+What a user can send, the limits and the errors are in [API_AND_CLI.md](API_AND_CLI.md) §6.15. This is how it works inside.
+A server without `--vision` runs none of it.
+
+```
+request ─ template.rs: [IMG] runs ─ pictures.rs: decode, scale ─ GenerateRequest { prompt, pictures }
+engine  ─ mark the prompt (6.3) ─ prefix cache: what is left to read? ─ encoder, in turns (6.6) ─ rows to BF16
+        ─ prefill pass: K01, then the picture's rows over those of [IMG] (6.2)
+```
 
 ### 6.1 Where the image tokens go in a prompt
 
-This was open in the spec. I ran the tokenizer of version 15 in `mistral_common` (commit `4d291430`) on eight
-conversations, with a synthetic vocabulary, since only the places matter `[MEASURED-CPU]`:
+I ran the tokenizer of version 15 in `mistral_common` (commit `4d291430`) on eight conversations, with a synthetic
+vocabulary, since only the places matter `[MEASURED-CPU]`:
 
 | Content of the user's message | Between `[INST]` and `[/INST]` |
 |---|---|
@@ -157,114 +163,155 @@ conversations, with a synthetic vocabulary, since only the places matter `[MEASU
 | text, picture, picture | as given |
 
 - The parts keep their order, with **one exception**: if the last part is a picture and all others are text, the picture
-  goes first (`_maybe_put_image_first`).
+  goes first (`_maybe_put_image_first`; `picture_first` in `template/mod.rs`).
 - Nothing stands between two pictures, or between a picture and a text. Each picture is the run of
   [spec §4.3](P6_PIXTRAL_VISION_SPEC.md#43-tokens), which ends with `[IMG_END]`.
 - The rule holds for each message of the conversation, not only for the last.
-- Before that, the library merges neighbouring messages of the user, and neighbouring texts, with a separator between them.
-  Goldens have to be made through that step too, and with the model's own `tekken.json`.
+- Before that, neighbouring messages of the user are merged, and neighbouring texts, with a separator between them.
 
-For Sparkplug: `Rendered` gets a third `Segment`, a picture with its token counts, which expands to its run. The exception
-is applied by the template, not by the API. The length is known from the picture's size, so admission counts it before
-the encoder has run.
+`tests/golden/ttok/pictures.jsonl` has 24 conversations with the token ids of the same tokenizer, pictures of many sizes
+among them, and the server's template has to give the same ones.
+
+`Rendered` has a segment for a picture, with its token counts, which expands to its run. The length is known from the
+picture's size, so the context limit counts it before the encoder has run.
 
 ### 6.2 The rows into the prompt
 
-After K01 has looked up a window of the prompt, one more launch writes the encoder's rows over those of the `[IMG]` tokens
-in that window, rounded to BF16, which is what K01 writes. It is made only for a window that has a picture; K01 does not
-change. The rows are needed until the prefill has passed the picture, and the scratch belongs to the next picture by then:
-they are copied to a buffer of their own, 6,144 bytes a token in BF16, 18,585,600 bytes for the largest picture.
+After K01 has looked up the tokens of a prefill pass, one more launch for each row of a picture in that pass writes the
+encoder's rows over those of its `[IMG]` tokens. That launch is K01 again: it gathers the numbers 0, 1, 2, … from the
+picture's rows, which are a table in BF16 like any other, so there is no new kernel. A pass without a picture has no
+launch more. The rows wait in a buffer of their own, 6,144 bytes a token, because the encoder's scratch belongs to the
+next picture by then.
 
-Open: **what the MTP drafter reads at these positions.** Its row at a position is made with the embedding of the next
-token. Whether that should be the table's row for `[IMG]` or the picture's row, I do not know. A wrong choice costs
-accepted drafts, not correct tokens: the model checks every draft.
+The encoder's FP32 result is rounded to BF16 on the host. That is also where a value that is not finite is found: it ends
+the one request with `numeric_fault`, and none of it has reached the slot.
 
-### 6.3 The prefix cache has to know which picture
+**What the MTP drafter reads at these positions.** Its row at a position is made with the embedding of the next token.
+It gets the picture's row there, as the trunk does, by the same launch. The model's makers do not say which one it was
+trained with.
+The other choice would be the row that the embedding table has for `[IMG]`. I measured both on eight pictures, with 300 tokens
+of answer at most, two drafts a step, and the two choices by turns `[MEASURED]`: of the drafts of one round, 1,140 of 2,213
+were accepted with the picture's rows (51.5 %), and 1,130 of 2,233 with the table's (50.6 %). No picture was worse with its
+own rows, four were better and four the same. The texts were the same in all 16 comparisons, as they have to be: the
+drafter decides how fast an answer comes, not what it says.
 
-**This one gives wrong answers silently if it is forgotten.** The slots, the prefix tree, the RAM tier and the SSD cache
-compare token ids. Every picture of the same size has the same ids, `[IMG]` repeated, so a prompt with a second picture
-would be given the state of the first.
+### 6.3 The prefix cache knows which picture it is
 
-- Every picture gets an identity: SHA-256 over its preprocessed size and pixels.
-- In the engine the history of a slot holds, in place of each `[IMG]`, a number above the vocabulary that stands for that
-  digest. A table in the engine gives numbers out, one for each digest, so two pictures cannot share one. The comparisons
-  (`common_prefix`, the tree's strips) then need no change. The ids that go to K01 stay `[IMG]`.
+Every picture of a size has the same token ids, so a prompt with a second picture would be given the state of the first,
+and the answer would be wrong without a sign of it.
+
+- A picture is known by its **digest**: BLAKE3 over its size and its pixels as the encoder reads them
+  (`PictureInput::new` makes it, so it cannot be that of other pixels).
+- In the engine a prompt has a **mark** in place of each `[IMG]`: a number with bit 30 set, above every vocabulary, one for
+  each digest and never given twice. A request cannot bring one, since ids outside the vocabulary are refused.
+  The slots, the prefix tree and the RAM tier compare histories, and need no change. What goes to the device and to the
+  host drafter is `[IMG]` again.
 - `[IMG_BREAK]` and `[IMG_END]` keep their ids: they lie behind at least one `[IMG]` of their picture.
-- Those numbers mean nothing in another process. The key of an SSD strip (`child_key`) therefore takes the digest itself
-  for a strip with a picture, under another tag, so that keys of today's text strips do not change.
-- The test that matters: two prompts that differ in one picture only, one after the other in the same slot, with the
-  answers compared with those of a fresh engine.
+- A mark means nothing in another process. On the SSD the key of a strip with a position of a picture is a link of
+  another kind, with the digests ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)). The key of a strip of text is what it was.
+- An engine keeps the numbers of 65,536 pictures. One that has lost its number gets a new one: that costs a computation,
+  not a wrong answer.
+
+`crates/sparkplug-ssd-cache/tests/pictures.rs` holds this on the real engine with the reference backend: prompts that
+differ in one picture only, one after the other in one slot, over the prefix tree, from the RAM tier, at the same time,
+and from the drive after a restart in which the pictures come in another order. Every answer has to have the tokens and the
+bits of the log-probabilities of an engine that has served nothing else.
+The tests see what they are for `[MEASURED-CPU]`: with one mark for all pictures six of the eight fail, over the slots, the
+tree, the RAM tier and the drive, and with the digests left out of the keys of the drive only the one after a restart does.
 
 ### 6.4 The weights in the artifact
 
-- A section of its own, `Vision` (kind 22), with the 276 tensors under their published names, BF16, bytes unchanged:
-  3,339,231,232 bytes. `convert` writes it only when asked to, so today's artifacts keep their hashes.
-- It goes **behind** the last section that a text server reads, beside the n-gram table. The loader maps, populates and
-  registers one range up to the last section served; a text server's range then does not grow.
-- By the version rules a reader ignores sections it does not know, so an older server serves such a file as a text model.
-  The spec proposed that it refuse the `HAS_VISION` flag; I see no reason to, since its answers to texts are right.
-- `serve` gets an option for vision, off by default. With it the plan of memory counts `VisionMemory::of(cfg, max_patches)`
-  and the buffers of 6.2 before the KV pool is sized, and prints them. A cap on a picture's size (`max_patches`) caps the
-  scratch.
+- A section of its own, `VISION` (kind 22), with the 276 tensors under their published names, BF16, bytes unchanged:
+  3,339,231,232 bytes ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7). `convert` writes it with `--vision`, or adds it to an
+  artifact with `--base FILE --vision-from DIR`. An artifact without it has the bytes it always had.
+- It lies behind the last section that a text server reads. The loader maps, populates and registers one range up to
+  the last section served, so a text server's range does not grow.
+- An older server serves such a file as a text model: by the version rules a reader ignores sections it does not know.
+- `serve --vision` opens the encoder from the artifact, each tensor against its checksum. The plan of memory counts
+  `VisionMemory::of(cfg, max_patches)` and the buffer of 6.2 as its part `vision` before the KV pool is sized.
+  `--vision-max-pixels` caps `max_patches`, and with it the scratch and the time of the largest picture.
 - `open` copies the tensors to the device. Reading them in place from the registered file would save 3.34 GB; whether it
   costs time has not been measured.
 
-The alternative is a second file beside the artifact. It would spare those who have a converted model a new conversion,
-but the two files have to be matched, checked and shipped together. I would take the section.
-
 ### 6.5 A picture that was seen before
 
-A conversation sends its pictures again with every turn. Three things can answer, from the cheapest on:
+A conversation sends its pictures again with every turn. If the restored prefix ends behind the picture, neither its rows
+nor the encoder are needed: the lookup comes first, and only pictures beyond the restore point are encoded, at least in
+part. That is the usual case of a next turn. Any other picture is encoded again.
 
-1. **The prefix cache** (6.3). If the restored prefix ends behind the picture, neither its rows nor the encoder are needed.
-   This is the usual case of a next turn, so the lookup comes first and the encoder runs only for pictures that lie
-   beyond the restore point, at least in part.
-2. **Rows that were kept**, by the picture's digest, in host memory: a new prompt with a picture already encoded, or a
-   prefix that was evicted. 18.6 MB for the largest picture, so 1 GiB holds 57 of them. Least recently used goes first; the
-   budget is an option and 0 turns it off. BF16 is enough, since that is what the prompt takes.
-3. **The encoder.**
+A prefix begins again on the grid of the checkpoints, every 64 positions, or at the end of a prompt that was read. So a
+new question about a picture finds its rows if at least 64 tokens behind the picture are the same as before. A question
+right behind it begins inside the picture's last rows, and the picture is encoded once more for those.
 
-The digest is over pixels, not over the file: the same file sent twice is decoded twice, but two encodings of one picture
-that decode alike are found. A second index by the file's bytes can save the decoding if it shows in a profile.
-
-Kept rows have to be bit-equal to fresh ones, or an answer would depend on what the cache holds. They are, because the
-encoder gives the same bits every time.
+Not built: rows that are kept by the picture's digest in host memory, for a new prompt with a picture already encoded or a
+prefix that was evicted. 18.6 MB for the largest picture, so 1 GiB would hold 57 of them. They would have to be bit-equal
+to fresh ones, and are, because the encoder gives the same bits every time.
 
 ### 6.6 Beside text that is being decoded
 
-A pass is long beside a decode step, 18.7 ms for one stream ([M2_NOTES.md](M2_NOTES.md)), and a kernel that runs cannot be
-interrupted. A whole pass between two steps would stop every stream for its full time (§5). It need not be whole:
+A pass of the encoder is long beside a decode step, and a kernel that runs cannot be interrupted. So it stops
+between its 278 launches: `VisionPass` is the list of them and a position in it, and what one launch leaves for the next
+lies in the scratch. The bits do not depend on where it stops.
 
-- **A pass can stop behind any of its 278 launches.** `program` is a list, and what one launch leaves for the next lies in
-  the scratch. The engine keeps the list and a position in it. The bits do not depend on where it stops.
-- **One tick, one budget.** A prompt that is read while others decode already stops them for a pass of
-  `--interleaved-prefill-rows`, about 0.4 s for the default 1,024 rows `[ESTIMATE]`. The launches of the encoder take the
-  place of that pass, never a turn beside it, so the longest gap of a stream stays what it is today. While nobody decodes,
-  the encoder runs to its end.
-- **What a launch costs is known before it runs**: its multiply-adds, from the shapes, over the rate in §2. The engine
-  takes launches from the list until the tick's budget is spent.
-- **The largest unit is one attention.** Its work grows with the square of the patches: 13.5 ms at 4,144 (§2), and by that
-  rate about 115 ms at 12,100, where the gated product takes about 40 ms `[ESTIMATE]`. Heads are independent, so the
-  launcher could take a range of them if a smaller budget is wanted; today it takes all.
+- **A turn of the encoder takes the place of a prefill pass, never beside it.** While others decode, a prompt that is
+  read stops them for a pass of `--interleaved-prefill-rows`. The encoder gets that turn instead, with a budget of
+  as many rows, and if prompts wait as well the two take turns. While nobody decodes, it has the budget of a full pass.
+- **What a launch costs is known before it runs** (`VisionCall::nanos`): its multiply-adds, from the shapes, over the rate in
+  §2. Launches are taken from the list until the budget is spent, and one at least.
+  The budget is 150 µs for each row of the pass whose place it takes, 154 ms for 1,024 rows. A pass of 1,024 rows takes
+  about twice that (6.7), so there is room for a faster prefill and for an estimate that is wrong. Measured with nothing
+  else on the device, four passes each `[MEASURED]`:
+
+  | Picture | Turns | Median | Longest | All turns | In one piece |
+  |---|---:|---:|---:|---:|---:|
+  | 532 × 532 | 4 | 136 ms | 138 ms | 452 ms | 476 ms |
+  | 1036 × 784 | 12 | 134 ms | 146 ms | 1.51 s | 1.52 s |
+  | 1036 × 1036 | 16 | 143 ms | 151 ms | 2.17 s | 2.16 s |
 - **One picture at a time.** The scratch holds one. Pictures wait in the order of their requests, and a prompt with
-  several pictures is encoded picture by picture. Between two blocks only the residual is alive, 8,192 bytes a patch; that
-  would allow a small picture to pass a large one, if it is ever worth it.
-- **Before the prefill of its request, not of others.** A request waits for its pictures in a phase of its own ahead of
-  `Prefilling`. It holds its slot, since the lookup of 6.5 has pinned the prefix. Others are read and decode meanwhile.
-- **Cancelling** drops the list; what was enqueued ends within the tick. A value that is not finite ends the one request
-  (`numeric_fault`), as it does for text; the check is one launch over the adapter's rows and has to be written.
+  several is encoded picture by picture.
+- A request holds its slot while it waits, since the lookup has pinned its prefix. The text in front of a picture is read
+  meanwhile if it is long enough to be worth a pass; a few rows wait and go with the picture.
+- **Cancelling** drops the list; what was enqueued has ended by then.
 
-A second stream on the device, beside the decode steps, would need no cutting. But the kernels of both would share the
-SMs and the memory, so every step would take longer by an amount nobody controls, and the step's graph was timed alone. I
-would not start there.
+### 6.7 With the real model
 
-### 6.7 Order of work
+`serve --vision` over the 2.25-bit artifact with the encoder's section, on the DGX Spark, greedy, `reasoning_effort` low.
 
-1. The section in the converter and the reader (6.4); then `open` can take its tensors from the artifact.
-2. Identity of pictures in the prefix cache (6.3), with tests on the reference backend. It needs no encoder and must be
-   there before the first picture is.
-3. The rows into the prompt (6.2) and the passes in parts (6.6), first with one request at a time.
-4. Template, decoder and API (6.1, spec §9), with goldens of `mistral_common`.
-5. Kept rows (6.5).
-6. The quality gate: answers about pictures against the published stack. Nothing here says yet that the text model
-   answers well about a picture; only that the rows it would be given are right.
+**Questions** `[MEASURED]`: 24 about 12 pictures, nine drawn for such questions and three photographs, with a pattern for the
+right answer written down before the first run: units, months and values of two charts, text, a count and the selected file
+in a screenshot, shapes and their colours, a receipt, a clock, two words, an astronaut, a cat, the Earth. 23 answers matched
+their pattern. The 24th was right too, by reading it: it began with "Two", and the pattern had a small letter. Clear pictures
+and so few questions say that the rows are in the right place. They do not say how well the model sees.
+
+**One picture for another** `[MEASURED]`: two pictures of one size with the same question, five requests in turn in one server.
+Each answer had the tokens and every log-probability of the same request without a cache. Then with one slot, two
+pictures in front of the same 500 words, a RAM tier and an SSD cache: all but the first request for each picture took 736 of
+their 737 tokens from the RAM tier, and after a restart, without that tier, one picture came from the drive and the other,
+which had not been saved, was read again. Every answer was again that of a request without a cache.
+
+**The longest wait between two parts of a stream's text** `[MEASURED]`, three runs each, while another request arrives:
+
+| Beside the stream | Longest wait, ms | The next ones, ms |
+|---|---|---|
+| Nothing | 23.0, 22.5, 22.7 | 22 |
+| A prompt of 7,700 tokens | 328.9, 326.9, 326.4 | 293 to 329, one for each pass of 1,024 rows |
+| A picture of 1,369 tokens, the largest at the default | 282.3, 286.7, 281.5 | 163 to 171, one for each turn of the encoder |
+
+The longest wait beside a picture is that of the prompt pass that reads its rows. The request with the picture had its first
+token after 3.1 s beside the stream; the prompt of 7,700 tokens after 2.5 s.
+
+**The first token** of "What is it?" with nothing else on the machine, five requests each, by turns, nothing from the
+cache `[MEASURED]`. The file is decoded, scaled and encoded in this time, and the prompt is read:
+
+| With the question | Image tokens, the breaks included | Milliseconds |
+|---|---:|---:|
+| No picture | 0 | 66 to 67 |
+| A word in a PNG, 420 × 140 pixels | 80 | 241 to 245 |
+| A chart in a PNG, 600 × 400 pixels | 345 | 643 to 649 |
+| A photograph as JPEG, 3,000 × 3,002 pixels, scaled down to the default size | 1,406 | 2,884 to 2,933 |
+
+## 7. What is not known, and not built
+
+- There is no published figure for how well this model answers questions about pictures, and none is claimed here.
+- Rows that are kept (6.5), pictures in the results of tools, `/v1/responses`, more file formats.
+- The orientation that a camera writes into a JPEG file is not applied: such a picture is seen as it is stored.

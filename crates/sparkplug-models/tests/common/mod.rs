@@ -25,6 +25,7 @@ use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::reference::k09::{committed_state, GdpState};
+use sparkplug_core::reference::vision::{VisionEncoderConfig, VisionEncoderWeights};
 use sparkplug_core::telemetry::{DraftSource, Mode};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, IdleWork, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
@@ -135,6 +136,8 @@ pub struct RigOptions {
     pub engine_cpus: Option<CpuSet>,
     /// `EngineConfig::draft_rule` (greedy drafts by default).
     pub draft_rule: DraftRule,
+    /// The backend opens this image encoder, with these weights and for pictures of so many patches.
+    pub pictures: Option<(VisionEncoderConfig, VisionEncoderWeights, usize)>,
 }
 
 impl Default for RigOptions {
@@ -181,6 +184,7 @@ impl Default for RigOptions {
             prefill_fp8: PrefillFp8::NONE,
             engine_cpus: None,
             draft_rule: DraftRule::Greedy,
+            pictures: None,
         }
     }
 }
@@ -228,6 +232,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     };
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
+    if let Some((cfg, weights, max_patches)) = o.pictures {
+        shared.0.lock().unwrap().open_pictures(cfg, weights, max_patches).unwrap();
+    }
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
     let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold));
     let pool = match o.on_idle {

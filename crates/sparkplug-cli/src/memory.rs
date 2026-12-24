@@ -49,6 +49,9 @@ pub struct Plan {
     /// the drive (ADR-008, "Memory").
     pub ssd_cache: u64,
     pub scratch: u64,
+    /// The image encoder of `--vision`: its weights, which are a copy, its scratch, and the rows of a picture on their
+    /// way into the prompt. 0 without it.
+    pub vision: u64,
     /// The machine gives the memory when it is written to, and not at the start: so it is on the reference
     /// backend, whose weights are pages of the file besides.
     pub comes_with_use: bool,
@@ -127,12 +130,13 @@ impl Plan {
             ram_tier: e.ram_tier,
             ssd_cache: ssd_buffers(e, &geometry),
             scratch: scratch.total() + control,
+            vision: e.vision.memory(store),
             comes_with_use: false,
         }
     }
 
     /// Its parts, by the name `/metrics` has for them.
-    fn parts(&self) -> [(&'static str, u64); 6] {
+    fn parts(&self) -> [(&'static str, u64); 7] {
         [
             ("weights", self.weights),
             ("slots", self.slots),
@@ -140,6 +144,7 @@ impl Plan {
             ("ram_tier", self.ram_tier),
             ("ssd_cache", self.ssd_cache),
             ("scratch", self.scratch),
+            ("vision", self.vision),
         ]
     }
 
@@ -175,7 +180,8 @@ impl Plan {
     /// `sparkplug_memory_plan_bytes`: what the memory of a server that has run for a while is held against.
     pub fn publish(&self, telemetry: &Telemetry) {
         const HELP: &str = "Memory that a start takes for all requests to come, by what it is for.";
-        for (part, bytes) in self.parts() {
+        // A server without the encoder has no part for it.
+        for (part, bytes) in self.parts().into_iter().filter(|(part, bytes)| *part != "vision" || *bytes > 0) {
             telemetry.set_gauge("memory_plan_bytes", HELP, &format!("{{part=\"{part}\"}}"), bytes as f64);
         }
         const LATE: &str = "Of the slots in the memory plan: KV rows and indexer keys that are reserved at the start and get their memory on demand.";
@@ -270,8 +276,17 @@ mod tests {
 
     #[test]
     fn a_start_leaves_the_reserve() {
-        let plan =
-            Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: false, on_demand: 0 };
+        let plan = Plan {
+            weights: 30 * GIB,
+            slots: 6 * GIB,
+            checkpoints: 4 * GIB,
+            ram_tier: 0,
+            ssd_cache: 0,
+            scratch: GIB,
+            vision: 0,
+            comes_with_use: false,
+            on_demand: 0,
+        };
         assert_eq!(plan.total(), 41 * GIB);
         let spark = 121 * GIB;
         assert!(plan.fits(spark, 43 * GIB, 2 * GIB).is_ok());
@@ -290,8 +305,17 @@ mod tests {
     /// try to make it.
     #[test]
     fn what_comes_with_use_has_to_fit_into_the_machine() {
-        let late =
-            Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: true, on_demand: 0 };
+        let late = Plan {
+            weights: 30 * GIB,
+            slots: 6 * GIB,
+            checkpoints: 4 * GIB,
+            ram_tier: 0,
+            ssd_cache: 0,
+            scratch: GIB,
+            vision: 0,
+            comes_with_use: true,
+            on_demand: 0,
+        };
         assert!(late.fits(13 * GIB, 3 * GIB, 2 * GIB).is_ok(), "the weights are pages of the file");
         let f = late.fits(121 * GIB, GIB, 2 * GIB).unwrap_err();
         assert!(f.code == OUT_OF_MEMORY && f.message.starts_with("not enough memory: 2.00 GiB have to stay free"), "{}", f.message);
@@ -356,7 +380,17 @@ mod tests {
     /// The words of a shortage are for whoever asks: only `serve` has a flag for what stays free.
     #[test]
     fn a_shortage_names_no_flag() {
-        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 0, ram_tier: GIB, ssd_cache: 0, scratch: GIB, comes_with_use: false, on_demand: 0 };
+        let plan = Plan {
+            weights: 30 * GIB,
+            slots: 6 * GIB,
+            checkpoints: 0,
+            ram_tier: GIB,
+            ssd_cache: 0,
+            scratch: GIB,
+            vision: 0,
+            comes_with_use: false,
+            on_demand: 0,
+        };
         assert_eq!(plan.shortage(121 * GIB, 40 * GIB, 2 * GIB), None);
         let wanted = "38.00 GiB are needed (weights 30.00 GiB, slots 6.00 GiB, ram tier 1.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to stay free";
         let room = "39.00 GiB are available";
@@ -371,7 +405,7 @@ mod tests {
     #[test]
     fn every_part_is_on_the_page() {
         let t = Telemetry::default();
-        Plan { weights: 6, slots: 5, checkpoints: 4, ram_tier: 3, ssd_cache: 2, scratch: 1, comes_with_use: true, on_demand: 3 }.publish(&t);
+        Plan { weights: 6, slots: 5, checkpoints: 4, ram_tier: 3, ssd_cache: 2, scratch: 1, vision: 0, comes_with_use: true, on_demand: 3 }.publish(&t);
         let mut page = String::new();
         t.render_prometheus(&mut page);
         for (part, bytes) in [("weights", 6), ("slots", 5), ("checkpoints", 4), ("ram_tier", 3), ("ssd_cache", 2), ("scratch", 1)] {
@@ -383,8 +417,17 @@ mod tests {
     }
 
     /// 8 slots of a model whose KV is 3 GiB a slot, and 1 GiB of rings in all.
-    const ON_DEMAND: Plan =
-        Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 24 * GIB, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: false };
+    const ON_DEMAND: Plan = Plan {
+        weights: 30 * GIB,
+        slots: 25 * GIB,
+        on_demand: 24 * GIB,
+        checkpoints: 4 * GIB,
+        ram_tier: 0,
+        ssd_cache: 0,
+        scratch: GIB,
+        vision: 0,
+        comes_with_use: false,
+    };
 
     #[test]
     fn memory_on_demand_is_reserved_and_not_taken() {

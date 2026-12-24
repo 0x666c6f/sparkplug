@@ -248,6 +248,35 @@ impl VisionEncoderWeights {
         }
     }
 
+    /// The weights from their tensors in the order of [`VisionEncoderConfig::tensor_inventory`].
+    pub fn of(cfg: &VisionEncoderConfig, tensors: Vec<Vec<f32>>) -> Result<Self, String> {
+        cfg.validate()?;
+        let (have, want) = (tensors.len(), cfg.tensor_inventory().len());
+        if have != want {
+            return Err(format!("{have} tensors for an encoder of {want}"));
+        }
+        let mut tensors = tensors.into_iter();
+        let mut next = || tensors.next().expect("as many as the inventory has");
+        let (patch_conv, ln_pre) = (next(), next());
+        let layers = (0..cfg.num_hidden_layers)
+            .map(|_| VisionLayerWeights {
+                attention_norm: next(),
+                wq: next(),
+                wk: next(),
+                wv: next(),
+                wo: next(),
+                ffn_norm: next(),
+                w1: next(),
+                w2: next(),
+                w3: next(),
+            })
+            .collect();
+        let (pre_mm_projector_norm, merging_layer) = (next(), next());
+        let weights = VisionEncoderWeights { patch_conv, ln_pre, layers, pre_mm_projector_norm, merging_layer, adapter_w_in: next(), adapter_w_out: next() };
+        weights.validate(cfg)?;
+        Ok(weights)
+    }
+
     /// The tensors in the order of [`VisionEncoderConfig::tensor_inventory`].
     pub fn tensors(&self) -> Vec<&[f32]> {
         let mut all: Vec<&[f32]> = vec![&self.patch_conv, &self.ln_pre];

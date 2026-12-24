@@ -18,12 +18,14 @@ pub enum SectionKind {
     /// The n-gram table of a Qwen4 MoE model. A token reads a few of its rows: no residency tier
     /// makes it resident, and it is read from the mapping.
     Ngram = 21,
+    /// The weights of the image encoder, for a server that takes pictures. No other reads them.
+    Vision = 22,
 }
 
 impl SectionKind {
     pub fn from_u32(v: u32) -> Option<SectionKind> {
         use SectionKind::*;
-        [MetaParams, MetaTokenizerJson, MetaTokTab, MetaProvenance, Trunk, Head, Mtp, Embed, Experts, Ngram].into_iter().find(|k| *k as u32 == v)
+        [MetaParams, MetaTokenizerJson, MetaTokTab, MetaProvenance, Trunk, Head, Mtp, Embed, Experts, Ngram, Vision].into_iter().find(|k| *k as u32 == v)
     }
     pub fn is_meta(self) -> bool {
         (self as u32) < 16
@@ -41,6 +43,7 @@ impl SectionKind {
             Embed => "EMBED",
             Experts => "EXPERTS",
             Ngram => "NGRAM",
+            Vision => "VISION",
         }
     }
 }

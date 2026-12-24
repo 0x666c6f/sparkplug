@@ -14,6 +14,7 @@ pub mod geometry;
 pub mod ids;
 pub mod layouts;
 pub mod numerics;
+pub mod picture;
 pub mod profile;
 pub mod reference;
 pub mod sampled_drafts;

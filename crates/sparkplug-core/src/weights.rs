@@ -106,10 +106,28 @@ pub enum TensorRole {
     DflashSelHidden = 0x00CB,
     DflashSelBefore = 0x00CC,
     DflashSelAfter = 0x00CD,
+    /// The image encoder (docs/P6_PIXTRAL_VISION_SPEC.md §2), as its checkpoint has it; its layers count from 0.
+    /// `[width, channels, patch, patch]`.
+    VisionPatchConv = 0x00E0,
+    VisionLnPre = 0x00E1,
+    VisionAttnNorm = 0x00E2,
+    VisionWq = 0x00E3,
+    VisionWk = 0x00E4,
+    VisionWv = 0x00E5,
+    VisionWo = 0x00E6,
+    VisionFfnNorm = 0x00E7,
+    VisionW1 = 0x00E8,
+    VisionW2 = 0x00E9,
+    VisionW3 = 0x00EA,
+    /// The norm before the 2 by 2 merger, the merger, and the adapter into the text model's width.
+    VisionProjNorm = 0x00EB,
+    VisionMerger = 0x00EC,
+    VisionAdapterIn = 0x00ED,
+    VisionAdapterOut = 0x00EE,
 }
 
 impl TensorRole {
-    pub const ALL: [TensorRole; 72] = [
+    pub const ALL: [TensorRole; 87] = [
         TensorRole::EmbedTok,
         TensorRole::FinalNorm,
         TensorRole::ResidMixerNorm,
@@ -182,10 +200,30 @@ impl TensorRole {
         TensorRole::DflashSelHidden,
         TensorRole::DflashSelBefore,
         TensorRole::DflashSelAfter,
+        TensorRole::VisionPatchConv,
+        TensorRole::VisionLnPre,
+        TensorRole::VisionAttnNorm,
+        TensorRole::VisionWq,
+        TensorRole::VisionWk,
+        TensorRole::VisionWv,
+        TensorRole::VisionWo,
+        TensorRole::VisionFfnNorm,
+        TensorRole::VisionW1,
+        TensorRole::VisionW2,
+        TensorRole::VisionW3,
+        TensorRole::VisionProjNorm,
+        TensorRole::VisionMerger,
+        TensorRole::VisionAdapterIn,
+        TensorRole::VisionAdapterOut,
     ];
 
     pub fn from_u16(v: u16) -> Option<TensorRole> {
         TensorRole::ALL.iter().copied().find(|r| *r as u16 == v)
+    }
+
+    /// Whether the tensor is the image encoder's, which only a server that takes pictures reads.
+    pub fn is_vision(self) -> bool {
+        (TensorRole::VisionPatchConv as u16..=TensorRole::VisionAdapterOut as u16).contains(&(self as u16))
     }
 }
 

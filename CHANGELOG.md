@@ -166,8 +166,7 @@ All notable changes to this project are documented in this file. The format is b
   the prefix cache and what became of each conversation's beginning. The prompts are random ids: it says nothing about drafts,
   decode speed or answers, and what it prints is not a TraceBench score.
 - The image encoder of the published checkpoint runs on the GPU, in FP32 over its BF16 weights, and is checked on the
-  published weights. Nothing in the engine calls it yet, so a server neither loads it nor reserves memory for it
-  ([docs/P6_VISION_GPU.md](docs/P6_VISION_GPU.md)).
+  published weights ([docs/P6_VISION_GPU.md](docs/P6_VISION_GPU.md)).
 - `/v1/messages` takes tools with `defer_loading: true` and the `tool_reference` blocks that name them in a `tool_result`.
   The model reads the definition of such a tool where it was found, so the prompt before it stays as the cache has it. Claude
   Code finds its tools that way; it needs no `ENABLE_TOOL_SEARCH=false` any more ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
@@ -199,6 +198,15 @@ All notable changes to this project are documented in this file. The format is b
   time lost by cause, the slowest stream against the median one, the time to the first token by what the cache had, and why the
   other tokens were read, in both reports and for `--compare`. The same seed sends the same requests. It judges no gate
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
+- `serve --vision`, off by default: NemoChonk-Nano answers questions about pictures. They come with the request, in base64
+  as PNG or JPEG files, in `/v1/chat/completions` and in `/v1/messages`; the server never fetches a URL. `run --vision
+  --image FILE` asks about a file.
+  `--vision-max-pixels` is the size above which a picture is scaled down, 1,036 x 1,036 unless said otherwise. The image
+  encoder runs on the GPU between the decode steps of other requests, and the prefix cache tells pictures apart by their
+  pixels in every tier ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
+- `sparkplug convert --vision` writes the image encoder into the artifact, and `--base FILE --vision-from DIR` adds it to
+  an artifact that is there. Without them an artifact has the bytes it always had
+  ([docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) §4.7).
 
 ### Changed
 

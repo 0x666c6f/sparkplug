@@ -139,7 +139,7 @@ impl Ledger {
         if plan.on_device {
             plan.payload_span = plan.payload_span.saturating_sub(weights.in_file());
         }
-        let (parts, tensors) = (plan.parts(plan.slots, plan.limits.max_context), weights.bytes.saturating_sub(weights.in_file()));
+        let (parts, tensors) = (plan.parts(plan.slots, plan.limits.max_context), weights.bytes.saturating_sub(weights.in_file() + weights.encoder()));
         Ledger { plan, parts, tensors, ring_per_slot: facts.ring_bytes_per_slot, trend: Trend::default(), next_minute: 0, worked: false }
     }
 

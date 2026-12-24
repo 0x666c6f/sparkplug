@@ -111,6 +111,17 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
              where G is the last multiple of 64 before P
 ```
 
+With `serve --vision`, for a strip in which a picture has a position (2026-12-24, [P6_VISION_GPU.md](../P6_VISION_GPU.md)
+§6.3). Every other strip has the key above, so what is on a drive stays valid:
+
+```
+key(P)     = SHA-256("SPKP" ‖ key(G) ‖ le32(P − G) ‖ le32(id[G]) ‖ … ‖ le32(id[P − 1])
+                      ‖ for each run of positions of one picture in [G, P): le32(its first position − G) ‖ digest)
+```
+
+At the positions of a picture `id` has bit 30 set and the low 30 bits of the picture's digest, so the ids in a record are
+the same in every process. They tell pictures apart almost always, and the digest in the key always.
+
 - State geometry is `kv_layers`, `kv_row_bytes`, `index_key_bytes`, `recurrent_bytes`,
   `checkpoint_grid`. The labels are everything else the bytes of a slot depend on: the backend
   (`DeviceCaps::name`), the build, the router configuration, and with `--prefill-fp8` its classes: that

@@ -13,10 +13,11 @@ use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
 use super::window::Drafting;
 use super::*;
-use crate::arch::{PrefillPass, PrefillRows, PrefillSegment};
+use crate::arch::{PassPictures, PrefillPass, PrefillRows, PrefillSegment};
 use crate::backend::{SpkSlotView, SpkStepCtl, CTL_IN_DRAFT_CONFIDENCE};
 use crate::engine::fifo::Queued;
 use crate::ids::{Position, TokenId};
+use crate::picture::unmarked;
 use crate::sampled_drafts::{self, Coupled};
 use crate::sampler::{GraphSampler, HostSampler, Sampler};
 use crate::state::{CachePolicy, CheckpointKind, MAX_PASS_CHECKPOINTS};
@@ -86,6 +87,7 @@ impl Runner {
     /// Admitted: configures the control block and the sampler.
     pub(super) fn admit(&mut self, sh: &Shared, mut q: Queued) -> Active {
         let t_admit = Instant::now();
+        self.mark_pictures(&mut q.req);
         // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy, and on a device whose K14
         // draws, temperature > 0 — from the screen's candidates or from the full logits.
         // Everything else is the host sampler's, from the full logits: the same algorithm, the
@@ -312,7 +314,9 @@ impl Runner {
             }
         }
         let share = active.iter().any(|a| a.phase == Phase::Decode).then_some(self.cfg.max_prefill_rows.min(self.cfg.interleaved_prefill_rows));
-        let reading = active.iter().enumerate().filter(|(_, a)| a.phase == Phase::Prefill);
+        // How far the pictures let each of them read.
+        let upto: SmallVec<[Option<Position>; 16]> = active.iter().map(|a| self.readable(a)).collect();
+        let reading = active.iter().enumerate().filter(|(i, a)| a.phase == Phase::Prefill && upto[*i].is_some());
         let reading = reading.map(|(i, a)| Reading { id: i, left: a.prefill_left(), first: need[i] - a.read });
         let mut remaining = share.unwrap_or(self.cfg.max_prefill_rows);
         let mut records = MAX_PASS_CHECKPOINTS;
@@ -324,7 +328,7 @@ impl Runner {
             let a = &active[i];
             let lease = a.lease.as_ref().expect("a request that reads has a slot");
             let start = a.read;
-            let last = stop[i].unwrap_or(a.q.req.prompt.len() as Position - 1);
+            let last = stop[i].into_iter().chain(upto[i]).min().expect("it can read");
             let len = pass_rows(start, last, remaining, |s, max| self.pool.prefill_pass_rows(lease, s, max));
             let checkpoints = self.pool.wanted_checkpoints(lease, start, len);
             // The pool sizes a segment for an empty staging buffer. Defer it if earlier
@@ -349,7 +353,11 @@ impl Runner {
         }
         self.publish_memory(sh);
         if !prompts.is_empty() {
-            let pass = PrefillPass::new(&prompts)?;
+            let mut pass = PrefillPass::new(&prompts)?;
+            let pictures = self.desk.as_ref().map(|desk| (desk.counting, desk.place(pass, &indices, active)));
+            if let Some((counting, [trunk, drafter])) = &pictures {
+                pass = pass.with_pictures(PassPictures { counting: *counting, trunk, drafter });
+            }
             self.place(indices.iter().map(|&i| &active[i]), false)?;
             let t = Instant::now();
             self.stage_prefill(pass, &indices, active)?;
@@ -370,15 +378,25 @@ impl Runner {
         Ok(!prompts.is_empty() || ended)
     }
 
+    /// Up to where the prompt of `a` can be read now: to its last token, if no picture is in the way.
+    fn readable(&self, a: &Active) -> Option<Position> {
+        match &self.desk {
+            Some(desk) if !a.q.req.pictures.is_empty() => desk.readable(a),
+            _ => Some(a.q.req.prompt.len() as Position - 1),
+        }
+    }
+
     /// Pack input rows in the same order as the slot records placed for the pass.
     fn stage_prefill(&mut self, pass: PrefillPass<'_>, indices: &[usize], active: &[Active]) -> Result<(), EngineError> {
         let prompts = pass.prompts();
         let mtp = prompts.iter().any(|p| p.mtp);
         let mut ids = Vec::with_capacity(pass.rows() as usize * if mtp { 8 } else { 4 });
         let mut bitmaps = Vec::with_capacity(prompts.len() * 16);
+        // The device knows `[IMG]`, and no marks.
+        let img = self.desk.as_ref().map_or(0, |desk| desk.spec.image);
         let tokens = |i: usize, p: &PrefillRows, shift: usize| {
             let start = p.start as usize + shift;
-            active[i].q.req.prompt[start..start + p.len as usize].iter().flat_map(|t| t.to_le_bytes())
+            active[i].q.req.prompt[start..start + p.len as usize].iter().flat_map(|&t| unmarked(t, img).to_le_bytes())
         };
         for (&i, p) in indices.iter().zip(prompts) {
             ids.extend(tokens(i, p, 0));
@@ -387,7 +405,7 @@ impl Runner {
         if mtp {
             // A packed successor array must never pair a tail with the next slot's first id.
             if let [p] = prompts {
-                ids.extend(active[indices[0]].q.req.prompt[p.start as usize + p.len as usize].to_le_bytes());
+                ids.extend(unmarked(active[indices[0]].q.req.prompt[p.start as usize + p.len as usize], img).to_le_bytes());
             } else {
                 for (&i, p) in indices.iter().zip(prompts) {
                     ids.extend(tokens(i, p, 1));
@@ -448,6 +466,8 @@ impl Runner {
         // The block changed on the host: the first step writes it.
         self.displace(a.q.id);
         a.timings.prefill = a.t_admit.elapsed();
+        // The slot has their rows, and nobody needs the pixels any more.
+        a.q.req.pictures = vec![];
         // Behind the streams that wait for their next step already.
         a.stepped = self.programs + 1;
         a.phase = Phase::Decode;

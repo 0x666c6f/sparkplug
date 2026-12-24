@@ -14,6 +14,7 @@ pub mod safetensors;
 pub mod staged;
 pub mod tokenizer;
 pub mod verify;
+pub mod vision;
 pub mod write;
 
 use std::path::{Path, PathBuf};
@@ -50,6 +51,8 @@ pub struct ConvertOptions {
     pub reproducible: bool,
     pub verify: bool,
     pub q2_screen: bool,
+    /// Also write the image encoder's weights, in a section of their own ([`vision`]).
+    pub vision: bool,
     pub force: bool,
     /// The commit the calling program was built from, for the provenance. This crate cannot know it:
     /// a build script sets variables for its own crate only.
@@ -77,6 +80,7 @@ impl ConvertOptions {
             reproducible: false,
             verify: true,
             q2_screen: true,
+            vision: false,
             force: false,
             git_sha: "unknown".into(),
             crash_before_seal: false,
@@ -271,9 +275,16 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         let modules = tensors.iter().filter(|t| t.section != SecKey::Mtp).map(|t| t.src.modules().len() as u64).sum();
         muse_packed::check_layout(&ckpt, Some("language_model"), modules)?;
     }
+    if opts.vision {
+        if !dims.is_hybrid() {
+            return Err(FormatError::Inventory("--vision is for a hybrid checkpoint: the image encoder of this one is not converted".into()));
+        }
+        tensors.extend(vision::wanted(&params, Some(&ckpt))?);
+    }
     let left_out = match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
         (_, Some(c)) => qwen4::left_out(c, qwen4::Form::of(&ckpt), &ckpt)?,
+        _ if opts.vision => None,
         _ => inventory::hybrid_left_out(&ckpt),
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];

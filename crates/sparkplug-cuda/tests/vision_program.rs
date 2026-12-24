@@ -41,6 +41,36 @@ fn a_pass_has_the_bits_of_the_reference_at_every_stage() {
     }
 }
 
+/// Wherever a pass is stopped, and whatever the budget is, it goes on to the same bits.
+#[test]
+fn a_pass_in_pieces_has_the_same_bits() {
+    let (cfg, mut b) = (tiny(), ReferenceBackend::new());
+    let w = weights(&cfg, 296);
+    let encoder = open(&mut b, &cfg, &w, 64).unwrap();
+    for image in &pictures(&cfg, &[(2, 3), (4, 4)]) {
+        let whole = encoder.encode(&mut b, image).unwrap().read(&mut b).unwrap();
+        let pieces = [0, 100, 500, u64::MAX].map(|nanos| {
+            let mut pass = encoder.begin(&mut b, image).unwrap();
+            let mut pieces = 1;
+            let rows = loop {
+                if let Some(rows) = encoder.advance(&mut b, &mut pass, nanos).unwrap() {
+                    break rows;
+                }
+                pieces += 1;
+            };
+            assert!(rows.read(&mut b).unwrap() == whole, "{nanos} ns");
+            pieces
+        });
+        // One launch a piece at the most, all of them in one at the least, and in between what the budget is.
+        let launches = 9 * cfg.num_hidden_layers + 8;
+        assert!(pieces[0] <= launches && pieces.is_sorted_by(|a, b| a > b) && pieces[3] == 1, "{pieces:?} of {launches}");
+        // A pass that was given up leaves nothing behind that the next one could read.
+        let mut dropped = encoder.begin(&mut b, &pictures(&cfg, &[(4, 4)])[0]).unwrap();
+        assert!(encoder.advance(&mut b, &mut dropped, 0).unwrap().is_none());
+        assert!(encoder.encode(&mut b, image).unwrap().read(&mut b).unwrap() == whole);
+    }
+}
+
 #[test]
 fn what_an_encoder_cannot_take_is_refused() {
     let (cfg, mut b) = (tiny(), ReferenceBackend::new());

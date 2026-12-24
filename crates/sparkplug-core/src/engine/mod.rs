@@ -18,6 +18,7 @@ mod grow;
 mod host;
 pub mod k;
 mod metrics;
+mod pictures;
 mod prefill;
 mod prefix;
 pub mod request;
@@ -49,6 +50,7 @@ use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
 use crate::cpu_affinity::{pin_current_thread, CpuSet};
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
+use crate::picture::PictureSpec;
 use crate::profile::{ProfileError, ProfileEvidence, ProfileResolution, RuntimeProfile};
 use crate::state::StatePool;
 use crate::telemetry::{Ending, Mode, SpanKind, Telemetry, TelemetryConfig, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
@@ -264,6 +266,8 @@ pub struct ModelInfo {
     pub auto_k: bool,
     /// The runtime profile this engine runs, what was asked for and what the artifact showed (ADR-011).
     pub runtime_profile: ProfileResolution,
+    /// The pictures a prompt may have ([`GenerateRequest::pictures`]); `None` without an image encoder.
+    pub pictures: Option<PictureSpec>,
 }
 
 impl ModelInfo {
@@ -473,6 +477,7 @@ impl Engine {
             max_host_k,
             auto_k: cfg.k_policy != KPolicy::Fixed && cfg.default_k.min(max_k) > 0,
             runtime_profile,
+            pictures: parts.backend.pictures(),
         };
         let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
         let tel = Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile);
@@ -517,6 +522,10 @@ impl Engine {
         // A predicted token is a draft, which goes through the embedding as the prompt's do.
         if let Some(&bad) = req.prompt.iter().chain(&req.prediction).find(|&&t| t >= self.info.vocab_size) {
             return Err(Rejected::Invalid(format!("token id {bad} outside the vocabulary")));
+        }
+        if !req.pictures.is_empty() {
+            let Some(spec) = &self.info.pictures else { return Err(Rejected::Invalid("this engine has no image encoder".into())) };
+            spec.check(&req.prompt, &req.pictures).map_err(Rejected::Invalid)?;
         }
         req.sampling.validate().map_err(Rejected::Invalid)?;
         // Behind a text that is dictated anything may come, an end token as well, so no token has to end the answer.

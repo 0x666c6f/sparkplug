@@ -279,6 +279,18 @@ fn whole_passes() {
             // Once more, in another order, without the reads between the launches: the same bits.
             for (image, first) in images.iter().zip(&all).rev() {
                 assert_eq!(bits(&encoder.encode(&mut gpu, image).unwrap().read(&mut gpu).unwrap()), bits(first));
+                // And in pieces, each waited for, down to one launch at a time.
+                for nanos in [0, 100_000] {
+                    let mut pass = encoder.begin(&mut gpu, image).unwrap();
+                    let rows = loop {
+                        let rows = encoder.advance(&mut gpu, &mut pass, nanos).unwrap();
+                        gpu.sync().unwrap();
+                        if let Some(rows) = rows {
+                            break rows;
+                        }
+                    };
+                    assert_eq!(bits(&rows.read(&mut gpu).unwrap()), bits(first), "{nanos} ns");
+                }
             }
             let batch = encode_images(&cfg, &w.reference, &images).unwrap();
             assert!(relative(&all.concat(), &batch) < 5e-6);

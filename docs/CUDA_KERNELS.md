@@ -206,7 +206,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | L2 | `spk_m2_mxfp4_w2_sparse` | `l2_sparse_w2.cu` | `k_w2_sparse`; the engine's step does not use it ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) |
 | Graph glue | `spk_sg_begin`, `spk_sg_end` | `step_graph_ffi.cu` | `k_sg_begin`, `k_sg_end`; nor these ([ARCHITECTURE.md](ARCHITECTURE.md) §5.3) |
 | Runtime | `spk_rt_stream_read`, `spk_rt_crc32c` | `stream.cu` | `k_stream_read`, `k_stream_crc` |
-| Image encoder | `spk_v_linear`, `spk_v_norm`, `spk_v_attend`, `spk_v_unfold` | `vision.cu` | `k_vis_linear`, `k_vis_norm`, `k_vis_attend`, `k_vis_unfold`; launched only by `sparkplug_cuda::vision::VisionEncoder`, which the engine does not open yet ([P6_VISION_GPU.md](P6_VISION_GPU.md)) |
+| Image encoder | `spk_v_linear`, `spk_v_norm`, `spk_v_attend`, `spk_v_unfold` | `vision.cu` | `k_vis_linear`, `k_vis_norm`, `k_vis_attend`, `k_vis_unfold`; launched only by `sparkplug_cuda::vision::VisionEncoder`, which `--vision` opens ([P6_VISION_GPU.md](P6_VISION_GPU.md)) |
 
 The fused entry points of `l4_fused.cu` have no kernel of their own: they call launchers (§4.1).
 

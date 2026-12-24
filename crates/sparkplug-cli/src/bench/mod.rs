@@ -137,6 +137,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
     config["engine"]["ssd_cache"] = json!(dir);
     config["engine"]["ssd_cache_budget"] = json!(dir.as_ref().map(|_| e.ssd_cache.budget));
     config["engine"]["on_demand_kv"] = json!(e.on_demand_kv);
+    config["engine"]["vision"] = json!(e.vision.vision);
     config["engine"]["prefill_fp8"] = json!((!e.prefill_fp8.is_empty()).then(|| e.prefill_fp8.to_string()));
     config
 }
@@ -173,6 +174,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--cpu-affinity", e.cpu_affinity != CpuAffinity::Off),
         ("--ram-tier", e.ram_tier > 0),
         ("--ssd-cache", e.ssd_cache.dir.is_some()),
+        ("--vision", e.vision.vision),
     ];
     let drafts = e.drafts.changed();
     let changed: Vec<&str> = engine.iter().chain(&drafts).chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
@@ -581,6 +583,7 @@ mod tests {
             &["--cpu-affinity", "auto"],
             &["--ram-tier", "1GiB"],
             &["--ssd-cache", "/a/cache"],
+            &["--vision"],
         ] {
             assert_eq!(off(flag, &[]), Some(format!("the gate is measured at the default configuration, and this run changed {}", flag[0])));
             assert_eq!(off(flag, &[flag[0]]), None, "the gate's own setting");
@@ -621,6 +624,7 @@ mod tests {
         assert_eq!((c["suite"].as_str(), c["seeds"].to_string(), c["prefill_tokens"].to_string()), (Some("cold-start"), "[1,2]".into(), "[64]".into()));
         assert_eq!((c["engine"]["mlock"].as_str(), c["engine"]["backend"].as_str(), c["prompt"].as_str()), (Some("off"), Some("auto"), Some("builtin")));
         assert_eq!(c["engine"]["cpu_affinity"], "off");
+        assert_eq!(c["engine"]["vision"], false);
         assert!(["ram_tier", "ssd_cache", "ssd_cache_budget"].iter().all(|key| c["engine"][key].is_null()), "{c}");
         let tiers = ["--ram-tier", "1MiB", "--ssd-cache", "/a/cache", "--ssd-cache-budget", "2MiB"];
         let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(&tiers)).command else { unreachable!() };

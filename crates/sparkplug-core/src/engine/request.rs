@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 use crate::constraint::Constraint;
 use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
+use crate::picture::Picture;
 use crate::sampler::SamplingParams;
 use crate::state::{CachePolicy, CacheRetention};
 use crate::telemetry::{CacheOutcome, Mode, Quantiles, TraceContext};
@@ -17,6 +18,9 @@ use crate::telemetry::{CacheOutcome, Mode, Quantiles, TraceContext};
 pub struct GenerateRequest {
     /// BOS included.
     pub prompt: Vec<TokenId>,
+    /// The pictures whose runs of `[IMG]`, `[IMG_BREAK]` and `[IMG_END]` the prompt has, in order. Only for an engine
+    /// whose backend has an image encoder open ([`ModelInfo::pictures`](super::ModelInfo::pictures)).
+    pub pictures: Vec<Picture>,
     /// The answer the request expects, or a text it will repeat in large parts, such as the file it edits;
     /// empty if there is none. It is for the host drafter (`HostDrafter::predict`), so it changes how many
     /// tokens a step emits, never which.
@@ -61,6 +65,7 @@ impl GenerateRequest {
     pub fn greedy(prompt: Vec<TokenId>, max_new_tokens: u32) -> Self {
         GenerateRequest {
             prompt,
+            pictures: vec![],
             prediction: vec![],
             max_new_tokens,
             sampling: SamplingParams::greedy(),

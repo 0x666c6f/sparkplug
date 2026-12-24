@@ -7,6 +7,7 @@
 use crate::backend_v3::{V3Call, V3Op};
 use crate::error::BackendError;
 use crate::geometry::GdpGeom;
+use crate::picture::{PictureInput, PictureSpec};
 use crate::weights::{HostRegion, TensorFormat};
 
 pub mod lanes;
@@ -1754,6 +1755,22 @@ pub trait Backend: Send {
     fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {
         let _ = (dev, bytes);
         Ok(())
+    }
+    /// The pictures the image encoder of this backend takes; `None` as long as it has none open.
+    fn pictures(&self) -> Option<PictureSpec> {
+        None
+    }
+    /// Begins the encoder's pass over `picture`, in place of any that was under way.
+    fn encode_picture(&mut self, picture: &PictureInput) -> Result<(), BackendError> {
+        let _ = picture;
+        Err(BackendError::Unsupported("no image encoder".into()))
+    }
+    /// Goes on with that pass, for no longer than a prefill pass of `rows` rows takes, and waits for it. `None` if there
+    /// is more to do; at the end the address of the picture's rows, `[tokens, width]` in FP32 in the order of the
+    /// `[IMG]` of its run, which stay there until the next pass begins.
+    fn encode_more(&mut self, rows: u32) -> Result<Option<Dev>, BackendError> {
+        let _ = rows;
+        Err(BackendError::Unsupported("no image encoder".into()))
     }
     /// One streaming read of `[dev, dev + bytes)` by a kernel, timed (the residency probe).
     /// `None` when the backend has no such kernel (the reference backend).

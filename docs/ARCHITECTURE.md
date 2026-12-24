@@ -75,12 +75,13 @@ sparkplug/
     │       ├── state/               # arena.rs tree.rs (the prefix tree) tier.rs (the RAM tier)
     │       ├── sampler.rs           # Sampler, SamplingParams, HostSampler, GraphSampler
     │       ├── constraint.rs        # Constraint: what structured output may say (ADR-015)
+    │       ├── picture.rs           # pictures in a prompt, and what the prefix cache knows them by
     │       ├── speculation.rs       # windows of drafts                           tree.rs  # draft trees
     │       ├── backend.rs           # Backend, KernelCall, Spk*Args (#[repr(C)]), SpkStepCtl
     │       ├── backend/lanes.rs     # whether the lanes of a fork may overlap     backend_v3/  # Qwen4 MoE, Muse-Glimmer
     │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer                    chat.rs  # prompts without tools
     │       ├── engine/              # mod.rs fifo.rs admit.rs request.rs prefix.rs prefill.rs batch.rs k.rs costs.rs
-    │       │                        # draft.rs window.rs constraint.rs dictation.rs step.rs host.rs workers.rs fault.rs metrics.rs
+    │       │                        # draft.rs window.rs constraint.rs dictation.rs step.rs host.rs workers.rs fault.rs metrics.rs pictures.rs
     │       ├── telemetry/           # the span ring, histograms, the JSONL sink
     │       ├── reference/           # ReferenceBackend: k01.rs … k16.rs tree.rs v3/ guard.rs
     │       └── testing.rs           # adapters that watch or disturb a real one
@@ -116,7 +117,7 @@ sparkplug/
     │   │   ├── k14_sample.cu        step_graph_ffi.cu   # sampling; the step graph's own kernels
     │   │   ├── l1_draft_screen.cu   l2_sparse_w2.cu     l4_fused.cu   # levers of ROADMAP.md §5
     │   │   ├── eagle3.cu                                # the EAGLE-3 drafter's forms of K02 and K03 (ADR-013 §2)
-    │   │   ├── vision.cu                                # the image encoder (P6_VISION_GPU.md); no engine opens it yet
+    │   │   ├── vision.cu                                # the image encoder (P6_VISION_GPU.md), for --vision
     │   │   └── stream.cu                                # the residency probe, the loader's bulk copy, CRC32C
     │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph/ levers/ shadow.rs vision.rs
     ├── sparkplug-models/
@@ -129,12 +130,12 @@ sparkplug/
     ├── sparkplug-server/
     │   └── src/                     # lib.rs schema.rs template/ prompt.rs parser.rs response_format.rs stop.rs json.rs
     │                                # chat.rs completions.rs responses.rs tokenize.rs openapi.rs selfcheck.rs metrics.rs
-    │                                # conn.rs places.rs guard.rs inbox.rs outbox.rs errors.rs panics.rs
+    │                                # conn.rs places.rs guard.rs inbox.rs outbox.rs errors.rs panics.rs pictures.rs
     ├── sparkplug-otlp/
     │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs headers.rs
     ├── sparkplug-cli/
     │   └── src/                     # main.rs cli/ config.rs serve.rs run.rs interactive.rs convert.rs export_taps.rs
-    │                                # doctor.rs bench/ residency.rs model.rs wire/ memory.rs startup.rs selfcheck.rs …
+    │                                # doctor.rs bench/ residency.rs model.rs wire/ memory.rs startup.rs selfcheck.rs vision.rs …
     └── …                            # the other crates: the table in README.md, "Workspace Architecture"
 ```
 
@@ -151,7 +152,8 @@ sparkplug/
 
 **External dependencies** (deliberately few): `tokio`, `axum`, `serde`/`serde_json`, `clap`, `libc`
 (`mmap`, `mlock2`, `madvise`), `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead),
-`rayon`, `tracing` and `tracing-subscriber`, `smallvec`, `socket2`, `base64`, `futures-core`, `tempfile`.
+`rayon`, `tracing` and `tracing-subscriber`, `smallvec`, `socket2`, `base64`, `png` and `zune-jpeg` (the files of
+pictures), `futures-core`, `tempfile`.
 Build-time: `cc` for the layout check; `build.rs` runs `nvcc` itself. No Python, no PyTorch, no bindgen (the C
 header is small enough to mirror by hand and is checked by size/offset assertions generated in `build.rs`).
 

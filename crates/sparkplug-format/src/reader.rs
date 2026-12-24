@@ -308,9 +308,12 @@ impl Artifact {
         self.sections.iter().find(|s| s.kind() == Some(k))
     }
 
-    /// Bytes of the payload region `[payload_offset, footer_offset)`.
+    /// Bytes of the payload region `[payload_offset, footer_offset)`, but for the image encoder at its end: no kernel
+    /// reads that where it lies.
     pub fn payload_span(&self) -> u64 {
-        self.header.footer_offset - self.header.payload_offset
+        let vision = self.sections.iter().find(|s| s.kind() == Some(SectionKind::Vision)).map(|s| s.offset);
+        let last = vision.filter(|&at| self.sections.iter().all(|s| s.offset <= at));
+        last.unwrap_or(self.header.footer_offset) - self.header.payload_offset
     }
 
     /// Whether `s` is a payload section: its kind says so, and where the kind is unknown, its place.
@@ -765,9 +768,10 @@ impl MmapStore {
 
     /// The payload sections a tier makes resident, hot ones first, then by offset. The n-gram table
     /// is none of them: larger than all of a model but its experts, and read a few rows a token, it
-    /// stays in the mapping, and in the page cache as far as there is room.
+    /// stays in the mapping, and in the page cache as far as there is room. The image encoder is none either:
+    /// who wants it copies its tensors.
     fn payload_sections(&self) -> Vec<(usize, SectionEntry)> {
-        let resident = |s: &SectionEntry| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta() && k != SectionKind::Ngram);
+        let resident = |s: &SectionEntry| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta() && !matches!(k, SectionKind::Ngram | SectionKind::Vision));
         let mut order: Vec<(usize, SectionEntry)> = self.art.sections.iter().cloned().enumerate().filter(|(_, s)| resident(s)).collect();
         order.sort_by_key(|(_, s)| (s.flags & SECTION_HOT == 0, s.offset));
         order

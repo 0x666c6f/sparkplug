@@ -7,6 +7,11 @@
 //! `build.rs` compiles `shim/rt.cpp` and `kernels/*.cu` with nvcc and links `cudart`.
 use sparkplug_core::backend::SpkDeviceInfo;
 use sparkplug_core::error::BackendError;
+#[cfg(feature = "cuda")]
+use sparkplug_core::picture::{PictureInput, PictureSpec};
+use sparkplug_core::reference::vision::VisionEncoderConfig;
+#[cfg(feature = "cuda")]
+use sparkplug_core::reference::vision::VisionImageInput;
 
 pub mod abi;
 #[cfg(any(feature = "cuda", test))]
@@ -95,6 +100,9 @@ pub struct CudaBackend {
     /// Why memory on demand was asked for and is not there.
     #[cfg(feature = "cuda")]
     demand_refused: Option<String>,
+    /// The image encoder of [`CudaBackend::open_pictures`], and the pass that is under way.
+    #[cfg(feature = "cuda")]
+    encoder: Option<Box<(vision::VisionEncoder, Option<vision::VisionPass>)>>,
     #[cfg(not(feature = "cuda"))]
     _never: std::convert::Infallible,
 }
@@ -104,7 +112,7 @@ impl CudaBackend {
     pub fn new() -> Result<CudaBackend, BackendError> {
         #[cfg(feature = "cuda")]
         {
-            Ok(CudaBackend { inner: device::Device::create()?, profile: None, demand: None, demand_refused: None })
+            Ok(CudaBackend { inner: device::Device::create()?, profile: None, demand: None, demand_refused: None, encoder: None })
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -124,6 +132,22 @@ impl CudaBackend {
         #[cfg(not(feature = "cuda"))]
         {
             Err(unsupported())
+        }
+    }
+
+    /// Opens the image encoder for pictures of up to `max_patches` patches ([`vision::VisionEncoder::open`]): from
+    /// then on the backend takes pictures (`Backend::pictures`).
+    pub fn open_pictures(&mut self, cfg: &VisionEncoderConfig, max_patches: usize, read: &mut vision::ReadTensor<'_>) -> Result<(), BackendError> {
+        #[cfg(feature = "cuda")]
+        {
+            let encoder = vision::VisionEncoder::open(self, cfg, max_patches, read)?;
+            self.encoder = Some(Box::new((encoder, None)));
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (cfg, max_patches, read);
+            match self._never {}
         }
     }
 
@@ -364,6 +388,27 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn prefill_fp8(&mut self, scratch: sparkplug_core::backend::Dev, bytes: u64) -> Result<bool, BackendError> {
         self.inner.linear_fp8(scratch, bytes)?;
         Ok(true)
+    }
+    fn pictures(&self) -> Option<PictureSpec> {
+        self.encoder.as_ref().map(|e| PictureSpec::of(e.0.config(), e.0.max_patches()))
+    }
+    fn encode_picture(&mut self, picture: &PictureInput) -> Result<(), BackendError> {
+        let Some(mut encoder) = self.encoder.take() else { return Err(BackendError::Unsupported("no image encoder".into())) };
+        let image = VisionImageInput { height: picture.height() as usize, width: picture.width() as usize, chw: picture.chw().to_vec() };
+        let begun = encoder.0.begin(self, &image);
+        let begun = begun.map(|pass| encoder.1 = Some(pass));
+        self.encoder = Some(encoder);
+        begun
+    }
+    fn encode_more(&mut self, rows: u32) -> Result<Option<sparkplug_core::backend::Dev>, BackendError> {
+        let Some(mut encoder) = self.encoder.take() else { return Err(BackendError::Unsupported("no image encoder".into())) };
+        let more = match &mut encoder.1 {
+            Some(pass) => encoder.0.advance(self, pass, rows as u64 * vision::NANOS_A_ROW),
+            None => Err(BackendError::Invalid("no picture is under way".into())),
+        };
+        self.encoder = Some(encoder);
+        self.inner.sync()?;
+        Ok(more?.map(|rows| rows.dev))
     }
     fn host_ptr(&self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Option<*mut u8> {
         self.inner.host_range(dev, bytes)

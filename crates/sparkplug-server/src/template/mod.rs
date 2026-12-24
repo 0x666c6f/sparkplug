@@ -33,6 +33,7 @@ mod schema;
 use std::fmt;
 
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::picture::{run_tokens, Picture};
 use sparkplug_core::tokenizer::Tokenizer;
 
 pub use calls::Signatures;
@@ -44,7 +45,9 @@ pub use request::{ChatRequest, Chunk, Content, Message, ResponseFormat, Tool, To
 use normalize::Agg;
 use pyjson::Value;
 
-/// Why a request cannot be rendered. Apart from the last three, each kind is one exception class of
+pub use crate::pictures::{read_picture, PicturePart};
+
+/// Why a request cannot be rendered. Apart from the last four, each kind is one exception class of
 /// `mistral_common`, so that a rejection can be compared with the reference's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -71,6 +74,8 @@ pub enum ErrorKind {
     Unsupported,
     /// Well formed, but nothing the chat format of the model has.
     Unserved,
+    /// Well formed and served, but not now: other requests have the memory it needs.
+    Busy,
     /// The tokenizer lacks a control token the prompt needs.
     Tokenizer,
 }
@@ -102,6 +107,8 @@ pub enum Segment {
     Special(&'static str),
     /// Text that is tokenised on its own. Never empty.
     Text(String),
+    /// A picture: a run of `[IMG]`, `[IMG_BREAK]` and `[IMG_END]`.
+    Picture(PicturePart),
 }
 
 /// A prompt before tokenisation.
@@ -142,23 +149,42 @@ impl Rendered {
         let tokens = |segment: &Segment| match segment {
             Segment::Special(_) => 1,
             Segment::Text(text) => text.len().div_ceil(longest),
+            Segment::Picture(p) => run_tokens((p.rows, p.columns)),
         };
         self.segments.iter().map(tokens).sum()
     }
 
     /// The token ids of the prompt. Fails if the tokenizer lacks one of the control tokens.
     pub fn tokens(&self, tokenizer: &dyn Tokenizer) -> Result<Vec<TokenId>> {
+        let special = |name: &str| match tokenizer.special(name) {
+            Some(id) => Ok(id),
+            None => fail(ErrorKind::Tokenizer, format!("the tokenizer has no {name} token")),
+        };
         let mut ids = Vec::new();
         for segment in &self.segments {
             match segment {
-                Segment::Special(name) => match tokenizer.special(name) {
-                    Some(id) => ids.push(id),
-                    None => return fail(ErrorKind::Tokenizer, format!("the tokenizer has no {name} token")),
-                },
+                Segment::Special(name) => ids.push(special(name)?),
                 Segment::Text(text) => tokenizer.encode(text, &mut ids),
+                Segment::Picture(p) => {
+                    ids.extend(p.run([special("[IMG]")?, special("[IMG_BREAK]")?, special("[IMG_END]")?]));
+                }
             }
         }
         Ok(ids)
+    }
+
+    /// The pictures of the prompt, and where in `tokens`, which are its own, the run of each begins.
+    pub fn pictures(&self, tokenizer: &dyn Tokenizer, tokens: &[TokenId]) -> Vec<Picture> {
+        let mut pictures = vec![];
+        let mut from = 0;
+        for segment in &self.segments {
+            let Segment::Picture(p) = segment else { continue };
+            // No text has the token, so the next one is the next picture's.
+            let Some(at) = tokens[from..].iter().position(|&id| tokenizer.special("[IMG]") == Some(id)) else { break };
+            pictures.push(Picture { at: from + at, image: p.image.clone() });
+            from += at + run_tokens((p.rows, p.columns));
+        }
+        pictures
     }
 }
 
@@ -170,6 +196,7 @@ impl fmt::Display for Rendered {
             match segment {
                 Segment::Special(name) => f.write_str(name)?,
                 Segment::Text(text) => f.write_str(text)?,
+                Segment::Picture(p) => write!(f, "[IMG {}x{}]", p.columns, p.rows)?,
             }
         }
         Ok(())
@@ -319,7 +346,10 @@ impl MistralV15 {
                         }
                     }
                     out.special("[INST]");
-                    content_segments(&mut out, content, false);
+                    match picture_first(content) {
+                        Some(content) => content_segments(&mut out, &content, false),
+                        None => content_segments(&mut out, content, false),
+                    }
                     out.special("[/INST]");
                 }
                 Agg::Assistant { content, tool_calls, prefix } => {
@@ -374,6 +404,7 @@ fn content_segments(out: &mut Rendered, content: &Content, prefix: bool) {
             for chunk in chunks {
                 match chunk {
                     Chunk::Text(text) => out.text(text.as_str()),
+                    Chunk::Picture(p) => out.segments.push(Segment::Picture(p.clone())),
                     Chunk::Think { thinking, closed } => {
                         out.special("[THINK]");
                         out.text(thinking.as_str());
@@ -385,6 +416,15 @@ fn content_segments(out: &mut Rendered, content: &Content, prefix: bool) {
             }
         }
     }
+}
+
+/// `_maybe_put_image_first`: a message that is text and then one picture has the picture in front. `None`: it stays
+/// as it is.
+fn picture_first(content: &Content) -> Option<Content> {
+    let Content::Chunks(chunks) = content else { return None };
+    let (last @ Chunk::Picture(_), texts) = chunks.split_last()? else { return None };
+    let all_text = !texts.is_empty() && texts.iter().all(|c| matches!(c, Chunk::Text(_)));
+    all_text.then(|| Content::Chunks(std::iter::once(last).chain(texts).cloned().collect()))
 }
 
 /// `json.dumps([tool.model_dump(exclude strict) …], ensure_ascii=False)`.

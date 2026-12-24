@@ -17,6 +17,7 @@
 use super::pyjson::{self, Value};
 use super::schema;
 use super::{ErrorKind, TemplateError};
+use crate::pictures::{PicturePart, Pictures};
 
 type Result<T> = std::result::Result<T, TemplateError>;
 
@@ -33,6 +34,8 @@ pub enum Chunk {
         thinking: String,
         closed: bool,
     },
+    /// Only in a message of the user.
+    Picture(PicturePart),
 }
 
 /// A message's content: a string or a list of parts.
@@ -167,13 +170,20 @@ impl ChatRequest {
     }
 
     pub fn from_value(request: &Value) -> Result<Self> {
+        Self::with_pictures(request, None)
+    }
+
+    /// As [`ChatRequest::from_value`], for a model that is served with its image encoder: `pictures` reads those that
+    /// the messages of the user have.
+    pub(crate) fn with_pictures(request: &Value, pictures: Option<&Pictures>) -> Result<Self> {
         if request.as_object().is_none() {
             return fail(ErrorKind::Malformed, "the request must be an object");
         }
         let Some(raw_messages) = request.get("messages").and_then(Value::as_array) else {
             return fail(ErrorKind::Malformed, "messages must be a list");
         };
-        let mut messages = raw_messages.iter().map(message).collect::<Result<Vec<_>>>()?;
+        pictures.map_or(Ok(()), |p| p.count(raw_messages))?;
+        let mut messages = raw_messages.iter().map(|m| message(m, pictures)).collect::<Result<Vec<_>>>()?;
 
         match request.get("continue_final_message") {
             None | Some(Value::Bool(false)) => {}
@@ -230,27 +240,27 @@ fn function_type(v: &Value, what: &str) -> Result<()> {
     }
 }
 
-fn message(m: &Value) -> Result<Message> {
+fn message(m: &Value, pictures: Option<&Pictures>) -> Result<Message> {
     if m.as_object().is_none() {
         return fail(ErrorKind::Malformed, format!("a message must be an object, got {}", m.type_name()));
     }
     match m.get("role").and_then(Value::as_str) {
         Some("user") => {
             let Some(raw) = m.get("content") else { return fail(ErrorKind::InvalidRequest, "content must be provided for user messages.") };
-            let content = required_content(raw, "user")?;
+            let content = required_content(raw, "user", pictures)?;
             no_think(&content, "user")?;
             Ok(Message::User { content })
         }
         // OpenAI's `developer` role is a system message.
         Some("system" | "developer") => {
             let Some(raw) = m.get("content") else { return fail(ErrorKind::InvalidRequest, "content must be provided for system messages.") };
-            Ok(Message::System { content: required_content(raw, "system")? })
+            Ok(Message::System { content: required_content(raw, "system", None)? })
         }
         Some("assistant") => assistant(m),
         Some("tool") => {
             let Some(id) = m.get("tool_call_id") else { return fail(ErrorKind::InvalidRequest, "tool_call_id must be provided for tool messages.") };
             let Some(raw) = m.get("content") else { return fail(ErrorKind::InvalidRequest, "content must be provided for tool messages.") };
-            let content = required_content(raw, "tool")?;
+            let content = required_content(raw, "tool", None)?;
             no_think(&content, "tool")?;
             let tool_call_id = optional_string(id, "tool_call_id")?;
             let name = optional_string(m.get("name").unwrap_or(&Value::Null), "name")?;
@@ -276,23 +286,23 @@ fn no_think(content: &Content, role: &str) -> Result<()> {
 }
 
 /// Content of a user, system or tool message: a string or a list of parts, never null.
-fn required_content(raw: &Value, role: &str) -> Result<Content> {
-    match content(raw)? {
+fn required_content(raw: &Value, role: &str, pictures: Option<&Pictures>) -> Result<Content> {
+    match content(raw, pictures)? {
         Some(c) => Ok(c),
         None => fail(ErrorKind::Malformed, format!("the content of a {role} message must be a string or a list of parts")),
     }
 }
 
-fn content(raw: &Value) -> Result<Option<Content>> {
+fn content(raw: &Value, pictures: Option<&Pictures>) -> Result<Option<Content>> {
     match raw {
         Value::Null => Ok(None),
         Value::Str(s) => Ok(Some(Content::Text(s.clone()))),
-        Value::Array(parts) => Ok(Some(Content::Chunks(parts.iter().map(chunk).collect::<Result<Vec<_>>>()?))),
+        Value::Array(parts) => Ok(Some(Content::Chunks(parts.iter().map(|part| chunk(part, pictures)).collect::<Result<Vec<_>>>()?))),
         other => fail(ErrorKind::Malformed, format!("Unknown content type: {}", other.type_name())),
     }
 }
 
-fn chunk(part: &Value) -> Result<Chunk> {
+fn chunk(part: &Value, pictures: Option<&Pictures>) -> Result<Chunk> {
     if part.as_object().is_none() {
         return fail(ErrorKind::InvalidRequest, format!("Content chunk must be a mapping, got {}.", part.type_name()));
     }
@@ -315,6 +325,7 @@ fn chunk(part: &Value) -> Result<Chunk> {
             };
             Ok(Chunk::Think { thinking: thinking.clone(), closed })
         }
+        "image_url" | "image" if pictures.is_some() => pictures.map_or_else(|| fail(ErrorKind::Unsupported, kind), |p| p.read(part)).map(Chunk::Picture),
         "image_url" | "image" | "input_audio" | "audio_url" | "audio" | "file" => {
             fail(ErrorKind::Unsupported, format!("{kind} content parts are not served: text only"))
         }
@@ -328,7 +339,7 @@ fn assistant(m: &Value) -> Result<Message> {
         Some(Value::Array(calls)) => Some(calls.iter().map(tool_call).collect::<Result<Vec<_>>>()?),
         Some(other) => return fail(ErrorKind::Malformed, format!("tool_calls must be a list, got {}", other.type_name())),
     };
-    let mut content = content(m.get("content").unwrap_or(&Value::Null))?;
+    let mut content = content(m.get("content").unwrap_or(&Value::Null), None)?;
 
     // `reasoning` (vLLM) and `reasoning_content` (SGLang) are the same field; an empty one is absent.
     let field = |name: &str| match m.get(name) {

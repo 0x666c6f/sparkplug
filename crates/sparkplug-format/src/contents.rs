@@ -8,7 +8,8 @@ use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 use sparkplug_core::RecipeId;
 
 use crate::convert::inventory::{drafter, tensors, Dims, Planned, SecKey};
-use crate::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN, FLAG_HAS_TOKTAB};
+use crate::convert::vision;
+use crate::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN, FLAG_HAS_TOKTAB, FLAG_HAS_VISION};
 use crate::reader::Artifact;
 use crate::FormatError;
 
@@ -57,6 +58,11 @@ pub fn check(art: &Artifact, params: &[u8]) -> Result<Contents, FormatError> {
         planned.extend(drafter(&dims, fusion.and_then(|t| t.format())).map_err(own)?);
     }
 
+    // The image encoder is a section to leave out or to have whole.
+    if art.tensors.iter().any(|t| t.role().is_some_and(TensorRole::is_vision)) {
+        planned.extend(vision::wanted(params, None).map_err(own)?);
+    }
+
     let mut missing = Vec::new();
     for p in &planned {
         match held(p.role, p.layer) {
@@ -90,6 +96,7 @@ pub fn check(art: &Artifact, params: &[u8]) -> Result<Contents, FormatError> {
         ("HAS_MTP", FLAG_HAS_MTP, planned.iter().any(|p| p.section == SecKey::Mtp)),
         ("HAS_Q2_SCREEN", FLAG_HAS_Q2_SCREEN, planned.iter().any(is_screen)),
         ("HAS_TOKTAB", FLAG_HAS_TOKTAB, art.meta_section(MetaKind::TokTab).is_some()),
+        ("HAS_VISION", FLAG_HAS_VISION, planned.iter().any(|p| p.section == SecKey::Vision)),
     ];
     for (name, bit, content) in flags {
         if (art.header.flags & bit != 0) != content {

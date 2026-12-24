@@ -7,6 +7,7 @@
 use std::sync::OnceLock;
 
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::picture::Picture;
 use sparkplug_core::{ChatDialect, Tokenizer};
 
 use crate::errors::ApiError;
@@ -197,6 +198,8 @@ impl Conversation {
 pub struct Prompt {
     /// BOS included.
     pub tokens: Vec<TokenId>,
+    /// Those of its messages, and where they are in `tokens`.
+    pub pictures: Vec<Picture>,
     pub start: Start,
     /// What the answer to it is written in.
     pub markup: Markup,
@@ -280,7 +283,7 @@ impl Renderer {
         let (rendered, start) = format.render(request).map_err(|(field, e)| template_error(field, e))?;
         self.can_fit("messages", tokenizer, max_context, |longest| rendered.at_least(longest))?;
         let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
-        Ok(Prompt { tokens, start, markup: Markup::Native(format.grammar, request.signatures.clone()) })
+        Ok(Prompt { tokens, pictures: vec![], start, markup: Markup::Native(format.grammar, request.signatures.clone()) })
     }
 
     fn conversation(
@@ -297,7 +300,8 @@ impl Renderer {
         let rendered = self.template.render(request).map_err(render_error)?;
         self.can_fit("messages", tokenizer, max_context, |longest| rendered.at_least(longest))?;
         let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
-        Ok(Prompt { tokens, start: Start::of(&rendered), markup: Markup::Tekken })
+        let pictures = rendered.pictures(tokenizer, &tokens);
+        Ok(Prompt { tokens, pictures, start: Start::of(&rendered), markup: Markup::Tekken })
     }
 
     /// The most bytes a token stands for.
@@ -340,11 +344,12 @@ impl Renderer {
         if request.tools.as_ref().is_some_and(|t| !t.is_empty()) && request.tool_choice != ToolChoice::None {
             return Err(ApiError::unsupported_parameter("tools", "this model has no chat template for tools"));
         }
-        let mut text = String::new();
+        let (mut text, mut pictures) = (String::new(), false);
         let mut add = |content: &Content| match content {
             Content::Text(s) => text.push_str(s),
             Content::Chunks(chunks) => chunks.iter().for_each(|c| match c {
                 Chunk::Text(s) | Chunk::Think { thinking: s, .. } => text.push_str(s),
+                Chunk::Picture(_) => pictures = true,
             }),
         };
         for m in &request.messages {
@@ -353,10 +358,13 @@ impl Renderer {
                 Message::Assistant { content, .. } => content.iter().for_each(&mut add),
             }
         }
+        if pictures {
+            return Err(ApiError::unsupported_content("messages", "this model has no chat template for pictures"));
+        }
         self.can_fit("messages", tokenizer, max_context, |longest| 1 + text.len().div_ceil(longest))?;
         let mut tokens = vec![tokenizer.special("<s>").unwrap_or(self.bos)];
         tokenizer.encode(&text, &mut tokens);
-        Ok(Prompt { tokens, start: Start::Content, markup: Markup::Tekken })
+        Ok(Prompt { tokens, pictures: vec![], start: Start::Content, markup: Markup::Tekken })
     }
 }
 
@@ -438,7 +446,7 @@ pub(crate) mod tests {
 
     fn request(body: &str) -> ChatRequest {
         let served = vec!["m".to_string()];
-        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict: false, vocab_size: 1256, grammar: None }).unwrap()
+        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict: false, vocab_size: 1256, grammar: None, pictures: None }).unwrap()
     }
 
     /// Token ids as text, control tokens by name.

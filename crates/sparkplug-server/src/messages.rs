@@ -275,6 +275,20 @@ fn text_part(text: String) -> Value {
     object([("type", string("text")), ("text", Value::Str(text))])
 }
 
+/// The picture of an `image` block as a part of the content of a chat message. Its `media_type` is not looked at: the
+/// file says what it is.
+fn picture_part(block: &mut Part) -> Result<Value, ApiError> {
+    let source = block.fields.take("source").ok_or_else(|| block.wrong("source", "is required"))?;
+    let mut source = Part::of(format!("{}.source", block.at), source)?;
+    match source.kind()?.as_str() {
+        "base64" => Ok(object([("type", string("image")), ("image", Value::Str(source.text("data")?))])),
+        kind => {
+            let message = format!("`{}` is of type {kind:?}: a picture has to come with the request, in base64; this server fetches nothing", source.at);
+            Err(ApiError::unsupported_content(field_of(&source.at), message))
+        }
+    }
+}
+
 /// A member of an object, unless it is `null`.
 fn member<'a>(of: &'a Value, name: &str) -> Option<&'a Value> {
     of.get(name).filter(|value| !value.is_null())
@@ -406,6 +420,8 @@ struct History {
     done: Vec<Value>,
     cache: CacheControlHints,
     tools: Vec<Declared>,
+    /// The model is served with its image encoder.
+    pictures: bool,
 }
 
 impl History {
@@ -501,6 +517,7 @@ impl History {
             self.cache.note(&part)?;
             match part.kind()?.as_str() {
                 "text" => texts.push(text_part(part.text_block()?)),
+                "image" if self.pictures => texts.push(picture_part(&mut part)?),
                 // As at Anthropic. In a chat they are messages of their own, right behind the calls.
                 "tool_result" if !texts.is_empty() => {
                     let message = format!("`{}` comes after a text: the results of tools are the first blocks of a message", part.at);
@@ -874,7 +891,7 @@ impl Chat {
 
 /// Reads all of a request that decides its prompt. `budget` is its `max_tokens`, if it has to have one.
 fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<Chat, ApiError> {
-    let mut history = History::default();
+    let mut history = History { pictures: limits.pictures.is_some(), ..History::default() };
     // The request's own, which is nowhere in it.
     let top = Part {
         at: String::new(),
@@ -898,7 +915,7 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
     for (i, message) in messages.into_iter().enumerate() {
         history.message(i, message, i + 1 == count, native)?;
     }
-    let History { done, cache, mut tools } = history;
+    let History { done, cache, mut tools, .. } = history;
     let mut fields = vec![("messages", Value::Array(done))];
     // The other formats read a call by what is declared, all of it at the top.
     if !native {
@@ -1115,9 +1132,9 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
-    let Prompt { tokens, start, markup } = rendered;
+    let Prompt { tokens, pictures, start, markup } = rendered;
 
-    let mut generate = GenerateRequest { constraint, ..s.generate(tokens, Some(budget), None, &common) };
+    let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, begun: 0, open: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
@@ -1163,7 +1180,7 @@ mod tests {
     }
 
     fn limits(served: &[String]) -> Limits<'_> {
-        Limits { served, strict: false, vocab_size: 512, grammar: None }
+        Limits { served, strict: false, vocab_size: 512, grammar: None, pictures: None }
     }
 
     /// The fields of the chat that a request becomes, written out.

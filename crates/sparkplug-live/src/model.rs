@@ -20,12 +20,17 @@ const SCREEN: &str = "head_screen";
 const DRAFTER: &str = "drafter";
 const DRAFTER_DFLASH: &str = "drafter_dflash";
 const NGRAM_TABLE: &str = "ngram_table";
+const IMAGE_ENCODER: &str = "image_encoder";
 
 /// The component a tensor belongs to, by the number of its role (WEIGHT_FORMAT.md §4): the file fixes that, and a role may be newer
 /// than the engine's list of names. The drafter's tensors have the roles of the trunk's; the layer behind the last block tells them
 /// apart.
 fn component(t: &TensorDesc, n_blocks: u16) -> &'static str {
     const MOE_EXPERTS: u16 = 0x57;
+    // Its layers are its own blocks, not the trunk's.
+    if (0xE0..=0xEE).contains(&t.role) {
+        return IMAGE_ENCODER;
+    }
     if t.layer().is_some_and(|layer| layer >= n_blocks) {
         return if t.role == MOE_EXPERTS { DRAFTER_EXPERTS } else { DRAFTER };
     }
@@ -93,6 +98,12 @@ impl Weights {
     /// What no machine copies: a table of which a token reads a few rows. It stays in the file.
     pub(crate) fn in_file(&self) -> u64 {
         self.component(NGRAM_TABLE)
+    }
+
+    /// The image encoder's, which are none of the text model's: `--vision` makes a copy of its own, and without it they stay in the
+    /// file, behind everything that is read.
+    pub(crate) fn encoder(&self) -> u64 {
+        self.component(IMAGE_ENCODER)
     }
 }
 
@@ -188,8 +199,8 @@ pub(crate) struct StepModel {
 
 impl StepModel {
     pub fn new(facts: &EngineFacts, weights: &Weights, geometry: &StateGeometry) -> StepModel {
-        let special = [EXPERTS, DRAFTER_EXPERTS, EMBEDDING, HEAD, SCREEN, DRAFTER, DRAFTER_DFLASH, NGRAM_TABLE].map(|c| weights.component(c));
-        let [_, drafter_experts, _, head, screen, drafter, dflash, _] = special;
+        let special = [EXPERTS, DRAFTER_EXPERTS, EMBEDDING, HEAD, SCREEN, DRAFTER, DRAFTER_DFLASH, NGRAM_TABLE, IMAGE_ENCODER].map(|c| weights.component(c));
+        let [_, drafter_experts, _, head, screen, drafter, dflash, _, _] = special;
         let moe = facts.moe.as_ref();
         let drafter_scans = (drafter > 0 && geometry.kv_layers > 1) as u64;
         StepModel {
@@ -343,6 +354,17 @@ pub(crate) mod tests {
         assert!(without.is_empty(), "{without:?}");
         assert_eq!([0x80, 0x82, 0xA0, 0xA8, 0xA9, 0xAC].map(|r| of(r, 1)), ["attention", "attention", "residual", "attention", "ngram", "ngram_table"]);
         assert_eq!([of(0x57, 39), of(0x57, 40), of(0x80, 40), of(0x7FFF, 1)], ["experts", "drafter_experts", "drafter", "other"]);
+        assert_eq!([of(0xE0, LAYER_GLOBAL), of(0xE3, 0), of(0xEA, 45), of(0xEE, LAYER_GLOBAL)], ["image_encoder"; 4]);
+    }
+
+    /// An image encoder in the artifact is nothing that a step reads.
+    #[test]
+    fn an_image_encoder_is_no_part_of_a_step() {
+        let with = [nemochonk(), vec![TensorDesc { role: 0xE3, layer: 3, bytes: 1 << 30, ..nemochonk().swap_remove(0) }]].concat();
+        let (with, without) = (Weights::of(&with, 40, FILE_BYTES), weights());
+        assert_eq!((with.bytes - without.bytes, with.encoder(), without.encoder()), (1 << 30, 1 << 30, 0));
+        let dense = |w: &Weights| StepModel::new(&facts(), w, &GEOMETRY).dense;
+        assert_eq!(dense(&with), dense(&without));
     }
 
     #[test]

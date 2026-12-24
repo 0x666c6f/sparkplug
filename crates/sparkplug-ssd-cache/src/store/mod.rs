@@ -29,7 +29,7 @@ use sparkplug_core::state::{LostPrefixes, Trace};
 
 use crate::format::{align_up, Kind, Layout, Loc, RecordError, RecordHeader, BLOCK, DEL_BYTES, EMPTY_FRAME_BYTES, RECORD_HEADER_BYTES};
 use crate::index::{Index, Node, Pin, Rec};
-use crate::key::{chain, child_key, Key, Namespace};
+use crate::key::{Key, Name, Namespace};
 use crate::vfs::{AlignedBuf, VFile, Vfs};
 use crate::SsdCacheError;
 
@@ -420,7 +420,7 @@ impl Shared {
 
     /// Walks the index along `tokens` to the deepest restore point from `enough` up to `limit`. Returns
     /// its records: the KV strips that reach above `floor`, in ascending order, and its GDP checkpoint.
-    fn walk(&self, st: &State, tokens: &[u32], floor: u64, limit: u64, enough: u64) -> Option<Vec<Planned>> {
+    fn walk(&self, st: &State, tokens: Name, floor: u64, limit: u64, enough: u64) -> Option<Vec<Planned>> {
         let stride = self.layout.stride as u64;
         let mut key = self.ns.key();
         let mut position = 0u64;
@@ -440,11 +440,11 @@ impl Shared {
         const BATCH: usize = 16;
         let mut keys = [key; BATCH];
         let mut ahead = 1;
-        let mut strips = tokens[..limit as usize].chunks_exact(stride as usize);
+        let mut strips = (0..limit / stride).map(|i| (i * stride) as usize..((i + 1) * stride) as usize);
         'walk: loop {
             let mut n = 0;
             for (k, strip) in keys[..ahead].iter_mut().zip(strips.by_ref()) {
-                key = child_key(&key, strip);
+                key = tokens.link(&key, strip);
                 *k = key;
                 n += 1;
             }
@@ -483,7 +483,7 @@ impl Shared {
             let mut made = (0, above);
             for &(at, end) in node.ends.iter().skip_while(|(at, _)| *at > limit).take_while(|(at, _)| *at >= enough) {
                 if made.0 != at {
-                    made = (at, child_key(&above, &tokens[node.position as usize..at as usize]));
+                    made = (at, tokens.link(&above, node.position as usize..at as usize));
                 }
                 let Some(leaf) = Some(end).filter(|end| *end == made.1).and_then(|end| st.index.usable(&end)) else { continue };
                 let (Some(kv), Some(ckpt)) = (leaf.kv, leaf.restore_point()) else { continue };
@@ -696,9 +696,9 @@ impl Restore {
     /// That is [`Restore::position`], or less if a record on the way is damaged or the drive does not
     /// return it. Such a record is dropped with everything that hangs from it, and the restore goes on from
     /// the deepest restore point before it that is worth it: all it takes is another GDP checkpoint.
-    pub fn run(mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<u64, RestoreError> {
+    pub fn run<'a>(mut self, tokens: impl Into<Name<'a>>, sink: &mut dyn RestoreSink) -> Result<u64, RestoreError> {
         let found = self.position();
-        let reached = self.run_inner(tokens, sink);
+        let reached = self.run_inner(tokens.into(), sink);
         let c = &self.sh.counters;
         match &reached {
             Ok(at) => {
@@ -710,7 +710,7 @@ impl Restore {
         reached
     }
 
-    fn run_inner(&mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<u64, RestoreError> {
+    fn run_inner(&mut self, tokens: Name, sink: &mut dyn RestoreSink) -> Result<u64, RestoreError> {
         let mut first = None;
         let mut tried = 0;
         while let Some(lost) = self.deliver(tokens, sink)? {
@@ -726,7 +726,7 @@ impl Restore {
     /// Reads, verifies and delivers the plan in order, up to the first record that cannot be used. The
     /// drive reads the run after the one that is being verified meanwhile: the thread of the request
     /// waits for the drive and for the hashes at once, not for one and then the other.
-    fn deliver(&mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<Option<Lost>, RestoreError> {
+    fn deliver(&mut self, tokens: Name, sink: &mut dyn RestoreSink) -> Result<Option<Lost>, RestoreError> {
         let sh = self.sh.clone();
         let token_bytes = sh.layout.token_bytes() as usize;
         let mut bufs = sh.read_bufs.lock().unwrap_or_else(|e| e.into_inner());
@@ -767,7 +767,7 @@ impl Restore {
             let check = |p: &Planned| {
                 let at = (p.rec.loc.offset - base) as usize;
                 let bytes = &data[at..at + p.rec.loc.stored_bytes as usize];
-                let strip = (p.kind == Kind::Kv).then(|| &tokens[sh.layout.strip_start(p.position) as usize..p.position as usize]);
+                let strip = (p.kind == Kind::Kv).then(|| &tokens.ids()[sh.layout.strip_start(p.position) as usize..p.position as usize]);
                 verify(&sh, p, bytes, strip)
             };
             let records = &self.plan[i..j];
@@ -804,7 +804,7 @@ impl Restore {
     /// Plans to go on from the deepest restore point before the record at `lost`, if one is worth it. What
     /// was delivered is not read again: the strips before `lost` are there, whichever restore point they
     /// were read for.
-    fn fall_back(&mut self, tokens: &[u32], lost: u64) -> bool {
+    fn fall_back(&mut self, tokens: Name, lost: u64) -> bool {
         let sh = self.sh.clone();
         let mut st = sh.lock();
         let Some(plan) = sh.walk(&st, tokens, self.have, lost - 1, self.enough) else { return false };
@@ -1210,9 +1210,9 @@ impl SsdPrefixCache {
     /// only the KV strips that reach above it are read. It is worth it with `p ≥ floor + min_gain`, or
     /// if `p` is the limit itself, which leaves the caller nothing to compute. No file I/O, and no walk
     /// either if neither is possible.
-    pub fn find(&self, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<Restore> {
-        let sh = self.sh();
-        let limit = limit.min(tokens.len() as u64);
+    pub fn find<'a>(&self, tokens: impl Into<Name<'a>>, floor: u64, limit: u64, min_gain: u64) -> Option<Restore> {
+        let (sh, tokens) = (self.sh(), tokens.into());
+        let limit = limit.min(tokens.ids().len() as u64);
         let enough = floor.saturating_add(min_gain.max(1));
         let mut st = sh.lock();
         // Most turns of a conversation the caller has in RAM end here: they gain too little, unless
@@ -1231,12 +1231,12 @@ impl SsdPrefixCache {
 
     /// What the index has of `tokens`, and what it had of them, by whole strips: to say why a prompt is read. No
     /// restore point is looked for, and nothing counts as used.
-    pub fn held(&self, tokens: &[u32]) -> Held {
+    pub fn held<'a>(&self, tokens: impl Into<Name<'a>>) -> Held {
         let sh = self.sh();
         let stride = sh.layout.stride as u64;
         let st = sh.lock();
         let mut held = Held { there: 0, goes_on: false, lost: 0, sure: true };
-        for (key, end) in chain(sh.ns.key(), tokens, stride as usize).zip((1..).map(|n| n * stride)) {
+        for (key, end) in tokens.into().chain(sh.ns.key(), stride as usize).zip((1..).map(|n| n * stride)) {
             if let Some(node) = st.index.usable(&key).filter(|_| held.lost == 0) {
                 (held.there, held.goes_on) = (end, !node.is_leaf());
                 continue;
