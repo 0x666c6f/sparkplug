@@ -62,11 +62,13 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
 - **Smooth for one, uneven for eight.** The panels by number of streams use the classes 1, 2, 4, 8 and 16 (at most so many).
   With drafts, a slowest stream at 0.8 of the median one is no fault: its text was harder to guess.
 
-- **Prompts are read again.** The row "Lost prompt tokens" divides what was read by why. `evicted_slot`: more slots, or a
-  `--ram-tier`. `evicted_ram`: a larger one, or `--ssd-cache`. `evicted_ssd`: a larger `--ssd-cache-budget`. `differs`: the
-  clients change the beginning of their prompts, a date or a list of tools perhaps; the records of the requests say at which
-  token. A new conversation behind a system prompt that others have too is `differs` as well: nothing is wrong with that.
-  `no_checkpoint` of a few dozen tokens for each request is normal.
+- **Prompts are read again.** The row "Lost prompt tokens" divides what was read by why. `evicted_slot`: more slots, a
+  `--ram-tier`, or a hint of the client that says which conversations to keep
+  ([API_AND_CLI.md](../../docs/API_AND_CLI.md) §6.1). `evicted_ram`: a larger tier, or `--ssd-cache`. `evicted_ssd`: a
+  larger `--ssd-cache-budget`. `differs`: the clients change the beginning of their prompts, a date or a list of tools
+  perhaps; the records of the requests say at which token. A new conversation behind a system prompt that others have
+  too is `differs` as well: nothing is wrong with that. `no_checkpoint` of a few dozen tokens for each request is
+  normal.
 
 - **Slower than yesterday.** The row "Against the day before" holds an hour against the same hour a day earlier, at the same
   number of streams and drafts, so a busier day does not look like a slower server. It goes back as far as Prometheus keeps

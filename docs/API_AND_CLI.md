@@ -1113,7 +1113,7 @@ that it read all the same, the prefix cache tells apart, in this order from the 
 | `reason` | The tokens |
 |---|---|
 | `no_checkpoint` | are cached, and come after the last point where the request can resume: up to 63 tokens at every turn of a hybrid model. Also state that a request with drafts cannot use because it lacks the drafter's rows, and state on the SSD that is not worth the read or could not be read |
-| `evicted_ssd`, `evicted_ram`, `evicted_slot` | were cached, and that place gave them up last. A slot gives up what it holds for another conversation, and the end of a conversation when a request goes back to an earlier point of it. |
+| `evicted_ssd`, `evicted_ram`, `evicted_slot` | were cached, and that place gave them up last. A slot gives up what it holds for another conversation, and the end of a conversation when a request goes back to an earlier point of it. Which text goes first is a matter of its last use and of the hints of §6.1; the reason is the place, whatever the hints said |
 | `differs` | come after position *N*, where the prompt leaves the closest cached text, which goes on with something else |
 | `never_seen` | come after everything that was ever cached for such a beginning since the server started. This is new text and no loss |
 | `unknown` | may have been cached once. Of what is evicted, only fingerprints stay, so it is not known what else began like it; and a fingerprint may have made room for a later one |

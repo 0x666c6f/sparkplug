@@ -144,7 +144,11 @@ fn two_processes_have_other_fingerprints() {
 
 // ---- the pool ----------------------------------------------------------------------------------
 
-use super::super::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolConfig, StatePool};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::super::{CacheKey, CachePolicy, CachePriority, CacheRetention, CheckpointKind, HostStatePool, Outcome, PoolConfig, RetentionClock, StatePool};
 use crate::arch::StateGeometry;
 use crate::ids::Position as At;
 use crate::reference::ReferenceBackend;
@@ -153,24 +157,38 @@ use CachePolicy::{Bypass, UseAndStore};
 /// A frame of the RAM tier: 64 rows of 92 bytes, and 64 token ids.
 const FRAME: u64 = 64 * 92 + 256;
 
-/// One slot and a RAM tier, used as the engine does.
+/// Slots and a RAM tier, used as the engine does, and a clock that the test moves.
 struct Rig {
     b: ReferenceBackend,
     p: HostStatePool,
+    /// What the requests from now on say about keeping their state.
+    hint: CacheRetention,
+    seconds: Arc<AtomicU64>,
 }
 
 impl Rig {
+    /// One slot.
     fn new(frames: u64) -> Rig {
+        Rig::with(1, frames)
+    }
+
+    fn with(slots: u32, frames: u64) -> Rig {
         let geom = StateGeometry { kv_layers: 1, kv_row_bytes: 72, index_key_bytes: 20, recurrent_bytes: 256, checkpoint_grid: 64, ring_entries: 4 };
-        let cfg = PoolConfig { slots: 1, capacity_tokens: 4096, checkpoint_budget: 64 * 256, turn_keep: 8 };
+        let cfg = PoolConfig { slots, capacity_tokens: 4096, checkpoint_budget: 64 * 256, turn_keep: 8 };
         let mut b = ReferenceBackend::new();
+        let seconds = Arc::new(AtomicU64::new(0));
+        let clock = seconds.clone();
         let p = HostStatePool::new(geom, cfg, &mut b).unwrap().with_ram_tier(frames * FRAME, &mut b).unwrap();
-        Rig { b, p }
+        let p = p.with_retention_clock(RetentionClock::from_fn(move || Duration::from_secs(clock.load(Ordering::Relaxed))));
+        Rig { b, p, hint: CacheRetention::default(), seconds }
     }
 
     /// A request whose answer adds `answer` to the slot. Returns where it resumed, and what became of its prompt.
     fn run(&mut self, prompt: &[TokenId], answer: &[TokenId], policy: CachePolicy, outcome: Outcome) -> (At, Option<CacheLoss>) {
         let mut lease = self.p.acquire_for(prompt, policy, true, &mut self.b).unwrap();
+        if self.hint.asks() {
+            self.p.retain(&lease, &self.hint);
+        }
         let (from, len) = (lease.restored_to, prompt.len() as At);
         let loss = lease.known.and_then(|k| k.loss(from, len));
         let mut at = from;
@@ -195,6 +213,19 @@ impl Rig {
     fn turn(&mut self, prompt: &[TokenId], answer: &[TokenId]) -> (At, (u64, Vec<(LossReason, u32)>)) {
         let (from, loss) = self.run(prompt, answer, UseAndStore, Outcome::Ok);
         (from, parts(loss))
+    }
+
+    /// A turn of a client `key` that wants its state kept so, for a minute.
+    fn kept(&mut self, key: &str, priority: CachePriority, prompt: &[TokenId]) -> (At, (u64, Vec<(LossReason, u32)>)) {
+        self.hint = CacheRetention { key: Some(CacheKey::of(key.as_bytes())), priority, ttl: Some(Duration::from_secs(60)) };
+        let told = self.turn(prompt, &[]);
+        self.hint = CacheRetention::default();
+        told
+    }
+
+    /// A minute passes: every hint has run out.
+    fn wait(&self) {
+        self.seconds.fetch_add(60, Ordering::Relaxed);
     }
 }
 
@@ -264,4 +295,73 @@ fn only_text_that_was_there_for_others_can_be_lost() {
     // A request that asks for no lookup takes the slot: what was in it is lost all the same.
     r.run(&b, &[], Bypass, Outcome::Ok);
     assert_eq!(r.turn(&text(3_000, 300), &[]), (0, (0, vec![(EvictedSlot, 299)])));
+}
+
+// ---- hints ---------------------------------------------------------------------------------------
+
+/// Texts of `n` tokens with nothing in common.
+fn texts<const N: usize>(n: usize) -> [Vec<TokenId>; N] {
+    std::array::from_fn(|i| text(1_000 * (i as TokenId + 1), n))
+}
+
+/// Which slot goes is up to the hints. That it was a slot that gave the text up is true all the same.
+#[test]
+fn a_slot_that_goes_by_a_hint_is_the_place_of_the_loss() {
+    let new = |n: u32| (0, (0, vec![(NeverSeen, n - 1)]));
+    let gone = |n: u32| (0, (0, vec![(EvictedSlot, n - 1)]));
+    // Two slots. The conversation that waits was used longest ago and is kept, so the other one goes, twice.
+    let mut r = Rig::with(2, 0);
+    let [main, a, b] = texts(300);
+    assert_eq!(r.kept("main", CachePriority::High, &main), new(300));
+    assert_eq!([r.turn(&a, &[]), r.turn(&b, &[]), r.turn(&a, &[])], [new(300), new(300), gone(300)]);
+    assert_eq!(r.turn(&main, &[]), (256, (300, vec![(NoCheckpoint, 43)])), "it lost nothing");
+
+    // Its hint runs out: it is the one used longest ago, and goes.
+    let mut r = Rig::with(2, 0);
+    r.kept("main", CachePriority::High, &main);
+    r.turn(&a, &[]);
+    r.wait();
+    r.turn(&b, &[]);
+    assert_eq!(r.turn(&a, &[]), (256, (300, vec![(NoCheckpoint, 43)])));
+    assert_eq!(r.turn(&main, &[]), gone(300));
+
+    // One that calls itself unimportant goes first, although it was used last.
+    let mut r = Rig::with(2, 0);
+    r.turn(&a, &[]);
+    r.kept("sub", CachePriority::Low, &main);
+    r.turn(&b, &[]);
+    assert_eq!(r.turn(&a, &[]), (256, (300, vec![(NoCheckpoint, 43)])));
+    assert_eq!(r.turn(&main, &[]), gone(300));
+}
+
+/// Eight strips and two restore points are ten frames, and a client keeps half of the tier at most.
+#[test]
+fn the_ram_tier_is_the_place_of_what_a_hint_pushed_out_of_it() {
+    let lost = |reason| (0, (0, vec![(reason, 511)]));
+    let back = (448, (512, vec![(NoCheckpoint, 63)]));
+    // Room for two texts. The kept one came first and stays, and the one after it goes for the third.
+    let mut r = Rig::new(24);
+    let [main, a, b, c, d] = texts(512);
+    r.kept("main", CachePriority::High, &main);
+    for t in [&a, &b, &c] {
+        r.turn(t, &[]);
+    }
+    assert_eq!(r.turn(&a, &[]), lost(EvictedRam));
+    assert_eq!(r.kept("main", CachePriority::High, &main), back);
+    // Its hint runs out in the tier, and it goes as any other does.
+    r.turn(&b, &[]);
+    r.wait();
+    for t in [&c, &d, &a] {
+        r.turn(t, &[]);
+    }
+    assert_eq!(r.turn(&main, &[]), lost(EvictedRam));
+
+    // Two clients keep all of a tier. What comes after them is turned away: the slot was the last place that had it.
+    let mut r = Rig::new(20);
+    r.kept("one", CachePriority::High, &a);
+    r.kept("two", CachePriority::High, &b);
+    r.turn(&c, &[]);
+    r.turn(&d, &[]);
+    assert_eq!(r.turn(&c, &[]), lost(EvictedSlot));
+    assert_eq!([r.turn(&a, &[]), r.turn(&b, &[])], [back.clone(), back]);
 }

@@ -118,6 +118,8 @@ speculative or lossy ones.
   - *What it cannot know.* The table forgets: an entry that another fingerprint has overwritten answers "perhaps", and
     the tokens are `unknown`. So is what follows a lost strip, because the strip that came next is not noted with it. After a
     restart nothing is known of what was lost before.
+  - *A place, not a policy.* Retention hints decide which slot or restore point goes first, and nothing else about it. So a
+    text whose hint ran out, or that made way for a kept one, has the reason of the place that gave it up last.
   - *A refused request counts for nothing.* It ends as `rejected`, also when it has run and found no memory or a constraint
     that allows no token. What it read stays cached: the same prompt sent again counts what it reads itself, no more.
   - *Less than a strip in common is no shared text.* Behind a chat template every prompt begins with the same few tokens,

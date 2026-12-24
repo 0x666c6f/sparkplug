@@ -12,8 +12,8 @@ use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::StateError;
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
-use sparkplug_core::telemetry::LossReason;
+use sparkplug_core::state::{CachePolicy, CachePriority, CacheRetention, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
+use sparkplug_core::telemetry::{LossReason, RestoreSource};
 
 use sparkplug_ssd_cache::key::key_of;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
@@ -1341,4 +1341,25 @@ fn a_prompt_that_the_drive_gave_up_says_so() {
     // The slot had 999 tokens, 39 more than the whole strips of the drive, which had those for longer.
     let r = why(&mut e, &cat(&[&first, &stream(3, 101)]));
     assert_eq!(r, (0, vec![("evicted_slot", 39), ("evicted_ssd", 960), ("never_seen", 101)]));
+}
+
+/// The hints decide which slot goes, with a drive behind them too. Before anything is written there, the slot is the place
+/// that gave the text up. After that nothing is lost: the drive has it.
+#[test]
+fn a_text_that_made_way_for_a_kept_one_was_lost_from_its_slot_or_not_at_all() {
+    let mut e = Engine::new();
+    let [main, a, b] = [1, 2, 3].map(|id| stream(id, 1_000));
+    let r = e.acquire(&main, UseAndStore).unwrap();
+    e.pool.retain(&r.lease, &CacheRetention { priority: CachePriority::High, ..CacheRetention::default() });
+    e.finish(r, &[], Outcome::Ok);
+    // Two slots: the second text goes for the third, although the first was used longer ago.
+    for prompt in [&a, &b] {
+        assert_eq!(why(&mut e, prompt), (0, vec![("never_seen", 999)]));
+    }
+    assert_eq!(why(&mut e, &a), (0, vec![("evicted_slot", 999)]));
+    // Now the drive takes what the slots have, and the third text comes once more: it went before that.
+    e.idle();
+    assert_eq!(why(&mut e, &b), (0, vec![("evicted_slot", 999)]));
+    let r = e.acquire(&a, UseAndStore).unwrap();
+    assert_eq!((r.lease.from, r.restored, r.lease.known.and_then(|k| k.loss(r.restored, r.prompt_len))), (RestoreSource::Ssd, 999, None));
 }
