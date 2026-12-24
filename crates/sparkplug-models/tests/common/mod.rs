@@ -140,6 +140,10 @@ pub struct RigOptions {
     pub pictures: Option<(VisionEncoderConfig, VisionEncoderWeights, usize)>,
     /// `EngineConfig::picture_cache`.
     pub picture_cache: u64,
+    /// The router's flags, for the program and the engine. The tiny fixture's program keeps every route whatever they say.
+    pub router: RouterConfig,
+    /// The bytes of the pool's RAM tier; 0: none.
+    pub ram_tier: u64,
 }
 
 impl Default for RigOptions {
@@ -188,6 +192,8 @@ impl Default for RigOptions {
             draft_rule: DraftRule::Greedy,
             pictures: None,
             picture_cache: EngineConfig::default().picture_cache,
+            router: RouterConfig::default(),
+            ram_tier: 0,
         }
     }
 }
@@ -228,7 +234,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = model_with_window(store.as_ref(), &RouterConfig::default(), o.window).unwrap();
+    let arch = model_with_window(store.as_ref(), &o.router, o.window).unwrap();
     let arch = match o.arch {
         Some(f) => f(arch),
         None => arch,
@@ -239,7 +245,8 @@ pub fn rig_with(o: RigOptions) -> Rig {
         shared.0.lock().unwrap().open_pictures(cfg, weights, max_patches).unwrap();
     }
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
-    let pool = SharedPool::new(HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold));
+    let pool = HostStatePool::new(geom, pool_cfg, &mut shared).unwrap().with_policy(o.anchor_interval, o.fork_threshold);
+    let pool = SharedPool::new(if o.ram_tier > 0 { pool.with_ram_tier(o.ram_tier, &mut shared).unwrap() } else { pool });
     let pool = match o.on_idle {
         Some(work) => pool.on_idle(work),
         None => pool,
@@ -292,6 +299,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         engine_cpus: o.engine_cpus,
         draft_rule: o.draft_rule,
         picture_cache: o.picture_cache,
+        router: o.router,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

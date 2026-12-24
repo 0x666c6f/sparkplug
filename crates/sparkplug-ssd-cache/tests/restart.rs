@@ -16,21 +16,28 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use sparkplug_core::arch::PrefillFp8;
+use sparkplug_core::arch::{Fp8Class, PrefillFp8};
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, RouterConfig};
 use sparkplug_core::ids::{floor64, RecipeId, TokenId};
 use sparkplug_core::testing::{SharedBackend, SharedPool};
 use sparkplug_core::{Backend, HostStatePool, ModelArch, PoolConfig, SamplingParams, StatePool};
+use sparkplug_format::fixture::wide;
 use sparkplug_format::MemStore;
 use sparkplug_models::arch_from_store;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
 use sparkplug_ssd_cache::{SsdCacheConfig, SsdPoolStats, SsdStatePool};
 
+/// The model with matrices that `--prefill-fp8` computes on the tensor cores: the tiny ones have too few rows.
+const WIDE: u64 = 2;
+
 /// The bytes of a tiny artifact, converted once per test binary. Two seeds are two models of one
 /// architecture.
 fn artifact(seed: u64) -> &'static [u8] {
-    static SEEDS: [OnceLock<Vec<u8>>; 2] = [const { OnceLock::new() }; 2];
+    static SEEDS: [OnceLock<Vec<u8>>; 3] = [const { OnceLock::new() }; 3];
     SEEDS[seed as usize].get_or_init(|| {
+        if seed == WIDE {
+            return wide::artifact(&wide::fp8_edge(), RecipeId::W25_INT4_MXFP8, 7).unwrap();
+        }
         let dir = tempfile::tempdir().unwrap();
         let (_, report) = sparkplug_format::fixture::build_artifact(dir.path(), 7 + seed, RecipeId::W25_INT4_MXFP8).unwrap();
         std::fs::read(&report.output).unwrap()
@@ -50,21 +57,26 @@ struct Life {
 impl Life {
     /// Opens the engine, with the SSD prefix cache in `dir` if there is one.
     fn start(seed: u64, slots: u32, dir: Option<&Path>) -> Life {
-        Life::open(seed, slots, dir, false)
+        Life::open(seed, slots, dir, false, PrefillFp8::NONE)
     }
 
     /// Opens an engine that leaves its idle work to [`Life::idle_once`].
     fn start_by_hand(dir: &Path) -> Life {
-        Life::open(0, 1, Some(dir), true)
+        Life::open(0, 1, Some(dir), true, PrefillFp8::NONE)
     }
 
-    fn open(seed: u64, slots: u32, dir: Option<&Path>, by_hand: bool) -> Life {
+    /// Opens the wide model with these classes of matrices under `--prefill-fp8`.
+    fn start_fp8(classes: PrefillFp8, dir: Option<&Path>) -> Life {
+        Life::open(WIDE, 1, dir, false, classes)
+    }
+
+    fn open(seed: u64, slots: u32, dir: Option<&Path>, by_hand: bool, prefill_fp8: PrefillFp8) -> Life {
         let weights = Arc::new(MemStore::from_bytes(artifact(seed)).unwrap());
         let router = RouterConfig::default();
         let arch = arch_from_store(weights.as_ref(), &router).unwrap();
         let geometry = arch.state_geometry();
         let mut backend = SharedBackend::new();
-        let cfg = EngineConfig { max_context: 1024, queue_capacity: 8, default_k: 0, ..Default::default() };
+        let cfg = EngineConfig { max_context: 1024, queue_capacity: 8, default_k: 0, prefill_fp8, ..Default::default() };
         let pool = PoolConfig { slots, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
         let ram = HostStatePool::new(geometry, pool, &mut backend).unwrap();
         let (pool, ssd): (Box<dyn StatePool>, _) = match dir {
@@ -73,7 +85,7 @@ impl Life {
                 let a = weights.artifact();
                 static BUILD: OnceLock<String> = OnceLock::new();
                 let build = BUILD.get_or_init(|| this_build().unwrap());
-                let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), build, &router, PrefillFp8::NONE).unwrap();
+                let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), build, &router, prefill_fp8).unwrap();
                 let cfg = SsdCacheConfig {
                     idle_delay: Duration::ZERO,
                     segment_bytes: 16 << 20,
@@ -345,6 +357,51 @@ fn another_model_on_the_same_directory_starts_cold() {
         replies.push(got);
     }
     assert_ne!(replies[0].logprobs, replies[1].logprobs, "the test needs two models that differ");
+}
+
+/// G-K3 with `--prefill-fp8`: a restart changes nothing within one setting of the switch. The same prompt resumes from
+/// rows that the tensor cores have computed, and a continuation from those of the steps behind them; neither is computed
+/// again, in whichever arithmetic.
+#[test]
+fn an_engine_with_prefill_fp8_goes_on_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |dir| Life::start_fp8(PrefillFp8::all(), dir);
+    let never_stopped = start(None);
+    let prompt = prompt_of(&[&stream(1, 99)]);
+    let first = Mode::Greedy.request(&prompt, 40);
+    let life = start(Some(dir.path()));
+    let answer = life.run(&first);
+    answer.assert_same_as(&never_stopped.run(&first), "the first turn");
+    life.shut_down();
+
+    let next = Mode::Greedy.request(&[&prompt[..], &answer.tokens, &stream(2, 20)].concat(), 10);
+    for (request, cached, what) in [(&first, 99, "the same prompt"), (&next, 128, "a continuation")] {
+        let life = start(Some(dir.path()));
+        let got = life.run(request);
+        got.assert_same_as(&never_stopped.run(request), what);
+        assert_eq!(got.cached, cached, "{what}");
+        assert_eq!(life.stats().restores, 1, "{what}");
+        life.stop();
+    }
+}
+
+/// What one setting of `--prefill-fp8` has saved, no other one finds (ADR-008, "Names"): the engine starts cold and
+/// answers as one that has no SSD prefix cache. A setting that comes back finds its own.
+#[test]
+fn state_saved_under_another_setting_of_prefill_fp8_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = Mode::Greedy.request(&prompt_of(&[&stream(1, 99)]), 8);
+    let (none, all, some) = (PrefillFp8::NONE, PrefillFp8::all(), PrefillFp8::of(&[Fp8Class::MlpW1, Fp8Class::MlpW2]));
+    let mut replies = vec![];
+    for (classes, cached) in [(none, 0), (all, 0), (some, 0), (none, 99), (all, 99), (some, 99)] {
+        let life = Life::start_fp8(classes, Some(dir.path()));
+        let got = life.run(&request);
+        assert_eq!(got.cached, cached, "{classes}");
+        got.assert_same_as(&Life::start_fp8(classes, None).run(&request), &classes.to_string());
+        life.shut_down();
+        replies.push(got.logprobs);
+    }
+    assert!(replies[0] != replies[1] && replies[1] != replies[2] && replies[2] != replies[0], "the settings compute the same");
 }
 
 /// Turn `turn` of conversation `id`: the prompt continues the one before and its answer.
