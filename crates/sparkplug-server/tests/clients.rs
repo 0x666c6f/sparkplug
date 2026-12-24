@@ -12,7 +12,7 @@ use common::*;
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Event, FinishReason, Timings};
 use sparkplug_core::ids::TokenId;
-use sparkplug_server::{serve_with, Outcome, ServerConfig};
+use sparkplug_server::{serve_with, Aside, Outcome, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::Sender;
@@ -638,4 +638,88 @@ async fn whoever_waits_for_an_answer_is_not_given_up() {
     let answer = last.await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("at last"), "while the server stops: {answer:?}");
     server.await.unwrap().unwrap();
+}
+
+/// A page beside the API: a client that does not read its answer, and one whose answer is still being worked out, hold up a
+/// server that stops for as long as they like, unless the routes are ones that can be broken off.
+#[tokio::test]
+async fn nobody_waits_for_a_client_of_routes_that_are_broken_off() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let never = get(move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    });
+    // More than a connection takes without being read.
+    let large = get(|| async { vec![b'x'; 64 << 20] });
+    let who = get(|axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>| async move { peer.to_string() });
+    let aside = Aside::default();
+    let page = aside.routes(axum::Router::new().route("/large", large).route("/never", never).route("/who", who));
+    // Without a limit of its own for a client that does not read.
+    let rig = scripted(ServerConfig { client_timeout: None, ..server_config() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(serve_with(listener, rig.state.clone(), page, async move {
+        let _ = stopped.await;
+    }));
+    let ask = |path: &'static str| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        s
+    };
+    let mut client = ask("/who").await;
+    let me = client.local_addr().unwrap().to_string();
+    let answer = rest(&mut client).await;
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with(&me), "the routes know who asks: {answer:?}");
+    assert!(answer.contains("\r\nconnection: close\r\n"), "no answer of the API comes behind it: {answer:?}");
+
+    let (mut large, mut never) = (ask("/large").await, ask("/never").await);
+    let mut raw = vec![];
+    read_until(&mut large, &mut raw, "xxx").await;
+    until("both are asked", || asked.load(Ordering::SeqCst) == 1).await;
+    let _ = stop.send(());
+    let waits = tokio::time::timeout(300 * MS, &mut server).await;
+    assert!(waits.is_err(), "it waits for them as for any other answer");
+    aside.break_off();
+    tokio::time::timeout(STUCK, server).await.expect("the server still waits").unwrap().unwrap();
+    // Neither gets an answer that looks whole.
+    let mut buf = vec![0; 1 << 20];
+    let mut more = 0;
+    let end = loop {
+        match large.read(&mut buf).await {
+            Ok(0) => break "its end",
+            Ok(n) => more += n,
+            Err(_) => break "a reset",
+        }
+    };
+    assert!(end == "a reset" && more < 64 << 20, "{end} after {more} bytes");
+    let mut raw = vec![];
+    let _ = never.read_to_end(&mut raw).await;
+    assert!(raw.is_empty(), "{}", String::from_utf8_lossy(&raw));
+}
+
+/// Whoever comes over a connection that was accepted before is turned away as well.
+#[tokio::test]
+async fn routes_that_were_broken_off_stay_so() {
+    let aside = Aside::default();
+    let page = aside.routes(axum::Router::new().route("/page", get(|| async { "the page" })));
+    let rig = scripted(server_config());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve_with(listener, rig.state.clone(), page, async move {
+        let _ = stopped.await;
+    }));
+    let ask = |path: &'static str| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut raw = vec![];
+        let _ = s.read_to_end(&mut raw).await;
+        String::from_utf8(raw).unwrap()
+    };
+    assert!(ask("/page").await.ends_with("the page"));
+    aside.break_off();
+    assert_eq!(ask("/page").await, "");
+    assert!(ask("/healthz").await.starts_with("HTTP/1.1 200 "), "the API goes on");
 }
