@@ -218,7 +218,7 @@ loads no weights and needs no GPU.
 | `page_cache` | how much of the weights is cached. Only the owner of the file, whoever may write it, and root can see it |
 | `huge_pages` | the transparent huge page mode, and how much of the cached weights sits in 2 MiB folios |
 | `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
-| `memory` | the available memory against weights, slots, checkpoints, RAM tier and scratch, and what has to stay free. With `--on-demand-kv` it names what the start reserves and what it takes (of the slots' KV: nothing), holds only the latter against the machine, and warns of a start that reserves more than there is |
+| `memory` | the available memory against weights, slots, checkpoints, RAM tier, the buffers of the SSD cache and scratch, and what has to stay free. With `--on-demand-kv` it names what the start reserves and what it takes (of the slots' KV: nothing), holds only the latter against the machine, and warns of a start that reserves more than there is |
 | `ssd_cache` | with `--ssd-cache` only: whether that directory can be used, and whether 16 GiB are free on its drive, below which nothing is saved. It does not see that another server has the cache open |
 | `trace_out` | with `--trace-out` only: whether that file can be written, and is none that `serve` reads |
 | `port` | `--host` and `--port` |
@@ -944,7 +944,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `slots_leased` | gauge | | slots held by active requests |
 | `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`, `anonymous`, `committed`, `swap_used`) | of the machine, from `/proc/meminfo` |
 | `process_memory_bytes` | gauge | `kind` (`committed`, `anonymous`, `file`, `swap`) | of the server without the device's memory, from `/proc/self/status`: what it has allocated, and which pages it holds |
-| `memory_plan_bytes` | gauge | `part` (`weights`, `slots`, `checkpoints`, `ram_tier`, `scratch`) | what the start takes for all requests to come. Gate G-S1 holds the growth of the others against it |
+| `memory_plan_bytes` | gauge | `part` (`weights`, `slots`, `checkpoints`, `ram_tier`, `ssd_cache`, `scratch`) | what the start takes for all requests to come. Gate G-S1 holds the growth of the others against it |
 | `memory_plan_on_demand_bytes` | gauge | | of `memory_plan_bytes{part="slots"}`: the KV rows and indexer keys that `--on-demand-kv` reserves at the start and gives memory when requests reach them; 0 without it. The plan less this is what the start takes |
 | `kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes` | gauge | | with `--on-demand-kv`: the address space reserved for the KV rows and indexer keys of the slots, which costs no memory, and the device memory that is mapped behind it now, in whole chunks. Both follow the requests while they run: the second grows as they reach new positions and falls when a slot gives back what it does not keep. 0 without the flag, and where the device has no such memory |
 | `memory_reserve_bytes`, `memory_promised_bytes` | gauge | | `--memory-reserve`, where requests are held to it, and 0 elsewhere; what the running requests may still take |

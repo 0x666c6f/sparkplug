@@ -451,6 +451,8 @@ All notable changes to this project are documented in this file. The format is b
   in other tools.
 - `train_hass.py --resume` says in one line that there is no state to resume, or that the file is not one of this run, and
   exits 2 before it opens a shard if there is none. It was a traceback.
+- The memory plan of `doctor`, `run`, `serve` and `bench` counts the buffers of an SSD prefix cache (`ssd_cache_bytes` in
+  `doctor --json`). They were in no sum.
 - A request that found no memory, or whose format allowed no further token, ends as `rejected` in the flight recorder, the
   diagnostics bundle and the traces. It was `failed`, as if the engine had a fault.
 

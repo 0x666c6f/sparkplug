@@ -138,7 +138,7 @@ class Server:
             "ssd_prefix_cache_txns_refused_total": 0,
             "ssd_prefix_cache_writes_disabled": int(self.write_errors > 0),
             **{f'process_memory_bytes{{kind="{kind}"}}': n for kind, n in memory.items()},
-            **{f'memory_plan_bytes{{part="{part}"}}': 1 << 20 for part in ("weights", "slots", "checkpoints", "ram_tier", "scratch")},
+            **{f'memory_plan_bytes{{part="{part}"}}': 1 << 20 for part in ("weights", "slots", "checkpoints", "ram_tier", "ssd_cache", "scratch")},
         }
         return "# HELP sparkplug_active_requests Requests that run.\n" + "".join(f"sparkplug_{name} {value}\n" for name, value in lines.items())
 

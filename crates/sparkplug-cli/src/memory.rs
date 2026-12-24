@@ -16,6 +16,7 @@ use sparkplug_format::reader::MmapStore;
 use crate::cli::EngineArgs;
 use crate::fail::{Fail, Result, OUT_OF_MEMORY};
 use crate::model::PoolArgs;
+use crate::wire::cache::ssd_buffers;
 
 /// `29.61 GiB`, `3.2 MiB`.
 pub fn size(bytes: u64) -> String {
@@ -42,6 +43,9 @@ pub struct Plan {
     pub checkpoints: u64,
     /// The budget of `--ram-tier`. It is taken whole at start-up, less what makes no whole frame.
     pub ram_tier: u64,
+    /// The buffers of `--ssd-cache`, in host memory: what is written, what a restore reads, and the staging between
+    /// them and a slot. Its index is not in it, whose size is that of what is on the drive (ADR-008, "Memory").
+    pub ssd_cache: u64,
     pub scratch: u64,
     /// The machine gives the memory when it is written to, and not at the start: so it is on the reference
     /// backend, whose weights are pages of the file besides.
@@ -119,14 +123,22 @@ impl Plan {
             on_demand: 0,
             checkpoints: if geometry.recurrent_bytes > 0 { records * record } else { 0 },
             ram_tier: e.ram_tier,
+            ssd_cache: ssd_buffers(e, &geometry),
             scratch: scratch.total() + control,
             comes_with_use: false,
         }
     }
 
     /// Its parts, by the name `/metrics` has for them.
-    fn parts(&self) -> [(&'static str, u64); 5] {
-        [("weights", self.weights), ("slots", self.slots), ("checkpoints", self.checkpoints), ("ram_tier", self.ram_tier), ("scratch", self.scratch)]
+    fn parts(&self) -> [(&'static str, u64); 6] {
+        [
+            ("weights", self.weights),
+            ("slots", self.slots),
+            ("checkpoints", self.checkpoints),
+            ("ram_tier", self.ram_tier),
+            ("ssd_cache", self.ssd_cache),
+            ("scratch", self.scratch),
+        ]
     }
 
     /// What the start reserves: all of it has addresses, and without `--on-demand-kv` memory too.
@@ -256,7 +268,8 @@ mod tests {
 
     #[test]
     fn a_start_leaves_the_reserve() {
-        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false, on_demand: 0 };
+        let plan =
+            Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: false, on_demand: 0 };
         assert_eq!(plan.total(), 41 * GIB);
         let spark = 121 * GIB;
         assert!(plan.fits(spark, 43 * GIB, 2 * GIB).is_ok());
@@ -275,7 +288,8 @@ mod tests {
     /// try to make it.
     #[test]
     fn what_comes_with_use_has_to_fit_into_the_machine() {
-        let late = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: true, on_demand: 0 };
+        let late =
+            Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: true, on_demand: 0 };
         assert!(late.fits(13 * GIB, 3 * GIB, 2 * GIB).is_ok(), "the weights are pages of the file");
         let f = late.fits(121 * GIB, GIB, 2 * GIB).unwrap_err();
         assert!(f.code == OUT_OF_MEMORY && f.message.starts_with("not enough memory: 2.00 GiB have to stay free"), "{}", f.message);
@@ -340,7 +354,7 @@ mod tests {
     /// The words of a shortage are for whoever asks: only `serve` has a flag for what stays free.
     #[test]
     fn a_shortage_names_no_flag() {
-        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 0, ram_tier: GIB, scratch: GIB, comes_with_use: false, on_demand: 0 };
+        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 0, ram_tier: GIB, ssd_cache: 0, scratch: GIB, comes_with_use: false, on_demand: 0 };
         assert_eq!(plan.shortage(121 * GIB, 40 * GIB, 2 * GIB), None);
         let wanted = "38.00 GiB are needed (weights 30.00 GiB, slots 6.00 GiB, ram tier 1.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to stay free";
         let room = "39.00 GiB are available";
@@ -355,11 +369,12 @@ mod tests {
     #[test]
     fn every_part_is_on_the_page() {
         let t = Telemetry::default();
-        Plan { weights: 5, slots: 4, checkpoints: 3, ram_tier: 2, scratch: 1, comes_with_use: true, on_demand: 3 }.publish(&t);
+        Plan { weights: 6, slots: 5, checkpoints: 4, ram_tier: 3, ssd_cache: 2, scratch: 1, comes_with_use: true, on_demand: 3 }.publish(&t);
         let mut page = String::new();
         t.render_prometheus(&mut page);
-        for line in ["{part=\"weights\"} 5\n", "{part=\"slots\"} 4\n", "{part=\"checkpoints\"} 3\n", "{part=\"ram_tier\"} 2\n", "{part=\"scratch\"} 1\n"] {
-            assert!(page.contains(&format!("sparkplug_memory_plan_bytes{line}")), "{line} in {page}");
+        for (part, bytes) in [("weights", 6), ("slots", 5), ("checkpoints", 4), ("ram_tier", 3), ("ssd_cache", 2), ("scratch", 1)] {
+            let line = format!("sparkplug_memory_plan_bytes{{part=\"{part}\"}} {bytes}\n");
+            assert!(page.contains(&line), "{line} in {page}");
         }
         // The parts are what is reserved; what of the slots waits for its memory is a figure of its own.
         assert!(page.contains("sparkplug_memory_plan_on_demand_bytes 3\n"), "{page}");
@@ -367,7 +382,7 @@ mod tests {
 
     /// 8 slots of a model whose KV is 3 GiB a slot, and 1 GiB of rings in all.
     const ON_DEMAND: Plan =
-        Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 24 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false };
+        Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 24 * GIB, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: false };
 
     #[test]
     fn memory_on_demand_is_reserved_and_not_taken() {
