@@ -148,7 +148,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::super::{CacheKey, CachePolicy, CachePriority, CacheRetention, CheckpointKind, HostStatePool, Outcome, PoolConfig, RetentionClock, StatePool};
+use super::super::{
+    CacheKey, CachePolicy, CachePriority, CacheRetention, CheckpointKind, HostStatePool, KvPoolConfig, Outcome, PoolConfig, RetentionClock, StatePool,
+};
 use crate::arch::StateGeometry;
 use crate::ids::Position as At;
 use crate::reference::ReferenceBackend;
@@ -173,12 +175,21 @@ impl Rig {
     }
 
     fn with(slots: u32, frames: u64) -> Rig {
+        Rig::over(slots, frames, None)
+    }
+
+    /// With one `pool` of KV pages for all slots, if there is one.
+    fn over(slots: u32, frames: u64, pool: Option<KvPoolConfig>) -> Rig {
         let geom = StateGeometry { kv_layers: 1, kv_row_bytes: 72, index_key_bytes: 20, recurrent_bytes: 256, checkpoint_grid: 64, ring_entries: 4 };
         let cfg = PoolConfig { slots, capacity_tokens: 4096, checkpoint_budget: 64 * 256, turn_keep: 8 };
         let mut b = ReferenceBackend::new();
         let seconds = Arc::new(AtomicU64::new(0));
         let clock = seconds.clone();
-        let p = HostStatePool::new(geom, cfg, &mut b).unwrap().with_ram_tier(frames * FRAME, &mut b).unwrap();
+        let p = match pool {
+            Some(pool) => HostStatePool::shared(geom, cfg, pool, &mut b).unwrap(),
+            None => HostStatePool::new(geom, cfg, &mut b).unwrap(),
+        };
+        let p = p.with_ram_tier(frames * FRAME, &mut b).unwrap();
         let p = p.with_retention_clock(RetentionClock::from_fn(move || Duration::from_secs(clock.load(Ordering::Relaxed))));
         Rig { b, p, hint: CacheRetention::default(), seconds }
     }
@@ -195,12 +206,14 @@ impl Rig {
         while at < len {
             let rows = self.p.prefill_pass_rows(&lease, at, 4096).min((len - at) as u32);
             let points = self.p.wanted_checkpoints(&lease, at, rows).positions(at);
+            self.p.ensure_kv(&lease, at + rows as At, &mut self.b).unwrap();
             self.p.absorb_checkpoints(&mut lease, &points, &mut self.b).unwrap();
             self.p.commit(&mut lease, &prompt[at as usize..(at + rows as At) as usize], at + rows as At);
             at += rows as At;
         }
         for &token in answer {
             at += 1;
+            self.p.ensure_kv(&lease, at, &mut self.b).unwrap();
             self.p.commit(&mut lease, &[token], at);
             if at % 64 == 0 {
                 self.p.store_checkpoint(&mut lease, at, CheckpointKind::Tail, 0, &mut self.b).unwrap();
@@ -364,4 +377,20 @@ fn the_ram_tier_is_the_place_of_what_a_hint_pushed_out_of_it() {
     r.turn(&d, &[]);
     assert_eq!(r.turn(&c, &[]), lost(EvictedSlot));
     assert_eq!([r.turn(&a, &[]), r.turn(&b, &[])], [back.clone(), back]);
+}
+
+/// In one pool of KV pages (ADR-017) a conversation is lost when its pages are given up, and not when its slot is.
+#[test]
+fn a_conversation_is_lost_with_its_pages_and_not_with_its_slot() {
+    let first = text(0, 700);
+    let next = [first.clone(), text(9_000, 30)].concat();
+    // Three pages for each of the two, and one slot. What lies behind the last restore point goes with the slot.
+    let there = (640, (640, vec![(EvictedSlot, 60), (NeverSeen, 29)]));
+    let gone = (0, (0, vec![(EvictedSlot, 700), (NeverSeen, 29)]));
+    for (pages, want) in [(8, there), (5, gone)] {
+        let mut r = Rig::over(1, 0, Some(KvPoolConfig { quantum: 0, ..KvPoolConfig::of(pages * KvPoolConfig::PAGE) }));
+        assert_eq!(r.turn(&first, &[]), (0, (0, vec![(NeverSeen, 699)])));
+        assert_eq!(r.turn(&text(20_000, 700), &[]), (0, (0, vec![(NeverSeen, 699)])));
+        assert_eq!(r.turn(&next, &[]), want, "{pages} pages");
+    }
 }

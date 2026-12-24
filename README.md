@@ -22,14 +22,14 @@
 
 ## Verified Benchmarks
 
-All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B` with its routed experts quantized to 2.25 bits per weight (recipe `w25-int4-mxfp8`; CUDA 13.0.88, commit `6562d82`, except cold prefill measured on #121):
+All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B` with its routed experts quantized to 2.25 bits per weight (recipe `w25-int4-mxfp8`; CUDA 13.0.88, commit `6562d82`, except `c16`, measured on `baffcc4`, and cold prefill, measured on #121):
 
 | Workload | Configuration | Result | Latency / Notes |
 |---|---|---:|---|
 | **Decode `c1`** (G-D1) | `K = 2`, single stream | **118.02 tok/s** | ITL p50 **17.96 ms** (`K = 4`: **118.45 tok/s**; `K = 7`: **98.10 tok/s**) |
 | **Decode `c4`** | 4 concurrent streams, `K = 1`, `T = 0` | **258.6 tok/s** | Aggregate; ITL p50 **25.97 ms** |
 | **Decode `c8`** | 8 concurrent streams, `K = 1`, `T = 0` | **362.5 tok/s** | Aggregate; ITL p50 **37.18 ms** (24-row `--mtp-full-batch 8`: **347.8 tok/s**) |
-| **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **366.1 tok/s** | Aggregate; ITL p50 **74.37 ms** |
+| **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **430.3 tok/s** | Aggregate; ITL p50 **62.97 ms** |
 | **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate decode throughput |
 | **Cold prefill** | G-P1 / G-P2 (#121) | **4,426 / 4,423 tok/s** | 5,960 tokens in **1.35 s**, 8,139 in **1.84 s**; gate ≥ 3,500 tok/s |
 
@@ -40,6 +40,26 @@ The rates of `c1` and `prod-bench` include the time to the first token; those of
 - Long-context retrieval (Needle 32K, G-A2): **3 / 3** pass (31,729–31,730 prompt tokens per case).
 - Cross-build determinism: **1,768** identical generated texts across `K`, batch sizes, and 7 builds.
 - Test suite: **727** CPU tests and **156** GPU tests passing, `clippy` clean.
+
+### With the checkpoint's own experts
+
+Recipe `mxfp4` keeps the routed experts as the checkpoint has them, at 4.25 bits per weight. That costs memory and time to load, and it is slower. Both artifacts below were measured the same way on commit `9896308` `[MEASURED]`:
+
+| | `w25-int4-mxfp8` (above) | `mxfp4` |
+|---|---:|---:|
+| Decode, one stream, `K = 2` | 113.4 tok/s | 106.9 tok/s |
+| Decode, one stream, `K` chosen by the engine | 112.4 tok/s | 107.7 tok/s |
+| Decode, 4 streams, `K` chosen by the engine | 249.1 tok/s | 225.5 tok/s |
+| Decode, 8 streams, `K` chosen by the engine | 340.7 tok/s | 305.7 tok/s |
+| Cold prompt of 4,096 tokens | 0.961 s | 1.030 s |
+| Cold prompt of 8,192 tokens | 1.851 s | 1.936 s |
+| Cold prompt of 32,768 tokens | 7.784 s | 8.128 s |
+| Weights in device memory | 29.576 GiB | 50.576 GiB |
+| Size of the artifact | 32 GB | 54 GB |
+| From start to ready | 2.606 and 8.663 s (two starts) | 6.761 to 31.538 s (four starts) |
+
+- **Speed:** medians of four runs for `mxfp4`, and a single run for the default recipe. The rates are of the decode alone, with 256 tokens per answer at `T = 0`. A cold prompt is a whole request that asks for one token. Prompts and `K` differ from the table above, so compare within this table only.
+- **Start:** how much of a file was already in the page cache was not controlled, so take these times as examples. The 8.663 s are of the commit before, `cb8c845`; the start of 2.606 s came right after it, on the same file.
 
 ---
 
@@ -133,7 +153,7 @@ sparkplug convert --verify nemochonk-nano.splug
 | `--shortlist`: the tokens that the drafter may draft | A JSON array of token ids, strictly increasing, its length a multiple of 256. The benchmarks above used a list of 44,800, which this project has not published |
 
 - **To check the W25 file:** on 2026-12-22 Hugging Face lists it with 25,367,181,120 bytes and the SHA-256 `d58c8434686697d03febe30220b7c1012bd8f3db1103b4fa64bef95a345beadc`.
-- **Without a W25 file**, `--recipe mxfp4` keeps the checkpoint's own experts at 4.25 bits. The artifact then has 54 GB, not 32, and decodes more slowly.
+- **Without a W25 file**, `--recipe mxfp4` keeps the checkpoint's own experts at 4.25 bits. The artifact then has 54 GB, not 32, and decodes more slowly: [the figures](#with-the-checkpoints-own-experts).
 - **Without a shortlist**, the artifact supports `K = 0` only: no speculative decoding. A list decides which tokens can be drafted, and so how often a draft is right, but never the text. For a start, take the first 44,800 ids: the special tokens and the lowest ranks of the tokenizer. How often its drafts are accepted has not been measured.
 
   ```bash

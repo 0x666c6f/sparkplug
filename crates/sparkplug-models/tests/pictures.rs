@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{armed, decode_start, fixed, prefill_start, rig_with, DraftScript, Rig, RigOptions};
+use common::{armed, decode_start, fixed, prefill_start, rig_with, start_together, usage_of, DraftScript, Rig, RigOptions};
 use sparkplug_core::backend::{Backend, KernelCall};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, Health, HostDraftConfig, HostDrafter, TokenLogprobs};
-use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::ids::{RecipeId, SlotId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes};
 use sparkplug_core::picture::{Picture, PictureFile, PictureInput};
 use sparkplug_core::reference::vision::{encode_images, inject_image_embeddings, VisionEncoderWeights, VisionImageInput};
+use sparkplug_core::state::{CachePriority, CacheRetention, KvPoolConfig};
 use sparkplug_core::telemetry::{PauseCause, Pauses, SpanKind};
 use sparkplug_core::{EngineError, Rejected};
 use sparkplug_format::fixture::vision::{config, BREAK, END, IMG};
@@ -698,4 +699,151 @@ fn the_buffers_for_pictures_are_what_the_plan_counts() {
     // The encoder of the reference backend has one buffer there, for its rows in FP32: a part of the scratch.
     let encoder = tokens * 4 * width;
     assert_eq!(taken(options()) - taken(RigOptions { pictures: None, ..options() }), encoder + tokens * (2 * width + 4));
+}
+
+/// ADR-017: all of the above with one pool of KV pages for all slots, where a slot finds its rows through its page table.
+#[test]
+fn all_of_it_holds_with_one_pool_of_pages_for_all_slots() {
+    common::again_with_pages("all_of_it_holds_with_one_pool_of_pages_for_all_slots", 17);
+}
+
+const PAGE: usize = KvPoolConfig::PAGE as usize;
+
+/// What [`answer`] tells of one.
+type Answer = Vec<(TokenId, Vec<(TokenId, u32)>)>;
+/// KV rows and indexer keys, layer by layer.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One pool of `pages` pages for all slots, and nothing is kept of what the encoder makes: a picture that comes out of
+/// the prefix cache comes out of the pages.
+fn paged(pages: u64, slots: u32) -> RigOptions {
+    RigOptions { slots, kv_pool: Some(KvPoolConfig::of(pages * KvPoolConfig::PAGE)), picture_cache: 0, ..options() }
+}
+
+/// A slot with memory of its own and nothing in it: the answer to `q`, and the KV rows of its prompt in the trunk and,
+/// with drafts, in the drafter.
+fn alone(q: &GenerateRequest) -> (Answer, Rows) {
+    let script = DraftScript::default();
+    let r = rig_with(RigOptions { after: Some(script.hook()), picture_cache: 0, ..options() });
+    (answer(&r.run(q.clone())), rows_in(&r, &script, 0, q))
+}
+
+/// The KV rows that `slot` has for the prompt of `q`.
+fn rows_in(r: &Rig, script: &DraftScript, slot: SlotId, q: &GenerateRequest) -> Rows {
+    (0..=(q.k > Some(0)) as usize).map(|layer| r.kv(&script.view_of(slot), layer, q.prompt.len() as u64 - 1)).collect()
+}
+
+/// Three questions about one picture that lies across the end of a page. They have the pages of what they have in common
+/// once between them, the one it ends in each for itself, and every slot reads the rows it would have written alone.
+#[test]
+fn questions_about_one_picture_have_its_pages_in_common() {
+    let image = picture(1, 6, 8);
+    let about = |n: u32, k: u8| GenerateRequest {
+        k: Some(k),
+        ..ask(&[text(1, PAGE - 26), [text(5, 300), text(20 + n, 40)].concat()], std::slice::from_ref(&image), 12)
+    };
+    let picture_at = about(0, 0).pictures[0].at;
+    assert!(picture_at < PAGE && picture_at + 54 > PAGE, "across the end of the first page: {picture_at}");
+    for k in [0, 2] {
+        let on = Arc::new(AtomicBool::new(true));
+        let script = DraftScript::default();
+        let r = rig_with(RigOptions { pause_on: Some(armed(&on, prefill_start())), after: Some(script.hook()), ..paged(12, 3) });
+        let requests = [0, 1, 2].map(|n| about(n, k));
+        let running = start_together(&r, &on, &requests);
+        let got: Vec<_> = running.into_iter().map(|g| answer(&g.collect_blocking())).collect();
+        let mut held: Vec<_> = (0..3).map(|slot| script.view_of(slot).page_table).collect();
+        held.dedup();
+        assert_eq!(held.len(), 3, "a table for each slot");
+        for (n, q) in requests.iter().enumerate() {
+            let (want, rows) = alone(q);
+            assert_eq!(got[n], want, "question {n}, K = {k}");
+            assert!((0..3).any(|slot| rows_in(&r, &script, slot, q) == rows), "question {n}, K = {k}: no slot has its rows");
+        }
+        let (stats, pages) = (r.engine.stats(), r.engine.stats().kv_pages);
+        assert_eq!(stats.pictures_encoded, 1, "K = {k}");
+        // The first 585 tokens are alike, and the last checkpoint in them is at 576: two whole pages and a part of the third.
+        assert_eq!((pages.shared, pages.copies), (2, 2), "K = {k}: {pages:?}");
+        assert_eq!((pages.reserved, pages.idle, stats.waited_for_pages), (0, pages.total - pages.free, 0), "K = {k}: {pages:?}");
+    }
+}
+
+/// One slot. Another conversation with a picture of the same size at the same place takes it, and the first goes on
+/// where it was, out of its pages and its last checkpoint. In a pool without room for both it begins again, picture and
+/// all, and says the same.
+#[test]
+fn a_conversation_with_a_picture_goes_on_from_its_pages_without_its_slot() {
+    let turn = |id: u32| GenerateRequest { k: Some(2), ..ask(&[text(1, 230), text(2, 90)], &[picture(id, 6, 8)], 12) };
+    let next = |of: &GenerateRequest, said: &[TokenId]| GenerateRequest { prompt: [&of.prompt[..], said, &text(9, 30)].concat(), ..of.clone() };
+    let (first, second) = (turn(1), turn(2));
+    let (want, other) = (alone(&first).0, alone(&second).0);
+    let said: Vec<TokenId> = want.iter().map(|t| t.0).collect();
+    let goes_on = next(&first, &said);
+    let (then, rows) = alone(&goes_on);
+    for (pages, stays) in [(6, true), (3, false)] {
+        let script = DraftScript::default();
+        let r = rig_with(RigOptions { after: Some(script.hook()), ..paged(pages, 1) });
+        assert_eq!(answer(&r.run(first.clone())), want, "{pages} pages");
+        // Its prompt differs in the picture alone.
+        assert_eq!(answer(&r.run(second.clone())), other, "{pages} pages");
+        assert_eq!(r.engine.stats().pictures_encoded, 2, "{pages} pages");
+        let cached = r.engine.stats().cached_tokens;
+        assert!(cached <= 231, "nothing behind the place of the picture is common to both: {cached}");
+        let ev = r.run(goes_on.clone());
+        assert_eq!(answer(&ev), then, "{pages} pages");
+        assert!(rows_in(&r, &script, 0, &goes_on) == rows, "{pages} pages: other KV rows");
+        // The last checkpoint is on the grid of 64, in front of the last token, which no step has read.
+        let resumed = (first.prompt.len() + said.len() - 1) / 64 * 64;
+        assert!(resumed > first.prompt.len());
+        assert_eq!(usage_of(&ev).cached_tokens as usize == resumed, stays, "{pages} pages: {} of {resumed}", usage_of(&ev).cached_tokens);
+        let stats = r.engine.stats();
+        assert_eq!((stats.pictures_encoded, stats.kv_pages.evicted > 0), (if stays { 2 } else { 3 }, !stays), "{pages} pages: {:?}", stats.kv_pages);
+    }
+}
+
+/// More questions with pictures than the pool has room for. They wait for pages, conversations that have ended give
+/// theirs up, a part of a picture may be read when another request gets a slot, and every answer is the one it is alone.
+#[test]
+fn slots_with_pictures_wait_for_pages_and_answer_as_they_do_alone() {
+    for (max_prefill_rows, picture_cache) in [(8_192, 0), (64, 0), (40, 1 << 20)] {
+        let on = Arc::new(AtomicBool::new(true));
+        let o = RigOptions { max_prefill_rows, picture_cache, pause_on: Some(armed(&on, prefill_start())), ..paged(7, 4) };
+        let r = rig_with(RigOptions { queue_capacity: 16, step_batch: 4, ..o });
+        let one = |n: u32| {
+            let images = [picture(n, 6, 8), picture(n % 3, 3 + n % 4, 5)];
+            GenerateRequest { k: Some(n as u8 % 3), ..ask(&[text(n, 100 + 37 * n as usize), text(n + 1, 40), text(n + 2, 60)], &images, 10 + 3 * n) }
+        };
+        let requests: Vec<_> = (0..9).map(one).collect();
+        let running = start_together(&r, &on, &requests);
+        for (n, (g, q)) in running.into_iter().zip(&requests).enumerate() {
+            assert_eq!(answer(&g.collect_blocking()), alone(q).0, "request {n}, passes of {max_prefill_rows}");
+        }
+        let stats = r.engine.stats();
+        assert!(stats.waited_for_pages > 0 && stats.kv_pages.evicted > 0, "passes of {max_prefill_rows}: {stats:?}");
+        assert_eq!((stats.failed, stats.ended_for_pages, stats.kv_pages.reserved), (0, 0, 0), "passes of {max_prefill_rows}: {stats:?}");
+        assert_eq!(stats.kv_pages.idle, stats.kv_pages.total - stats.kv_pages.free, "nobody runs: {:?}", stats.kv_pages);
+    }
+}
+
+/// When the pages run out, a conversation with a picture that its client called important stays, and those that came
+/// after it go. Without a hint the oldest goes, which is that one.
+#[test]
+fn the_pool_keeps_the_picture_that_a_hint_asks_it_to_keep() {
+    let turn = |id: u32, priority| GenerateRequest {
+        retention: CacheRetention { priority, ..Default::default() },
+        ..ask(&[text(id, 230), text(id + 1, 150)], &[picture(id, 6, 8)], 12)
+    };
+    for (priority, stays) in [(CachePriority::High, true), (CachePriority::Normal, false)] {
+        // Two pages for each, and room for three of them.
+        let r = rig_with(paged(6, 1));
+        let first = turn(1, priority);
+        let want = answer(&r.run(first.clone()));
+        for id in [3, 5, 7] {
+            r.run(turn(id, CachePriority::Normal));
+        }
+        assert!(r.engine.stats().kv_pages.evicted > 0, "{priority:?}");
+        let ev = r.run(first.clone());
+        assert_eq!(answer(&ev), want, "{priority:?}");
+        let cached = usage_of(&ev).cached_tokens as usize;
+        assert_eq!((cached == first.prompt.len() - 1, r.engine.stats().pictures_encoded), (stays, if stays { 4 } else { 5 }), "{priority:?}: {cached} cached");
+    }
 }

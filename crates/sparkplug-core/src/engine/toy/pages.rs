@@ -1,0 +1,302 @@
+//! Engines whose slots share a pool of KV pages (ADR-017, stage 2): who waits for pages, who begins, and who ends when
+//! there are none.
+use super::*;
+use crate::state::KvPoolConfig;
+
+const PAGE: u32 = KvPoolConfig::PAGE as u32;
+const LONG: u32 = 16 * PAGE;
+
+/// An engine with `slots` slots and a pool of `pages` pages, whose requests get one page beyond their prompt at a time.
+/// It stops at its gate in front of every program that samples.
+fn paged(pages: u32, slots: u32) -> (OpenOnDrop, Gate, Engine) {
+    let mut backend = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(|c| c.family() == "K14"));
+    let gate = backend.gate.clone();
+    let arch = Arc::new(Counting::new(LONG));
+    let cfg = PoolConfig { slots, capacity_tokens: LONG as Position, checkpoint_budget: 0, turn_keep: 0 };
+    let kv = KvPoolConfig { quantum: 1, ..KvPoolConfig::of((pages * PAGE) as u64) };
+    let pool = Box::new(HostStatePool::shared(arch.state_geometry(), cfg, kv, &mut backend).unwrap());
+    let cfg = EngineConfig { max_context: LONG, max_concurrency: slots, max_prefill_rows: 512, ..config() };
+    let e = Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool }).unwrap();
+    (OpenOnDrop(gate.clone()), gate, e)
+}
+
+/// `n` tokens that no other `id` begins with.
+fn text(id: u32, n: usize) -> Vec<TokenId> {
+    (0..n as u32).map(|i| if i == 0 { id } else { (id * 7 + i) % 60 }).collect()
+}
+
+/// A request for `n` tokens behind `prompt`, whatever they are.
+fn ask(prompt: Vec<TokenId>, n: u32) -> GenerateRequest {
+    GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt, n) }
+}
+
+/// What the model says behind `prompt`.
+fn counted(prompt: &[TokenId], n: usize) -> Vec<TokenId> {
+    (1..=n as u32).map(|i| (prompt[prompt.len() - 1] + i) % V).collect()
+}
+
+/// Waits until the engine says so.
+fn until(e: &Engine, what: &str, so: impl Fn(&EngineStats) -> bool) {
+    let waited = Instant::now();
+    while !so(&e.stats()) {
+        assert!(waited.elapsed() < Duration::from_secs(20), "{what}: {:?}", e.stats());
+        std::thread::yield_now();
+    }
+}
+
+/// Nobody runs: no page is promised, and every one in use belongs to a conversation that waits to go on.
+fn settled(e: &Engine) {
+    assert_eq!(at_rest(e), Health::Ready);
+    let p = e.stats().kv_pages;
+    assert_eq!((p.reserved, p.idle), (0, p.total - p.free), "{p:?}");
+}
+
+/// Five pages. The first request has three of them, the second needs three, and the third would be content with the
+/// two that are left. It waits all the same, for it came after the second.
+#[test]
+fn a_request_without_pages_waits_and_keeps_its_turn() {
+    let (_opens, gate, e) = paged(5, 4);
+    let prompts = [text(1, 300), text(2, 300), text(3, 10)];
+    let runs = e.submit(ask(prompts[0].clone(), 40)).unwrap();
+    gate.wait_paused();
+    let waits = [e.submit(ask(prompts[1].clone(), 3)).unwrap(), e.submit(ask(prompts[2].clone(), 3)).unwrap()];
+    gate.release();
+    until(&e, "the second request finds no pages", |s| s.waited_for_pages == 1);
+    until(&e, "both wait for a slot", |s| (s.active, s.queued) == (1, 2));
+    for _ in 0..5 {
+        gate.wait_paused();
+        gate.release();
+    }
+    let states = |g: &Generation| e.request_log(g.id);
+    assert_eq!(states(&waits[0]), [RequestState::Queued, RequestState::Admitted, RequestState::Restoring], "it has asked, more than once by now");
+    assert_eq!(states(&waits[1]), [RequestState::Queued, RequestState::Admitted], "nobody passes it");
+    let ids = [waits[0].id, waits[1].id];
+    gate.open();
+    assert_eq!(emitted_tokens(&runs.collect_blocking()), counted(&prompts[0], 40));
+    for (g, prompt) in waits.into_iter().zip(&prompts[1..]) {
+        let ev = g.collect_blocking();
+        assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (counted(prompt, 3), Some(FinishReason::Length)));
+    }
+    let log = locked(&e.shared.log).all();
+    let began = ids.map(|id| log.iter().position(|t| *t == (id, RequestState::Prefilling)).unwrap());
+    assert!(began[0] < began[1], "{log:?}");
+    let s = e.stats();
+    assert_eq!((s.waited_for_pages, s.ended_for_pages, s.failed, s.out_of_memory), (1, 0, 0, 0));
+    assert!(s.kv_pages.evicted > 0, "the first conversation went for the second: {:?}", s.kv_pages);
+    settled(&e);
+}
+
+/// For whoever looks at the engine, a request that waits for pages is in the queue: it counts there, and its wait is not
+/// one for its prompt.
+#[test]
+fn the_wait_for_pages_is_a_wait_in_the_queue() {
+    const PAUSE: Duration = Duration::from_millis(200);
+    let (_opens, gate, e) = paged(5, 4);
+    let runs = e.submit(ask(text(1, 300), 40)).unwrap();
+    gate.wait_paused();
+    let waits = [e.submit(ask(text(2, 300), 3)).unwrap(), e.submit(ask(text(3, 10), 3)).unwrap(), e.submit(ask(text(4, 10), 3)).unwrap()];
+    gate.release();
+    until(&e, "the second request finds no pages", |s| s.waited_for_pages == 1);
+    gate.wait_paused();
+    let counts = |s: EngineStats| (s.active, s.queued);
+    assert_eq!(counts(e.stats()), (1, 3));
+    std::thread::sleep(PAUSE);
+    assert_eq!(waits.each_ref().map(|g| e.is_queued(g.id)), [true; 3]);
+    // One leaves without ever having had a slot.
+    let [second, third, leaves] = waits;
+    leaves.cancel();
+    gate.release();
+    let left = timings(&leaves.collect_blocking());
+    gate.wait_paused();
+    assert_eq!(counts(e.stats()), (1, 2));
+    let ids = [&runs, &second, &third].map(|g| g.id.0);
+    gate.open();
+    runs.collect_blocking();
+    for t in [timings(&second.collect_blocking()), timings(&third.collect_blocking()), left] {
+        assert!(t.queue_wait >= PAUSE, "{t:?}");
+    }
+    let mut spans = vec![];
+    e.telemetry().ring.read_from(&mut 0, &mut spans);
+    let queued = ids
+        .map(|id| spans.iter().filter(|s| s.request == id && s.kind == SpanKind::QueueWait).map(|s| s.dur_us >= PAUSE.as_micros() as u64).collect::<Vec<_>>());
+    assert_eq!(queued, [vec![false], vec![true], vec![true]], "one span each");
+    settled(&e);
+    assert_eq!(counts(e.stats()), (0, 0));
+}
+
+/// A client that leaves takes its turn with it.
+#[test]
+fn a_request_that_is_cancelled_while_it_waits_lets_the_next_one_begin() {
+    let (_opens, gate, e) = paged(5, 4);
+    let runs = e.submit(ask(text(1, 300), 400)).unwrap();
+    gate.wait_paused();
+    let waits = e.submit(ask(text(2, 700), 3)).unwrap();
+    let next = e.submit(ask(text(3, 10), 3)).unwrap();
+    gate.release();
+    until(&e, "no pages for it", |s| s.waited_for_pages == 1);
+    waits.cancel();
+    gate.open();
+    assert_eq!(finish_reason(&waits.collect_blocking()), Some(FinishReason::Cancelled));
+    assert_eq!(emitted_tokens(&next.collect_blocking()), counted(&text(3, 10), 3));
+    runs.cancel();
+    runs.collect_blocking();
+    settled(&e);
+}
+
+/// Two answers without an end share four pages. One of them gets the last page, and the other ends there, with all it
+/// has said and as an answer that reached the end of the context does. The one that goes on has the pool to itself.
+#[test]
+fn an_answer_ends_where_the_pool_does() {
+    let (_opens, gate, e) = paged(4, 2);
+    assert_eq!(e.info().max_context, 4 * PAGE, "no conversation is longer than the pool");
+    let prompts = [text(1, 10), text(2, 10)];
+    let runs = prompts.clone().map(|p| e.submit(ask(p, LONG)).unwrap());
+    gate.open();
+    let mut said = vec![];
+    for (g, prompt) in runs.into_iter().zip(&prompts) {
+        let ev = g.collect_blocking();
+        let tokens = emitted_tokens(&ev);
+        assert_eq!((finish_reason(&ev), &tokens), (Some(FinishReason::Length), &counted(prompt, tokens.len())));
+        said.push(tokens.len() as u32 + 10);
+    }
+    said.sort_unstable();
+    assert!(said[0] > PAGE && said[0] <= 3 * PAGE, "{said:?}");
+    assert_eq!(said[1], 4 * PAGE + 1, "and the token that has no row any more: {said:?}");
+    let s = e.stats();
+    assert_eq!((s.ended_for_pages, s.completed, s.failed), (1, 2, 0));
+    settled(&e);
+}
+
+/// Each of two answers has the pages for all it may say, and says it, though there is none for a window behind its last rows.
+#[test]
+fn an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
+    let (_opens, gate, e) = paged(4, 2);
+    let prompts = [text(1, 10), text(2, 10)];
+    // The last token has no row.
+    let all = 2 * PAGE - 10 + 1;
+    let first = e.submit(ask(prompts[0].clone(), all)).unwrap();
+    gate.wait_paused();
+    let second = e.submit(ask(prompts[1].clone(), all)).unwrap();
+    gate.open();
+    for (g, prompt) in [first, second].into_iter().zip(&prompts) {
+        assert_eq!(emitted_tokens(&g.collect_blocking()), counted(prompt, all as usize));
+    }
+    assert_eq!(e.stats().ended_for_pages, 0);
+    settled(&e);
+}
+
+/// What the pool could not hold if it were empty is refused at once, as what is longer than the context is.
+#[test]
+fn a_prompt_longer_than_the_pool_is_refused() {
+    let (_opens, gate, e) = paged(2, 2);
+    gate.open();
+    let refused = e.submit(ask(text(1, 2 * PAGE as usize), 1)).map(|_| ());
+    assert_eq!(refused, Err(Rejected::TooLong { prompt: 2 * PAGE as usize, max_context: 2 * PAGE }));
+    // The longest that fits says as much as in a slot of that length. (The last token has no row.)
+    let prompt = text(1, 2 * PAGE as usize - 1);
+    let ends = |e: &Engine| {
+        let ev = e.submit(ask(prompt.clone(), 9)).unwrap().collect_blocking();
+        (emitted_tokens(&ev), finish_reason(&ev))
+    };
+    let mut backend = SharedBackend::new();
+    let arch = Arc::new(Counting::new(2 * PAGE));
+    let cfg = PoolConfig { slots: 1, capacity_tokens: 2 * PAGE as Position, checkpoint_budget: 0, turn_keep: 0 };
+    let pool = Box::new(HostStatePool::new(arch.state_geometry(), cfg, &mut backend).unwrap());
+    let cfg = EngineConfig { max_context: 2 * PAGE, ..config() };
+    let flat = Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool }).unwrap();
+    assert_eq!(ends(&e), ends(&flat));
+    assert_eq!(ends(&e), (counted(&prompt, 2), Some(FinishReason::Length)));
+    settled(&e);
+}
+
+struct Flat(Counting);
+
+impl ModelArch for Flat {
+    fn id(&self) -> ArchId {
+        self.0.id()
+    }
+    fn spec(&self) -> &ArchSpec {
+        self.0.spec()
+    }
+    fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq> {
+        self.0.required_tensors(recipe)
+    }
+    fn state_geometry(&self) -> StateGeometry {
+        self.0.state_geometry()
+    }
+    fn scratch_plan(&self, l: &Limits) -> ScratchPlan {
+        self.0.scratch_plan(l)
+    }
+    fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
+        self.0.bind(weights, scratch, recipe)
+    }
+}
+
+/// Kernels that take a position for a row would read another conversation's.
+#[test]
+fn a_program_that_reads_no_page_tables_gets_no_shared_pool() {
+    let open = |arch: Arc<dyn ModelArch>| {
+        let mut backend = SharedBackend::new();
+        let cfg = PoolConfig { slots: 1, capacity_tokens: LONG as Position, checkpoint_budget: 0, turn_keep: 0 };
+        let pool = Box::new(HostStatePool::shared(arch.state_geometry(), cfg, KvPoolConfig::of(LONG as u64), &mut backend).unwrap());
+        let cfg = EngineConfig { max_context: LONG, ..config() };
+        Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool }).map(|_| ())
+    };
+    assert_eq!(open(Arc::new(Counting::new(LONG))), Ok(()));
+    let refused = open(Arc::new(Flat(Counting::new(LONG))));
+    assert!(matches!(&refused, Err(EngineError::Config(why)) if why.contains("page table")), "{refused:?}");
+}
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u32) -> u32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as u32
+    }
+}
+
+/// Many clients, a pool that is far too small for all of them, prompts that begin alike, answers of any length, and
+/// clients that leave. Everybody hears an end, every answer is the model's, and no page is lost.
+#[test]
+fn whoever_asks_a_small_pool_for_much_gets_an_answer() {
+    for (seed, pages, slots) in [(1, 6, 4), (2, 9, 8), (3, 3, 2), (4, 16, 16)] {
+        let (_opens, gate, e) = paged(pages, slots);
+        gate.open();
+        let e = &e;
+        let run = |client: u32| {
+            let mut r = Rng((seed * 100 + client) as u64);
+            let mut said = text(1 + client % 3, 40);
+            for _ in 0..12 {
+                // On with the conversation, or another one.
+                if r.below(3) == 0 || said.len() as u32 > pages * PAGE / 2 {
+                    said = text(1 + r.below(5), 1 + r.below(pages * PAGE / 2) as usize);
+                }
+                let n = 1 + r.below(300);
+                let g = loop {
+                    match e.submit(ask(said.clone(), n)) {
+                        Ok(g) => break g,
+                        Err(Rejected::QueueFull) => std::thread::yield_now(),
+                        Err(other) => panic!("{other:?}"),
+                    }
+                };
+                if r.below(6) == 0 {
+                    g.cancel();
+                }
+                let ev = g.collect_blocking();
+                let tokens = emitted_tokens(&ev);
+                assert_eq!(tokens, counted(&said, tokens.len()), "seed {seed}, client {client}");
+                assert!(finish_reason(&ev).is_some(), "{:?}", ev.last());
+                said.extend(tokens);
+            }
+        };
+        std::thread::scope(|s| (0..2 * slots).for_each(|client| drop(s.spawn(move || run(client)))));
+        let s = e.stats();
+        assert_eq!((s.failed, s.out_of_memory, s.completed + s.cancelled), (0, 0, 24 * slots as u64), "{s:?}");
+        assert!(s.waited_for_pages > 0 && s.kv_pages.evicted > 0, "seed {seed}: {s:?}");
+        settled(e);
+    }
+}

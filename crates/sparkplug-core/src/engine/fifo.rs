@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use smallvec::SmallVec;
+
 use super::locked;
 use super::request::{Event, GenerateRequest};
 use crate::error::Rejected;
@@ -33,8 +35,10 @@ pub(crate) enum Next {
 
 struct Inner {
     items: VecDeque<Queued>,
-    /// Requests the engine has taken and not given back: each has a slot.
+    /// Requests the engine has taken and not given back: each has a slot, but for those that are short of pages.
     active: usize,
+    /// Those that wait for pages of the pool that the slots share.
+    short_of_pages: SmallVec<[RequestId; 16]>,
     open: bool,
 }
 
@@ -65,7 +69,12 @@ pub(crate) struct Fifo {
 
 impl Fifo {
     pub fn new(slots: usize, capacity: usize) -> Self {
-        Fifo { inner: Mutex::new(Inner { items: VecDeque::new(), active: 0, open: true }), cv: Condvar::new(), slots, capacity }
+        Fifo {
+            inner: Mutex::new(Inner { items: VecDeque::new(), active: 0, short_of_pages: SmallVec::new(), open: true }),
+            cv: Condvar::new(),
+            slots,
+            capacity,
+        }
     }
 
     /// Enqueues `q`, calling `on_queued` under the queue lock (so the `Queued` transition is
@@ -120,8 +129,10 @@ impl Fifo {
 
     /// A request the engine took has ended, and its slot is free for the next. Called before its
     /// client hears of the end, so that a client that comes straight back finds the place.
-    pub fn give_back(&self) {
-        locked(&self.inner).active -= 1;
+    pub fn give_back(&self, id: RequestId) {
+        let mut g = locked(&self.inner);
+        g.active -= 1;
+        g.short_of_pages.retain(|short| *short != id);
     }
 
     /// Stops admitting; returns the requests still queued.
@@ -132,16 +143,23 @@ impl Fifo {
         g.items.drain(..).collect()
     }
 
-    /// Whether request `id` waits here: until the moment it counts as active.
+    /// Whether request `id` waits, here or for pages: until the moment it counts as active.
     pub fn holds(&self, id: RequestId) -> bool {
-        locked(&self.inner).items.iter().any(|q| q.id == id)
+        let g = locked(&self.inner);
+        g.items.iter().any(|q| q.id == id) || g.short_of_pages.contains(&id)
     }
 
-    /// The requests that wait and the active ones, at one moment.
+    /// These of the requests the engine took have no slot yet, and wait until others give pages back.
+    pub fn short_of_pages(&self, ids: SmallVec<[RequestId; 16]>) {
+        locked(&self.inner).short_of_pages = ids;
+    }
+
+    /// The requests that wait, for pages too, and those that have a slot, at one moment.
     pub fn depth(&self) -> (usize, usize) {
         // Cancelled entries stay queued until the engine pops and finishes them (I2).
         let g = locked(&self.inner);
-        (g.items.iter().filter(|x| !x.cancelled()).count(), g.active)
+        let short = g.short_of_pages.len();
+        (g.items.iter().filter(|x| !x.cancelled()).count() + short, g.active - short)
     }
 }
 
@@ -177,7 +195,7 @@ mod tests {
         assert!(matches!(f.pop(), Next::Request(q) if q.id == RequestId(2)));
         assert_eq!((push(7), f.depth()), (Err(Rejected::QueueFull), (3, 2)));
         // An active request that ends does.
-        f.give_back();
+        f.give_back(RequestId(1));
         assert_eq!((push(8), push(9), f.depth()), (Ok(0), Err(Rejected::QueueFull), (4, 1)));
     }
 

@@ -26,7 +26,8 @@
 //! another.
 //!
 //! Everything is allocated in [`PagedPool::new`]. No other operation touches the heap, and errors are
-//! values without text. This module is not used by the engine: ADR-017 says in which stages it is.
+//! values without text. `super::shared` has the bytes, and gives a published conversation a slot's table
+//! that nobody leases; the prefix handles here are for a caller without conversations to keep.
 use std::fmt;
 use std::ops::Range;
 
@@ -60,6 +61,11 @@ impl PagedPoolConfig {
         let per = page_tokens.max(1) as u64;
         let pages = |tokens: u64| tokens.div_ceil(per).min(u32::MAX as u64) as u32;
         PagedPoolConfig { page_tokens, total_pages: pages(pool_tokens), max_slots, max_pages_per_slot: pages(max_context), max_prefixes }
+    }
+
+    /// Bytes of the slots' page tables as the kernels read them.
+    pub fn table_bytes(&self) -> u64 {
+        self.max_slots as u64 * (self.max_pages_per_slot as u64).next_multiple_of(LINE_ENTRIES as u64) * 4
     }
 }
 
@@ -320,6 +326,11 @@ impl PagedPool {
     /// The tables that name a physical page; 0 for a free one and for one the pool does not have.
     pub fn refcount(&self, phys: u32) -> u32 {
         self.refcount.get(phys as usize).copied().unwrap_or(0)
+    }
+
+    /// [`Self::refcount`] of every page.
+    pub fn refcounts(&self) -> &[u32] {
+        &self.refcount
     }
 
     pub fn stats(&self) -> PagedPoolStats {

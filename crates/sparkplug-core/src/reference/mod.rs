@@ -206,6 +206,9 @@ impl Backend for ReferenceBackend {
         }
         Ok(Buf { dev, bytes, class })
     }
+    fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
+        self.mem.name_pages(arrays.iter().map(|a| a.dev), names);
+    }
     fn free(&mut self, buf: Buf) {
         self.mem.free(buf.dev);
     }

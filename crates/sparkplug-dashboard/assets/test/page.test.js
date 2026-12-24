@@ -15,6 +15,32 @@ const restarted = (now, git_sha, more = {}) => snapshot({
 });
 const SHA = snapshot().build.git_sha;
 
+/** The series of a server with `--kv-pool`, over the pages of 256 tokens in it. */
+const shared = {
+  sparkplug_telemetry_enabled: 1, sparkplug_kv_pool_pages: 512, sparkplug_kv_pool_pages_free: 100, sparkplug_kv_pool_pages_used: 412, sparkplug_kv_pool_pages_shared: 12,
+  sparkplug_kv_pool_pages_idle: 256, sparkplug_kv_pool_evictions_total: 3, sparkplug_kv_pool_waits_total: 1, sparkplug_kv_pool_ended_total: 0,
+};
+
+test('the slots of a shared pool have no memory of their own, and the page says how full the pool is', async () => {
+  const page = await open({ snapshot: snapshot({ series: shared, frame: { ...frame, load: { ...frame.load, queued: frame.load.slots + 1 } } }) });
+  await page.go('#memory');
+  await page.live(1);
+  // A page is 256 × 6,336 bytes here.
+  const text = page.text('#m-slots');
+  assert.match(text, /The slots share one pool of 792 MiB: 637 MiB of it are in use\./);
+  assert.match(text, /several conversations have 18\.6 MiB in common, and 396 MiB are kept for next turns\./);
+  assert.match(text, /3 conversations were given up for the room, 1 request waited for it, and 0 answers ended because there was none left\./);
+  assert.match(text, /Each can have up to 198 MiB, which is 32,768 tokens\. One more slot costs 108 MiB/);
+  await page.go('#overview');
+  assert.match(page.text('#o-attention'), /requests wait for a free slot, or for room in the KV pool\./);
+  // With memory of its own for each slot nothing is said of a pool.
+  const own = await open({ snapshot: snapshot({ series: { ...shared, sparkplug_kv_pool_pages: 0 } }) });
+  await own.go('#memory');
+  await own.live(1);
+  assert.match(own.text('#m-slots'), /Each has room for 198 MiB, which is 32,768 tokens\. One more slot costs 306 MiB/);
+  assert.doesNotMatch(own.text('#m-slots'), /pool/);
+});
+
 test('every view can be drawn, whatever the server knows', async () => {
   const nothing = { p50: 0, p95: 0, p99: 0, max: 0, n: 0, window_s: 60 };
   const bare = {
@@ -36,6 +62,7 @@ test('every view can be drawn, whatever the server knows', async () => {
     'without telemetry': snapshot({ frame: bare, engine, series: { sparkplug_telemetry_enabled: 0 } }),
     'nothing but zeros': snapshot({ frame: zeros }),
     'with a discrete GPU': snapshot({ frame: discrete }),
+    'with a shared pool of KV memory': snapshot({ series: shared }),
   };
   const found = { limit: null, text: 'Nobody can say.', advice: null, window_s: 10, parts: [] };
   const known = { ...found, limit: 'idle', advice: 'Ask for something.', parts: [{ id: 'idle', share: 1 }, { id: 'some_day', share: 0 }] };

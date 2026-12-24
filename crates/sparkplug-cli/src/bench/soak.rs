@@ -1027,6 +1027,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration, room: &mut Room) ->
     let mc = a.max_concurrency;
     let pool = PoolArgs {
         slots: mc,
+        kv_pool: 0,
         max_concurrency: mc,
         checkpoint_budget: a.checkpoint_budget,
         turn_keep: 8,

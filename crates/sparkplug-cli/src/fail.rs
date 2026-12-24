@@ -106,7 +106,7 @@ impl From<StateError> for Fail {
         match e {
             // The device refused, and not only for want of memory.
             StateError::Backend(b) => b.into(),
-            StateError::Exhausted(_) => Fail::new(OUT_OF_MEMORY, e.to_string()),
+            StateError::Exhausted(_) | StateError::NoPages { .. } => Fail::new(OUT_OF_MEMORY, e.to_string()),
         }
     }
 }
@@ -171,6 +171,7 @@ mod tests {
         assert_eq!(of(FormatError::Device("Device(\"cudaMemcpy\")".into()).into()).0, DEVICE_FAULT);
         assert_eq!(of(FormatError::Io("m.splug: No such file or directory".into()).into()).0, IO);
         assert_eq!(of(StateError::Exhausted("no slot".into()).into()).0, OUT_OF_MEMORY);
+        assert_eq!(of(StateError::NoPages { needed: 9, available: 4 }.into()).0, OUT_OF_MEMORY);
         assert_eq!(of(StateError::Backend(BackendError::OutOfMemory(7)).into()).0, OUT_OF_MEMORY);
         assert_eq!(of(StateError::Backend(BackendError::Unsupported("a pool".into())).into()).0, DEVICE_UNSUPPORTED);
 

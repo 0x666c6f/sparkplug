@@ -57,7 +57,8 @@ fn memory_goes_when_the_streams_are_done() {
     for class in CLASSES {
         d.alloc(64, class).unwrap();
     }
-    let kernel = KernelCall::ResidNorm(&SpkResidNormArgs::default());
+    let args = SpkResidNormArgs::default();
+    let kernel = KernelCall::ResidNorm(&args);
     d.launch(&kernel).unwrap();
     d.begin_graph().unwrap();
     side(&mut d);

@@ -20,6 +20,9 @@ struct Region {
     /// A state allocation, and the slot it belongs to once a step has run in it ([`super::guard`]).
     state: bool,
     owner: Option<SlotId>,
+    /// An array of a shared KV pool, and how many conversations name each of its pages: they own it, page by
+    /// page, and no slot does.
+    names: Option<Arc<[u32]>>,
     /// Owned storage for allocations; `None` for adopted regions (owned by the caller).
     _owned: Option<Box<[u64]>>,
 }
@@ -55,7 +58,7 @@ impl Mem {
         let words = bytes.div_ceil(8).max(1) as usize;
         let mut b = vec![0u64; words].into_boxed_slice();
         let addr = b.as_mut_ptr() as u64;
-        self.regions.insert(addr, Region { len: bytes, writable: true, state: false, owner: None, _owned: Some(b) });
+        self.regions.insert(addr, Region { len: bytes, writable: true, state: false, owner: None, names: None, _owned: Some(b) });
         self.allocated += bytes;
         addr
     }
@@ -72,7 +75,7 @@ impl Mem {
     /// Registers caller-owned memory. The caller guarantees it outlives every access.
     pub fn adopt(&mut self, addr: Dev, bytes: u64, writable: bool) {
         self.forget();
-        self.regions.insert(addr, Region { len: bytes, writable, state: false, owner: None, _owned: None });
+        self.regions.insert(addr, Region { len: bytes, writable, state: false, owner: None, names: None, _owned: None });
     }
 
     /// Whether kernels are held to the state of their own slot (on unless a test turns it off, to
@@ -92,15 +95,25 @@ impl Mem {
         }
     }
 
+    /// Makes the allocations at `arrays` those of a shared KV pool whose pages have so many `names`.
+    pub(super) fn name_pages(&mut self, arrays: impl Iterator<Item = Dev>, names: &[u32]) {
+        let names: Arc<[u32]> = names.into();
+        for addr in arrays {
+            if let Some(r) = self.regions.get_mut(&addr) {
+                r.names = Some(names.clone());
+            }
+        }
+    }
+
     /// The slot that owns the allocation `addr` lies in.
     pub(super) fn owner(&self, addr: Dev) -> Option<SlotId> {
         self.regions.range(..=addr).next_back().filter(|(start, r)| addr < *start + r.len).and_then(|(_, r)| r.owner)
     }
 
     /// The slot that owns the state allocation `addr` lies in: `slot`, if none did. `None` where
-    /// there is no state.
+    /// there is no state, and where it belongs to the slots page by page.
     pub(super) fn claim(&mut self, addr: Dev, slot: SlotId) -> Option<SlotId> {
-        let (_, r) = self.regions.range_mut(..=addr).next_back().filter(|(start, r)| r.state && addr < **start + r.len)?;
+        let (_, r) = self.regions.range_mut(..=addr).next_back().filter(|(start, r)| r.state && r.names.is_none() && addr < **start + r.len)?;
         Some(*r.owner.get_or_insert(slot))
     }
 
@@ -173,6 +186,9 @@ impl Mem {
         }
         if let Some(k) = &self.running {
             k.admit(r.owner, addr, len, write)?;
+            if let Some(names) = r.names.as_deref().filter(|n| !n.is_empty()) {
+                k.admit_pages(names, r.len / names.len() as u64, addr - start, len, write)?;
+            }
             if r.writable {
                 k.record(&mut self.log.borrow_mut(), addr, len, write);
             }

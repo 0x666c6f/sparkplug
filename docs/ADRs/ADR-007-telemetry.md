@@ -173,7 +173,10 @@ speculative or lossy ones.
   the exception: `sparkplug_memory_plan_on_demand_bytes` is the part of the plan that the start only reserves,
   `sparkplug_kv_on_demand_reserved_bytes` and `sparkplug_kv_on_demand_mapped_bytes` are the address space the
   device holds for it and the memory mapped behind it now, and `sparkplug_kv_out_of_memory_total` counts the
-  requests that found none and ended alone. `sparkplug_self_checks_total{result}` and the time of the last pass
+  requests that found none and ended alone. With `--kv-pool` the plan is taken whole, and `sparkplug_kv_pool_*`
+  says what is in the pool. With no request running every page in use is one of an idle conversation: `pages_used`
+  is `pages_idle`, and a page that was lost would show as the difference. `sparkplug_self_checks_total{result}` and
+  the time of the last pass
   say whether the server still gives the known answers. They are on the page without known answers too, as zeros:
   an alert has to be able to tell "never checked" from "no such series".
 - **JSONL flight recorder** (`--trace-out FILE` on `run`, `serve` and `bench`): a reader thread drains

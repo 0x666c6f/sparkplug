@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [fmt, clippy, cuda, test, kernels, sdk, tools, hygiene, soak]
+        stage: [fmt, clippy, cuda, msrv, test, kernels, sdk, tools, hygiene, soak]
     env:
       RUST: 1.100.1
       CARGO_INCREMENTAL: 0
@@ -33,9 +33,12 @@ jobs:
           persist-credentials: false
           # The ledger names commits: `tools` looks them up in the whole history.
           fetch-depth: ${{ matrix.stage == 'tools' && '0' || '1' }}
-      # These three are Python, and g++ for some of the tests: the runner has both.
-      - if: matrix.stage != 'kernels' && matrix.stage != 'tools' && matrix.stage != 'hygiene'
+      # These three are Python, and g++ for some of the tests: the runner has both. `msrv` has a Rust of its own.
+      - if: matrix.stage != 'msrv' && matrix.stage != 'kernels' && matrix.stage != 'tools' && matrix.stage != 'hygiene'
         run: rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt && rustup default "$RUST"
+      # The oldest Rust that Cargo.toml promises.
+      - if: matrix.stage == 'msrv'
+        run: rustup toolchain install "$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)" --profile minimal
       # The tests of sparkplug-tp's `rdma` feature hold its declarations against <infiniband/verbs.h>.
       - if: matrix.stage == 'test'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libibverbs-dev

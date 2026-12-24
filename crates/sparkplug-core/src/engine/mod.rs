@@ -48,14 +48,14 @@ pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
 pub use step::control_bytes;
 
-use crate::arch::{ModelArch, PrefillFp8};
+use crate::arch::{ArchSpec, ModelArch, PrefillFp8};
 use crate::backend::{Backend, SPK_FULL_K_ENTRIES};
 use crate::cpu_affinity::{pin_current_thread, CpuSet};
 use crate::error::{EngineError, Rejected};
 use crate::ids::{ArchId, RecipeId, RequestId};
 use crate::picture::PictureSpec;
 use crate::profile::{ProfileError, ProfileEvidence, ProfileResolution, RuntimeProfile};
-use crate::state::StatePool;
+use crate::state::{KvPoolConfig, PoolStats, StatePool};
 use crate::telemetry::{Ending, Mode, SpanKind, Telemetry, TelemetryConfig, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
 use crate::weights::{TensorDesc, WeightStore};
 use fifo::{Fifo, Queued};
@@ -253,6 +253,14 @@ pub fn resolve_runtime_profile(requested: RuntimeProfile, router: &RouterConfig,
         return Err(ProfileError::RouterSettingsWithoutRouter);
     }
     Ok(resolution)
+}
+
+/// The longest context there can be: the one asked for, as far as the model goes, and no longer than a shared pool
+/// of KV pages, which one conversation can fill.
+fn context(cfg: &EngineConfig, spec: &ArchSpec, held: &PoolStats) -> u32 {
+    let pages = held.pages.total as u64 * KvPoolConfig::PAGE;
+    let pool = if pages == 0 { u32::MAX } else { pages.min(u32::MAX as u64) as u32 };
+    cfg.max_context.min(spec.max_context).min(pool)
 }
 
 /// The four adapters an engine is wired from.
@@ -488,7 +496,7 @@ impl Engine {
             arch: parts.arch.id(),
             recipe: parts.weights.recipe(),
             vocab_size: spec.vocab_size,
-            max_context: cfg.max_context.min(spec.max_context),
+            max_context: context(&cfg, &spec, &parts.pool.stats()),
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
@@ -647,7 +655,8 @@ impl Engine {
         EngineStats { queued: queued as u32, active: active as u32, ..locked(&self.shared.stats).clone() }
     }
 
-    /// Whether request `id` still waits in the queue. Once [`Engine::stats`] counts it as active it does not:
+    /// Whether request `id` still waits in the queue, or has left it and waits for pages of the pool that the slots share
+    /// (ADR-017), its own turn or that of one before it. Once [`Engine::stats`] counts it as active it does not:
     /// its transitions say so only a moment later, and are forgotten after a while.
     pub fn is_queued(&self, id: RequestId) -> bool {
         self.shared.fifo.holds(id)

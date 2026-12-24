@@ -507,9 +507,22 @@ export function withAnomaly(list, a) {
   return inOrder([a, ...list.filter(b => !same(b))]);
 }
 
-/** What one more slot costs, and how many would fit if a twentieth of the memory stays free. */
-export function roomForSlots(engine, m) {
-  const cost = engine.kv_bytes_per_slot + engine.ring_bytes_per_slot;
+/** The pool of KV memory that all slots share (`--kv-pool`), in bytes but for its counts. Null where each slot has memory
+ *  of its own. */
+export function sharedPool(engine, series) {
+  const at = key => series[`sparkplug_kv_pool_${key}`] ?? 0;
+  const pages = key => at(`pages${key}`) * 256 * engine.kv_bytes_per_token;
+  if (!at('pages')) return null;
+  return {
+    total: pages(''), used: pages('_used'), shared: pages('_shared'), idle: pages('_idle'),
+    evicted: at('evictions_total'), waits: at('waits_total'), ended: at('ended_total'),
+  };
+}
+
+/** What one more slot costs, and how many would fit if a twentieth of the memory stays free. One that shares a `pool` has
+ *  only its state. */
+export function roomForSlots(engine, m, pool = null) {
+  const cost = (pool ? 0 : engine.kv_bytes_per_slot) + engine.ring_bytes_per_slot;
   const [total, free] = m.vram ? [m.vram.total_bytes, m.vram.free_bytes] : [m.total_bytes, m.available_bytes];
   return { cost, more: cost > 0 ? Math.max(0, Math.floor((free - total / 20) / cost)) : null };
 }
@@ -862,7 +875,7 @@ function attention(d) {
   const { load, requests } = d.frame;
   if (load.queued > load.slots) {
     const ages = requests.filter(r => r.slot === null).map(r => r.age_ms);
-    lines.push(line('queue', 'info', `${many(load.queued, 'request')} wait for a free slot.`, ...(ages.length ? [`The first of them for ${ms(Math.max(...ages))}`] : [])));
+    lines.push(line('queue', 'info', `${many(load.queued, 'request')} wait for a free slot${sharedPool(d.snap.engine, d.series) ? ', or for room in the KV pool' : ''}.`, ...(ages.length ? [`The first of them for ${ms(Math.max(...ages))}`] : [])));
   }
   put('o-attention', lines.length ? ['ul', { class: 'attention' }, ...lines] : ['p', { class: 'well' }, icon('good', 'good'), absent(d, 'Nothing is wrong.', 'Nothing is wrong, as far as this server can tell.')],
   ...(over.length ? [['h4', null, 'Over by now'], ['ul', { class: 'past' }, ...over.map(a => ['li', { key: `${a.kind} ${a.since_unix_ms} ${a.request}` },
@@ -950,7 +963,8 @@ function memory(d, fresh) {
   put('m-rows', ['div', { class: 'bars' }, ...bars(rows.map(r => ({ ...r, text: use(bytes(r.value), r.of && bytes(r.of)) })))], known(m.unexplained_bytes) && ['p', { class: 'note' }, m.unexplained_bytes >= 0
     ? `Another ${bytes(m.unexplained_bytes)} went since the start: to CUDA, its graphs and the driver, and to whatever other programs took.`
     : `Other programs have given back ${bytes(-m.unexplained_bytes)} since the start.`]);
-  const room = roomForSlots(engine, m);
+  const pool = sharedPool(engine, d.series);
+  const room = roomForSlots(engine, m, pool);
   const slot = (s, i) => {
     const share = ratio(s.kv_bytes, engine.kv_bytes_per_slot);
     // A conversation that reaches the end of its slot ends there.
@@ -958,8 +972,11 @@ function memory(d, fresh) {
     return ['li', { key: i }, ['span', null, `Slot ${i}`], meter(share, { level, label: `Slot ${i}` }), ['span', { class: 'n' }, bytes(s.kv_bytes)],
       ['small', null, level && icon(level, level), level && ' nearly full, ', ...(s.active ? s.request === null ? ['in use'] : ['request ', requestLink(s.request)] : [s.kv_bytes ? 'kept for its next turn' : 'free'])]];
   };
-  put('m-slots', records(d) ? ['ol', { class: 'slots' }, ...m.slots.map(slot)] : nothing(absent(d)),
-  ['p', { class: 'note' }, `Each has room for ${bytes(engine.kv_bytes_per_slot)}, which is ${fixed(engine.max_context)} tokens. One more slot costs ${bytes(room.cost)}; ${
+  put('m-slots', ...(pool ? [
+    ['p', null, `The slots share one pool of ${bytes(pool.total)}: ${bytes(pool.used)} of it are in use. Of these, several conversations have ${bytes(pool.shared)} in common, and ${bytes(pool.idle)} are kept for next turns.`],
+    ['p', { class: 'note' }, `Since the start, ${many(pool.evicted, 'conversation')} ${pool.evicted === 1 ? 'was' : 'were'} given up for the room, ${many(pool.waits, 'request')} waited for it, and ${many(pool.ended, 'answer')} ended because there was none left.`],
+  ] : []), records(d) ? ['ol', { class: 'slots' }, ...m.slots.map(slot)] : nothing(absent(d)),
+  ['p', { class: 'note' }, `Each ${pool ? 'can have up to' : 'has room for'} ${bytes(engine.kv_bytes_per_slot)}, which is ${fixed(engine.max_context)} tokens. One more slot costs ${bytes(room.cost)}; ${
     room.more ? `${fixed(room.more)} more would fit and leave 5 % of the memory free` : 'there is no room for one that leaves 5 % of the memory free'}.`]);
   tiers(d);
   pictures(d);

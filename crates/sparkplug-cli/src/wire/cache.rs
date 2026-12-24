@@ -14,9 +14,9 @@ use std::time::Instant;
 use sparkplug_core::backend::{Backend, DeviceCaps};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::StateError;
-use sparkplug_core::state::{StatePool, TierMonitor};
+use sparkplug_core::state::{KvPoolConfig, StatePool, TierMonitor};
 use sparkplug_core::telemetry::Telemetry;
-use sparkplug_core::{HostStatePool, StateGeometry};
+use sparkplug_core::{HostStatePool, ModelArch, StateGeometry};
 use sparkplug_format::reader::MmapStore;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
 use sparkplug_ssd_cache::{Kind, Layout, OpenReport, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
@@ -54,6 +54,19 @@ pub fn open_ssd(e: &EngineArgs, store: &MmapStore, caps: &DeviceCaps, router: &R
         .spawn(open)
         .map_err(|e| Fail::new(UNCLASSIFIED, format!("--ssd-cache: no thread: {e}")))?;
     Ok(Some(Opening { dir: dir.to_path_buf(), cfg, thread }))
+}
+
+/// The pool of KV pages that `--kv-pool` has the slots share (ADR-017), if it has them share one, or why these flags
+/// or this model cannot have it.
+pub fn kv_pool(positions: u64, e: &EngineArgs, arch: &dyn ModelArch) -> Result<Option<KvPoolConfig>> {
+    let why = match positions {
+        0 => return Ok(None),
+        _ if e.on_demand_kv => "the pool is taken whole at the start, and --on-demand-kv gives each slot memory of its own as it needs it: use one of them",
+        _ if e.ssd_cache.dir.is_some() => "the SSD prefix cache (--ssd-cache) works on slots that have memory of their own: use one of them, or --ram-tier",
+        _ if !arch.reads_page_tables() => "the kernels of this model need the KV rows of a slot in one piece",
+        _ => return Ok(Some(KvPoolConfig::of(positions))),
+    };
+    Err(Fail::usage(format!("--kv-pool: {why}")))
 }
 
 /// The pool of the engine: the slots, what `--ram-tier` keeps of what they lose, and behind both the

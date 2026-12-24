@@ -50,7 +50,7 @@ use crate::profile::ResolvedProfile;
 use crate::sampled_drafts::{self, Coupled, Records};
 use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::speculation::{program_rows, Operands};
-use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
+use crate::state::{CheckpointKind, KvPoolConfig, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
     mtp_observe, CacheLoss, CacheOutcome, ChunkRecord, DraftSource, Ending, HeadFallback, LiveCounters, Mode, PanicSite, Quantiles, RequestRecord, SpanKind,
     StateGauges, StepNote, StepShapeWord, MTP_POSITIONS,
@@ -75,6 +75,11 @@ pub(super) struct Runner {
     /// For each slot, the token after the last one of its history: what the drafter's last KV row
     /// there was made with.
     pub(super) next_token: Vec<Option<TokenId>>,
+    /// Whether the slots share a pool of KV pages.
+    pub(super) paged: bool,
+    /// The request whose turn it is, if there were too few free pages for it to begin. Until another request ends
+    /// there are no more.
+    pub(super) pageless: Option<RequestId>,
     pub(super) lossy: bool,
     /// The runtime profile this engine runs (ADR-011): fixed for its life, on every request record.
     pub(super) runtime_profile: ResolvedProfile,
@@ -366,6 +371,8 @@ pub(super) struct Active {
     pub(super) usage: Usage,
     pub(super) timings: Timings,
     pub(super) t_admit: Instant,
+    /// The shared pool has pages for its next row and for no window behind it: a step without drafts (`grow`).
+    pub(super) cramped: bool,
     pub(super) k_requested: u8,
     /// Every program runs at `k_requested`; otherwise that is the most, and the engine picks.
     pub(super) fixed_k: bool,
@@ -488,14 +495,24 @@ impl Runner {
         if pool.geometry() != &geom {
             return Err(EngineError::Config("state pool geometry differs from the architecture's".into()));
         }
-        let capacity = cfg.max_context.min(arch.spec().max_context) as Position;
+        let held = pool.stats();
+        let capacity = context(&cfg, arch.spec(), &held) as Position;
         let kv_per_pos = geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64;
         // A kernel on a device cannot refuse a row behind the end of a slot, only leave it out (K11): a text that got
         // there would go on without it, and nobody would know. (A pool that names no bytes says nothing about it.)
-        let held = pool.stats();
-        let room = held.kv_bytes_reserved.checked_div(held.slots as u64 * kv_per_pos);
+        let paged = held.pages.total > 0;
+        let room = match paged {
+            true => Some(held.pages.per_slot as u64 * KvPoolConfig::PAGE),
+            false => held.kv_bytes_reserved.checked_div(held.slots as u64 * kv_per_pos),
+        };
         if let Some(room) = room.filter(|room| (1..capacity).contains(room)) {
             return Err(EngineError::Config(format!("state pool slots of {room} tokens for a context of {capacity}")));
+        }
+        if paged && !arch.reads_page_tables() {
+            return Err(EngineError::Config(format!(
+                "the kernels of {} do not read KV rows through a page table: it runs without a shared KV pool",
+                arch.spec().name
+            )));
         }
         if arch.needs_dense_kernels() && !backend.has_dense_kernels() {
             return Err(EngineError::Config(format!(
@@ -608,6 +625,8 @@ impl Runner {
             capacity,
             turns: Turns::default(),
             next_token: vec![None; held.slots as usize],
+            paged,
+            pageless: None,
             lossy: cfg.is_lossy(),
             runtime_profile,
             kv_per_pos,
@@ -871,10 +890,16 @@ impl Runner {
 
     pub(super) fn publish_state(&self, sh: &Shared) {
         self.publish_memory(sh);
-        if !sh.tel.enabled() {
+        if !sh.tel.enabled() && !self.paged {
             return;
         }
         let p = self.pool.stats();
+        if self.paged {
+            sh.stat(|s| s.kv_pages = p.pages);
+        }
+        if !sh.tel.enabled() {
+            return;
+        }
         sh.tel.set_state(StateGauges {
             kv_used: p.kv_bytes_used,
             kv_reserved: p.kv_bytes_reserved,
@@ -1015,7 +1040,7 @@ impl Runner {
     /// once in every step.
     fn step_entry(&self, a: &mut Active) -> StepEntry {
         let host = a.sampler.site() == SamplerSite::Host;
-        let room = self.room_to_speculate(a.ctl.position);
+        let room = !a.cramped && self.room_to_speculate(a.ctl.position);
         let first = a.emitted.is_empty() && a.q.req.prediction.is_empty();
         let confidence = (!a.fixed_k && a.ctl.draft_records == 0).then_some(&a.ctl.draft_confidence);
         let (windows, next) = a.drafting.look_with_confidence(Self::tokens_left(a), room, first, confidence);
@@ -1122,7 +1147,7 @@ impl Runner {
                 return Need::none(a.fixed_k);
             }
             let left = Self::tokens_left(a).saturating_sub(e.ctl.n_emit);
-            let (windows, right) = a.drafting.behind(left, self.room_to_speculate(e.ctl.position));
+            let (windows, right) = a.drafting.behind(left, !a.cramped && self.room_to_speculate(e.ctl.position));
             Need::behind(&windows, right, a.fixed_k)
         };
         let needs: SmallVec<[Need; MAX_STEP_BATCH as usize]> = run.iter_mut().zip(&*sampled).map(need).collect();
@@ -1465,18 +1490,21 @@ impl Runner {
                 s.completed += 1;
             }
         });
-        sh.fifo.give_back();
+        sh.fifo.give_back(a.q.id);
         a.state(sh, RequestState::Done(done));
         let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
     }
 
     /// Takes back what a request was lent: its place in control memory, its drafter and its slot.
     fn vacate(&mut self, sh: &Shared, a: &mut Active, outcome: Outcome) {
+        // Of one that ends without a slot all of it was a wait for one.
+        self.begin(sh, a, Instant::now());
         self.displace(a.q.id);
         self.drafters.extend(a.drafting.host.take());
         if let Some(lease) = a.lease.take() {
             self.pool.release_with_backend(lease, outcome, self.backend.as_mut());
         }
+        self.pageless = None;
         self.publish_state(sh);
     }
 
@@ -1533,7 +1561,7 @@ impl Runner {
             s.failed += 1;
             s.refused += refused as u64;
         });
-        sh.fifo.give_back();
+        sh.fifo.give_back(a.q.id);
         a.state(sh, RequestState::Done(done));
         let _ = a.send(Event::Failed(e.clone()));
     }

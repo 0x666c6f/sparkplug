@@ -187,6 +187,7 @@ fn take_port(host: &str, port: u16) -> std::io::Result<TcpSocket> {
 pub fn pool_args(a: &ServeArgs) -> PoolArgs {
     PoolArgs {
         slots: a.slots.unwrap_or(a.max_concurrency),
+        kv_pool: a.kv_pool,
         max_concurrency: a.max_concurrency,
         checkpoint_budget: a.checkpoint_budget,
         turn_keep: a.turn_keep,

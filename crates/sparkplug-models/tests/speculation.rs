@@ -1,4 +1,4 @@
-//! X-1…X-23: speculation at seam S1 on the tiny fixture and the reference backend — windows of
+//! X-1…X-24: speculation at seam S1 on the tiny fixture and the reference backend — windows of
 //! `1 + K` rows, verification by equality, commit and rollback (ARCHITECTURE.md §9.3).
 //!
 //! The reference for every test is the same request at K = 0: speculation changes how many
@@ -17,6 +17,7 @@ use common::*;
 use sparkplug_core::backend::{KernelCall, SpkSlotView};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, CostLine, Event, FinishReason, GenerateRequest, KPolicy};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
+use sparkplug_core::state::KvPoolConfig;
 use sparkplug_core::telemetry::{Mode, SpanKind, StepShapeWord};
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
@@ -874,4 +875,31 @@ fn scripted_after(k: u8, q: &GenerateRequest) -> (Rig, SpkSlotView, Vec<TokenId>
     let tokens = emitted_tokens(&r.run(q.clone()));
     let view = r.slot_view(&script);
     (r, view, tokens)
+}
+
+/// X-24: where the slots share a pool of KV pages, windows end short of the last page that a conversation can have, as X-9
+/// says of the context. The answer does not: it goes on to the last row of that page.
+#[test]
+fn x24_an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
+    let rows = 2 * KvPoolConfig::PAGE as u32;
+    let base = k0();
+    let words = long_prompt(&base, 970);
+    let prompts = [&words[..460], &words[500..]];
+    // Two conversations fill the pool. Their last tokens have no row.
+    let asks = prompts.map(|p| fixed(p, rows - p.len() as u32 + 1));
+    let want = asks.each_ref().map(|q| emitted_tokens(&base.run(q.clone())));
+    for (k, pattern) in [(1, ALL_RIGHT), (2, ALL_RIGHT), (2, MIXED), (2, ALL_WRONG)] {
+        let on = Arc::new(AtomicBool::new(true));
+        let pool = KvPoolConfig { quantum: 0, ..KvPoolConfig::of(2 * rows as u64) };
+        let (r, script) = scripted_rig(k, RigOptions { slots: 2, kv_pool: Some(pool), pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+        for (slot, (prompt, want)) in prompts.iter().zip(&want).enumerate() {
+            script.set_slot(slot as u32, prompt.len(), want, pattern);
+        }
+        for (g, want) in start_together(&r, &on, &asks).into_iter().zip(&want) {
+            assert_eq!(emitted_tokens(&g.collect_blocking()), *want, "K = {k}, {pattern:?}");
+        }
+        let s = r.engine.stats();
+        assert_eq!((s.waited_for_pages, s.ended_for_pages), (0, 0));
+        assert!(r.engine.telemetry().mtp_drafted(0) > 0);
+    }
 }

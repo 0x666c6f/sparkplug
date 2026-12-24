@@ -69,6 +69,12 @@ HYGIENE = "tools/ci/test_hygiene.py"  # a stage with one suite
 # For what `kernels` does around its suites, one of them is enough.
 ONE_KERNEL_SUITE = {suite: None for suite in SUITES if suite.startswith("tools/kernel_lab/") and not suite.endswith("/test_plan.py")}
 PROGRAM = "#!/bin/sh\n"
+# Lists the toolchains of $HAS, and fails a command that has $FAILS in it.
+RUSTUP = PROGRAM + """case $1 in
+  toolchain) printf '%s\\n' $HAS ;;
+  run) echo "ran $*"; case "$*" in *"$FAILS"*) exit 101 ;; esac ;;
+esac
+"""
 
 
 class Stages(unittest.TestCase):
@@ -206,6 +212,39 @@ class Stages(unittest.TestCase):
                 said = ["the budget was checked" in out, "no nvcc: the kernel budget was not checked" in out]
                 self.assertEqual((status, said), (0, [checked, not checked]), out)
 
+    def msrv(self, has, *stages, promised='rust-version = "1.8"\n', ci=None, fails="nothing"):
+        files = {"Cargo.toml": f'[workspace.package]\n{promised}', "bin/rustup": RUSTUP}
+        return self.ci("msrv", *stages, files=files, PATH="{root}/bin:" + os.environ["PATH"], HAS=has, FAILS=fails, CI=ci)
+
+    def test_msrv_takes_the_rust_that_cargo_toml_names(self):
+        for has, want in (
+            ("stable-aarch64 1.8-aarch64 1.80-aarch64", "1.8-aarch64"),
+            ("1.8.0-aarch64 1.8.1-aarch64 1.85.1-aarch64 118-aarch64", "1.8.1-aarch64"),
+        ):
+            with self.subTest(has):
+                status, out = self.msrv(has, ci="true")
+                self.assertEqual((status, out.splitlines()[-1]), (0, "== ci: passed: msrv"), out)
+                ran = re.findall(r"^ran run (\S+) cargo check --workspace (.*)--all-targets --locked", out, re.M)
+                self.assertEqual(ran, [(want, ""), (want, "--all-features ")], out)
+
+    def test_msrv_fails_if_one_of_its_checks_does(self):
+        for fails in ("--workspace --all-targets", "--all-features"):
+            with self.subTest(fails):
+                status, out = self.msrv("1.8-aarch64", fails=fails)
+                self.assertEqual((status, out.splitlines()[-1], out.count("ran run ")), (1, "== ci: FAILED: msrv", 2), out)
+
+    def test_without_the_oldest_rust_msrv_is_skipped_and_in_ci_it_fails(self):
+        for has in ("stable-aarch64 1.80-aarch64 1.9.8-aarch64", ""):
+            with self.subTest(has):
+                status, out = self.msrv(has, "hygiene")
+                self.assertEqual((status, out.splitlines()[-2:]), (0, ["== ci: skipped: msrv", "== ci: passed: hygiene"]), out)
+                self.assertIn("no Rust 1.8: whether the workspace builds on it was not checked", out)
+                status, out = self.msrv(has, "hygiene", ci="true")
+                self.assertEqual((status, out.splitlines()[-1], "ran run" in out), (1, "== ci: FAILED: msrv", False), out)
+        # Nothing is promised, or in a way that the stage does not read: also where nobody has set CI.
+        status, out = self.msrv("1.8-aarch64", promised="")
+        self.assertEqual((status, "Cargo.toml has no rust-version" in out), (1, True), out)
+
     def test_the_verdict_and_the_names_of_what_was_skipped_are_there(self):
         prints = TESTS.format(body="print('OK, says the test')") + MAIN
         status, out = self.ci("hygiene", files={HYGIENE: prints})
@@ -275,6 +314,12 @@ class Workflow(unittest.TestCase):
             self.assertEqual(there, stages, where)
         table = (CI.parent / "README.md").read_text(encoding="utf-8").split("\n| Stage |")[1].split("\n\n")[0]
         self.assertEqual(sorted(re.findall(r"^\| `(\w+)` \|", table, re.M)), sorted(stages))
+
+    def test_ci_has_the_oldest_rust_from_cargo_toml(self):
+        command = re.search(r"rust=\$\((sed .*)\)$", CI.read_text(encoding="utf-8"), re.M)[1]
+        self.assertIn(f'"$({command})"', (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        said = subprocess.run(["bash", "-c", command], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True).stdout
+        self.assertRegex(said, r"\A1\.\d+(\.\d+)?\n\Z")
 
 
 if __name__ == "__main__":

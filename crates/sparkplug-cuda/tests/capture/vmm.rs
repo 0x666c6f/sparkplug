@@ -466,7 +466,8 @@ fn memory_goes_when_both_lanes_have_been_waited_for() {
     let mut d = device();
     let base = range(&mut d, 2, 0);
     d.commit(base, 0, 2 * CHUNK).unwrap();
-    let kernel = KernelCall::ResidNorm(&SpkResidNormArgs::default());
+    let args = SpkResidNormArgs::default();
+    let kernel = KernelCall::ResidNorm(&args);
     side(&mut d);
     d.launch(&kernel).unwrap();
     d.join().unwrap();
