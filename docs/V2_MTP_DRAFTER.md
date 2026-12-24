@@ -17,12 +17,16 @@ the mean number of tokens a step emits (`mean_a`), and position 1 is the first d
 | The same at K = 7 | 2.397, 2.373 | 2.543, 2.528 | 2.181, 2.144 |
 | tok/s at c1, K = 2, five kinds of text | 122.6, 106.7 `[MEASURED]` | 122.9, 107.1 `[MEASURED]` | |
 | tok/s at c1, K = 2, gate prompt | 114.2, 92.4 `[MEASURED]` | 106.5, 87.0 `[MEASURED]` | |
-| tok/s at c1, K = 2, by the cost line and the 48 texts, DFlash-2 in INT4 | 110.8, 89.8 `[ESTIMATE]` | | 98.4, 80.4 `[ESTIMATE]` |
+| tok/s at c1, K = 2, by the cost line and the 48 texts, DFlash-2 in INT4 | 110.8, 110.9 `[ESTIMATE]` | | 98.4, 98.5 `[ESTIMATE]` |
 | tok/s at c8, K = 1 | 344.0, 231.3 `[MEASURED]` | 331.7, 223.6 `[MEASURED]` | |
+
+The second figure of a pair is for 4-bit experts. **Those that are `[MEASURED]` in tok/s are from before 2026-12-24**, when the kernels of these experts
+became faster ([CUDA_KERNELS.md](CUDA_KERNELS.md) K08): the MTP block makes 106.9 tok/s at c1, K = 2 and 305.7 at c8 with the engine's own K since `[MEASURED: CUDA_KERNELS.md
+K08]`. The 3-tap drafter has not been timed again. The rows of estimates, and §5, §6 and §9.3, go by the steps of today (§6.1).
 
 - **The shipped block stays the drafter.** No other file here is faster over all, and one of them would need a port that cannot pay on this machine.
 - **It does not measurably lose acceptance to the 2.25-bit experts**, so there is nothing to repair now. A realignment could gain 0 to 3 % at K = 2 `[ESTIMATE]`.
-- **I recommend no full realignment now.** §8 has a trial of 2 to 3.5 hours of the machine that can be accepted or refused.
+- **I recommend no full realignment now.** §8 has a trial of 1.7 to 3.3 hours of the machine that can be accepted or refused.
 - **FuseSpec does not fit one GB10**: its extra rows cost more than its drafts save, and training it needs a differentiable trunk (§7).
 
 ## 1. The premise: the drafter follows the trunk that is served
@@ -144,7 +148,7 @@ Every row is an `[ESTIMATE]`, with T the tokens of the sequences, of which the t
 
 | | Formula | For the trial of §8: T = 0.6 M, A = 0.5 M | For a full run: T = 4 M, A = 3 M |
 |---|---|---:|---:|
-| Writing the texts | A ÷ 300 tok/s, eight streams of different texts: 290.5 tok/s with 2.25-bit experts `[MEASURED: docs/PERF_LEDGER.md]`. With 4-bit experts I take 200 (§6.1 has the bytes) | 0.7 h | 4.2 h |
+| Writing the texts | A ÷ 300 tok/s, eight streams of different texts: 290.5 tok/s with 2.25-bit experts `[MEASURED: docs/PERF_LEDGER.md]`. With 4-bit experts 305.7 `[MEASURED: docs/CUDA_KERNELS.md K08]`, eight streams with the engine's own K | 0.5 h | 2.8 h |
 | Capture | T ÷ 1,100 tok/s `[MEASURED: docs/API_AND_CLI.md §5.1]` | 0.2 h | 1.0 h |
 | SPK3TAPS shards | T × 18,820 B | 11.3 GB | 75.3 GB |
 | `.e3hs` shards | the same again, until the first are deleted | 11.3 GB | 75.3 GB |
@@ -180,20 +184,24 @@ The engine's own cost line for a single stream (`CostLine::default`, fitted to s
 step(K) = 12.7 ms + 1.3 ms × (1 + K) + 0.09 ms + 0.85 ms × K                       2.25-bit experts
 ```
 
-For 4-bit experts I add what their bytes take. A window of M rows reads 92 × (1 − e^(−8.46 M ÷ 92)) distinct experts in each
-of the 28 MoE layers `[ESTIMATE: ADR-012]`. An expert is 1,769,472 B in 2.25 bits and 3,342,336 B in 4, and the memory gives 233 GB/s
-`[MEASURED: docs/CUDA_KERNELS.md §1.1]`:
+For 4-bit experts I first added what their bytes take, 3,342,336 B an expert against 1,769,472, and had 22.6 ms at K = 2. Since 2026-12-24 a step no longer
+reads all of them: nine in ten columns of W2 have an activation of zero and are skipped, and W1 is read once for all rows that need it
+([CUDA_KERNELS.md](CUDA_KERNELS.md) K08). So the steps are timed now, on `main` 4e19e466, the median time between two chunks of a stream over 4 servers with prompts of
+SPEED-Bench at temperature 0 `[MEASURED]`:
 
-| Drafts K | Rows M | Distinct experts a layer | 2.25-bit step | More bytes | 4-bit step |
-|---:|---:|---:|---:|---:|---:|
-| 0 | 1 | 8.1 | 14.1 ms | 356 MB, 1.5 ms | 15.6 ms |
-| 1 | 2 | 15.5 | 16.2 ms | 681 MB, 2.9 ms | 19.2 ms |
-| 2 | 3 | 22.2 | 18.4 ms | 977 MB, 4.2 ms | 22.6 ms |
-| 3 | 4 | 28.3 | 20.5 ms | 1,247 MB, 5.3 ms | 25.9 ms |
-| 7 | 8 | 47.9 | 29.1 ms | 2,110 MB, 9.1 ms | 38.2 ms |
+| Streams | K = 0 | K = 1 | K = 2 | K = 3 |
+|---:|---:|---:|---:|---:|
+| 1 | 14.2 ms | 16.2 ms | 18.3 ms | 20.8 ms |
+| 2 | 16.0 ms | 20.4 ms | 23.7 ms | 27.1 ms |
+| 3 | 18.1 ms | 24.0 ms | 29.3 ms | 34.2 ms |
+| 4 | 20.8 ms | 27.4 ms | 34.4 ms | 40.4 ms |
+| 6 | 24.7 ms | 35.1 ms | 45.3 ms | 53.5 ms |
+| 8 | 28.6 ms | 42.0 ms | 54.3 ms | 69.5 ms |
+| 12 | 37.1 ms | 56.2 ms |  |  |
+| 16 | 44.1 ms | 72.1 ms |  |  |
 
-All of it `[ESTIMATE]`. The engine's own steps with 4-bit experts, as tokens a step ÷ decode tok/s of the MTP runs of §9.2, take 21.7 to 22.0 ms at K = 2
-and 25.3 to 25.7 ms at K = 3 `[MEASURED]`, 1 to 4 % below the table.
+One stream takes the steps of the line above within 3 %. Eight take 8 to 9 % more than the engine's table for the default recipe has at K = 1 and 2, 4 %
+more at K = 0 and 16 % at K = 3. More drafts than three were not timed with these kernels.
 
 ### 6.2 The gain
 
@@ -210,13 +218,13 @@ trunk and the steps of §6.1, tok/s = E[L] ÷ step `[ESTIMATE]`:
 
 | 4-bit experts | E[L], K = 2 | tok/s, K = 2 | E[L], K = 3 | tok/s, K = 3 |
 |---|---:|---:|---:|---:|
-| The shipped block | 2.028 | 89.8 | 2.213 | 85.5 |
-| As good as the 3-tap file | 2.054 | 91.0 | 2.273 | 87.8 |
-| The gate of the trial, +3 % at K = 2 | 2.089 | 92.5 | | |
-| Every draft kept, the limit | 3 | 132.9 | 4 | 154.5 |
+| The shipped block | 2.028 | 110.9 | 2.213 | 106.5 |
+| As good as the 3-tap file | 2.054 | 112.3 | 2.273 | 109.4 |
+| The gate of the trial, +3 % at K = 2 | 2.089 | 114.3 | | |
+| Every draft kept, the limit | 3 | 164.1 | 4 | 192.5 |
 
-**What I expect of a realignment is 0 to 3 % at K = 2, 0 to 3 tok/s** `[ESTIMATE: the row of the 3-tap file, twice its gain at the most]`. The step of a
-4-bit trunk is 23 % longer at K = 2, and no plausible gain of the block pays for that.
+**What I expect of a realignment is 0 to 3 % at K = 2, 0 to 3 tok/s** `[ESTIMATE: the row of the 3-tap file, twice its gain at the most]`. That is
+less than what the faster kernels of 2026-12-24 brought.
 
 ### 6.3 The gates
 
@@ -264,6 +272,9 @@ nine attention layers alone (rank 512 × (2 × 7,168 + 2 × 3,328) × 9, in BF16
 | 8 + 1 × 16 | 24 | 47.5 ms | 97 | 63.0 ms | 73 |
 | 8 + 2 × 16 | 40 | 68.3 ms | 67 | 85.3 ms | 54 |
 
+The 4-bit columns are older than the kernels of 2026-12-24 and too pessimistic: a step of 24 rows, eight streams at K = 2, takes 54.3 ms with its drafts `[MEASURED: §6.1]`.
+The verdict does not rest on them, for the 2.25-bit pass is still the shorter one.
+
 The 4.6 is Gemma4's figure from windows of up to 16 verified rows, and the engine has 8, so both columns flatter it. The MTP block runs at
 110 to 115 tok/s at K = 2 `[MEASURED: §9.2; docs/M2_NOTES.md §12]`. With one block of 16 rows FuseSpec has to keep 47.5 ms × 115 tok/s = 5.5 tokens a pass to be as fast, which is more than any figure of the
 paper for its MoE target. For several streams it is worse, since every stream brings its own M × B rows: eight streams would run
@@ -306,7 +317,7 @@ its own chain gain anything at K = 2, without the other two taps? It is the smal
 | Trained | stage A: `mtp_linear` and the norms, 18.9 M parameters. Stage B, only if A gains something on the held-out texts: all 77.1 M |
 | Loss | the trainer's own, over chains of three passes instead of five, since the engine runs two |
 | Work before it | points 1 to 3 of §4: PyTorch with CUDA, the 17 tensors cut from the checkpoint, two options of `train_hass.py` with their tests |
-| Machine time | 0.7 h of texts, 0.2 h of capture, at most 4 epochs of 0.2 to 0.6 h, about 0.2 h for graft and replay: 2 to 3.5 h `[ESTIMATE: §5]` |
+| Machine time | 0.5 h of texts, 0.2 h of capture, at most 4 epochs of 0.2 to 0.6 h, about 0.2 h for graft and replay: 1.7 to 3.3 h `[ESTIMATE: §5]` |
 | Disk | 23 GB of shards, and 54.4 GB for the one grafted artifact while it is judged `[ESTIMATE: §5]` |
 | Judged by | the gates of §6.3, in their order |
 | Stops | after stage A if the held-out texts show no gain at K = 2. After stage B below +3 %. After 4 epochs in any case |
@@ -370,7 +381,7 @@ At eight streams with eight prompts and K = 1, three pairs: 344.0 against 331.7 
 A step takes 18.0 ms with the MTP block and 18.1 ms with the 3-tap one at K = 2 (tokens a step ÷ tok/s), so the fusion costs about 0.1 ms and the rest is
 acceptance.
 
-**Speed with 4-bit experts, the fair comparison** `[MEASURED]`: the author's v9 engine uses the checkpoint's native 4-bit experts. The `mxfp4` artifact and
+**Speed with 4-bit experts, the fair comparison** `[MEASURED, with the kernels of before 2026-12-24]`: the author's v9 engine uses the checkpoint's native 4-bit experts. The `mxfp4` artifact and
 the same file grafted onto it, five alternated pairs, otherwise as above:
 
 | c1 | K = 2, MTP | 3-tap | Difference | K = 3, MTP | 3-tap | Difference |
@@ -451,11 +462,14 @@ experts). The drafter's pass is taken as its bytes ÷ 233 GB/s, which is the lea
 
 | | 2.25-bit, K = 2 | K = 3 | K = 7 | 4-bit, K = 2 | K = 3 | K = 7 |
 |---|---:|---:|---:|---:|---:|---:|
-| **MTP**, by the same formula | **110.8** | 108.6 | | **89.8** | 85.5 | |
-| DFlash-2 in INT4 | 98.4 | 99.6 | 84.9 | 80.4 | 77.7 | 61.7 |
-| DFlash-2 in MXFP8 | 91.0 | 92.4 | 80.0 | 75.3 | 73.2 | 59.0 |
-| DFlash-2 in BF16, as published | 78.6 | 80.5 | 71.4 | 66.6 | 65.4 | 54.1 |
-| DFlash-2 if its pass took no time | 113.2 | 113.5 | 94.1 | 90.1 | 86.0 | 66.5 |
+| **MTP**, by the same formula | **110.8** | 108.6 | | **110.9** | 106.5 | |
+| DFlash-2 in INT4 | 98.4 | 99.6 | 84.9 | 98.5 | 96.8 | 61.7 |
+| DFlash-2 in MXFP8 | 91.0 | 92.4 | 80.0 | 91.0 | 90.0 | 59.0 |
+| DFlash-2 in BF16, as published | 78.6 | 80.5 | 71.4 | 78.5 | 78.4 | 54.1 |
+| DFlash-2 if its pass took no time | 113.2 | 113.5 | 94.1 | 113.4 | 110.1 | 66.5 |
+
+For 4-bit experts, K = 2 and 3 are E[L] ÷ (the step of §6.1 without its MTP drafts, 0.85 ms each, + the drafter's pass). K = 7 has not been timed with the
+kernels of 2026-12-24: that column, and what follows from it below, still has the bytes of whole experts and is too low.
 
 The last row does not depend on how well the drafter would be ported: even for free it would be 2 % faster than the block that ships. With the author's own
 2.57 tokens a round at K = 7 and an INT4 pass it would be 100.0 tok/s on 2.25-bit experts and 73.9 on 4-bit ones. To draw level with
@@ -499,4 +513,4 @@ measured. It would take another drafter file, or a machine where a row costs les
 - **`bench --suite exactness` on the grafted artifacts.** What was compared are the 13 answers of §9.2, which are the same with both drafters.
 - **The BF16 `fc_3tap`**, so G-TAP3 has its INT4 half only, and the device test of G-TAP2.
 - **Contexts beyond the prompts of the harness**: every text of the replay is shorter than 500 tokens.
-- **More than eight streams, and K = 2 or 3 at eight streams.**
+- **More than eight streams, and K = 2 or 3 at eight streams**, for the 3-tap drafter. The steps with the MTP block are in §6.1.

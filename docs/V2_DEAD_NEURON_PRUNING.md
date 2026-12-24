@@ -47,6 +47,12 @@ scales only if all 64 of its units are dead in the checkpoint, and no sampled bl
 records of both recipes are the checkpoint's bytes ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.6), so the
 other figures are those of the artifact.
 
+**Since 2026-12-24 the row of recipe `mxfp4` is an upper bound.** It counts every byte of an expert, and a step no longer
+reads them all: about nine in ten of the activations between the two matrices are zero, and the columns of `down_proj`
+behind them are skipped, dead or not ([CUDA_KERNELS.md](CUDA_KERNELS.md) K08). The recipe runs at 106.9 tok/s at c1, K = 2
+`[MEASURED: CUDA_KERNELS.md K08]`, not at the 90.58 of the table, and pruning has less left to save than the 42.41 MB. What
+it would save now has not been worked out.
+
 **Reading.** Lossless dead-neuron pruning is real, exact and cheap to carry, and it is small. 200 tok/s
 at this operating point needs the step to shed 1.5 to 1.9 GB of its 4,049.7 MB (§6.5); pruning sheds
 0.1 MB of them losslessly on the default recipe, because W25 stores every 64-unit block in a rotated
@@ -772,6 +778,8 @@ default is a decision for the quality gates of [SPEC.md](SPEC.md) §10. No quali
 | 273 GB/s (peak) | 18.412 → 18.257 ms | 116.4 → 117.4 | 19.727 → 19.572 ms | 108.62 → 109.49 (+0.80%) |
 | 233 GB/s (measured) | 21.573 → 21.391 ms | 99.3 → 100.2 | 22.888 → 22.706 ms | 93.62 → 94.37 (+0.80%) |
 | 225 GB/s (planning) | 22.340 → 22.151 ms | 95.9 → 96.7 | 23.655 → 23.466 ms | 90.58 → 91.31 (+0.81%) |
+
+These rows are for kernels that read whole experts, as they did until 2026-12-24 (see the note under the table at the top).
 
 The step model counts bytes. A pruned expert also skips the dot products of its dead rows, 2.1% of the
 rows of the routed experts; that work is part of `x` and no figure is claimed for it.

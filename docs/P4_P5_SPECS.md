@@ -233,6 +233,9 @@ tables of this document and checks them against it.
   138,496 B = 1.4 MB a draft. Even so a step reads 775 MB more from its experts than one of recipe W25. Far rows are
   read twice, as a word and as bytes: with 15% of them the saving is 3.24% instead of 4.14%, and 1.88% in format 22,
   where a far row of W1 brings a line of 128 B for its 24 B `[MEASURED-CPU: the lines the kernels read]`.
+  **2026-12-24:** these figures are for kernels that read whole experts. A step now skips the nine in ten columns of W2
+  whose activation is zero, which made the recipe 15 % faster at c1 and 30 % at c8 `[MEASURED: CUDA_KERNELS.md K08]`. A tensor
+  that `--packed-scales` packs stays by row and does without that, for a saving of 1.6% of the bytes.
 - **Recipe W25** (`w25-int4-mxfp8`): S2 does not apply to the trunk. Its scales are FP16 with mantissas, not powers of
   two. Only the drafter's experts are MXFP4: 2.77 MB or 0.012 ms of a K = 2 step. Not worth switching on.
 - **NVFP4:** its scales are E4M3 per 16 columns, and one FP32 a matrix, which the table leaves out. A base and two
@@ -460,7 +463,7 @@ Then repeat K-3. `SPARKPLUG_KERNEL_TRACE=1` gives the time by kernel.
 
 | Result | Then |
 |---|---|
-| P5 passes on `$M` | make `--packed-scales` the default for recipe `mxfp4`, leave W25 as it is, and amend decision 3 of ADR-013; then think about dropping the planes (§2.2) |
+| P5 passes on `$M`, against the kernels that read W2 by column (the default since 2026-12-24, §2.4) | make `--packed-scales` the default for recipe `mxfp4`, leave W25 as it is, and amend decision 3 of ADR-013; then think about dropping the planes (§2.2) |
 | P5: many far rows | the saving shrinks in proportion (4.14% → 3.24% at 15%); above 1,674 rows in one expert nothing is packed |
 | Ring faster | make it the default for recipe `w25-int4-mxfp8`, once a person has reviewed it (§6.1) |
 | Ring even | keep the switch for small memory |
