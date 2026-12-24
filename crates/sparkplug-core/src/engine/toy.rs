@@ -12,6 +12,8 @@ use crate::state::{HostStatePool, PoolConfig};
 use crate::testing::{DemandBackend, DemandMemory, Gate, InterposedBackend, OpenOnDrop, SharedBackend};
 use crate::weights::{HostRegion, MetaKind, Residency, TensorFormat, TensorRole, TensorView};
 
+mod pages;
+
 /// The tokens, and the elements of an activation: that of the token `t` is 1 at place `t` and 0 elsewhere.
 const V: u32 = 64;
 /// No answer below gets as far.
@@ -61,13 +63,13 @@ struct Counting(ArchSpec);
 
 impl Counting {
     /// No drafter of its own, and windows as long as they get for the drafts of the host.
-    fn new() -> Counting {
+    fn new(max_context: u32) -> Counting {
         let spec = ArchSpec {
             name: "counting",
             vocab_size: V,
             d_model: V,
             n_blocks: 0,
-            max_context: CONTEXT,
+            max_context,
             max_k: 0,
             max_window_k: 7,
             bos: 1,
@@ -104,6 +106,10 @@ impl ModelArch for Counting {
     }
     fn max_step_entries(&self) -> u32 {
         MAX_STEP_BATCH
+    }
+    /// None of its kernels reaches a KV row.
+    fn reads_page_tables(&self) -> bool {
+        true
     }
 }
 
@@ -151,7 +157,7 @@ fn config() -> EngineConfig {
 
 /// An engine on `backend` whose slots have room for `capacity` tokens each.
 fn open_on(cfg: EngineConfig, capacity: Position, mut backend: Box<dyn Backend>) -> Result<Engine, EngineError> {
-    let arch = Arc::new(Counting::new());
+    let arch = Arc::new(Counting::new(CONTEXT));
     let slots = PoolConfig { slots: 2, capacity_tokens: capacity, checkpoint_budget: 0, turn_keep: 0 };
     let pool = Box::new(HostStatePool::new(arch.state_geometry(), slots, backend.as_mut()).unwrap());
     Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend, pool })

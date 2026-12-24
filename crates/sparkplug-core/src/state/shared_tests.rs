@@ -54,6 +54,7 @@ fn a_pool_takes_the_memory_of_its_pages_and_none_for_the_limit_of_a_slot() {
     let p = HostStatePool::shared(geom(), cfg(8, 524_288), pool, &mut b).unwrap();
     let s = p.stats();
     assert_eq!((s.kv_bytes_reserved, s.pages.total, s.pages.free), (pool.bytes(&geom()), 40, 40));
+    assert_eq!(KvPoolConfig::table_bytes(8, 524_288), 65_536);
     assert_eq!(b.mem().allocated_bytes(), pool.bytes(&geom()) + 65_536 + s.ring_bytes);
 }
 

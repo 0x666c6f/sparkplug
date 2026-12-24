@@ -4,8 +4,12 @@
 //! Such a request ends by itself, as one whose logits were not numbers does ([`super::fault`]), with
 //! [`EngineError::OutOfMemory`]: its slot goes back to the pool, and the engine and every other request go on.
 //! A pool whose slots have their memory from the start answers every call with `Ok`, and none of this happens.
+//!
+//! **A shared pool of pages** (ADR-017) has another answer, [`StateError::NoPages`]: other requests have the pages,
+//! and will give them back. A request that has not begun waits for that, and those behind it with it
+//! ([`Runner::wake`]). One that decodes ends with what it has said, as at the context limit.
 use super::step::{Active, Phase, Runner};
-use super::Shared;
+use super::{FinishReason, Shared};
 use crate::error::{BackendError, EngineError, StateError};
 use crate::ids::Position;
 
@@ -14,6 +18,9 @@ pub(super) fn starved(e: StateError) -> EngineError {
     match e {
         StateError::Backend(BackendError::OutOfMemory(bytes)) => EngineError::OutOfMemory(format!(
             "no memory left for the state of this request ({bytes} more bytes of KV rows); retry later, or with a shorter prompt"
+        )),
+        StateError::NoPages { needed, available } => EngineError::OutOfMemory(format!(
+            "no memory left for the state of this request ({needed} pages of the KV pool, of which {available} are free); retry later, or with a shorter prompt"
         )),
         other => other.into(),
     }
@@ -37,16 +44,27 @@ impl Runner {
                 continue;
             };
             let upto = self.reach(a.ctl.position);
-            match self.pool.ensure_kv(lease, upto, self.backend.as_mut()).map_err(starved) {
+            match self.pool.ensure_kv(lease, upto, self.backend.as_mut()) {
                 Ok(()) => i += 1,
-                Err(e @ EngineError::OutOfMemory(_)) => {
+                // The pool is as long as it is, and the answer gets no longer: as at the end of the context.
+                Err(StateError::NoPages { .. }) => {
                     let a = active.remove(i);
-                    self.starve(sh, a, &e);
+                    sh.stat(|s| s.ended_for_pages += 1);
+                    self.finalize(sh, a, FinishReason::Length);
                 }
-                Err(e) => return Err(e),
+                Err(e) => match starved(e) {
+                    e @ EngineError::OutOfMemory(_) => {
+                        let a = active.remove(i);
+                        self.starve(sh, a, &e);
+                    }
+                    e => return Err(e),
+                },
             }
         }
         self.publish_memory(sh);
+        if self.paged && self.programs % 32 == 0 {
+            sh.stat(|s| s.kv_pages = self.pool.stats().pages);
+        }
         Ok(())
     }
 }
@@ -61,5 +79,7 @@ mod tests {
         assert!(matches!(&e, EngineError::OutOfMemory(m) if m.contains("4096") && m.contains("retry later")), "{e:?}");
         assert!(matches!(starved(StateError::Backend(BackendError::Device("x".into()))), EngineError::Device(_)));
         assert!(matches!(starved(StateError::Exhausted("x".into())), EngineError::Config(_)));
+        let e = starved(StateError::NoPages { needed: 9, available: 4 });
+        assert!(matches!(&e, EngineError::OutOfMemory(m) if m.contains("9 pages") && m.contains("4 are free")), "{e:?}");
     }
 }

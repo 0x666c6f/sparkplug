@@ -95,6 +95,7 @@ use crate::telemetry::RestoreSource;
 
 use arena::{Arena, Rows};
 pub use loss::{Known, LostPrefixes, Place, Trace};
+use paged::PagedPoolConfig;
 use retain::{standing, Kept, Standing, NOTHING_TO_LOSE};
 pub use retain::{CacheKey, CachePriority, CacheRetention, RetentionClock, RetentionLimits};
 use shared::{refused, SharedKv, Source, PAGE};
@@ -233,8 +234,10 @@ pub struct PoolStats {
 /// A shared pool of KV pages (ADR-017), and what came of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageStats {
-    /// Pages of the pool, in 256 positions each.
+    /// Pages of the pool, of [`KvPoolConfig::PAGE`] positions each.
     pub total: u32,
+    /// Pages that one slot can have.
+    pub per_slot: u32,
     pub free: u32,
     /// Free pages that are promised to running requests.
     pub reserved: u32,
@@ -355,6 +358,9 @@ pub struct KvPoolConfig {
 }
 
 impl KvPoolConfig {
+    /// Positions of a page.
+    pub const PAGE: Position = PAGE;
+
     /// As many published conversations as there can be, and 4,096 positions of an answer at a time.
     pub fn of(positions: u64) -> KvPoolConfig {
         KvPoolConfig { positions, published: u32::MAX, quantum: 16 }
@@ -363,6 +369,11 @@ impl KvPoolConfig {
     /// Whole pages of `positions`.
     pub fn pages(&self) -> u64 {
         self.positions.div_ceil(PAGE)
+    }
+
+    /// What the page tables of `slots` slots take that can have `capacity` positions each.
+    pub fn table_bytes(slots: u32, capacity: u64) -> u64 {
+        PagedPoolConfig::for_context(PAGE as u32, 0, slots, capacity, 0).table_bytes()
     }
 
     /// What the KV rows and indexer keys of the pool take.
@@ -1865,6 +1876,7 @@ impl StatePool for HostStatePool {
             let count = |of: &dyn Fn(u32, u32) -> bool| going.iter().zip(0..).filter(|&(&n, page)| of(n, kv.pages.refcount(page))).count() as u32;
             s.pages = PageStats {
                 total: named.total_pages,
+                per_slot: SharedKv::pages_of(self.cfg.capacity_tokens),
                 free: named.free_pages,
                 reserved: named.reserved_pages,
                 shared: count(&|_, names| names > 1),
@@ -2171,15 +2183,6 @@ mod tests {
         let held: Vec<u32> = raw.chunks_exact(4).map(|e| u32::from_le_bytes(e.try_into().unwrap())).collect();
         assert_eq!(held, tabled.table());
         assert_eq!(held, PageOrder::Shuffled(9).table(4));
-        // Only while a file exists, asked for each record.
-        let file = std::env::temp_dir().join(format!("sparkplug-tabled-pool-{}", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let tabled = tabled.only_while(file.clone());
-        assert_eq!(tabled.slot_view(&lease), want);
-        std::fs::write(&file, b"").unwrap();
-        assert_eq!(tabled.slot_view(&lease), got);
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(tabled.slot_view(&lease), want);
     }
 
     #[test]

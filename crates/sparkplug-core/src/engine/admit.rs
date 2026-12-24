@@ -17,6 +17,7 @@ use super::*;
 use crate::arch::{PassPictures, PrefillPass, PrefillRows, PrefillSegment};
 use crate::backend::{SpkSlotView, SpkStepCtl, CTL_IN_DRAFT_CONFIDENCE};
 use crate::engine::fifo::Queued;
+use crate::error::StateError;
 use crate::ids::{Position, TokenId};
 use crate::picture::unmarked;
 use crate::sampled_drafts::{self, Coupled};
@@ -56,6 +57,8 @@ pub(super) struct Shares {
 #[derive(Debug, Default)]
 pub(super) struct Wait {
     shares: SmallVec<[Shares; 4]>,
+    /// It has asked for a slot once, and there were too few free pages.
+    short: bool,
     /// Where the request could start now.
     cached: Position,
 }
@@ -71,7 +74,7 @@ impl Wait {
 
     /// Forgets the shares that nobody has to wait for any more.
     fn refresh(&mut self, ahead: &[Active]) {
-        let Wait { shares, cached } = self;
+        let Wait { shares, cached, .. } = self;
         shares.retain(|s| {
             // A client that left, and its slot with what it had read.
             let Some(x) = ahead.iter().find(|x| x.q.id == s.with) else { return false };
@@ -200,22 +203,27 @@ impl Runner {
     }
 
     /// Gives a slot to every request that waits for one and has no longer anybody to wait for, in
-    /// the order they came.
+    /// the order they came. In a shared pool of pages a request that finds too few of them keeps its turn:
+    /// nobody behind it begins before it, or a long prompt could wait for ever.
     pub(super) fn wake(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
-        let mut i = 0;
+        let (mut i, mut held_up) = (0, false);
         while i < active.len() {
+            let others_run = active.iter().any(|a| a.lease.is_some());
             let (ahead, rest) = active.split_at_mut(i);
             let a = &mut rest[0];
             i += 1;
             if a.phase != Phase::Waiting {
                 continue;
             }
+            // Also behind one that has to wait: what is read by now is nothing to wait for.
             a.wait.refresh(ahead);
-            if a.wait.reader(ahead).is_some() {
+            held_up |= self.pageless == Some(a.q.id);
+            if held_up || a.wait.reader(ahead).is_some() {
                 continue;
             }
-            match self.restore(sh, a) {
-                Ok(()) => {}
+            match self.restore(sh, a, others_run) {
+                Ok(true) => {}
+                Ok(false) => held_up = true,
                 Err(Stop::Cancelled) => {
                     i -= 1;
                     let a = active.remove(i);
@@ -239,10 +247,12 @@ impl Runner {
     }
 
     /// Restoring → Prefilling: leases a slot and restores the longest cached prefix. Prefill runs in
-    /// later turns, if there is anything left to read.
-    fn restore(&mut self, sh: &Shared, a: &mut Active) -> Result<(), Stop> {
+    /// later turns, if there is anything left to read. `false`: it has to wait for the pages of others, who run.
+    fn restore(&mut self, sh: &Shared, a: &mut Active, others_run: bool) -> Result<bool, Stop> {
         a.check(sh)?;
-        a.state(sh, RequestState::Restoring);
+        if !a.wait.short {
+            a.state(sh, RequestState::Restoring);
+        }
         let t = Instant::now();
         let prompt = &a.q.req.prompt;
         // Where the drafter's rows would not be this prompt's own, the pool sees less of the prompt:
@@ -260,7 +270,16 @@ impl Runner {
         } else {
             self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())
         };
-        let lease = lease.map_err(starved)?;
+        let lease = match lease {
+            Err(StateError::NoPages { .. }) if others_run => {
+                self.pageless = Some(a.q.id);
+                if !std::mem::replace(&mut a.wait.short, true) {
+                    sh.stat(|s| s.waited_for_pages += 1);
+                }
+                return Ok(false);
+            }
+            lease => lease.map_err(starved)?,
+        };
         if a.q.req.retention.asks() {
             self.pool.retain(&lease, &a.q.req.retention);
         }
@@ -305,7 +324,7 @@ impl Runner {
         if a.prefill_left() == 0 {
             self.prefilled(a)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// One pass per round. Every stream waits for the entire pass, so all segments

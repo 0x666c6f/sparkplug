@@ -62,6 +62,11 @@ impl PagedPoolConfig {
         let pages = |tokens: u64| tokens.div_ceil(per).min(u32::MAX as u64) as u32;
         PagedPoolConfig { page_tokens, total_pages: pages(pool_tokens), max_slots, max_pages_per_slot: pages(max_context), max_prefixes }
     }
+
+    /// Bytes of the slots' page tables as the kernels read them.
+    pub fn table_bytes(&self) -> u64 {
+        self.max_slots as u64 * (self.max_pages_per_slot as u64).next_multiple_of(LINE_ENTRIES as u64) * 4
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

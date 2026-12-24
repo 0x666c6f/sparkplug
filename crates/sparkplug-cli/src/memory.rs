@@ -8,7 +8,7 @@ use sparkplug_core::backend::ExpertRing;
 use sparkplug_core::engine::{control_bytes, EngineConfig};
 use sparkplug_core::profile::ResolvedProfile;
 use sparkplug_core::speculation::{program_rows, Operands};
-use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
+use sparkplug_core::state::{KvPoolConfig, MAX_PASS_CHECKPOINTS};
 use sparkplug_core::telemetry::{MemInfo, Telemetry};
 use sparkplug_core::{Limits, ModelArch};
 use sparkplug_format::reader::MmapStore;
@@ -36,7 +36,7 @@ pub fn size(bytes: u64) -> String {
 pub struct Plan {
     /// A copy in device memory, or the pages of the file.
     pub weights: u64,
-    /// KV rows, indexer keys and recurrent rings of the slots.
+    /// KV rows, indexer keys and recurrent rings of the slots, or the pool of `--kv-pool` and the rings.
     pub slots: u64,
     /// Of `slots`: the KV rows and indexer keys that have their addresses at the start and their memory when a
     /// request reaches them (`--on-demand-kv`). 0 where the start takes all of it.
@@ -114,7 +114,11 @@ impl Plan {
     pub fn new(store: &MmapStore, arch: &dyn ModelArch, step: (u32, u32), ring: Option<ExpertRing>, e: &EngineArgs, p: &PoolArgs, max_context: u32) -> Plan {
         let geometry = arch.state_geometry();
         let (slots, record) = (p.slots.max(1), geometry.recurrent_bytes.max(1));
-        let kv = geometry.kv_layers as u64 * max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
+        let kv = match p.kv_pool {
+            0 => slots as u64 * geometry.kv_layers as u64 * max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64,
+            // Every slot has a page table, and no memory of its own.
+            positions => KvPoolConfig::of(positions).bytes(&geometry) + KvPoolConfig::table_bytes(slots, max_context as u64),
+        };
         // The records of the budget, those a prefill pass writes, and the empty one.
         let records = (p.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
         let limits = limits(arch, step, e, p, max_context);
@@ -131,7 +135,7 @@ impl Plan {
         }
         Plan {
             weights: store.artifact().payload_span(),
-            slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
+            slots: kv + slots as u64 * geometry.ring_entries.max(1) as u64 * record,
             on_demand: 0,
             checkpoints: if geometry.recurrent_bytes > 0 { records * record } else { 0 },
             ram_tier: e.ram_tier,

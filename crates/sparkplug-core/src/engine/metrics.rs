@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use super::request::RequestState;
 use crate::arch::{PackedScales, W2Columns};
 use crate::ids::RequestId;
+use crate::state::PageStats;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineStats {
@@ -25,6 +26,13 @@ pub struct EngineStats {
     /// backend that has no such memory.
     pub kv_on_demand_reserved_bytes: u64,
     pub kv_on_demand_mapped_bytes: u64,
+    /// The shared pool of KV pages (ADR-017), as it was when a request last began or ended, or up to 32 step programs
+    /// ago; all zeros where every slot has an arena.
+    pub kv_pages: PageStats,
+    /// Requests that found too few free pages to begin, and waited until another one ended.
+    pub waited_for_pages: u64,
+    /// Answers that ended with the pool's last free page, as at the context limit ([`FinishReason::Length`](super::FinishReason::Length)).
+    pub ended_for_pages: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub generated_tokens: u64,

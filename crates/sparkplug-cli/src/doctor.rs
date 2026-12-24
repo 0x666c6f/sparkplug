@@ -31,7 +31,7 @@ use crate::files::access;
 use crate::memory::{self, size, step_size, Plan};
 use crate::model::{self, PoolArgs};
 use crate::selfcheck::{self, KnownAnswers};
-use crate::wire::cache::{least_ram_tier, least_ssd_budget};
+use crate::wire::cache::{kv_pool, least_ram_tier, least_ssd_budget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -406,8 +406,8 @@ fn memlock(machine: &Machine, policy: Mlock, on_device: bool, wanted: Option<u64
 /// `--on-demand-kv` on a device that gives memory in chunks of `chunk` bytes, the KV of the slots is reserved and
 /// not taken: nothing here asks the device whether it has such memory, and `serve` says so at its start if it has
 /// not.
-fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, chunk: u64) -> Plan {
-    let pool = PoolArgs { slots, ..crate::serve::pool_args(a) };
+fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, kv_pool: u64, chunk: u64) -> Plan {
+    let pool = PoolArgs { slots, kv_pool, ..crate::serve::pool_args(a) };
     let backend = model::choose_backend(&a.engine, m.id);
     let on_demand = match a.engine.on_demand_kv && backend == BackendChoice::Cuda {
         true => memory::on_demand_bytes(&m.arch.state_geometry(), slots, max_context, chunk),
@@ -422,7 +422,8 @@ fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, chunk: u64) -
 
 /// What `plan` needs, in words. With memory on demand: what it takes at the start and what it reserves, and of
 /// the slots how much of each is KV that comes later.
-fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64) -> String {
+fn needs(plan: &Plan, slots: u32, max_context: u32, kv_pool: u64, reserve: u64, available: u64) -> String {
+    let each = if kv_pool > 0 { format!("of up to {max_context} tokens in one pool of {kv_pool}") } else { format!("of {max_context} tokens") };
     let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
     let ssd_cache = if plan.ssd_cache > 0 { format!(", buffers of the SSD cache {}", size(plan.ssd_cache)) } else { String::new() };
     let vision = if plan.vision > 0 { format!(", image encoder {}", size(plan.vision)) } else { String::new() };
@@ -434,7 +435,7 @@ fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64
         ),
     };
     format!(
-        "{} needed{at_start} (weights {}, {slots} slots of {max_context} tokens {}{on_demand}, checkpoints {}{ram_tier}{ssd_cache}, scratch {}{vision}) and {} to stay free, {} available",
+        "{} needed{at_start} (weights {}, {slots} slots {each} {}{on_demand}, checkpoints {}{ram_tier}{ssd_cache}, scratch {}{vision}) and {} to stay free, {} available",
         size(plan.committed()),
         size(plan.weights),
         size(plan.slots),
@@ -464,19 +465,22 @@ fn memory_in(machine: &Machine, a: &ServeArgs, m: Option<&Model>, chunk: u64) ->
         return Check::new(NAME, Status::Skipped, detail).data(json!({"available_bytes": available, "total_bytes": info.total}));
     };
     let slots = a.slots.unwrap_or(a.max_concurrency).max(1);
-    let plan = plan_in(m, a, slots, m.max_context, chunk);
+    if let Err(f) = kv_pool(a.kv_pool, &a.engine, m.arch.as_ref()) {
+        return Check::new(NAME, Status::Fail(f.code), f.message).advise("leave --kv-pool out, or what does not go with it");
+    }
+    let plan = plan_in(m, a, slots, m.max_context, a.kv_pool, chunk);
     // What the start takes. With `--on-demand-kv` that is less than it reserves, and both are said.
     let (needed, reserved) = (plan.committed(), plan.total());
     let reserve = memory::reserve(a.guard.memory_reserve, info.total);
-    let detail = needs(&plan, slots, m.max_context, reserve, available);
+    let detail = needs(&plan, slots, m.max_context, a.kv_pool, reserve, available);
     // The rule of thumb of this check: with less than this left beside the plan, it has something to say.
     let spare = reserve.max(memory::spare(info.total));
     let data = json!({
         "needed_bytes": needed, "available_bytes": available, "total_bytes": info.total, "slots": slots, "max_context": m.max_context,
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
-        "ram_tier_bytes": plan.ram_tier, "ssd_cache_bytes": plan.ssd_cache, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
+        "ram_tier_bytes": plan.ram_tier, "ssd_cache_bytes": plan.ssd_cache, "scratch_bytes": plan.scratch, "vision_bytes": plan.vision, "reserve_bytes": reserve,
         "reserved_bytes": reserved, "committed_bytes": needed, "on_demand_kv": plan.on_demand > 0,
-        "kv_on_demand_bytes": plan.on_demand, "kv_committed_bytes": 0,
+        "kv_on_demand_bytes": plan.on_demand, "kv_committed_bytes": 0, "kv_pool_positions": a.kv_pool,
         "overcommit_bytes": plan.overcommit(info.total, available, spare).map_or(0, |over| over.beyond),
     });
     let fitted = plan.fits(info.total, available, reserve);
@@ -486,14 +490,15 @@ fn memory_in(machine: &Machine, a: &ServeArgs, m: Option<&Model>, chunk: u64) ->
             .advise(format!("--ram-tier must be at least {least} bytes, or 0 for none"))
             .data(data);
     }
-    let fits = |slots: u32, context: u32| plan_in(m, a, slots, context, chunk).total().saturating_add(spare) <= available;
-    if fits(slots, m.max_context) {
+    let fits = |slots: u32, context: u32, pool: u64| plan_in(m, a, slots, context, pool, chunk).total().saturating_add(spare) <= available;
+    if fits(slots, m.max_context, a.kv_pool) {
         return Check::new(NAME, Status::Ok, detail).data(data);
     }
-    let fewer = (1..slots).rev().find(|&n| fits(n, m.max_context));
-    let shorter = (1..=m.max_context / 1024).rev().map(|k| k * 1024).find(|&c| c < m.max_context && fits(slots, c));
+    let fewer = (1..slots).rev().find(|&n| fits(n, m.max_context, a.kv_pool));
+    let shorter = (1..=m.max_context / 1024).rev().map(|k| k * 1024).find(|&c| c < m.max_context && fits(slots, c, a.kv_pool));
+    let smaller_pool = (1..=a.kv_pool / 4096).rev().map(|k| k * 4096).find(|&n| n < a.kv_pool && fits(slots, m.max_context, n));
     let flag = if a.slots.is_some() { "--slots" } else { "--max-concurrency" };
-    let smaller = [fewer.map(|n| format!("{flag} {n}")), shorter.map(|c| format!("--max-context {c}"))];
+    let smaller = [smaller_pool.map(|n| format!("--kv-pool {n}")), fewer.map(|n| format!("{flag} {n}")), shorter.map(|c| format!("--max-context {c}"))];
     let smaller = smaller.into_iter().flatten().collect::<Vec<_>>().join(" or ");
     let advice = match smaller.as_str() {
         "" => "stop what else uses the memory: another model server, for one (nvidia-smi lists it)".to_string(),
@@ -812,17 +817,22 @@ mod tests {
             &["--max-concurrency", "16", "--checkpoint-budget", "64MiB"],
             &["--mtp-k", "7", "--max-context", "1024"],
             &["--ram-tier", "8MiB", "--max-context", "1024"],
+            &["--kv-pool", "2000", "--max-context", "4096"],
+            &["--kv-pool", "8192", "--ram-tier", "8MiB", "--slots", "3", "--checkpoint-budget", "0"],
             &["--host-drafter", "hybrid", "--host-drafts", "4", "--max-context", "1024"],
             &["--mtp-k", "7", "--max-context", "1024", "--max-concurrency", "16", "--step-batch", "8", "--max-prefill-rows", "64"],
         ] {
             let (a, m) = tiny(dir.path(), flags);
             let slots = a.slots.unwrap_or(a.max_concurrency);
-            let plan = plan_in(&m, &a, slots, m.max_context, memory::DEMAND_CHUNK);
+            let plan = plan_in(&m, &a, slots, m.max_context, a.kv_pool, memory::DEMAND_CHUNK);
             let (arch, router, _, max_context) = model::architecture(&m.store, &a.engine).unwrap();
             let shared = SharedBackend::new();
             let mut backend: Box<dyn sparkplug_core::Backend> = Box::new(shared.clone());
             let pool = PoolConfig { slots, capacity_tokens: max_context as u64, checkpoint_budget: a.checkpoint_budget, turn_keep: a.turn_keep };
-            let pool = HostStatePool::new(arch.state_geometry(), pool, backend.as_mut()).unwrap();
+            let pool = match kv_pool(a.kv_pool, &a.engine, arch.as_ref()).unwrap() {
+                Some(shared) => HostStatePool::shared(arch.state_geometry(), pool, shared, backend.as_mut()).unwrap(),
+                None => HostStatePool::new(arch.state_geometry(), pool, backend.as_mut()).unwrap(),
+            };
             let allocated = || shared.0.lock().unwrap().mem().allocated_bytes();
             assert_eq!(allocated(), plan.slots + plan.checkpoints, "the pool, {flags:?}");
             let pool = pool.with_ram_tier(a.engine.ram_tier, backend.as_mut()).unwrap();
@@ -853,15 +863,15 @@ mod tests {
         let cache = dir.path().join("cache");
         let plan = |flags: &[&str]| {
             let (a, m) = tiny(dir.path(), flags);
-            plan_in(&m, &a, 8, m.max_context, memory::DEMAND_CHUNK)
+            plan_in(&m, &a, 8, m.max_context, a.kv_pool, memory::DEMAND_CHUNK)
         };
         let (without, with) = (plan(&[]), plan(&["--ssd-cache", cache.to_str().unwrap()]));
         assert_eq!((without.ssd_cache, Plan { ssd_cache: 0, ..with }), (0, without), "and nothing else of the plan changes");
         // Three chunks to write and two buffers to read into, of 32 MiB each, 8 MiB of staging and 4 MiB of fingerprints.
         assert_eq!((size(with.ssd_cache), with.total()), ("172.0 MiB".into(), without.total() + with.ssd_cache));
-        let said = needs(&with, 8, 4096, 0, GIB);
+        let said = needs(&with, 8, 4096, 0, 0, GIB);
         assert!(said.contains(", buffers of the SSD cache 172.0 MiB, scratch "), "{said}");
-        assert!(!needs(&without, 8, 4096, 0, GIB).contains("SSD"));
+        assert!(!needs(&without, 8, 4096, 0, 0, GIB).contains("SSD"));
     }
 
     /// With `--on-demand-kv` the check names what is reserved and what the start takes, and holds the start to the
@@ -880,12 +890,12 @@ mod tests {
             comes_with_use: false,
         };
         assert_eq!(
-            needs(&whole, 8, 131_072, 2 * GIB, 100 * GIB),
+            needs(&whole, 8, 131_072, 0, 2 * GIB, 100 * GIB),
             "60.00 GiB needed (weights 30.00 GiB, 8 slots of 131072 tokens 25.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB to stay free, \
              100.00 GiB available"
         );
         assert_eq!(
-            needs(&Plan { on_demand: 24 * GIB, ..whole }, 8, 131_072, 2 * GIB, 100 * GIB),
+            needs(&Plan { on_demand: 24 * GIB, ..whole }, 8, 131_072, 0, 2 * GIB, 100 * GIB),
             "36.00 GiB needed at the start and 60.00 GiB reserved (weights 30.00 GiB, 8 slots of 131072 tokens 25.00 GiB reserved and 1.00 GiB \
              committed: 24.00 GiB of KV come on demand, of which the start takes 0 B, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB to stay free, \
              100.00 GiB available"
