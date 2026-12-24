@@ -209,6 +209,19 @@ async fn a07_a_prefix_message_is_continued() {
     // A finished assistant turn cannot be continued: the reference refuses it, and so does the server.
     let (status, v) = rig.post(&ask(r#"{"role": "assistant", "content": "The answer is 42."}"#)).await;
     assert_eq!((status, error_code(&v).as_str(), v["error"]["param"].as_str()), (StatusCode::BAD_REQUEST, "invalid_value", Some("messages")));
+    // Nor can a call, whichever of the messages at the end has it: in the prompt they are one, and the call is its end.
+    let call = r#""tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": "f", "arguments": "{}"}}]"#;
+    for ending in [
+        format!(r#"{{"role": "assistant", "prefix": true, {call}}}"#),
+        format!(r#"{{"role": "assistant", {call}}}, {{"role": "assistant", "content": "So", "prefix": true}}"#),
+        format!(r#"{{"role": "assistant", "prefix": true, {call}}}, {{"role": "assistant", "content": "So"}}"#),
+        format!(r#"{{"role": "assistant", "content": "So", "prefix": true}}, {{"role": "assistant", {call}}}"#),
+    ] {
+        for tools in ["", r#""tools": [{"type": "function", "function": {"name": "g", "strict": true, "parameters": {"type": "object"}}}], "#] {
+            let (status, v) = rig.post(&ask(&ending).replace("\"model\"", &format!("{tools}\"model\""))).await;
+            assert_eq!((status, v["error"]["param"].as_str()), (StatusCode::BAD_REQUEST, Some("messages")), "{ending} {tools} {v}");
+        }
+    }
     assert_eq!(rig.source.requests.lock().unwrap().len(), 3);
 }
 

@@ -629,6 +629,10 @@ All notable changes to this project are documented in this file. The format is b
   were. It was cut into the tokens that merges come to.
 - A tokenizer with a token of 64 KB is refused when it is opened. A server started with it, but had no index of its tokens
   for structured output: making one panics.
+- `/v1/chat/completions` also refuses a conversation with 400 if its last messages are all the assistant's, `prefix`
+  stands on an earlier one than the last, and one of them has `tool_calls`. The template leaves such a turn open, but
+  the check looked for `prefix` in the last message alone. The answer was a call that the model had not made, or a 500
+  if the request had `tools` and the one called was not among them.
 
 ## [0.1.0] - 2026-12-22
 
