@@ -195,7 +195,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K05 | `spk_k_router_topk` | `k05_router.cu` | `k_router_gate`, `k_router_gate_rows`, `k_router_select`, `k_router_fill` |
 | K06 | `spk_k_w25_decode` | `k06_experts.cu`, `k06_batch.cu` | `k_expert_line`, `k_expert`, `k_expert_reduce`; from 5 rows `k_expert_batch_w1`, `k_expert_batch_w2` |
 | K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring` |
-| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_prefill.cu`, `k08_columns.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; from 17 rows `k_expert_mxfp4_gemm`; W2 by column: `k_w2_columns`, from 601 rows `k_w2_columns_gemm` (reordered by `spk_rt_w2_columns`: `k_columns_scales`, `k_columns_codes`); packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
+| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_prefill.cu`, `k08_columns.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; from 33 rows `k_expert_mxfp4_gemm`; W2 by column: `k_w2_columns`, from 601 rows `k_w2_columns_gemm` (reordered by `spk_rt_w2_columns`: `k_columns_scales`, `k_columns_codes`); packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
 | K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; from 32 rows of one entry `k_dsa_scan_rows` |
@@ -792,8 +792,8 @@ shape of K07's kernel instead, one block of 24 warps an SM:
   four ranges of 1,024 columns are summed apart and added at the end, so `h`, `y` and `out` have the same bits
   (`tests/experts.rs`).
 - A layer of 5,960 rows, with a layer's real records, takes 17.8 ms against 91.0 `[MEASURED: the two kernels alone, by
-  turns]`; from 17 rows on it is at least 1.59 times as fast. A decode step has more than 16 rows with many streams, and
-  then runs it too.
+  turns]`; from 17 rows on it is at least 1.59 times as fast. It takes passes of more than 32 rows. A step has at most 32,
+  and all steps run one kernel, so a row's bits do not depend on how many streams share its step.
 - These are figures of both stages over records as the artifact has them. With W2 by column, the default (below), W1 is
   this kernel's and W2 has kernels of its own.
 - Records of another geometry, buffers that are not aligned to 16 bytes and more than 1,024 experts stay with
@@ -811,7 +811,7 @@ the 768 codes of a column are three lines that are read only if its `h` is not z
   size and the offsets it had, and there is no second copy: 53 MB of scratch are free again afterwards. The artifact
   does not change. A tensor with an exponent of 0 or 255 would stay as it is.
 - `SpkWeight.aux` is then `SPK_AUX_W2_COLUMNS`, or `SPK_AUX_W2_CROWDED` for a tensor with crowded tiles. W1 is a kernel
-  above: `k_expert_line` for a step of up to 16 rows, `k_expert` for as few rows of a prefill, `k_expert_mxfp4_gemm` for
+  above: `k_expert_line` for a step, of up to 32 rows, `k_expert` for as few rows of a prefill, `k_expert_mxfp4_gemm` for
   more. The W2 stage has two kernels:
 
   | rows | kernel | bits of |
