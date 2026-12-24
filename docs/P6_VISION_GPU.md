@@ -402,6 +402,22 @@ The tests grow a conversation of the toy model to 40 pictures, one a turn, over 
 for none `[MEASURED-CPU]`. A conversation whose state is gone and whose 20 pictures have room for the rows of 12 has 8
 encoded again.
 
+**With the real model** `[MEASURED]`: a conversation over `/v1/chat/completions` with the 2.25-bit artifact, greedy, 12 turns, and
+with each a new picture of 672 × 672 pixels, a shape in one colour, and the question which. Twice, each time in a server just
+started, with nothing else on the GPU. All 24 answers were right, the encoder read one picture a turn, and the prefix cache had
+all but one of the tokens of the turn before. Milliseconds to the first token:
+
+| Turn | Tokens of the prompt | From the prefix cache | First run | Second run |
+|---:|---:|---:|---:|---:|
+| 1 | 641 | 0 | 955 | 951 |
+| 2 | 1,272 | 640 | 942 | 944 |
+| 8 | 5,058 | 4,426 | 921 | 923 |
+| 9 | 5,689 | 5,057 | 942 | 945 |
+| 12 | 7,582 | 6,950 | 937 | 930 |
+
+The other turns took 925 to 959, but for the fourth of the second run, 1,051. So the pictures of earlier turns add nothing that
+shows. Clear shapes say that each picture is where it belongs, and nothing about how well the model sees.
+
 ## 7. What is not known, and not built
 
 - There is no published figure for how well this model answers questions about pictures, and none is claimed here.
