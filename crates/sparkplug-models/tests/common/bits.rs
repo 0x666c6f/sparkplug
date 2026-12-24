@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use sparkplug_core::backend::{Backend, KernelCall, SpkSlotView, SpkStepCtl};
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest};
+use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Generation};
 use sparkplug_core::ids::{Position, SlotId, TokenId};
+use sparkplug_core::testing::CallFilter;
 use sparkplug_core::StatePool;
 
-use super::{fixed, rig_with, usage_of, DraftScript, Rig, RigOptions};
+use super::{decode_start, fixed, rig_with, usage_of, DraftScript, Rig, RigOptions};
 
 /// `n` tokens of stream `id`, none of them special (the fixture's are 0 to 15): two streams differ from their first
 /// token on.
@@ -38,6 +39,27 @@ pub fn answer(ev: &[Event]) -> Answer {
     }
     assert!(matches!(ev.last(), Some(Event::Finished { .. })), "{ev:?}");
     Answer { tokens: emitted_tokens(ev), scores }
+}
+
+/// A filter matching the first launch of each decode step but the first one: where the engine stops, the stream has its
+/// first token.
+pub fn second_step() -> CallFilter {
+    let (mut starts, mut seen) = (decode_start(), 0);
+    Box::new(move |c| {
+        let starts = starts(c);
+        seen += starts as u32;
+        starts && seen > 1
+    })
+}
+
+/// The events of a request up to its first token. If its engine dies on the way this fails, and does not wait for ever
+/// as `Gate::wait_paused` would.
+pub fn first_token(g: &mut Generation) -> Vec<Event> {
+    let mut heard = vec![];
+    while !heard.iter().any(|e| matches!(e, Event::Tokens { .. })) {
+        heard.push(g.next_blocking().unwrap_or_else(|| panic!("no first token: {heard:?}")));
+    }
+    heard
 }
 
 /// What a slot holds of the first positions of its text.

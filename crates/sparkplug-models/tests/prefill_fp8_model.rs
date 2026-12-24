@@ -26,7 +26,7 @@ use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::{Fp8Class, PrefillFp8};
 use sparkplug_core::backend::{KernelCall, SPK_LINEAR_FP8};
-use sparkplug_core::engine::{emitted_tokens, GenerateRequest, Generation};
+use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Generation};
 use sparkplug_core::ids::RecipeId;
 use sparkplug_core::telemetry::Mode;
 use sparkplug_core::testing::CallFilter;
@@ -53,7 +53,8 @@ fn with(prefill_fp8: PrefillFp8) -> RigOptions {
     RigOptions { artifact: Some(model()), prefill_fp8, max_context: 512, ..Default::default() }
 }
 
-/// A dense call: whether it is a prefill's, its rows, whether it asks for the path, and whether K04 takes it so.
+/// A dense call: whether it is a prefill's, which has no control block, its rows, whether it asks for the path, and
+/// whether K04 takes it so.
 type Dense = (bool, u32, bool, bool);
 
 fn dense_calls() -> (Arc<Mutex<Vec<Dense>>>, CallFilter) {
@@ -61,8 +62,8 @@ fn dense_calls() -> (Arc<Mutex<Vec<Dense>>>, CallFilter) {
     let log = calls.clone();
     let watch: CallFilter = Box::new(move |c: &KernelCall<'_>| {
         if let KernelCall::LinearDecode(a) | KernelCall::LinearPrefill(a) = *c {
-            let prefill = matches!(c, KernelCall::LinearPrefill(_));
-            log.lock().unwrap().push((prefill, a.rows, a.reserved & SPK_LINEAR_FP8 != 0, prefill && a.takes_fp8()));
+            let k04 = matches!(c, KernelCall::LinearPrefill(_));
+            log.lock().unwrap().push((a.ctl == 0, a.rows, a.reserved & SPK_LINEAR_FP8 != 0, k04 && a.takes_fp8()));
         }
         false
     });
@@ -253,7 +254,7 @@ fn the_rows_of_an_answer_stay_a_steps_rows() {
 fn a_prompt_beside_streams_is_the_prompt_alone() {
     let on = Arc::new(AtomicBool::new(true));
     let (calls, mut watch) = dense_calls();
-    let mut hold = armed(&on, decode_start());
+    let mut hold = armed(&on, second_step());
     let m = Watched::open(RigOptions {
         slots: 3,
         interleaved_prefill_rows: Some(8),
@@ -265,14 +266,15 @@ fn a_prompt_beside_streams_is_the_prompt_alone() {
     });
     let requests = [scored(&stream(9, 12), 30), scored(&stream(10, 45), 4), scored(&stream(11, 30), 4)];
     let submit = |r: &GenerateRequest| m.rig.engine.submit(r.clone()).unwrap();
-    let stream = submit(&requests[0]);
-    m.rig.gate.wait_paused();
-    let mut running: Vec<Generation> = vec![stream];
-    running.extend(requests[1..].iter().map(submit));
+    let mut stream = submit(&requests[0]);
+    let heard = first_token(&mut stream);
+    let mut running: Vec<(Vec<Event>, Generation)> = vec![(heard, stream)];
+    running.extend(requests[1..].iter().map(|r| (vec![], submit(r))));
     on.store(false, Ordering::SeqCst);
     m.rig.gate.release();
-    for (r, g) in requests.iter().zip(running) {
-        let got = answer(&g.collect_blocking());
+    for (r, (mut heard, g)) in requests.iter().zip(running) {
+        heard.extend(g.collect_blocking());
+        let got = answer(&heard);
         let alone = Watched::open(with(PrefillFp8::all()));
         assert_eq!(got, alone.run(&r.prompt, r.max_new_tokens).0);
         let end = r.prompt.len() - 1;

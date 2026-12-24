@@ -126,15 +126,16 @@ fn a_request_that_finds_no_memory_leaves_the_others_as_they_are() {
     let (short, long) = (scored(&stream(3, 40), 60), scored(&stream(4, 150), 5));
     let alone = |r: &sparkplug_core::engine::GenerateRequest| Watched::open(small()).run(&r.prompt, r.max_new_tokens).0;
     let on = Arc::new(AtomicBool::new(true));
-    let m = Watched::open(RigOptions { slots: 2, on_demand: Some((CHUNK, need(150, 5, LONGEST))), pause_on: Some(armed(&on, decode_start())), ..small() });
-    let stream = m.rig.engine.submit(short.clone()).unwrap();
-    m.rig.gate.wait_paused();
+    let m = Watched::open(RigOptions { slots: 2, on_demand: Some((CHUNK, need(150, 5, LONGEST))), pause_on: Some(armed(&on, second_step())), ..small() });
+    let mut stream = m.rig.engine.submit(short.clone()).unwrap();
+    let mut heard = first_token(&mut stream);
     let starves = m.rig.engine.submit(long.clone()).unwrap();
     on.store(false, Ordering::SeqCst);
     m.rig.gate.release();
     let ev = starves.collect_blocking();
     assert!(matches!(ev.last(), Some(Event::Failed(EngineError::OutOfMemory(_)))), "{ev:?}");
-    assert_eq!(answer(&stream.collect_blocking()), alone(&short), "the stream beside it");
+    heard.extend(stream.collect_blocking());
+    assert_eq!(answer(&heard), alone(&short), "the stream beside it");
     assert_eq!(m.rig.engine.stats().out_of_memory, 1);
 
     assert_eq!(m.run(&long.prompt, 5), (alone(&long), 0), "once there is memory");
