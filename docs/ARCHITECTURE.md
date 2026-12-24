@@ -100,7 +100,7 @@ sparkplug/
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
     │   ├── include/                 # the whole C interface (§5): sparkplug_cuda.h, sparkplug_m2.h (the step graph),
-    │   │                            # sparkplug_s2.h (packed scales)
+    │   │                            # sparkplug_s2.h (packed scales), sparkplug_vision.h (the image encoder)
     │   ├── shim/rt.cpp              # memory, registration, copies, graph capture; a kernel file only launches
     │   ├── kernels/                 # one .cu file or more for a kernel family (Kxx of CUDA_KERNELS.md); what they share
     │   │   │                        # is in .cuh files
@@ -116,8 +116,9 @@ sparkplug/
     │   │   ├── k14_sample.cu        step_graph_ffi.cu   # sampling; the step graph's own kernels
     │   │   ├── l1_draft_screen.cu   l2_sparse_w2.cu     l4_fused.cu   # levers of ROADMAP.md §5
     │   │   ├── eagle3.cu                                # the EAGLE-3 drafter's forms of K02 and K03 (ADR-013 §2)
+    │   │   ├── vision.cu                                # the image encoder (P6_VISION_GPU.md); no engine opens it yet
     │   │   └── stream.cu                                # the residency probe, the loader's bulk copy, CRC32C
-    │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph/ levers/ shadow.rs
+    │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph/ levers/ shadow.rs vision.rs
     ├── sparkplug-models/
     │   └── src/
     │       ├── lib.rs               # model_from_store: the program that an artifact's architecture names

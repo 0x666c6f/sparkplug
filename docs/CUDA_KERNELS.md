@@ -196,6 +196,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | L2 | `spk_m2_mxfp4_w2_sparse` | `l2_sparse_w2.cu` | `k_w2_sparse`; the engine's step does not use it ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) |
 | Graph glue | `spk_sg_begin`, `spk_sg_end` | `step_graph_ffi.cu` | `k_sg_begin`, `k_sg_end`; nor these ([ARCHITECTURE.md](ARCHITECTURE.md) §5.3) |
 | Runtime | `spk_rt_stream_read`, `spk_rt_crc32c` | `stream.cu` | `k_stream_read`, `k_stream_crc` |
+| Image encoder | `spk_v_linear`, `spk_v_norm`, `spk_v_attend`, `spk_v_unfold` | `vision.cu` | `k_vis_linear`, `k_vis_norm`, `k_vis_attend`, `k_vis_unfold`; launched only by `sparkplug_cuda::vision::VisionEncoder`, which the engine does not open yet ([P6_VISION_GPU.md](P6_VISION_GPU.md)) |
 
 The fused entry points of `l4_fused.cu` have no kernel of their own: they call launchers (§4.1).
 
@@ -225,6 +226,14 @@ launchers accept 32 rows (`SPK_STEP_ROWS`) in windows of up to 8 (`SpkStepCtl::w
 to 7, and a program of B entries makes at most ⌊32 ÷ B⌋ − 1 drafts for each. Row `r` belongs to entry
 `r div E` (§1.4); no kernel assumes slot 0 or B = 1.
 In prefill `M ≤ 8,192` (`max_prefill_rows`, the baseline's `--max-num-batched-tokens 8192` `[STUDY §4.4]`).
+
+**The image encoder** is no family of the step and has no number: its interface is `sparkplug_vision.h`, its calls are not in
+`KernelCall`, and `Device::launch_vision` refuses them while a graph is captured. It departs from §1.2 in two rules, for one
+reason: BF16 between its steps moves its result by 5e-2 to 1.5e-1 on the published weights. Its activations are FP32 and
+not BF16 (rule 4), and it has a RoPE, in two dimensions, as an epilogue of the products for q and k (rule 7). Nor
+does the register budget of rule 6 fit them, since they are bound by arithmetic and not by streaming: an SM holds two blocks
+of `k_vis_linear` with 256 threads of 128 registers, or one of `k_vis_attend` with 256 threads of 254.
+[P6_VISION_GPU.md](P6_VISION_GPU.md) has the kernels, the memory, the checks and the times.
 
 ---
 
