@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use common::{bin, code, http_post, metric, run, s, stderr, stdout, Server};
 use serde_json::{json, Value};
+use sparkplug_cuda::vision::VisionMemory;
 use sparkplug_format::fixture::vision::write_checkpoint;
+use sparkplug_format::fixture::D;
 
 /// Two PNG files of 16 by 16 pixels, which the tiny encoder makes 2 by 2 tokens of.
 const PICTURES: [&str; 2] = [
@@ -89,9 +91,62 @@ fn an_encoder_that_was_added_is_the_one_that_is_written_with_the_model() {
     assert_eq!(of("pictures_encoded_total"), [2.0, 3.0]);
     assert_eq!((of("picture_cache_hits_total"), of("picture_cache_misses_total")), ([1.0, 0.0], [2.0, 0.0]));
     // Four rows of BF16 for each of the two.
-    assert_eq!(of("picture_cache_bytes"), [(2 * 4 * 2 * sparkplug_format::fixture::D) as f64, 0.0]);
+    assert_eq!(of("picture_cache_bytes"), [(2 * 4 * 2 * D) as f64, 0.0]);
     let plan = of("memory_plan_bytes{part=\"vision\"}");
     assert!(plan[1] > 0.0 && plan[0] - plan[1] == (1 << 20) as f64, "the budget is in the plan: {plan:?}");
+}
+
+/// The plan has the encoder's memory and both budgets, the live page has the same three and what is held of them, and the
+/// settings are the flags'. The refusals name the flag that was given.
+#[test]
+fn the_plan_the_page_and_the_refusals_go_by_the_flags() {
+    let m = made();
+    let start = |flags: &[&str]| {
+        let all = [&["--vision", "--dashboard", "--slots", "1", "--max-concurrency", "1"], flags].concat();
+        Server::try_start_on(&m.whole, &all).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"))
+    };
+    let of = |page: &str, name: &str| metric(page, &format!("sparkplug_{name}")).unwrap_or_else(|| panic!("no {name}: {page}"));
+    let json = |srv: &Server, path: &str| -> Value { serde_json::from_str(&srv.get(path).1).unwrap() };
+
+    let srv = start(&["--vision-cache-budget", "3MiB", "--vision-request-budget", "5MiB", "--vision-max-new-pictures", "1"]);
+    choice(&srv, 0);
+    let page = srv.get("/metrics").1;
+    let cfg = sparkplug_format::fixture::vision::config();
+    let side = cfg.max_image_size as u64;
+    let (tokens, pixels) = ((side / 8).pow(2), side.pow(2));
+    let encoder = VisionMemory::of(&cfg, side as usize / 4 * (side as usize / 4)).total() + tokens * (2 * D as u64 + 4);
+    let (kept, requests) = (3 << 20, (5 << 20) + 12 * pixels);
+    assert_eq!(of(&page, "memory_plan_bytes{part=\"vision\"}"), (encoder + kept + requests) as f64);
+    let gauges = ["picture_cache_budget_bytes", "picture_request_budget_bytes", "picture_max_new", "picture_max_pixels", "picture_request_bytes"];
+    assert_eq!(gauges.map(|name| of(&page, name)), [kept, 5 << 20, 1, pixels, 0].map(|v| v as f64));
+
+    let memory = json(&srv, "/debug/memory");
+    let rows = memory["memory"]["rows"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id).map(|r| [&r["reserved_bytes"], &r["used_bytes"]].map(|b| b.as_u64().unwrap()));
+    assert_eq!(row("image_encoder"), Some([encoder; 2]));
+    assert_eq!(row("picture_rows").map(|r| r[0]), Some(kept));
+    assert_eq!(row("picture_requests").map(|r| r[0]), Some(requests));
+    let about = rows.iter().filter(|r| ["image", "picture"].iter().any(|word| r["id"].as_str().unwrap().contains(word)));
+    assert_eq!(about.map(|r| r["reserved_bytes"].as_u64().unwrap()).collect::<Vec<_>>(), [encoder, kept, requests], "once each: {memory}");
+    let config = json(&srv, "/debug/config");
+    let want = json!({"max_pixels": 1_073_296, "cache_budget": kept, "max_new_pictures": 1, "request_budget": 5 << 20});
+    assert_eq!(config["vision"], want);
+
+    // Two pictures that are new to the server, and it reads one.
+    let url = |i: usize| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", PICTURES[i])}});
+    let both = json!({"model": "nemochonk-nano", "messages": [{"role": "user", "content": [url(0), url(1)]}], "max_tokens": 1}).to_string();
+    let other = start(&["--vision-max-new-pictures", "1"]);
+    let (status, answer) = http_post(&other.addr, "/v1/chat/completions", &both);
+    assert!(status == 400 && answer.contains("read 2 pictures") && answer.contains("`--vision-max-new-pictures`"), "{answer}");
+    let small = start(&["--vision-request-budget", "100"]);
+    let (status, answer) = http_post(&small.addr, "/v1/chat/completions", &both);
+    assert!(status == 400 && answer.contains("may be 100") && answer.contains("`--vision-request-budget`"), "{answer}");
+
+    // Without the flag nothing of it is there.
+    let blind = Server::try_start_on(&m.whole, &["--dashboard"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+    assert_eq!(json(&blind, "/debug/config")["vision"], Value::Null);
+    let page = blind.get("/debug/memory").1;
+    assert!(!page.contains("image_encoder") && !page.contains("picture"), "{page}");
 }
 
 #[test]

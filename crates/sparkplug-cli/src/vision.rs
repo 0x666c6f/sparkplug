@@ -1,5 +1,6 @@
 //! `--vision`: the image encoder of an artifact that has one, opened beside the text model (docs/P6_VISION_GPU.md).
 use clap::Args;
+use sparkplug_core::engine::DEFAULT_MAX_NEW_PICTURES;
 use sparkplug_core::error::BackendError;
 use sparkplug_core::numerics::bf16_slice_to_f32;
 use sparkplug_core::picture::PictureSpec;
@@ -12,6 +13,7 @@ use sparkplug_format::checksum::crc32c;
 use sparkplug_format::convert::vision::{config, roles};
 use sparkplug_format::reader::MmapStore;
 use sparkplug_format::tables::SectionKind;
+use sparkplug_live::PictureBudgets;
 
 use crate::cli::{boolean, parse_size};
 use crate::fail::{Fail, Result, INVALID_ARTIFACT};
@@ -37,6 +39,16 @@ pub struct VisionArgs {
     /// 8 MiB at the default --vision-max-pixels: the default holds 31 of these.
     #[arg(long, env = "SPARKPLUG_VISION_CACHE_BUDGET", value_name = "SIZE", default_value = "256MiB", value_parser = parse_size)]
     pub vision_cache_budget: u64,
+    /// With `--vision`: the most different pictures that the encoder reads for one request. Those of earlier turns do not
+    /// count while the prefix cache or --vision-cache-budget has them, so a conversation may have more: how many is up to
+    /// --max-context, of which a picture takes a token for each 28 x 28 pixels, 1,406 at the default --vision-max-pixels.
+    #[arg(long, env = "SPARKPLUG_VISION_MAX_NEW_PICTURES", value_name = "N", default_value_t = DEFAULT_MAX_NEW_PICTURES,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub vision_max_new_pictures: u32,
+    /// With `--vision`: the RAM that the pictures of all requests together may take until the encoder has read them. A
+    /// request whose files are larger than this is refused; one for which others leave no room is told to come again.
+    #[arg(long, env = "SPARKPLUG_VISION_REQUEST_BUDGET", value_name = "SIZE", default_value = "512MiB", value_parser = parse_size)]
+    pub vision_request_budget: u64,
 }
 
 impl VisionArgs {
@@ -74,13 +86,16 @@ impl VisionArgs {
         Ok(())
     }
 
-    /// What the encoder takes of the machine's memory: with it the rows of a picture on their way into the prompt, the
-    /// numbers they are taken by, and the budget for the rows that are kept.
-    pub fn memory(&self, store: &MmapStore) -> u64 {
-        let Ok(Some((cfg, max_patches))) = self.encoder(store) else { return 0 };
+    /// What the encoder takes of the machine's memory, and what there may be of pictures beside it. `None` without one.
+    pub fn memory(&self, store: &MmapStore) -> Option<(u64, PictureBudgets)> {
+        let (cfg, max_patches) = self.encoder(store).ok()??;
         let spec = PictureSpec::of(&cfg, max_patches);
+        let pixels = spec.max_tokens as u64 * (spec.stride as u64).pow(2);
+        // With it the rows of a picture on their way into the prompt, and the numbers they are taken by.
         let encoder = VisionMemory::of(&cfg, max_patches).total() + spec.max_tokens as u64 * (2 * spec.width as u64 + 4);
-        encoder.saturating_add(self.vision_cache_budget)
+        // Three FP32 numbers for each pixel of the one that the encoder is given.
+        let requests = self.vision_request_budget.saturating_add(12 * pixels);
+        Some((encoder, PictureBudgets { kept: self.vision_cache_budget, requests }))
     }
 
     /// Opens the encoder with `open`, which asks for the tensors one by one. Each is held against its checksum.
@@ -132,10 +147,15 @@ mod tests {
         }
         let vision = <Cli as clap::Parser>::parse_from(["x"]).vision;
         assert_eq!(vision.vision_cache_budget, sparkplug_core::engine::DEFAULT_PICTURE_CACHE);
+        assert_eq!(vision.vision_request_budget, sparkplug_server::DEFAULT_PICTURE_BUDGET);
         let cfg = VisionEncoderConfig::nemochonk_nano();
         let rows = |pixels: usize| (pixels / 28 / 28) as u64 * 2 * cfg.text_hidden_size as u64;
         let default = rows(DEFAULT_MAX_PIXELS as usize);
         assert_eq!((default, default >> 20, vision.vision_cache_budget / default), (8_411_136, 8, 31));
         assert_eq!(vision.vision_cache_budget / rows(cfg.max_image_size.pow(2)), 14);
+        // As many new pictures of the default size as the longest context has room for, a break behind each row of 37.
+        let tokens = DEFAULT_MAX_PIXELS / 28 / 28 + 37;
+        assert_eq!((tokens, 131_072 / tokens), (1_406, 93));
+        assert!(vision.vision_max_new_pictures >= 131_072 / tokens);
     }
 }

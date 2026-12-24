@@ -49,9 +49,9 @@ pub struct Plan {
     /// the drive (ADR-008, "Memory").
     pub ssd_cache: u64,
     pub scratch: u64,
-    /// The image encoder of `--vision`: its weights, which are a copy, its scratch, the rows of a picture on their
-    /// way into the prompt, and the budget of `--vision-cache-budget` for those that are kept, which take their memory as
-    /// pictures come. 0 without it.
+    /// The image encoder of `--vision`: its weights, which are a copy, its scratch, and the rows of a picture on their way
+    /// into the prompt. With it the budgets for the rows that are kept (`--vision-cache-budget`) and for the pictures that
+    /// requests hold (`--vision-request-budget`), which take their memory as pictures come. 0 without it.
     pub vision: u64,
     /// The machine gives the memory when it is written to, and not at the start: so it is on the reference
     /// backend, whose weights are pages of the file besides.
@@ -137,7 +137,7 @@ impl Plan {
             ram_tier: e.ram_tier,
             ssd_cache: ssd_buffers(e, &geometry),
             scratch: scratch.total() + control,
-            vision: e.vision.memory(store),
+            vision: e.vision.memory(store).map_or(0, |(encoder, pictures)| encoder.saturating_add(pictures.total())),
             comes_with_use: false,
         }
     }
