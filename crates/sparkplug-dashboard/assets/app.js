@@ -619,7 +619,7 @@ const ROWS = {
 const COMPONENTS = {
   experts: 'Routed experts', drafter_experts: 'Experts of the drafter', embedding: 'Embedding', gdp: 'GDP mixers', lm_head: 'LM head', shared_experts: 'Shared experts',
   head_screen: 'Screen of the LM head', dsa: 'DSA mixers', dense_mlp: 'Dense MLP blocks', drafter: 'Drafter without its experts', drafter_dflash: 'DFlash drafter', latent: 'Latent projections',
-  routers: 'Routers', norms: 'Residuals and norms', residual: 'Residual mixes', attention: 'Attention', ngram: 'N-gram layer', ngram_table: 'N-gram table',
+  routers: 'Routers', norms: 'Residuals and norms', residual: 'Residual mixes', attention: 'Attention', ngram: 'N-gram layer', ngram_table: 'N-gram table', image_encoder: 'Image encoder',
 };
 /** Bits that a format takes for one weight (docs/WEIGHT_FORMAT.md, section 6). */
 const FORMATS = {
@@ -1030,10 +1030,10 @@ function weights(d, fresh) {
     g.value += p.bytes;
     groups.set(name, g);
   }
-  const stays = w.parts.filter(p => p.component === 'ngram_table').reduce((n, p) => n + p.bytes, 0);
+  const [stays, sees] = ['ngram_table', 'image_encoder'].map(id => w.parts.filter(p => p.component === id).reduce((n, p) => n + p.bytes, 0));
   const all = [...groups.values()].sort(choice.weights === 'block' ? (a, b) => a.order - b.order : (a, b) => b.value - a.value);
   put('w-parts', ['div', { class: `bars ${choice.weights}` }, ...bars(all.map(g => ({ ...g, text: `${bytes(g.value)}, ${percent(g.value / w.bytes, g.value < w.bytes / 10 ? 1 : 0)}` })))],
-    ['p', { class: 'note' }, `${many(w.tensors, 'tensor')}, ${bytes(w.bytes - stays)} in memory; the file has ${bytes(w.file_bytes)}.${stays ? ' The n-gram table is not copied: the server reads it there.' : ''}`]);
+    ['p', { class: 'note' }, `${many(w.tensors, 'tensor')}, ${bytes(w.bytes - stays - sees)} in memory; the file has ${bytes(w.file_bytes)}.${stays ? ' The n-gram table is not copied: the server reads it there.' : ''}${sees ? ' The image encoder is copied with --vision only.' : ''}`]);
   const i = w.integrity;
   put('w-integrity', ['p', { class: 'well' }, ...(i.mismatches ? [icon('critical', 'critical'), `${many(i.mismatches, 'tensor')} did not match ${i.mismatches === 1 ? 'its' : 'their'} checksum.`]
     : i.matched_at_start === w.tensors ? [icon('good', 'good'), `All ${many(w.tensors, 'tensor')} matched their checksums at the start.`]

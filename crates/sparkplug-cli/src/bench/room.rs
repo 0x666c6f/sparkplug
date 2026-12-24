@@ -82,7 +82,7 @@ pub(crate) mod tests {
 
     /// An engine of a 30 GB artifact in device memory, as the single-stream suites open it.
     const ENGINE: Plan =
-        Plan { weights: 30 * GIB, slots: GIB, on_demand: 0, checkpoints: GIB, ram_tier: 0, ssd_cache: 0, scratch: 2 * GIB, comes_with_use: false };
+        Plan { weights: 30 * GIB, slots: GIB, on_demand: 0, checkpoints: GIB, ram_tier: 0, ssd_cache: 0, scratch: 2 * GIB, vision: 0, comes_with_use: false };
 
     /// How many of these engines get in one after the other, and what the first that does not is told.
     fn sweep(mut room: Room, engines: usize) -> (usize, Option<String>) {

@@ -55,7 +55,7 @@ impl Plan {
 
     /// [`Plan::layout`], with room for `provenance` bytes of `META_PROVENANCE` or for all it may have.
     pub fn layout_with_room(dims: Dims, recipe: RecipeId, mut tensors: Vec<Planned>, meta: [u64; 3], provenance: u64) -> Plan {
-        // Payload order of §3: TRUNK, HEAD, MTP, EMBED, EXPERTS in block order, NGRAM.
+        // Payload order of §3: TRUNK, HEAD, MTP, EMBED, EXPERTS in block order, NGRAM, VISION.
         tensors.sort_by_key(|t| t.section);
         let mut keys: Vec<SecKey> = tensors.iter().map(|t| t.section).collect();
         keys.dedup();

@@ -239,6 +239,15 @@ pub fn render(s: &AppState) -> String {
         "Physical device memory currently mapped for on-demand KV and indexer arenas (--on-demand-kv).",
         st.kv_on_demand_mapped_bytes,
     );
+    // A server that takes no pictures does not speak of them.
+    if s.engine().info().pictures.is_some() {
+        p.counter(
+            "pictures_encoded_total",
+            "Pictures that the image encoder has read (--vision). One in the prefix cache is not read again.",
+            st.pictures_encoded,
+        );
+        p.counter("picture_turns_total", "Turns of the engine in which the image encoder ran.", st.picture_turns);
+    }
     let memory = |of: fn(&guard::Memory) -> u64| s.guard().memory().map_or(0, of);
     p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));
     p.gauge("memory_promised_bytes", "What the running requests may still take of the machine's memory.", memory(guard::Memory::promised));

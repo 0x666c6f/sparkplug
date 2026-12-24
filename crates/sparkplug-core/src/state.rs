@@ -217,6 +217,9 @@ pub const MAX_PASS_CHECKPOINTS: usize = 4;
 
 pub trait StatePool: Send {
     fn geometry(&self) -> &StateGeometry;
+    /// Says which picture the [mark](crate::picture::mark_of) `id` stands for, before a prompt that has it is shown to
+    /// the pool. A pool that lives as long as its process has no use for it: there the mark is name enough.
+    fn picture(&mut self, _id: TokenId, _digest: &crate::picture::PictureDigest) {}
     /// Leases a slot and restores the longest cached prefix of `prompt` into it. A request that `drafts`
     /// attends to the drafter's KV rows of the whole prefix, so it gets one that has them all
     /// ([`StatePool::drafted`]). Any other request gets the longest there is, and writes no such rows.

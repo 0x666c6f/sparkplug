@@ -213,7 +213,12 @@ fn begun(s: &AppState, conversation: &Conversation, prompt: &[TokenId]) -> Strin
         Conversation::Mistral { request, .. } if s.config().dialect == ChatDialect::Raw => match request.messages.last() {
             Some(Message::Assistant { content: Some(Content::Text(text)), prefix: true, .. }) => text.clone(),
             Some(Message::Assistant { content: Some(Content::Chunks(chunks)), prefix: true, .. }) => {
-                chunks.iter().map(|(Chunk::Text(text) | Chunk::Think { thinking: text, .. })| text.as_str()).collect()
+                let text = |c: &Chunk| match c {
+                    Chunk::Text(text) | Chunk::Think { thinking: text, .. } => text.clone(),
+                    // The model says none.
+                    Chunk::Picture(_) => String::new(),
+                };
+                chunks.iter().map(text).collect()
             }
             _ => String::new(),
         },

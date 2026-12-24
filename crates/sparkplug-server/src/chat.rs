@@ -18,6 +18,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::{Dictation, Event, FinishReason, GenerateRequest, Generation, Predicted, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::picture::run_tokens;
 use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
 use tokio::time::{Interval, MissedTickBehavior};
@@ -508,6 +509,8 @@ pub(crate) struct UsageOut {
     /// The tokens of the prediction that the answer has, which `completion` counts, and the others, which it
     /// does not.
     pub prediction: Predicted,
+    /// The tokens of the prompt that are pictures.
+    pub pictures: u32,
 }
 
 impl UsageOut {
@@ -517,11 +520,15 @@ impl UsageOut {
             ("accepted_prediction_tokens", self.prediction.accepted.into()),
             ("rejected_prediction_tokens", self.prediction.rejected.into()),
         ]);
+        let mut prompt = Json::object([("cached_tokens", self.cached.into())]);
+        if self.pictures > 0 {
+            prompt.insert("image_tokens", self.pictures.into());
+        }
         Json::object([
             ("prompt_tokens", self.prompt.into()),
             ("completion_tokens", self.completion.into()),
             ("total_tokens", (self.prompt as u64 + self.completion as u64).into()),
-            ("prompt_tokens_details", Json::object([("cached_tokens", self.cached.into())])),
+            ("prompt_tokens_details", prompt),
             ("completion_tokens_details", details),
         ])
     }
@@ -612,6 +619,8 @@ pub(crate) struct Choice {
     /// Whether its prompt was read: the first token is there.
     begun: bool,
     prompt_tokens: u32,
+    /// Those of them that are pictures.
+    picture_tokens: u32,
     cached_tokens: u32,
     /// What came of the request's prediction. The engine says so with its last event.
     prediction: Predicted,
@@ -893,6 +902,7 @@ impl Run {
             completion: turns().map(|t| t.consumed).sum(),
             reasoning: turns().map(Turn::reasoning_tokens).sum(),
             prediction: Predicted { accepted: predictions().map(|p| p.accepted).sum(), rejected: predictions().map(|p| p.rejected).sum() },
+            pictures: prompts().map(|c| c.picture_tokens).sum(),
         }
     }
 
@@ -1081,7 +1091,9 @@ pub(crate) async fn read<T: Send + 'static>(
     still_wanted: impl FnOnce() -> Result<(), ApiError>,
     ask: fn(&AppState, &[u8]) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    if body.len() <= READ_IN_PLACE {
+    // A picture of a few bytes can have millions of pixels, and its type may be spelt with an escape.
+    let small = |body: &[u8]| s.limits().pictures.is_none() || !body.windows(5).any(|w| w == b"image" || w.starts_with(b"\\u"));
+    if body.len() <= READ_IN_PLACE && small(&body) {
         return ask(s, &body);
     }
     // The permit goes along: whoever reads needs it until the end, also when nobody waits any more.
@@ -1125,6 +1137,8 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
             turn.list_prompt(prompt[0], listed.clone());
         }
         let prompt_tokens = prompt.len() as u32;
+        let spec = s.engine().info().pictures;
+        let picture_tokens = spec.map_or(0, |spec| prompts[at].pictures.iter().map(|p| run_tokens(spec.shape(&p.image)) as u32).sum());
         let prediction = Predicted::default();
         Choice {
             turn,
@@ -1132,6 +1146,7 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
             stage: Stage::Waiting,
             begun: false,
             prompt_tokens,
+            picture_tokens,
             cached_tokens: 0,
             prediction,
             finish: None,
@@ -1526,9 +1541,9 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let mut prompt = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
     let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
     let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls)?;
-    let Prompt { tokens, start, markup } = prompt;
+    let Prompt { tokens, pictures, start, markup } = prompt;
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
-    let prompts = vec![GenerateRequest { constraint, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];
+    let prompts = vec![GenerateRequest { constraint, pictures, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
     let Common { model, stream, stop, logit_bias, .. } = req.common;
@@ -1559,7 +1574,7 @@ mod tests {
 
     #[test]
     fn usage_adds_up_and_carries_the_details() {
-        let u = UsageOut { prompt: 5_633, completion: 256, cached: 5_632, reasoning: 120, prediction: Predicted { accepted: 96, rejected: 7 } };
+        let u = UsageOut { prompt: 5_633, completion: 256, cached: 5_632, reasoning: 120, prediction: Predicted { accepted: 96, rejected: 7 }, pictures: 0 };
         assert_eq!(
             u.json().compact(),
             r#"{"prompt_tokens":5633,"completion_tokens":256,"total_tokens":5889,"prompt_tokens_details":{"cached_tokens":5632},"completion_tokens_details":{"reasoning_tokens":120,"accepted_prediction_tokens":96,"rejected_prediction_tokens":7}}"#

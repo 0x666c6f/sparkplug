@@ -2,8 +2,9 @@
 
 Status: **specification and CPU reference, checked on the published weights**
 ([§5.2](#52-on-the-published-weights)).
-The encoder also runs on the GPU ([P6_VISION_GPU.md](P6_VISION_GPU.md)), called by nothing in the engine yet. There is no
-converter change and no server change: [§11](#11-next-stages) lists them.
+The encoder also runs on the GPU, and `serve --vision` answers questions about pictures ([P6_VISION_GPU.md](P6_VISION_GPU.md)).
+[§9](#9-api-surface-proposal-unchanged-from-the-first-draft) and [§11](#11-next-stages) are the plan that was made before that;
+what was built is in [API_AND_CLI.md](API_AND_CLI.md) §6.16 and [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7.
 Priority: **below the c1 text north star**. Nothing here touches the text decode path ([§12](#12-impact-on-the-text-path)).
 Model rule: only checkpoints as their makers published them. The vision weights are unquantized BF16 and stay so.
 
@@ -822,7 +823,7 @@ The section must not be in the range that a text-only server makes resident.
 The encoder, its kernels and their tests are there: [P6_VISION_GPU.md](P6_VISION_GPU.md). What is left on this side is the
 write of its rows over the `[IMG]` rows of a prompt, the pass in parts beside text that is decoded, and its memory in
 `plan_for` (`crates/sparkplug-cli/src/model.rs`); the design of each is in
-[its §6](P6_VISION_GPU.md#6-what-is-left-before-a-user-can-send-a-picture), with the reuse of encoded pictures and what the
+[its §6](P6_VISION_GPU.md#6-a-picture-in-a-prompt), with the reuse of encoded pictures and what the
 prefix cache has to know. The decode step's programs stay as they are.
 
 ## 12. Impact on the text path

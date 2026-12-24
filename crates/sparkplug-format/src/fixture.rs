@@ -27,6 +27,7 @@ pub mod muse;
 pub mod muse_packed;
 pub mod parts;
 pub mod qwen4;
+pub mod vision;
 pub mod wide;
 
 pub const D: usize = 64;
@@ -259,17 +260,24 @@ pub fn tiny_vocab() -> Vec<Vec<u8>> {
 }
 
 pub fn tekken_json() -> String {
+    tekken_json_with(&SPECIALS)
+}
+
+/// The tokenizer with these special tokens, and the text tokens that the vocabulary then has room for.
+fn tekken_json_with(specials: &[&str]) -> String {
+    let words = VOCAB - specials.len();
     let b64 = base64::engine::general_purpose::STANDARD;
     let vocab: Vec<serde_json::Value> = tiny_vocab()
         .iter()
+        .take(words)
         .enumerate()
         .map(|(i, t)| serde_json::json!({"rank": i, "token_bytes": b64.encode(t), "token_str": String::from_utf8(t.clone()).ok()}))
         .collect();
     let specials: Vec<serde_json::Value> =
-        SPECIALS.iter().enumerate().map(|(i, s)| serde_json::json!({"rank": i, "token_str": s, "is_control": true})).collect();
+        specials.iter().enumerate().map(|(i, s)| serde_json::json!({"rank": i, "token_str": s, "is_control": true})).collect();
     serde_json::to_string(&serde_json::json!({
-        "config": {"pattern": TEKKEN_PATTERN, "num_vocab_tokens": VOCAB - N_SPECIAL, "default_vocab_size": VOCAB,
-                   "default_num_special_tokens": N_SPECIAL, "version": "v15"},
+        "config": {"pattern": TEKKEN_PATTERN, "num_vocab_tokens": words, "default_vocab_size": VOCAB,
+                   "default_num_special_tokens": specials.len(), "version": "v15"},
         "vocab": vocab,
         "special_tokens": specials,
     }))

@@ -1,14 +1,16 @@
 //! `sparkplug convert`.
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{ArgGroup, Args};
 
 /// What only a graft uses, and what only a command that makes an artifact does. clap forgets what a flag `requires` once
 /// that conflicts with another one: each conflict has to be said.
-const GRAFT: [&str; 5] = ["eagle3", "base", "eagle3_fc", "eagle3_taps", "drop_base_cache"];
-const MAKE: [&str; 10] = ["output", "recipe", "shortlist", "shortlist_rows", "threads", "dry_run", "reproducible", "no_verify", "no_q2_screen", "force"];
+const GRAFT: [&str; 6] = ["eagle3", "vision_from", "base", "eagle3_fc", "eagle3_taps", "drop_base_cache"];
+const MAKE: [&str; 11] =
+    ["output", "recipe", "shortlist", "shortlist_rows", "threads", "dry_run", "reproducible", "no_verify", "no_q2_screen", "vision", "force"];
 
 #[derive(Debug, Args)]
+#[command(group = ArgGroup::new("onto_base").args(["eagle3", "vision_from"]))]
 pub struct ConvertArgs {
     /// Checkpoint directory: params.json, tekken.json, consolidated-*.safetensors — or, for a
     /// dense GQA model in Hugging Face's layout, config.json, tekken.json, model-*.safetensors.
@@ -48,6 +50,10 @@ pub struct ConvertArgs {
     pub no_verify: bool,
     #[arg(long)]
     pub no_q2_screen: bool,
+    /// Also write the checkpoint's image encoder, for `serve --vision`: 3.3 GB, in a section of their own that no other
+    /// server reads. Without it the artifact is the one it was.
+    #[arg(long, requires = "from_safetensors")]
+    pub vision: bool,
     /// Replace the output if it exists, once the new artifact has verified.
     #[arg(long)]
     pub force: bool,
@@ -66,11 +72,21 @@ pub struct ConvertArgs {
         long,
         value_name = "FILE.safetensors",
         requires = "base",
-        conflicts_with_all = ["from_safetensors", "drafter", "w25", "shortlist", "shortlist_rows", "recipe", "no_q2_screen", "verify", "inspect"]
+        conflicts_with_all = ["from_safetensors", "drafter", "w25", "shortlist", "shortlist_rows", "recipe", "no_q2_screen", "vision", "verify", "inspect"]
     )]
     pub eagle3: Option<PathBuf>,
-    /// The artifact --eagle3 is grafted onto.
-    #[arg(long, value_name = "FILE.splug", requires = "eagle3")]
+    /// Copy --base and add the image encoder from this directory of SafeTensors, of which nothing else is read. Every
+    /// section of the base keeps its bytes.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "base",
+        conflicts_with_all = ["from_safetensors", "drafter", "w25", "shortlist", "shortlist_rows", "recipe", "no_q2_screen", "vision", "verify", "inspect", "dry_run", "json"],
+        conflicts_with_all = ["eagle3_fc", "eagle3_taps", "drop_base_cache"]
+    )]
+    pub vision_from: Option<PathBuf>,
+    /// The artifact that --eagle3 or --vision-from starts from.
+    #[arg(long, value_name = "FILE.splug", requires = "onto_base")]
     pub base: Option<PathBuf>,
     /// How a 3-tap drafter's mtp_fc_3tap is stored: int4 (as spark.cu v7 loads it), mxfp8 or bf16 [default: int4].
     #[arg(long, value_name = "FORMAT", requires = "eagle3", value_parser = crate::convert::parse_fc)]
@@ -98,12 +114,13 @@ mod tests {
         let commands = [
             ("--inspect a.splug", "json"),
             ("--verify a.splug --from-safetensors ck", "drafter w25"),
-            ("--from-safetensors ck -o b.splug", "drafter w25 shortlist recipe threads dry-run reproducible no-verify no-q2-screen force json"),
+            ("--from-safetensors ck -o b.splug", "drafter w25 shortlist recipe threads dry-run reproducible no-verify no-q2-screen vision force json"),
             (
                 "--from-safetensors ck -o b.splug --dry-run",
-                "drafter w25 shortlist shortlist-rows recipe threads reproducible no-verify no-q2-screen force json",
+                "drafter w25 shortlist shortlist-rows recipe threads reproducible no-verify no-q2-screen vision force json",
             ),
             ("--base a.splug --eagle3 d.st -o b.splug", "eagle3-fc eagle3-taps drop-base-cache threads dry-run reproducible no-verify force json"),
+            ("--base a.splug --vision-from ck -o b.splug", "threads reproducible no-verify force"),
         ];
         let cli = Cli::command();
         for (command, uses) in commands {

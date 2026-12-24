@@ -23,6 +23,7 @@ use std::mem::{offset_of, size_of};
 
 use sparkplug_core::backend::{Backend, Buf, Dev, MemClass};
 use sparkplug_core::error::BackendError;
+use sparkplug_core::numerics::f32_bytes;
 use sparkplug_core::reference::vision::{patch_grid, rope_2d_angle, VisionEncoderConfig, VisionImageInput, VisionStage};
 
 #[cfg(feature = "cuda")]
@@ -125,6 +126,26 @@ impl VisionCall {
             VisionCall::Unfold(_) => "spk_v_unfold",
         }
     }
+
+    /// About how long it takes on a device that does nothing else, in nanoseconds, by the rates of
+    /// docs/P6_VISION_GPU.md §2 and §4: what a pass is cut by. Products read their weights once for all rows, which is
+    /// what a small picture waits for.
+    pub fn nanos(&self) -> u64 {
+        const PRODUCT: u64 = 6_500;
+        const ATTENTION: u64 = 4_600;
+        const WEIGHT_BYTES: u64 = 50;
+        const COPIED_BYTES: u64 = 100;
+        let work = |sides: &[u32]| sides.iter().map(|&n| n as u64).product::<u64>();
+        match self {
+            VisionCall::Linear(a) => {
+                let weights = work(&[a.n, a.k]) * if a.w2 != 0 { 2 } else { 1 };
+                weights * a.rows as u64 / PRODUCT + 2 * weights / WEIGHT_BYTES
+            }
+            VisionCall::Attend(a) => 2 * work(&[a.rows, a.rows, a.heads, a.head_dim]) / ATTENTION,
+            VisionCall::Norm(a) => 8 * work(&[a.rows, a.d]) / COPIED_BYTES,
+            VisionCall::Unfold(a) => 8 * work(&[a.rows, a.cols, a.stride]) / COPIED_BYTES,
+        }
+    }
 }
 
 /// A backend that has the encoder's kernels.
@@ -166,6 +187,10 @@ impl VisionBackend for crate::CudaBackend {
         self.inner.launch_vision(call)
     }
 }
+
+/// How long the encoder may run in the place of a prefill pass, for each row of that pass: about half of what a row takes
+/// in a pass of 1,024.
+pub const NANOS_A_ROW: u64 = 150_000;
 
 /// Tensors and regions start on a line.
 const LINE: u64 = 128;
@@ -274,6 +299,12 @@ pub type SeeStage<'a> = dyn FnMut(VisionStage, &[f32]) + 'a;
 /// One step of a pass: a launch, and the stage whose rows it completes.
 type Step = (VisionCall, Option<(VisionStage, VisionRows)>);
 
+/// A pass that runs piece by piece: from [`VisionEncoder::begin`], by [`VisionEncoder::advance`].
+pub struct VisionPass {
+    steps: std::iter::Peekable<std::vec::IntoIter<Step>>,
+    last: Option<VisionRows>,
+}
+
 /// The encoder with its weights and its scratch on a device.
 pub struct VisionEncoder {
     cfg: VisionEncoderConfig,
@@ -379,6 +410,11 @@ impl VisionEncoder {
         &self.cfg
     }
 
+    /// The patches of the largest picture it has room for.
+    pub fn max_patches(&self) -> usize {
+        self.max_patches
+    }
+
     /// What this encoder holds of the device's memory.
     pub fn memory(&self) -> VisionMemory {
         self.memory
@@ -402,14 +438,35 @@ impl VisionEncoder {
         self.run(b, image, Some(see))
     }
 
-    fn run<B: VisionBackend>(&self, b: &mut B, image: &VisionImageInput, mut see: Option<&mut SeeStage<'_>>) -> Result<VisionRows, BackendError> {
+    /// Writes the pixels of a picture, for a pass that [`VisionEncoder::advance`] runs. Whatever pass was under way is
+    /// lost.
+    pub fn begin<B: VisionBackend>(&self, b: &mut B, image: &VisionImageInput) -> Result<VisionPass, BackendError> {
         let grid = patch_grid(&self.cfg, image).map_err(BackendError::Invalid)?;
         if grid.0 * grid.1 > self.max_patches {
             return Err(BackendError::Invalid(format!("a picture of {} patches for an encoder of {}", grid.0 * grid.1, self.max_patches)));
         }
-        b.write(self.at.wide, &image.chw.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        b.write(self.at.wide, &f32_bytes(&image.chw))?;
+        Ok(VisionPass { steps: self.program(grid).into_iter().peekable(), last: None })
+    }
+
+    /// Enqueues the next launches of a pass: at least one, and no more than take about `nanos` together on a device that
+    /// does nothing else ([`VisionCall::nanos`]). At the end of the pass its rows, as of [`VisionEncoder::encode`].
+    pub fn advance<B: VisionBackend>(&self, b: &mut B, pass: &mut VisionPass, nanos: u64) -> Result<Option<VisionRows>, BackendError> {
+        let mut left = nanos;
+        while let Some((call, stage)) = pass.steps.next() {
+            b.launch_vision(&call)?;
+            pass.last = stage.map(|(_, rows)| rows).or(pass.last);
+            left = left.saturating_sub(call.nanos());
+            if pass.steps.peek().is_some_and(|(next, _)| next.nanos() > left) {
+                return Ok(None);
+            }
+        }
+        Ok(pass.last)
+    }
+
+    fn run<B: VisionBackend>(&self, b: &mut B, image: &VisionImageInput, mut see: Option<&mut SeeStage<'_>>) -> Result<VisionRows, BackendError> {
         let mut last = None;
-        for (call, stage) in self.program(grid) {
+        for (call, stage) in self.begin(b, image)?.steps {
             b.launch_vision(&call)?;
             if let Some((stage, rows)) = stage {
                 if let Some(see) = &mut see {

@@ -315,6 +315,9 @@ RULES = (
     "the schema of `output_config.format` cannot be enforced",
     "at least one tool must have defer_loading=false",
     "Tool reference '.*' not found in available tools",
+    # The tiny model of the tests has no image encoder, and the file describes pictures for a server that has one.
+    "image(_url)? content parts are not served: text only",
+    'is of type "image": the model is served for text only',
 )
 
 
@@ -440,6 +443,7 @@ UNSEEN = {
     "NotReady/oneOf/1": "the process ends with the answers to the requests that failed",
     'StreamError/.*= "rate_limit_error"$': "the machine would have to be short of memory once the answer has begun",
     "MessagesPingEvent|MessagesStreamEvent/oneOf/6$": "the first one comes after 15 s without a token",
+    "prompt_tokens_details/properties/image_tokens$": "the tiny model of the tests has no image encoder",
     '(StreamError/.*|Response/properties/error/.*)(= "invalid_value"|= "invalid_request_error")$': "the tokenizers of the tests have a token for every byte, so no answer comes to an end too early",
 }
 

@@ -1405,6 +1405,15 @@ impl BoundHybrid {
         Ok(())
     }
 
+    /// K01 as a gather: the rows of a picture, each three times to `streams` or once to `plain`.
+    fn picture_rows(&self, sink: &mut dyn Backend, counting: Dev, p: &PictureRows, (streams, plain): (Dev, Dev)) -> Result<(), ArchError> {
+        let d = self.dims.d_model;
+        let table = SpkWeight { dev: p.from, bytes: bf16_rows(p.rows, d), format: TensorFormat::RawBf16 as u32, n: p.rows, k: d, ..Default::default() };
+        let a = SpkEmbedGatherArgs { ctl: self.control.ctl, ids: counting, table, streams, plain, rows: p.rows, d_model: d, ..Default::default() };
+        sink.launch(&KernelCall::EmbedGather(&a))?;
+        Ok(())
+    }
+
     /// The trunk over `pass.rows()` rows, ending with the final readout in `fin`.
     fn trunk(&self, pass: Pass, track_mtp: bool, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
@@ -1424,6 +1433,12 @@ impl BoundHybrid {
             ..Default::default()
         };
         sink.launch(&KernelCall::EmbedGather(&embed))?;
+        if let Pass::Prefill(prefill) = pass {
+            // Over the three rows that K01 wrote for each `[IMG]`.
+            for p in prefill.pictures().trunk {
+                self.picture_rows(sink, prefill.pictures().counting, p, (b.streams + bf16_rows(3 * p.first, dm.d_model), 0))?;
+            }
+        }
         let mut pending: Option<Update> = None;
         let fusion = self.mtp.as_ref().filter(|_| track_mtp).and_then(|m| m.fusion.as_ref());
         for (index, blk) in self.blocks.iter().enumerate() {
@@ -1815,19 +1830,25 @@ impl BoundHybrid {
         } else {
             fin
         };
-        self.mtp_input(m, pass, ids, hidden, sink)?;
+        self.mtp_input(m, pass, first, ids, hidden, sink)?;
         self.mtp_kv(m, pass, at, sink)
     }
 
     /// The drafter's block input (`upd`) for `pass.rows()` rows: the embeddings of the ids at
-    /// `ids` paired with the hidden vectors at `hidden`, through `eagle`.
-    fn mtp_input(&self, m: &MtpW, pass: Pass, ids: Ids, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    /// `ids` paired with the hidden vectors at `hidden`, through `eagle`. Of a prefill, the rows behind which a
+    /// picture's row comes are paired with that one; `first` is as in [`Self::mtp_append`].
+    fn mtp_input(&self, m: &MtpW, pass: Pass, first: u32, ids: Ids, hidden: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, dm) = (&self.bufs, &self.dims);
         let rows = pass.rows();
         // The trunk is done with its wide residual: its three rows per row hold the embeddings and
         // the pair.
         let (emb, pair) = (b.streams, b.streams + bf16_rows(rows, dm.d_model));
         self.embed_plain(sink, ids, self.embed, emb, rows)?;
+        if let Pass::Prefill(run) = pass {
+            for p in run.pictures().drafter.iter().filter(|p| (first..first + rows).contains(&p.first)) {
+                self.picture_rows(sink, run.pictures().counting, p, (0, emb + bf16_rows(p.first - first, dm.d_model)))?;
+            }
+        }
         self.norm_pair(sink, rows, (emb, m.norm_e), (hidden, m.norm_h), pair)?;
         self.linear(sink, pass, m.eagle, pair, b.upd, Epi::None)
     }
@@ -1961,7 +1982,7 @@ impl BoundHybrid {
         let b = &self.bufs;
         for j in 1..n {
             let at = KvAt::FromCtl(j as u64 - 1);
-            self.mtp_input(m, one, self.ctl_field(SpkStepCtl::window_id_offset(j as usize)), b.xa, sink)?;
+            self.mtp_input(m, one, 0, self.ctl_field(SpkStepCtl::window_id_offset(j as usize)), b.xa, sink)?;
             let attention = |sink: &mut dyn Backend| -> Result<(), ArchError> {
                 self.mtp_kv(m, one, at, sink)?;
                 self.mtp_attend(m, one, at, sink)
@@ -2020,6 +2041,10 @@ impl BoundArch for BoundHybrid {
     }
 
     fn packs_prefill(&self) -> bool {
+        true
+    }
+
+    fn takes_pictures(&self) -> bool {
         true
     }
 

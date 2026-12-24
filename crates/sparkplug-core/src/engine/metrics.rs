@@ -29,6 +29,9 @@ pub struct EngineStats {
     pub cached_tokens: u64,
     pub generated_tokens: u64,
     pub prefill_passes: u64,
+    /// Pictures whose pass through the image encoder has ended, and the turns of the engine these passes took.
+    pub pictures_encoded: u64,
+    pub picture_turns: u64,
     pub steps: u64,
     /// Steps of a request whose tokens the host drew: of one that needs its sampler, of one that shared a
     /// program with such a request, and of one that K14 could not serve in that step.

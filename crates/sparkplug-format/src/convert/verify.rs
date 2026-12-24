@@ -393,7 +393,10 @@ fn sample_check(
     }
     // Each source is what the converter would have taken for its tensor, by type and by shape: what follows reads the
     // rows that a tensor of this shape has.
-    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), ck.as_ref())?;
+    let mut planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), ck.as_ref())?;
+    if art.tensors.iter().any(|t| t.role().is_some_and(TensorRole::is_vision)) {
+        planned.extend(super::vision::wanted(params, ck.as_ref())?);
+    }
     let of: HashMap<&str, &Planned> = planned.iter().map(|p| (p.name.as_str(), p)).collect();
     let w25 = match sources.and_then(|s| s.w25.as_ref()) {
         Some(_) if art.recipe() != RecipeId::W25_INT4_MXFP8 => {

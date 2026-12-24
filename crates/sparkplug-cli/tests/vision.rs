@@ -1,0 +1,183 @@
+//! `--vision` through the binary, on the reference backend: the encoder written with a conversion and added to an
+//! artifact, a server that answers about a picture and tells two apart, and what is refused.
+mod common;
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use common::{bin, code, http_post, metric, run, s, stderr, stdout, Server};
+use serde_json::{json, Value};
+use sparkplug_format::fixture::vision::write_checkpoint;
+
+/// Two PNG files of 16 by 16 pixels, which the tiny encoder makes 2 by 2 tokens of.
+const PICTURES: [&str; 2] = [
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHUlEQVR42mNkYGgQZGAgHrEwCDKQBEY1jGoYOhoAYV0CvPeBzIwAAAAASUVORK5CYII=",
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHklEQVR42mP8r8HwnoEExMLAwMlAChjVMKph6GgAADztD+22WTIlAAAAAElFTkSuQmCC",
+];
+
+struct Made {
+    _dir: tempfile::TempDir,
+    /// The model without its encoder, with it, and the first with the encoder added.
+    plain: PathBuf,
+    whole: PathBuf,
+    added: PathBuf,
+}
+
+fn made() -> &'static Made {
+    static M: OnceLock<Made> = OnceLock::new();
+    M.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, encoder) = write_checkpoint(dir.path(), 7).unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let made = Made { plain: at("plain.splug"), whole: at("whole.splug"), added: at("added.splug"), _dir: dir };
+        let convert = |args: &[&str]| {
+            let o = run(&[&["convert"], args, &["--reproducible", "--threads", "2"]].concat());
+            assert_eq!(code(&o), 0, "{}", stderr(&o));
+            stdout(&o)
+        };
+        let from = ["--from-safetensors", s(&paths.checkpoint), "--shortlist", s(&paths.shortlist), "--recipe", "mxfp4"];
+        convert(&[&from[..], &["-o", s(&made.plain)]].concat());
+        convert(&[&from[..], &["-o", s(&made.whole), "--vision"]].concat());
+        let said = convert(&["--base", s(&made.plain), "--vision-from", s(&encoder), "-o", s(&made.added)]);
+        assert!(said.contains("of them the image encoder's") && said.contains("verified: "), "{said}");
+        made
+    })
+}
+
+fn ask(picture: usize) -> String {
+    let url = format!("data:image/png;base64,{}", PICTURES[picture]);
+    let content = json!([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What is this?"}]);
+    json!({"model": "nemochonk-nano", "messages": [{"role": "user", "content": content}], "max_tokens": 16, "temperature": 0,
+           "logprobs": true, "top_logprobs": 2})
+    .to_string()
+}
+
+fn choice(srv: &Server, picture: usize) -> Value {
+    let (status, answer) = http_post(&srv.addr, "/v1/chat/completions", &ask(picture));
+    assert_eq!(status, 200, "{answer}");
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    // Two rows of `[IMG] [IMG]` and what ends a row.
+    assert_eq!(answer["usage"]["prompt_tokens_details"]["image_tokens"], 6, "{answer}");
+    answer["choices"][0].clone()
+}
+
+#[test]
+fn an_encoder_that_was_added_is_the_one_that_is_written_with_the_model() {
+    let m = made();
+    for artifact in [&m.plain, &m.whole, &m.added] {
+        let o = run(&["convert", "--verify", s(artifact)]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+    let [plain, whole, added] = [&m.plain, &m.whole, &m.added].map(|p| std::fs::metadata(p).unwrap().len());
+    assert!(whole > plain && added > plain);
+    // The provenance of the two files differs; what they say about the pictures does not.
+    // With one slot, so that every picture comes to the place of the one before.
+    let serve = |artifact: &PathBuf| {
+        Server::try_start_on(artifact, &["--vision", "--slots", "1", "--max-concurrency", "1"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"))
+    };
+    let (one, other) = (serve(&m.whole), serve(&m.added));
+    let answers = [0, 1].map(|picture| choice(&one, picture));
+    assert_eq!(answers, [0, 1].map(|picture| choice(&other, picture)));
+    assert_ne!(answers[0], answers[1], "two pictures of one size");
+    // The first again, right behind the second in the same place.
+    assert_eq!(choice(&one, 0), answers[0]);
+    let page = one.get("/metrics").1;
+    assert!(metric(&page, "sparkplug_memory_plan_bytes{part=\"vision\"}").unwrap() > 0.0, "{page}");
+    assert_eq!(metric(&page, "sparkplug_pictures_encoded_total"), Some(3.0));
+}
+
+#[test]
+fn a_server_without_the_flag_does_not_know_that_there_is_an_encoder() {
+    let m = made();
+    for artifact in [&m.plain, &m.added] {
+        let srv = Server::try_start_on(artifact, &[]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+        let (status, answer) = http_post(&srv.addr, "/v1/chat/completions", &ask(0));
+        assert_eq!(status, 400);
+        assert!(answer.contains("unsupported_content") && answer.contains("image_url content parts are not served: text only"), "{answer}");
+        let page = srv.get("/metrics").1;
+        assert!(!page.contains("vision") && !page.contains("picture"), "{page}");
+    }
+}
+
+#[test]
+fn vision_without_an_encoder_is_a_wrong_artifact_and_says_what_to_do() {
+    let m = made();
+    let (status, log) = Server::try_start_on(&m.plain, &["--vision"]).err().expect("no server");
+    assert_eq!(status, Some(3), "{log}");
+    assert!(log.contains("--vision-from"), "{log}");
+    let o = run(&["run", s(&m.plain), "--vision", "-p", "hi", "--max-tokens", "1"]);
+    assert_eq!(code(&o), 3, "{}", stderr(&o));
+    // The variable of the environment file is the same switch, and `0` is off.
+    let with = |value: &str| bin().args(["run", s(&m.plain), "-p", "hi", "--max-tokens", "1"]).env("SPARKPLUG_VISION", value).output().unwrap();
+    assert_eq!((code(&with("1")), code(&with("0"))), (3, 0));
+}
+
+#[test]
+fn run_answers_about_a_file_as_the_server_does() {
+    let m = made();
+    let dir = tempfile::tempdir().unwrap();
+    let files = [0, 1].map(|i| {
+        let file = dir.path().join(format!("{i}.png"));
+        std::fs::write(&file, decoded(PICTURES[i])).unwrap();
+        file
+    });
+    let with = |more: &[&str]| run(&[&["run", s(&m.added), "-p", "What is this?", "--max-tokens", "16", "--temperature", "0", "--json"], more].concat());
+    let said = |more: &[&str]| -> Value {
+        let o = with(more);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let srv = Server::try_start_on(&m.added, &["--vision"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+    for (i, file) in files.iter().enumerate() {
+        let v = said(&["--vision", "--image", s(file)]);
+        let (_, answer) = http_post(&srv.addr, "/v1/chat/completions", &ask(i));
+        let served: Value = serde_json::from_str(&answer).unwrap();
+        for count in ["prompt_tokens", "completion_tokens"] {
+            assert_eq!(v["usage"][count], served["usage"][count], "{count} of file {i}");
+        }
+    }
+    assert_ne!(said(&["--vision", "--image", s(&files[0])])["token_ids"], said(&["--vision", "--image", s(&files[1])])["token_ids"]);
+    // Two of them are 6 tokens more.
+    let two = said(&["--vision", "--image", s(&files[0]), "--image", s(&files[1])]);
+    assert_eq!(two["usage"]["prompt_tokens"], json!(said(&["--vision", "--image", s(&files[0])])["usage"]["prompt_tokens"].as_u64().unwrap() + 6));
+
+    std::fs::write(&files[1], b"GIF89a").unwrap();
+    let nowhere = dir.path().join("none.png");
+    for (args, want, says) in [
+        (vec!["--image", s(&files[0])], 2, "--image needs --vision"),
+        (vec!["--vision", "--image", s(&files[1])], 2, "neither a PNG nor a JPEG"),
+        (vec!["--vision", "--image", s(&nowhere)], 6, "none.png"),
+        (vec!["--vision", "--image", s(&files[0]), "--raw"], 2, "--raw"),
+    ] {
+        let o = with(&args);
+        assert_eq!(code(&o), want, "{args:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(says), "{args:?}: {}", stderr(&o));
+    }
+}
+
+/// The bytes of a text in base64.
+fn decoded(text: &str) -> Vec<u8> {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut out, mut bits, mut n) = (vec![], 0u32, 0);
+    for digit in text.bytes().filter_map(|b| DIGITS.iter().position(|&d| d == b)) {
+        (bits, n) = (bits << 6 | digit as u32, n + 6);
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_size_of_a_picture_and_the_memory_go_by_the_flag() {
+    let m = made();
+    // 64 pixels are a token of 8 by 8, and the least there is.
+    let mut srv = Server::try_start_on(&m.whole, &["--vision", "--vision-max-pixels", "64"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+    assert!(srv.line_with("image encoder", Duration::from_secs(1)).is_some(), "{:?}", srv.log);
+    let (status, answer) = http_post(&srv.addr, "/v1/chat/completions", &ask(0));
+    assert_eq!(status, 200, "{answer}");
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["usage"]["prompt_tokens_details"]["image_tokens"], 2, "{answer}");
+}

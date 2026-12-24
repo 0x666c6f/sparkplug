@@ -6,23 +6,43 @@
 //! `[MODEL_SETTINGS]`): a block whose markers are missing is left out, and a user message without
 //! `[INST]` markers is encoded bare.
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::picture::{Picture, PictureSpec};
 use sparkplug_core::tokenizer::Tokenizer;
-use sparkplug_server::template::{ChatRequest, EffortBuilder, MistralV15, Segment, SettingsBuilder};
+use sparkplug_server::template::{ChatRequest, Chunk, Content, EffortBuilder, Message, MistralV15, PicturePart, Segment, SettingsBuilder};
 
 /// Blocks that are dropped whole when the tokenizer lacks one of their markers.
 const BLOCKS: [(&str, &str); 2] = [("[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"), ("[MODEL_SETTINGS]", "[/MODEL_SETTINGS]")];
 
 pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_effort: Option<&str>) -> Vec<TokenId> {
+    lay_out(t, ChatRequest::single_turn(system, user), reasoning_effort, None).0
+}
+
+/// [`render`] with these pictures in front of the text, and where they are in the prompt.
+pub fn render_seen(
+    t: &dyn Tokenizer,
+    system: Option<&str>,
+    user: &str,
+    reasoning_effort: Option<&str>,
+    (pictures, spec): (Vec<PicturePart>, &PictureSpec),
+) -> (Vec<TokenId>, Vec<Picture>) {
+    let mut request = ChatRequest::single_turn(system, user);
+    if let Some(Message::User { content }) = request.messages.last_mut() {
+        *content = Content::Chunks(pictures.into_iter().map(Chunk::Picture).chain([Chunk::Text(user.to_owned())]).collect());
+    }
+    lay_out(t, request, reasoning_effort, Some(spec))
+}
+
+fn lay_out(t: &dyn Tokenizer, request: ChatRequest, reasoning_effort: Option<&str>, spec: Option<&PictureSpec>) -> (Vec<TokenId>, Vec<Picture>) {
     // The effort is the caller's choice (`--reasoning-effort`, where `none` arrives as `None` and
     // means no settings block): it is rendered as given. A server checks a request's effort against
     // the settings builder of the model instead.
     let effort = reasoning_effort.map(|e| EffortBuilder { default: e.to_owned(), values: vec![e.to_owned()] });
     let template = MistralV15::reference(SettingsBuilder { reasoning_effort: effort, json_schema: false });
-    let rendered = template.render(&ChatRequest::single_turn(system, user)).expect("a system prompt and a user message always render");
+    let rendered = template.render(&request).expect("a system prompt and a user message always render");
 
     let has = |name: &str| t.special(name).is_some();
     let inst = has("[INST]") && has("[/INST]");
-    let mut ids = Vec::new();
+    let (mut ids, mut pictures) = (Vec::new(), Vec::new());
     let mut dropped_until: Option<&str> = None;
     for segment in &rendered.segments {
         match segment {
@@ -39,6 +59,12 @@ pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_eff
                     ids.extend(t.special(name));
                 }
             }
+            Segment::Picture(p) => {
+                if let Some(spec) = spec {
+                    pictures.push(Picture { at: ids.len(), image: p.image.clone() });
+                    ids.extend(p.run([spec.image, spec.image_break, spec.image_end]));
+                }
+            }
             Segment::Text(text) => {
                 if dropped_until.is_none() {
                     t.encode(text, &mut ids);
@@ -46,7 +72,7 @@ pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_eff
             }
         }
     }
-    ids
+    (ids, pictures)
 }
 
 /// A later message of the user, for `run -i`: what the template adds for it to the conversation so far.

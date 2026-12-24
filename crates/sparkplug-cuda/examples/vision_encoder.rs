@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! vision_encoder --weights <DIR> --expect <DIR> [--tolerance 5e-4] [<PICTURE>...]
-//! vision_encoder --weights <DIR> --time 448x448,1540x1540 [--runs 10]
+//! vision_encoder --weights <DIR> --time 448x448,1540x1540 [--runs 10] [--turns 1024]
 //! ```
 //!
 //! `--weights` is a checkpoint directory as `convert` reads one. Of it the 276 tensors of
@@ -19,14 +19,16 @@
 //!
 //! `--time` runs seeded pictures of these sizes (height by width, whole tokens of 28 pixels): one pass first, then
 //! `--runs` that are timed from the pixels on the host to the end of the last kernel. The figures are worth something
-//! only while nothing else uses the device, which this program cannot see.
+//! only while nothing else uses the device, which this program cannot see. `--turns` also runs each picture in turns, as
+//! the engine does beside streams that decode: each as long as a prefill pass of so many rows is taken to be
+//! (`NANOS_A_ROW`), with the pixels' copy in the first.
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use sparkplug_core::backend::Backend;
 use sparkplug_core::error::BackendError;
 use sparkplug_core::reference::vision::{VisionEncoderConfig, VisionImageInput, VisionStage};
-use sparkplug_cuda::vision::{VisionEncoder, VisionMemory};
+use sparkplug_cuda::vision::{VisionEncoder, VisionMemory, NANOS_A_ROW};
 use sparkplug_cuda::CudaBackend;
 use sparkplug_format::convert::safetensors::Checkpoint;
 
@@ -152,7 +154,14 @@ fn compare(b: &mut CudaBackend, cfg: &VisionEncoderConfig, weights: &Path, dir: 
     Ok(failures)
 }
 
-fn time(b: &mut CudaBackend, cfg: &VisionEncoderConfig, weights: &Path, sizes: &[(usize, usize)], runs: usize) -> Result<Vec<String>, Failure> {
+fn time(
+    b: &mut CudaBackend,
+    cfg: &VisionEncoderConfig,
+    weights: &Path,
+    sizes: &[(usize, usize)],
+    runs: usize,
+    turn: Option<u64>,
+) -> Result<Vec<String>, Failure> {
     let side = cfg.patch_size;
     let encoder = open(b, weights, cfg, sizes.iter().map(|(h, w)| h / side * (w / side)).max().ok_or("no size to time")?)?;
     let mut failures = vec![];
@@ -179,14 +188,45 @@ fn time(b: &mut CudaBackend, cfg: &VisionEncoderConfig, weights: &Path, sizes: &
         if bits(&first) != bits(&last) || first.iter().any(|v| !v.is_finite()) {
             failures.push(format!("{width} by {height}: two passes differ, or a value is not finite"));
         }
+        let Some(rows) = turn else { continue };
+        let (mut turns, mut whole) = (vec![], vec![]);
+        for _ in 0..runs {
+            let begun = Instant::now();
+            let mut start = begun;
+            let mut pass = encoder.begin(b, &image)?;
+            let done = loop {
+                let done = encoder.advance(b, &mut pass, rows * NANOS_A_ROW)?;
+                b.sync()?;
+                turns.push(start.elapsed().as_secs_f64() * 1e3);
+                start = Instant::now();
+                if let Some(done) = done {
+                    break done;
+                }
+            };
+            whole.push(begun.elapsed().as_secs_f64() * 1e3);
+            if bits(&done.read(b)?) != bits(&first) {
+                failures.push(format!("{width} by {height}: a pass in turns has other bits"));
+            }
+        }
+        turns.sort_by(f64::total_cmp);
+        whole.sort_by(f64::total_cmp);
+        println!(
+            "{width} by {height}: in turns of {rows} rows ({} ms): {} turns, median {:.1} ms, the longest {:.1} ms; a pass {:.1} ms",
+            rows * NANOS_A_ROW / 1_000_000,
+            turns.len() / runs,
+            turns[turns.len() / 2],
+            turns[turns.len() - 1],
+            whole[runs / 2]
+        );
     }
     encoder.close(b);
     Ok(failures)
 }
 
 fn main() -> Result<(), Failure> {
-    let usage = "usage: vision_encoder --weights <DIR> (--expect <DIR> [--tolerance 5e-4] [<PICTURE>...] | --time <HxW,...> [--runs 10])";
+    let usage = "usage: vision_encoder --weights <DIR> (--expect <DIR> [--tolerance 5e-4] [<PICTURE>...] | --time <HxW,...> [--runs 10] [--turns <ROWS>])";
     let (mut weights, mut expect, mut tolerance, mut sizes, mut runs, mut names) = (None, None, 5e-4, vec![], 10usize, vec![]);
+    let mut turn = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -195,6 +235,7 @@ fn main() -> Result<(), Failure> {
             "--expect" => expect = Some(PathBuf::from(value()?)),
             "--tolerance" => tolerance = value()?.parse()?,
             "--runs" => runs = value()?.parse::<usize>()?.max(1),
+            "--turns" => turn = Some(value()?.parse()?),
             "--time" => {
                 for size in value()?.split(',') {
                     let (h, w) = size.split_once('x').ok_or(usage)?;
@@ -224,7 +265,7 @@ fn main() -> Result<(), Failure> {
             }
             compare(&mut b, &cfg, &weights, &dir, &names, tolerance)?
         }
-        None => time(&mut b, &cfg, &weights, &sizes, runs)?,
+        None => time(&mut b, &cfg, &weights, &sizes, runs, turn)?,
     };
     if failures.is_empty() {
         return Ok(());

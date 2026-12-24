@@ -1,0 +1,112 @@
+//! `--vision`: the image encoder of an artifact that has one, opened beside the text model (docs/P6_VISION_GPU.md).
+use clap::Args;
+use sparkplug_core::error::BackendError;
+use sparkplug_core::numerics::bf16_slice_to_f32;
+use sparkplug_core::picture::PictureSpec;
+use sparkplug_core::reference::vision::{VisionEncoderConfig, VisionEncoderWeights};
+use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::weights::{MetaKind, WeightStore, LAYER_GLOBAL};
+use sparkplug_core::Tokenizer;
+use sparkplug_cuda::vision::{ReadTensor, VisionMemory};
+use sparkplug_format::checksum::crc32c;
+use sparkplug_format::convert::vision::{config, roles};
+use sparkplug_format::reader::MmapStore;
+use sparkplug_format::tables::SectionKind;
+
+use crate::cli::boolean;
+use crate::fail::{Fail, Result, INVALID_ARTIFACT};
+
+/// Pixels of the largest picture that is encoded as it comes unless `--vision-max-pixels` says otherwise: 1,036 by
+/// 1,036, which are 1,369 image tokens.
+pub const DEFAULT_MAX_PIXELS: u32 = 1_036 * 1_036;
+
+#[derive(Debug, Clone, Args)]
+pub struct VisionArgs {
+    /// Take pictures in the messages of a request: opens the image encoder of the artifact, which has to have one
+    /// (`sparkplug convert --vision`, or `--vision-from`). About 3.3 GiB of memory more. Without it a request with a
+    /// picture is refused.
+    #[arg(long, env = "SPARKPLUG_VISION", value_parser = boolean())]
+    pub vision: bool,
+    /// With `--vision`: the most pixels of a picture that reach the encoder. A larger one is scaled down, its sides
+    /// alike. The default is 1,036 x 1,036 pixels; 2,371,600 is all the encoder can take. The time a picture takes and
+    /// the scratch memory grow with it.
+    #[arg(long, env = "SPARKPLUG_VISION_MAX_PIXELS", value_name = "PIXELS", default_value_t = DEFAULT_MAX_PIXELS)]
+    pub vision_max_pixels: u32,
+}
+
+impl VisionArgs {
+    /// The encoder that `store` describes and the patches of its largest picture; `None` without `--vision`, or
+    /// without an encoder ([`VisionArgs::check`] refuses that).
+    fn encoder(&self, store: &MmapStore) -> Result<Option<(VisionEncoderConfig, usize)>> {
+        let has = store.artifact().sections.iter().any(|s| s.kind() == Some(SectionKind::Vision));
+        let Some(params) = store.metadata(MetaKind::Params).filter(|_| self.vision && has) else { return Ok(None) };
+        let Some(cfg) = config(params)? else { return Ok(None) };
+        // Whole tokens: the largest picture that is no larger than what was asked for has no part of one.
+        let token = (cfg.patch_size * cfg.spatial_merge_size).pow(2);
+        let side = cfg.max_image_size / (cfg.patch_size * cfg.spatial_merge_size);
+        let tokens = (self.vision_max_pixels as usize / token).clamp(1, side * side);
+        Ok(Some((cfg, tokens * cfg.spatial_merge_size.pow(2))))
+    }
+
+    /// Refuses `--vision` for an artifact without an encoder, or whose tokenizer has other tokens for a picture than the
+    /// encoder's description, before anything is loaded.
+    pub fn check(&self, store: &MmapStore, tokenizer: &dyn Tokenizer) -> Result<()> {
+        if !self.vision {
+            return Ok(());
+        }
+        let Some((cfg, _)) = self.encoder(store)? else {
+            let why = "--vision: this artifact has no image encoder; `sparkplug convert --base <FILE> --vision-from <DIR> -o <FILE>` writes one that has";
+            return Err(Fail::new(INVALID_ARTIFACT, why));
+        };
+        for (name, id) in [("[IMG]", cfg.image_token_id), ("[IMG_BREAK]", cfg.image_break_token_id), ("[IMG_END]", cfg.image_end_token_id)] {
+            if tokenizer.special(name) != Some(id) {
+                return Err(Fail::new(
+                    INVALID_ARTIFACT,
+                    format!("--vision: {name} is token {id} for the image encoder, and {:?} in the tokenizer", tokenizer.special(name)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the encoder takes of the machine's memory: with it the rows of a picture on their way into the prompt, and
+    /// the numbers they are taken by.
+    pub fn memory(&self, store: &MmapStore) -> u64 {
+        let Ok(Some((cfg, max_patches))) = self.encoder(store) else { return 0 };
+        let spec = PictureSpec::of(&cfg, max_patches);
+        VisionMemory::of(&cfg, max_patches).total() + spec.max_tokens as u64 * (2 * spec.width as u64 + 4)
+    }
+
+    /// Opens the encoder with `open`, which asks for the tensors one by one. Each is held against its checksum.
+    pub fn open_on(
+        &self,
+        store: &MmapStore,
+        open: impl FnOnce(&VisionEncoderConfig, usize, &mut ReadTensor<'_>) -> std::result::Result<(), BackendError>,
+    ) -> Result<()> {
+        let Some((cfg, max_patches)) = self.encoder(store)? else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let mut roles = roles(&cfg).into_iter();
+        open(&cfg, max_patches, &mut |name, _| {
+            let (role, layer) = roles.next().ok_or_else(|| BackendError::Invalid(format!("{name}: no role")))?;
+            let tensor = store.tensor(role, (layer != LAYER_GLOBAL).then_some(layer)).map_err(|e| BackendError::Invalid(format!("{name}: {e}")))?;
+            if tensor.desc.name != name || crc32c(tensor.host) != tensor.desc.crc32c {
+                return Err(BackendError::Invalid(format!("{name}: not the tensor that the artifact says it is")));
+            }
+            Ok(tensor.host.to_vec())
+        })?;
+        let spec = PictureSpec::of(&cfg, max_patches);
+        tracing::info!(max_image_tokens = spec.max_tokens, elapsed_s = t.elapsed().as_secs_f64(), "image encoder opened");
+        Ok(())
+    }
+
+    /// The same for the reference backend, which has the encoder in FP32.
+    pub fn open_reference(&self, store: &MmapStore, backend: &mut ReferenceBackend) -> Result<()> {
+        self.open_on(store, |cfg, max_patches, read| {
+            let inventory = cfg.tensor_inventory();
+            let tensors: std::result::Result<Vec<_>, BackendError> = inventory.iter().map(|(name, shape)| Ok(bf16_slice_to_f32(&read(name, shape)?))).collect();
+            let tensors = tensors?;
+            let weights = VisionEncoderWeights::of(cfg, tensors).map_err(BackendError::Invalid)?;
+            backend.open_pictures(*cfg, weights, max_patches)
+        })
+    }
+}

@@ -55,6 +55,7 @@ mod openapi;
 mod outbox;
 mod panics;
 pub mod parser;
+mod pictures;
 mod places;
 pub mod prompt;
 mod response_format;
@@ -262,6 +263,8 @@ impl TokenSource for Engine {
 }
 
 struct Inner {
+    /// `None`: the engine takes no pictures.
+    pictures: Option<pictures::Pictures>,
     engine: Arc<Engine>,
     guard: Arc<Guard>,
     source: Arc<dyn TokenSource>,
@@ -320,7 +323,24 @@ impl AppState {
         let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
         let inbox = inbox::Inbox::new(LARGE_BODIES, cfg.max_body_bytes, cfg.client_timeout);
         let vocabulary = OnceLock::new();
-        AppState(Arc::new(Inner { engine, guard, source, tokenizer, specials, renderer, cfg, started, conn, metrics, inbox, large_bodies, places, vocabulary }))
+        let pictures = info.pictures.map(pictures::Pictures::new);
+        AppState(Arc::new(Inner {
+            pictures,
+            engine,
+            guard,
+            source,
+            tokenizer,
+            specials,
+            renderer,
+            cfg,
+            started,
+            conn,
+            metrics,
+            inbox,
+            large_bodies,
+            places,
+            vocabulary,
+        }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -362,7 +382,8 @@ impl AppState {
     pub(crate) fn limits(&self) -> schema::Limits<'_> {
         let cfg = &self.0.cfg;
         let grammar = cfg.format.as_ref().map(|format| format.grammar);
-        schema::Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size: self.0.engine.info().vocab_size, grammar }
+        let (vocab_size, pictures) = (self.0.engine.info().vocab_size, self.0.pictures.as_ref());
+        schema::Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size, grammar, pictures }
     }
 
     /// The engine's part of a request: a prompt that leaves room for a token, and a budget cut to that room.

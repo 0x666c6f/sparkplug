@@ -17,7 +17,7 @@
 //!   when the writer has answered that its restore points are durable.
 //!
 //! Not every slot has the drafter's KV rows ([`StatePool::drafted`]). Restore points without them are
-//! filed under another name ([`bare`]), where only a request that does not draft looks for one.
+//! filed under another name ([`Filed::bare`]), where only a request that does not draft looks for one.
 //!
 //! Everything else passes straight through: a decode step and a prefill pass do not know that the
 //! SSD prefix cache exists. It can only help. Whatever goes wrong with the drive, `acquire` returns
@@ -29,7 +29,7 @@
 //! come late, from a device that computes wrong things and reports no error. For that there is
 //! [`SsdMonitor::distrust`], which takes back what was written.
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
@@ -42,11 +42,12 @@ use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
+use sparkplug_core::picture::{mark, mark_of, PictureDigest, MARKS_KEPT};
 use sparkplug_core::state::{CachePolicy, CacheRetention, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
 use sparkplug_core::telemetry::RestoreSource;
 
 use crate::format::strip_start;
-use crate::key::{chain, child_key};
+use crate::key::{Name, PictureRun};
 use crate::store::{add, set, staging_strips, WeakSsdPrefixCache};
 use crate::{
     Chunk, Key, Kind, Layout, Namespace, NamespaceBuilder, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdCacheError,
@@ -169,6 +170,7 @@ impl<P: StatePool> SsdStatePool<P> {
             last_request: Instant::now(),
             not_before: Instant::now(),
             refused: None,
+            pictures: Pictures::default(),
             counters: Arc::new(counters),
         };
         Ok(SsdStatePool { inner, ssd: Some(ssd) })
@@ -192,6 +194,13 @@ impl<P: StatePool> SsdStatePool<P> {
 impl<P: StatePool> StatePool for SsdStatePool<P> {
     fn geometry(&self) -> &StateGeometry {
         self.inner.geometry()
+    }
+
+    fn picture(&mut self, id: TokenId, digest: &PictureDigest) {
+        if let Some(ssd) = &mut self.ssd {
+            ssd.pictures.learn(id, digest);
+        }
+        self.inner.picture(id, digest)
     }
 
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
@@ -602,6 +611,7 @@ struct Ssd {
     not_before: Instant,
     /// Since when a slot waits for room.
     refused: Option<Instant>,
+    pictures: Pictures,
     counters: Arc<Counters>,
 }
 
@@ -690,12 +700,14 @@ impl Ssd {
 
     /// The deepest restore point worth reading for a prompt of which `ram` tokens are there, and the name
     /// the prompt goes by where it was found.
-    fn find<'a>(&self, prompt: &'a [TokenId], drafts: bool, ram: Position) -> Option<(Restore, Cow<'a, [TokenId]>)> {
+    fn find<'a>(&self, prompt: &'a [TokenId], drafts: bool, ram: Position) -> Option<(Restore, Filed<'a>)> {
         // The last token of the prompt is always computed: its logits are needed.
         let limit = (prompt.len() as Position).saturating_sub(1);
-        let find = |name: Cow<'a, [TokenId]>| Some((self.cache.find(&name, ram, limit, self.min_gain)?, name));
-        let whole = find(prompt.into());
-        let other = if drafts { None } else { find(bare(prompt.to_vec()).into()) };
+        let find = |filed: Filed<'a>| Some((self.cache.find(filed.name(), ram, limit, self.min_gain)?, filed));
+        let filed = self.pictures.file(prompt.into());
+        let bare = (!drafts).then(|| filed.clone().bare());
+        let whole = find(filed);
+        let other = bare.and_then(find);
         [other, whole].into_iter().flatten().max_by_key(|(found, _)| found.position())
     }
 
@@ -704,7 +716,7 @@ impl Ssd {
     /// and its GDP state was not touched.
     fn restore<P: StatePool>(&mut self, inner: &mut P, prompt: &[TokenId], drafts: bool, lease: &mut SlotLease, backend: &mut dyn Backend) {
         let ram = lease.restored_to;
-        let Some((found, name)) = self.find(prompt, drafts, ram) else { return };
+        let Some((found, filed)) = self.find(prompt, drafts, ram) else { return };
         let deepest = found.position();
         // The rows go into the slot, which has to have memory there: a pool that gives it on demand may have
         // none left, and then the prompt is computed as far as its request gets.
@@ -716,7 +728,7 @@ impl Ssd {
         let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
         let state = view.ring + entry as u64 * self.geometry.recurrent_bytes;
         let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state, start: 0, end: 0 };
-        let at = match found.run(&name, &mut slot) {
+        let at = match found.run(filed.name(), &mut slot) {
             Ok(at) => at,
             Err(error) => {
                 self.device_failed |= matches!(error, RestoreError::Sink(_));
@@ -749,8 +761,8 @@ impl Ssd {
         let limit = (prompt.len() as Position).saturating_sub(1);
         let Some(known) = lease.known.as_mut().filter(|k| k.cached() / grid < limit / grid) else { return };
         let restored = if lease.from == RestoreSource::Ssd { lease.restored_to } else { 0 };
-        let prompt = &prompt[..limit as usize];
-        for held in [self.cache.held(prompt), self.cache.held(&bare(prompt.to_vec()))] {
+        let filed = self.pictures.file(prompt[..limit as usize].into());
+        for held in [self.cache.held(filed.name()), self.cache.held(filed.clone().bare().name())] {
             // A restore point between two grid positions is the end of a prompt that this one contains.
             known.on_ssd(held.there.max(restored), held.goes_on && held.there >= restored, held.lost, held.sure);
         }
@@ -785,7 +797,7 @@ impl Ssd {
         };
         if spill.epoch != self.epoch {
             // A request on another slot may have evicted this one's GDP checkpoints, or all of it.
-            if !spill.is_still_there(inner) {
+            if !spill.is_still_there(inner, &self.pictures) {
                 add(&self.counters.aborted_spills, 1);
                 self.queue.push_front(spill.slot);
                 return self.more();
@@ -900,13 +912,13 @@ impl Ssd {
             held.into_iter().filter(|&(at, kind, _)| kept(at, kind) && self.cache.fits_path(at)).map(|(at, _, dev)| (at, dev)).collect();
         points.sort_unstable();
         let end = points.last()?.0 as usize;
-        let tokens = filed(inner, slot, end)?;
+        let filed = self.pictures.filed(inner, slot, end)?;
         let root = self.cache.root();
-        let keys: Vec<Key> = chain(root, &tokens, grid as usize).collect();
+        let keys: Vec<Key> = filed.name().chain(root, grid as usize).collect();
         let written = self.cache.present(&keys) as Position * grid;
         Some(Spill {
             slot,
-            tokens,
+            filed,
             keys,
             root,
             grid,
@@ -923,23 +935,88 @@ impl Ssd {
     }
 }
 
-/// The name on the drive of a prefix without the drafter's KV rows: its tokens, the first with the top bit
-/// flipped, which no token of a vocabulary has set.
-fn bare(mut tokens: Vec<TokenId>) -> Vec<TokenId> {
-    if let Some(first) = tokens.first_mut() {
-        *first ^= 1 << 31;
-    }
-    tokens
+/// The pictures that the marks in a history stand for. A mark is a number of this process, and the drive outlives it:
+/// there a prefix goes by the digests ([`Name`]).
+#[derive(Default)]
+struct Pictures {
+    known: HashMap<TokenId, PictureDigest>,
+    order: VecDeque<TokenId>,
 }
 
-/// The name of the first `end` tokens of a slot, if it has that many.
-fn filed<P: StatePool>(inner: &P, slot: SlotId, end: usize) -> Option<Vec<TokenId>> {
-    let mut tokens = inner.history(slot);
-    if tokens.len() < end {
-        return None;
+impl Pictures {
+    fn learn(&mut self, id: TokenId, digest: &PictureDigest) {
+        if self.known.insert(id, *digest).is_none() {
+            self.order.push_back(id);
+            if self.order.len() > MARKS_KEPT {
+                self.order.pop_front().map(|oldest| self.known.remove(&oldest));
+            }
+        }
     }
-    tokens.truncate(end);
-    Some(if inner.drafted(slot) < end as Position { bare(tokens) } else { tokens })
+
+    /// What `tokens` are filed under, up to the first picture that nobody knows any more. A text is its tokens.
+    fn file<'a>(&self, mut tokens: Cow<'a, [TokenId]>) -> Filed<'a> {
+        let mut pictures: Vec<PictureRun> = vec![];
+        let Some(first) = tokens.iter().position(|&id| mark_of(id).is_some()) else { return Filed { tokens, pictures } };
+        let mut end = tokens.len();
+        let ids = tokens.to_mut();
+        // The mark before this one, if it is that of its neighbour.
+        let mut before = None;
+        for (at, id) in ids.iter_mut().enumerate().skip(first) {
+            let here = mark_of(*id).map(|_| *id);
+            if let Some(run) = here.filter(|_| here == before).and(pictures.last_mut()) {
+                run.0.end = at + 1;
+            } else if let Some(id) = here {
+                let Some(digest) = self.known.get(&id) else {
+                    end = at;
+                    break;
+                };
+                pictures.push((at..at + 1, *digest));
+            }
+            if let (Some(_), Some((_, digest))) = (here, pictures.last()) {
+                // As much of the digest as an id can hold. The key has all of it.
+                *id = mark(u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]));
+            }
+            before = here;
+        }
+        ids.truncate(end);
+        Filed { tokens, pictures }
+    }
+
+    /// What the first `end` tokens of a slot are filed under, if it has that many.
+    fn filed<P: StatePool>(&self, inner: &P, slot: SlotId, end: usize) -> Option<Filed<'static>> {
+        let mut tokens = inner.history(slot);
+        if tokens.len() < end {
+            return None;
+        }
+        tokens.truncate(end);
+        let filed = self.file(tokens.into());
+        if filed.tokens.len() < end {
+            return None;
+        }
+        Some(if inner.drafted(slot) < end as Position { filed.bare() } else { filed })
+    }
+}
+
+/// What a prefix is filed under: what a [`Name`] borrows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Filed<'a> {
+    tokens: Cow<'a, [TokenId]>,
+    pictures: Vec<PictureRun>,
+}
+
+impl Filed<'_> {
+    fn name(&self) -> Name<'_> {
+        Name::new(&self.tokens, &self.pictures)
+    }
+
+    /// The name on the drive of a prefix without the drafter's KV rows: its tokens, the first with the top bit
+    /// flipped, which no token of a vocabulary has set, nor a mark.
+    fn bare(mut self) -> Self {
+        if let Some(first) = self.tokens.to_mut().first_mut() {
+            *first ^= 1 << 31;
+        }
+        self
+    }
 }
 
 // ---- copies ------------------------------------------------------------------------------------
@@ -1074,9 +1151,9 @@ impl RestoreSink for SlotSink<'_> {
 /// An idle slot on its way to the SSD.
 struct Spill {
     slot: SlotId,
-    /// Its history up to the deepest restore point, as it is filed ([`filed`]).
-    tokens: Vec<TokenId>,
-    /// The prefix key of every grid position of `tokens`.
+    /// Its history up to the deepest restore point, as it is filed ([`Pictures::filed`]).
+    filed: Filed<'static>,
+    /// The prefix key of every grid position of it.
     keys: Vec<Key>,
     root: Key,
     grid: Position,
@@ -1118,14 +1195,14 @@ impl Spill {
         if past == 0 {
             above
         } else {
-            child_key(&above, &self.tokens[(at - past) as usize..at as usize])
+            self.filed.name().link(&above, (at - past) as usize..at as usize)
         }
     }
 
-    fn is_still_there<P: StatePool>(&self, inner: &P) -> bool {
+    fn is_still_there<P: StatePool>(&self, inner: &P, pictures: &Pictures) -> bool {
         let held = inner.checkpoints(self.slot);
         self.points.iter().all(|&(at, dev)| held.iter().any(|c| c.0 == at && c.2 == dev))
-            && filed(inner, self.slot, self.tokens.len()).as_ref() == Some(&self.tokens)
+            && pictures.filed(inner, self.slot, self.filed.tokens.len()).as_ref() == Some(&self.filed)
     }
 
     /// The chunk being filled, if another record of `kind` fits, or a fresh one. `None` while the
@@ -1178,7 +1255,7 @@ impl Spill {
                 let end = (start + grid).min(at);
                 let Some(payload) = chunk.push(Kind::Kv, self.node(end), self.node(start), end) else { break };
                 let (ids, state) = payload.split_at_mut(grid as usize * 4);
-                for (b, t) in ids.chunks_exact_mut(4).zip(&self.tokens[start as usize..end as usize]) {
+                for (b, t) in ids.chunks_exact_mut(4).zip(&self.filed.tokens[start as usize..end as usize]) {
                     b.copy_from_slice(&t.to_le_bytes());
                 }
                 staging.strip_to_record(i, (end - start) as usize, state);

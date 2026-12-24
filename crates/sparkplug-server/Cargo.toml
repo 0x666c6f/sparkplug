@@ -17,6 +17,10 @@ serde_json = { workspace = true }
 socket2 = { workspace = true }
 tracing = { workspace = true }
 futures-core = "0.3"
+base64 = { workspace = true }
+# The two kinds of picture that a request may have.
+png = "0.17"
+zune-jpeg = { version = "0.4", default-features = false, features = ["std", "neon"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "test-util"] }

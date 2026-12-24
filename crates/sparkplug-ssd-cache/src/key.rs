@@ -11,6 +11,18 @@
 //! So a link covers one stride of tokens, or fewer where a prompt ends between two multiples of it.
 //! Its input says how many: the tag, the parent and the ids fill it exactly. Two different
 //! (namespace, prefix) pairs with the same key are therefore a SHA-256 collision at some link.
+//!
+//! What a slot holds behind a picture depends on the picture, which its tokens do not tell. A strip with a
+//! position of a picture therefore has a link of another kind, with the digests of its pictures ([`Name`]):
+//!
+//! ```text
+//! key(P)     = SHA-256("SPKP" ‖ key(G) ‖ le32(P − G) ‖ le32(token[G]) ‖ … ‖ le32(token[P − 1])
+//!                       ‖ for each run of one picture in [G, P): le32(its first position − G) ‖ digest)
+//! ```
+//!
+//! A strip without one has the link it always had.
+use std::ops::Range;
+
 use crate::format::{Kind, Layout, FORMAT_VERSION};
 use crate::sha256::Sha256;
 use crate::SsdCacheError;
@@ -45,11 +57,81 @@ impl std::fmt::Debug for Key {
 
 const NAMESPACE_TAG: &[u8; 4] = b"SPKS";
 const NODE_TAG: &[u8; 4] = b"SPKN";
+const PICTURE_TAG: &[u8; 4] = b"SPKP";
+
+/// Positions in a row that are of one picture, and its digest.
+pub type PictureRun = (Range<usize>, [u8; 32]);
+
+/// What a prefix goes by: its token ids, and the pictures among them. A text is its ids alone, so every slice of
+/// them is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Name<'a> {
+    ids: &'a [u32],
+    /// In order, without overlaps, each as long as it can be.
+    pictures: &'a [PictureRun],
+}
+
+impl<'a> Name<'a> {
+    /// `pictures`: the runs of positions of `ids` that are of a picture, in order. The ids at those positions are the
+    /// caller's to choose, as long as they are the same for the same picture in every process: records hold them.
+    pub fn new(ids: &'a [u32], pictures: &'a [PictureRun]) -> Self {
+        debug_assert!(pictures.iter().all(|(run, _)| run.start < run.end && run.end <= ids.len()));
+        debug_assert!(pictures.windows(2).all(|p| p[0].0.end <= p[1].0.start));
+        Name { ids, pictures }
+    }
+
+    pub fn ids(&self) -> &'a [u32] {
+        self.ids
+    }
+
+    /// The key of the prefix that ends at `at.end`, from the key of the node it hangs from, at `at.start`.
+    pub fn link(&self, parent: &Key, at: Range<usize>) -> Key {
+        let first = self.pictures.partition_point(|(run, _)| run.end <= at.start);
+        let here = self.pictures[first..].iter().take_while(|(run, _)| run.start < at.end);
+        let ids = &self.ids[at.clone()];
+        if here.clone().next().is_none() {
+            return child_key(parent, ids);
+        }
+        let mut h = Sha256::new();
+        h.update(PICTURE_TAG).update(&parent.0).update(&(ids.len() as u32).to_le_bytes());
+        hash_ids(&mut h, ids);
+        for (run, digest) in here {
+            h.update(&((run.start.max(at.start) - at.start) as u32).to_le_bytes()).update(digest);
+        }
+        Key(h.finalize())
+    }
+
+    /// The keys of every whole strip: `key(stride)`, `key(2·stride)`, …
+    pub fn chain(self, root: Key, stride: usize) -> impl Iterator<Item = Key> + 'a {
+        let mut parent = root;
+        (0..self.ids.len() / stride).map(move |strip| {
+            parent = self.link(&parent, strip * stride..(strip + 1) * stride);
+            parent
+        })
+    }
+}
+
+impl<'a> From<&'a [u32]> for Name<'a> {
+    fn from(ids: &'a [u32]) -> Self {
+        Name { ids, pictures: &[] }
+    }
+}
+
+impl<'a> From<&'a Vec<u32>> for Name<'a> {
+    fn from(ids: &'a Vec<u32>) -> Self {
+        Name { ids, pictures: &[] }
+    }
+}
 
 /// `key(P)` from the key of the node it hangs from, at `G`, and the token ids of `[G, P)`.
 pub fn child_key(parent: &Key, tokens: &[u32]) -> Key {
     let mut h = Sha256::new();
     h.update(NODE_TAG).update(&parent.0);
+    hash_ids(&mut h, tokens);
+    Key(h.finalize())
+}
+
+fn hash_ids(h: &mut Sha256, tokens: &[u32]) {
     // 64 ids at a time on the stack: no allocation on the lookup path.
     let mut buf = [0u8; 256];
     for chunk in tokens.chunks(64) {
@@ -58,7 +140,6 @@ pub fn child_key(parent: &Key, tokens: &[u32]) -> Key {
         }
         h.update(&buf[..chunk.len() * 4]);
     }
-    Key(h.finalize())
 }
 
 /// The keys of every whole strip of `tokens`: `key(stride)`, `key(2·stride)`, …
@@ -225,6 +306,45 @@ mod tests {
         }
         assert_eq!(msg.len(), 292);
         assert_eq!(child_key(&parent, &tokens).0, sha256(&msg));
+    }
+
+    #[test]
+    fn a_strip_with_a_picture_has_a_link_that_tells_which() {
+        let parent = Key([0xAB; 32]);
+        let ids: Vec<u32> = (0..64).collect();
+        let (one, other) = ([1u8; 32], [2u8; 32]);
+        let link = |pictures: &[PictureRun], at: Range<usize>| Name::new(&ids, pictures).link(&parent, at);
+        let whole = link(&[(10..14, one), (15..19, one)], 0..64);
+        let mut msg = b"SPKP".to_vec();
+        msg.extend_from_slice(&parent.0);
+        msg.extend_from_slice(&64u32.to_le_bytes());
+        ids.iter().for_each(|t| msg.extend_from_slice(&t.to_le_bytes()));
+        for at in [10u32, 15] {
+            msg.extend_from_slice(&at.to_le_bytes());
+            msg.extend_from_slice(&one);
+        }
+        assert_eq!(whole.0, sha256(&msg));
+        // Another picture, a picture less, one that begins elsewhere, and no picture at all are other prefixes, also
+        // where the ids say nothing about it.
+        let all = [
+            whole,
+            link(&[(10..14, other), (15..19, other)], 0..64),
+            link(&[(10..14, one), (15..19, other)], 0..64),
+            link(&[(10..14, one)], 0..64),
+            link(&[(11..14, one), (15..19, one)], 0..64),
+            link(&[], 0..64),
+        ];
+        let distinct: std::collections::HashSet<Key> = all.into_iter().collect();
+        assert_eq!(distinct.len(), all.len());
+        assert_eq!(all[5], child_key(&parent, &ids), "a text has the link it always had");
+        // Of a picture that goes on past the end of a prefix, or began before it, the part inside counts. So a prefix
+        // has one key, whatever comes after it.
+        let picture = [(10..40, one)];
+        assert_eq!(link(&picture, 0..20), Name::new(&ids[..20], &[(10..20, one)]).link(&parent, 0..20));
+        assert_eq!(link(&picture, 0..10), child_key(&parent, &ids[..10]));
+        assert_eq!(link(&picture, 40..64), child_key(&parent, &ids[40..]));
+        assert_ne!(link(&picture, 32..64), child_key(&parent, &ids[32..]));
+        assert_eq!(Name::from(&ids).chain(parent, 16).collect::<Vec<_>>(), chain(parent, &ids, 16).collect::<Vec<_>>());
     }
 
     #[test]

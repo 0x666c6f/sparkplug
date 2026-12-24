@@ -123,7 +123,7 @@ class Files(Case):
 
     def test_nothing_else_is_there_and_the_readme_names_all(self):
         there = {path.name for path in GOLDEN.iterdir() if not path.name.startswith((".", "__"))}
-        self.assertEqual(there, {*FIXTURES, "manifest.json", "cases.py", "generate.py", "README.md"})
+        self.assertEqual(there, {*FIXTURES, "manifest.json", "cases.py", "generate.py", "pictures.py", "pictures.jsonl", "README.md"})
         self.assertEqual(set(re.findall(r"^\| `([\w.]+)` \|", read(GOLDEN / "README.md"), re.M)), there - {"README.md"})
 
     def test_each_line_is_as_the_generator_writes_it(self):

@@ -263,8 +263,8 @@ impl TokenSource for Guard {
 }
 
 /// What changes whenever the engine gets anywhere; `None` if there is nothing for it to do.
-fn progress(s: &EngineStats) -> Option<[u64; 7]> {
-    (s.active + s.queued > 0).then_some([s.admitted, s.prefill_passes, s.steps, s.generated_tokens, s.completed, s.cancelled, s.failed])
+fn progress(s: &EngineStats) -> Option<[u64; 8]> {
+    (s.active + s.queued > 0).then_some([s.admitted, s.prefill_passes, s.picture_turns, s.steps, s.generated_tokens, s.completed, s.cancelled, s.failed])
 }
 
 /// Passes the events of a generation on: all of them, or up to `end`, which says how it ends then. The engine finds
@@ -683,6 +683,7 @@ mod tests {
         let further = [
             EngineStats { steps: 8, ..busy.clone() },
             EngineStats { prefill_passes: 1, ..busy.clone() },
+            EngineStats { picture_turns: 1, ..busy.clone() },
             EngineStats { admitted: 1, ..busy.clone() },
             EngineStats { cancelled: 1, ..busy.clone() },
         ];

@@ -14,6 +14,9 @@ pub struct RunArgs {
     pub prompt: Option<String>,
     #[arg(long, value_name = "FILE")]
     pub prompt_file: Option<PathBuf>,
+    /// With --vision: a PNG or JPEG file that the message is about. More than one: say it again.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["raw", "interactive"])]
+    pub image: Vec<PathBuf>,
     /// A chat: every line of stdin is a message, after that of -p or --prompt-file if there is one.
     /// /help lists the commands.
     #[arg(short, long, conflicts_with_all = ["raw", "json"])]

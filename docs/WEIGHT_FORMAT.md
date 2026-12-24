@@ -111,7 +111,7 @@ embeddings, then the sparsely read routed experts. The n-gram table comes last: 
 | 16 | 4 | u32 | `header_bytes` | 256 |
 | 20 | 4 | u32 | `endian_tag` | `0x01020304` (reads as `04 03 02 01` on disk) |
 | 24 | 8 | u64 | `file_bytes` | total file size |
-| 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (reserved, 0 in v1); others 0 |
+| 32 | 8 | u64 | `flags` | bit 0 `HAS_MTP`, bit 1 `HAS_Q2_SCREEN`, bit 2 `HAS_TOKTAB`, bit 3 `REPRODUCIBLE`, bit 4 `HAS_VISION` (the image encoder of §4.7 is there); others 0 |
 | 40 | 4 | u32 | `arch_id` | 1 = `nemochonk_nano`; 2 = `dense_gqa` (§4.4); 3 = `qwen4_moe` (§4.6); 0x8000_0001 = `tiny_fixture`, 0x8000_0002 = `tiny_dense`, 0x8000_0003 = `tiny_qwen4` (tests) |
 | 44 | 4 | u32 | `recipe_id` | 1 = `w25-int4-mxfp8`; 2 = `mxfp4`; 3 = `int4` (dense GQA, §4.4); 4 = `int4-fp8`, 5 = `fp8`, 7 = `nvfp4` (Qwen4 MoE, §4.6); 6 = `packed-int4` (Muse-Glimmer, §4.5) |
 | 48 | 8 | u64 | `section_table_offset` | 4,096 |
@@ -175,6 +175,7 @@ own: a writer refuses more. The three alignment fields are at least this version
 | 19 | `EMBED` | token embedding table |
 | 20 | `EXPERTS` | the routed experts of one MoE |
 | 21 | `NGRAM` | the n-gram table of a Qwen4 MoE model (§4.6): the last section, not `HOT` |
+| 22 | `VISION` | the image encoder (§4.7): optional, behind all others, not `HOT` |
 
 ### 3.3 TensorDesc — 128 bytes
 
@@ -225,7 +226,8 @@ converter writes the header last, after the footer and `fsync`.
 A role says *what a tensor is for*; `ModelArch::required_tensors` ([ARCHITECTURE.md](ARCHITECTURE.md) §3.2)
 lists the (role, layer) pairs an architecture needs for a recipe. The table is NemoChonk-Nano's; the
 dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4, and those
-that only Qwen4 MoE has (0x00A0–0x00AE) in §4.6, and those of Muse-Glimmer's drafter (0x00C0–0x00CD) in §4.5. Its
+that only Qwen4 MoE has (0x00A0–0x00AE) in §4.6, those of Muse-Glimmer's drafter (0x00C0–0x00CD) in §4.5, and those of
+the image encoder (0x00E0–0x00EE) in §4.7. Its
 last two rows, `MTP_FC_3TAP` and `MTP_TAPS`, are the EAGLE-3 drafter's (ADR-013): the graft of `sparkplug-eagle3`
 writes them into a finished artifact (`graft::graft`; the command is `sparkplug convert --base FILE.splug --eagle3
 FILE.safetensors`). A conversion from a checkpoint does not write them.
@@ -587,6 +589,37 @@ name and counted.
 The sizes above are planned from the released model's published shapes. Of either recipe's bytes the trunk's experts are
 32,254,197,760, the n-gram table 20,480,458,752 and the draft layer's experts 806,354,944 `[TEST]`. Nobody has converted
 the released weights here.
+
+---
+
+### 4.7 The image encoder (`VISION`, optional)
+
+NemoChonk-Nano's checkpoint has an image encoder of 276 tensors in BF16, 3,339,231,232 bytes `[CKPT]`. An artifact has
+it only if the conversion was asked for it (§8.1), as one section of kind 22, `VISION`, behind every other section and
+marked `OPTIONAL`. The header then has the flag `HAS_VISION`. **An artifact without it has the bytes it always had**, and
+the sections in front of it are the same bytes with it as without. `[TEST]`
+
+Every tensor is `RAW_BF16`, copied from the checkpoint, and named as it is there, in the order of the table: first the
+two of the model, then the nine of each block, then the last four. `d` = 2,048, `i` = 6,144, `t` = 3,072, 30 blocks.
+
+| Value | Role | Per | Shape | Checkpoint source `[CKPT]` |
+|---:|---|---|---|---|
+| 0x00E0 | `VISION_PATCH_CONV` | model | [d, 3, 14, 14] | `vision_encoder.patch_conv.weight` |
+| 0x00E1 | `VISION_LN_PRE` | model | [d] | `vision_encoder.ln_pre.weight` |
+| 0x00E2 | `VISION_ATTN_NORM` | block | [d] | `vision_encoder.transformer.layers.{n}.attention_norm.weight` |
+| 0x00E3–0x00E6 | `VISION_WQ`, `WK`, `WV`, `WO` | block | [d, d] | `….attention.{wq, wk, wv, wo}.weight` |
+| 0x00E7 | `VISION_FFN_NORM` | block | [d] | `….ffn_norm.weight` |
+| 0x00E8–0x00EA | `VISION_W1`, `W2`, `W3` | block | [i, d], [d, i], [i, d] | `….feed_forward.{w1, w2, w3}.weight` |
+| 0x00EB | `VISION_PROJ_NORM` | model | [d] | `pre_mm_projector_norm.weight` |
+| 0x00EC | `VISION_MERGER` | model | [d, 4·d] | `patch_merger.merging_layer.weight` |
+| 0x00ED, 0x00EE | `VISION_ADAPTER_IN`, `_OUT` | model | [t, d], [t, t] | `vision_language_adapter.{w_in, w_out}.weight` |
+
+Its sizes are those of `vision_encoder` in `META_PARAMS`, which every artifact has. The section is there whole or not at
+all: `--verify` refuses one with a tensor missing, and one whose sizes are not those of the parameters.
+
+**A server that does not take pictures never reads it.** No tier makes it resident, it is in no digest but its own and
+`payload_blake3`, and the region that the device reads in place ends where it begins. One that takes them copies it to
+device memory, tensor by tensor, and holds each against its CRC32C.
 
 ---
 
@@ -1268,6 +1301,8 @@ changes in this section:
 | Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it a hybrid's artifact has no draft head and the engine runs it at K = 0, whatever `--mtp-k` says; Qwen4's draft layer then drafts from the whole vocabulary (§4.6). |
 | Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `packed-int4` for Muse-Glimmer's INT4 release, `fp8` or `nvfp4` for Qwen4 MoE, whichever the checkpoint is in, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4), `packed-int4` (Muse-Glimmer only, §4.5), or `fp8`, `nvfp4` or `int4-fp8` (Qwen4 MoE only, §4.6). |
 | EAGLE-3 drafter | `--eagle3 FILE.safetensors` | nothing | Not a source of a conversion: it is grafted onto a finished artifact, `--base FILE.splug`, in the place of its MTP block (§4.1, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.6). |
+
+| Image encoder | `--vision`, or `--vision-from DIR` with `--base` | nothing | `--vision` also writes the encoder of the checkpoint (§4.7). `--base FILE.splug --vision-from DIR -o OUT.splug` copies a finished artifact and puts the encoder of a directory of SafeTensors behind its sections: of the directory only the encoder's tensors and `params.json` are read, and the parameters of the encoder have to be the artifact's. The new file has a `uuid` of its own. |
 
 "Convert from MXFP4" means recipe `mxfp4`: the checkpoint's packed experts are copied unchanged.
 

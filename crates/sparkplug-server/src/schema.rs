@@ -14,6 +14,7 @@ use sparkplug_core::{CacheKey, CachePolicy, CachePriority, CacheRetention, Sampl
 
 use crate::chat::fresh_seed;
 use crate::errors::ApiError;
+use crate::pictures::Pictures;
 use crate::prompt::Conversation;
 use crate::response_format;
 use crate::template::pyjson::{self, ParseError, Value};
@@ -30,6 +31,8 @@ pub struct Limits<'a> {
     pub vocab_size: u32,
     /// The model's chat format, if it has one of its own.
     pub grammar: Option<Grammar>,
+    /// Reads the pictures of messages, if the engine takes any.
+    pub(crate) pictures: Option<&'a Pictures>,
 }
 
 /// The fields every generating endpoint has. `user`, `metadata` and `store` are accepted and have no
@@ -144,6 +147,7 @@ const REPETITION_PENALTY: Range = Range { says: "greater than 0", holds: |p| p >
 pub(crate) fn template_error(param: &str, e: TemplateError) -> ApiError {
     match e.kind {
         ErrorKind::Unsupported => ApiError::unsupported_content(param, e.message),
+        ErrorKind::Busy => ApiError::memory_full(e.message),
         ErrorKind::Unserved => ApiError::unsupported_parameter(param, e.message),
         ErrorKind::Tokenizer => {
             ApiError { param: None, ..ApiError::unsupported_parameter(param, format!("the served model cannot render this request: {}", e.message)) }
@@ -608,7 +612,7 @@ pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Con
         None => return Err(ApiError::invalid_value("messages", "`messages` is required")),
     };
     match limits.grammar {
-        None => mistral(messages, format, body),
+        None => mistral(messages, format, body, limits.pictures),
         Some(grammar) => native(grammar, messages, format, body),
     }
 }
@@ -689,8 +693,8 @@ fn tool_choice(body: &mut Fields, declared: &[&str]) -> Result<ToolChoice, ApiEr
 
 /// A conversation for the template of this crate, read by its request reader. That is given one field
 /// at a time, so that a refusal names its field; the values are moved out of the body, not copied.
-fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields) -> Result<Conversation, ApiError> {
-    let read = |members: Vec<(String, Value)>| template::ChatRequest::from_value(&Value::Object(members));
+fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields, pictures: Option<&Pictures>) -> Result<Conversation, ApiError> {
+    let read = |members: Vec<(String, Value)>| template::ChatRequest::with_pictures(&Value::Object(members), pictures);
     let effort = match body.get("reasoning_effort") {
         None => None,
         Some(e) => Some(
@@ -779,7 +783,7 @@ mod tests {
 
     fn parse_with(body: &str, strict: bool) -> Result<ChatRequest, ApiError> {
         let served = served();
-        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict, vocab_size: 512, grammar: None })
+        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict, vocab_size: 512, grammar: None, pictures: None })
     }
 
     /// What the template of this crate is given.
@@ -865,7 +869,7 @@ mod tests {
         assert_eq!(rejected(parse("[1, 2]")), (400, "invalid_json", None));
         assert_eq!(rejected(parse("")), (400, "invalid_json", None));
         let served = served();
-        let limits = Limits { served: &served, strict: false, vocab_size: 512, grammar: None };
+        let limits = Limits { served: &served, strict: false, vocab_size: 512, grammar: None, pictures: None };
         assert_eq!(rejected(ChatRequest::parse(b"{\"model\": \"\xff\"}", &limits)), (400, "invalid_json", None));
         let deep = format!(r#"{{"model": "spark", "messages": {}{}}}"#, "[".repeat(300), "]".repeat(300));
         assert_eq!(rejected(parse(&deep)), (400, "invalid_json", None));
@@ -1043,7 +1047,7 @@ mod tests {
         }
         // In a format of the model's own the renderer gets it as it is, unless it is nothing to speak of.
         let served = served();
-        let limits = Limits { served: &served, strict: true, vocab_size: 512, grammar: Some(Grammar::Qwen4) };
+        let limits = Limits { served: &served, strict: true, vocab_size: 512, grammar: Some(Grammar::Qwen4), pictures: None };
         let native = |format: &str| {
             let body = format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "response_format": {format}}}"#);
             ChatRequest::parse(body.as_bytes(), &limits)

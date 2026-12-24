@@ -261,8 +261,10 @@ pub enum SecKey {
     Embed,
     /// The routed experts of this block's MoE.
     Experts(u16),
-    /// The n-gram table, which no tier makes resident: last, so that what is resident is one range.
+    /// The n-gram table, which no tier makes resident: behind the others, so that what is resident is one range.
     Ngram,
+    /// The image encoder ([`super::vision`]): behind everything that a server without pictures reads.
+    Vision,
 }
 
 impl SecKey {
@@ -275,6 +277,7 @@ impl SecKey {
             SecKey::Embed => (SectionKind::Embed, 0),
             SecKey::Experts(b) => (SectionKind::Experts, b as u32),
             SecKey::Ngram => (SectionKind::Ngram, 0),
+            SecKey::Vision => (SectionKind::Vision, 0),
         }
     }
 }

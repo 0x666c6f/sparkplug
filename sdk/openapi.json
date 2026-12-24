@@ -979,7 +979,7 @@
     },
     "responses": {
       "BadRequest": {
-        "description": "The request is not valid.\n\n- `invalid_json`: the body is not a JSON object.\n- `invalid_value`: a field has the wrong type or range; `param` names it.\n- `unsupported_parameter`: a field, or a value of it, that this server does not have, such as a keyword of a schema that it cannot enforce. With `--strict-requests` also a field it does not know.\n- `unsupported_content`: an image, audio or file; the model is served for text only.\n- `context_length_exceeded`: the prompt leaves no room for an answer.",
+        "description": "The request is not valid.\n\n- `invalid_json`: the body is not a JSON object.\n- `invalid_value`: a field has the wrong type or range; `param` names it.\n- `unsupported_parameter`: a field, or a value of it, that this server does not have, such as a keyword of a schema that it cannot enforce. With `--strict-requests` also a field it does not know.\n- `unsupported_content`: audio or a file, or a picture that the server does not take: any without `--vision`, and with it one behind a URL, of another kind than PNG and JPEG, or in another place than a message of the user.\n- `context_length_exceeded`: the prompt leaves no room for an answer.",
         "content": {
           "application/json": {
             "schema": {
@@ -1916,6 +1916,64 @@
           }
         }
       },
+      "PicturePart": {
+        "anyOf": [
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "image_url"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "image_url"
+              },
+              "image_url": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "url"
+                    ],
+                    "properties": {
+                      "url": {
+                        "type": "string",
+                        "description": "`data:image/png;base64,…`"
+                      },
+                      "detail": {
+                        "type": "string",
+                        "description": "No effect."
+                      }
+                    }
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "image"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "image"
+              },
+              "image": {
+                "type": "string",
+                "description": "The base64 alone, as Mistral's API has it."
+              }
+            }
+          }
+        ],
+        "description": "A PNG or JPEG file in base64, for a server that runs with `--vision`: 10 MiB at most, and 8 pictures in a request. The server fetches nothing, so any other URL is refused with `unsupported_content`."
+      },
       "ThinkingPart": {
         "type": "object",
         "required": [
@@ -1950,7 +2008,28 @@
             }
           }
         ],
-        "description": "A text, or a list of parts that are one text together. Images, audio and files are refused with `unsupported_content`."
+        "description": "A text, or a list of parts that are one text together. Audio and files are refused with `unsupported_content`, and so are pictures: only a message of the user can have them."
+      },
+      "UserContent": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TextPart"
+                },
+                {
+                  "$ref": "#/components/schemas/PicturePart"
+                }
+              ]
+            }
+          }
+        ],
+        "description": "A text, or a list of texts and pictures. Without `--vision` pictures are refused with `unsupported_content`, as audio and files always are."
       },
       "SystemMessage": {
         "type": "object",
@@ -1983,7 +2062,7 @@
             "const": "user"
           },
           "content": {
-            "$ref": "#/components/schemas/Content"
+            "$ref": "#/components/schemas/UserContent"
           }
         }
       },
@@ -2517,6 +2596,11 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Tokens of the prompt that were in the prefix cache."
+              },
+              "image_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Tokens of the prompt that are pictures. Only there if it has any."
               }
             }
           },
@@ -5738,6 +5822,51 @@
         },
         "description": "A text. One with `citations` is refused."
       },
+      "MessagesImage": {
+        "type": "object",
+        "required": [
+          "type",
+          "source"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "image"
+          },
+          "source": {
+            "type": "object",
+            "required": [
+              "type",
+              "data"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "base64"
+              },
+              "media_type": {
+                "type": "string",
+                "description": "Not looked at: the file says what it is."
+              },
+              "data": {
+                "type": "string",
+                "description": "A PNG or JPEG file in base64, 10 MiB at most."
+              }
+            }
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "A picture, for a server that runs with `--vision`; any other refuses it. One behind a URL is always refused: the server fetches nothing."
+      },
       "MessagesThinking": {
         "type": "object",
         "required": [
@@ -5910,6 +6039,9 @@
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesImage"
                     },
                     {
                       "$ref": "#/components/schemas/MessagesToolResult"

@@ -208,4 +208,6 @@ pub struct EngineArgs {
     pub ram_tier: u64,
     #[command(flatten)]
     pub ssd_cache: sparkplug_ssd_cache::flags::SsdCacheFlags,
+    #[command(flatten)]
+    pub vision: crate::vision::VisionArgs,
 }

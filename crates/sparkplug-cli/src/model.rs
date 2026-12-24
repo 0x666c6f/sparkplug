@@ -333,8 +333,10 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
                 tracing::warn!("--on-demand-kv: the reference backend has its state in host memory, whose pages come when they are written to");
             }
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || Ok(ReferenceBackend::new()))?;
+            e.vision.check(&prep.store, &prep.tokenizer)?;
             checked(&prep.store, &backend)?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            e.vision.open_reference(&store, &mut backend)?;
             Ok(Opened {
                 backend: Box::new(backend),
                 store,
@@ -360,8 +362,10 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
             if let Some(why) = backend.on_demand_kv_refused() {
                 tracing::warn!("--on-demand-kv: this device gives no memory on demand ({why}), so the state is allocated whole");
             }
+            e.vision.check(&prep.store, &prep.tokenizer)?;
             checked(&prep.store, &backend)?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            e.vision.open_on(&store, |cfg, max_patches, read| backend.open_pictures(cfg, max_patches, read))?;
             let handle = p.profile.then(|| backend.profile());
             let tier_reason = if policy == ResidencyPolicy::Auto { "auto: device memory streams fastest on this device" } else { "requested" };
             Ok(Opened {
@@ -384,6 +388,9 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
             }
             // Parity runs keep the memory as M1 measured it: no lock unless asked for.
             let opts = OpenOptions { residency: ResidencyPolicy::Registered, mlock: if mlock == MlockPolicy::On { mlock } else { MlockPolicy::Off }, ..opts };
+            if e.vision.vision {
+                return Err(Fail::new(DEVICE_UNSUPPORTED, "--vision: --backend shadow has no image encoder"));
+            }
             if e.on_demand_kv {
                 tracing::warn!("--on-demand-kv: the shadow's state is pinned host memory that both backends read, and that is allocated whole");
             }
@@ -513,7 +520,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
-        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}{}",
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}{}{}",
         gib(payload),
         gib(load.device_bytes),
         gib(load.pinned_bytes),
@@ -527,6 +534,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         gib(p.checkpoint_budget),
         if e.ram_tier > 0 { format!(" · RAM tier {:.3} GiB", gib(e.ram_tier)) } else { String::new() },
         if plan.ssd_cache > 0 { format!(" · buffers of the SSD cache {:.3} GiB", gib(plan.ssd_cache)) } else { String::new() },
+        if plan.vision > 0 { format!(" · image encoder {:.3} GiB", gib(plan.vision)) } else { String::new() },
         if plan.on_demand > 0 { format!(" · in all {}", plan.sizes()) } else { String::new() },
     );
     let artifact_kind = (art.arch().name(), art.recipe().name().to_string());

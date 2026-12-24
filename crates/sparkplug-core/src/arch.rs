@@ -185,6 +185,28 @@ pub struct PrefillRows {
     pub mtp: bool,
 }
 
+/// Rows of a prefill pass that take a picture's vectors in place of their ids' embeddings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureRows {
+    /// The first of them, counted over the whole pass.
+    pub first: u32,
+    pub rows: u32,
+    /// `[rows, d_model]` in BF16.
+    pub from: Dev,
+}
+
+/// The pictures of a pass (docs/P6_VISION_GPU.md §6.2); none by default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassPictures<'a> {
+    /// The numbers 0, 1, 2, … as u32, at least as many as any [`PictureRows`] has rows: the ids by which K01 takes
+    /// them out of `from`.
+    pub counting: Dev,
+    /// Rows of the trunk's input.
+    pub trunk: &'a [PictureRows],
+    /// Rows whose successor the drafter reads from a picture. Each lies within one prompt of the pass.
+    pub drafter: &'a [PictureRows],
+}
+
 /// A single traversal of the weights. Token ids and activation rows are consecutive in
 /// segment order. Each segment has its own slot record, bitmap and absolute KV positions.
 /// Only the first decode step consumes the final prompt token and produces logits.
@@ -193,6 +215,7 @@ pub struct PrefillPass<'a> {
     prompts: &'a [PrefillRows],
     rows: u32,
     entry: usize,
+    pictures: PassPictures<'a>,
 }
 
 /// Offsets into the packed activations, slot records and checkpoint staging, respectively.
@@ -216,7 +239,16 @@ impl<'a> PrefillPass<'a> {
             return Err(ArchError::Unsupported("empty prefill pass or segment".into()));
         }
         let rows = prompts.iter().try_fold(0u32, |n, p| n.checked_add(p.len)).ok_or_else(|| ArchError::Unsupported("prefill row count overflow".into()))?;
-        Ok(Self { prompts, rows, entry: 0 })
+        Ok(Self { prompts, rows, entry: 0, pictures: PassPictures::default() })
+    }
+
+    /// The same pass with rows of pictures in it. Only for a program that [takes them](BoundArch::takes_pictures).
+    pub fn with_pictures(self, pictures: PassPictures<'a>) -> Self {
+        Self { pictures, ..self }
+    }
+
+    pub fn pictures(self) -> PassPictures<'a> {
+        self.pictures
     }
 
     pub fn rows(self) -> u32 {
@@ -229,12 +261,12 @@ impl<'a> PrefillPass<'a> {
 
     /// Consecutive segments that track the drafter share its projections too. Each
     /// run uses scratch from row zero and the original slot records. The returned
-    /// offset selects its hidden rows and successor ids in the parent pass.
+    /// offset selects its hidden rows, successor ids and drafter's picture rows in the parent pass.
     pub fn mtp_runs(self) -> impl Iterator<Item = (u32, Self)> + 'a {
         let (mut first, mut entry) = (0, self.entry);
         self.prompts.chunk_by(|a, b| a.mtp == b.mtp).filter_map(move |prompts| {
             let rows = prompts.iter().map(|p| p.len).sum::<u32>();
-            let run = Self { prompts, rows, entry };
+            let run = Self { prompts, rows, entry, pictures: PassPictures { trunk: &[], ..self.pictures } };
             let offset = first;
             first += rows;
             entry += prompts.len();
@@ -498,6 +530,10 @@ pub trait BoundArch: Send {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// Only programs that isolate every segment in their stateful kernels opt in.
     fn packs_prefill(&self) -> bool {
+        false
+    }
+    /// Whether a prefill pass puts the rows of [`PrefillPass::pictures`] where they belong.
+    fn takes_pictures(&self) -> bool {
         false
     }
     fn emit_prefill_pass(&self, pass: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError> {

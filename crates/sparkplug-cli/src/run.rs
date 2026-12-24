@@ -2,13 +2,16 @@
 //! `run -i` shares with it.
 use std::fmt;
 use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Timings, Usage};
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::picture::PictureSpec;
 use sparkplug_core::tokenizer::{StreamDecoder, Tokenizer};
 use sparkplug_core::{EngineError, SamplingParams};
+use sparkplug_server::template::{read_picture, PicturePart};
 
 use crate::chat_format::specials;
 use crate::cli::{ReasoningEffort, RunArgs};
@@ -174,12 +177,25 @@ pub fn for_a_terminal(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
+/// The files of `--image`.
+fn pictures(a: &RunArgs, spec: &PictureSpec) -> Result<Vec<PicturePart>> {
+    let read = |path: &PathBuf| {
+        let file = std::fs::read(path).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;
+        read_picture(*spec, &file).map_err(|e| Fail::usage(format!("{}: {}", path.display(), e.message)))
+    };
+    a.image.iter().map(read).collect()
+}
+
 /// Has the model answer `text`, and prints the answer: as it comes, or with `--json` when it is whole.
 fn answer(m: &Loaded, a: &RunArgs, text: &str) -> Result<()> {
     let t: &dyn Tokenizer = &m.tokenizer;
-    let prompt = if a.raw { crate::chat::raw(t, text) } else { crate::chat::render(t, a.system.as_deref(), text, effort(a)) };
+    let (prompt, pictures) = match &m.engine.info().pictures {
+        _ if a.raw => (crate::chat::raw(t, text), vec![]),
+        Some(spec) if !a.image.is_empty() => crate::chat::render_seen(t, a.system.as_deref(), text, effort(a), (pictures(a, spec)?, spec)),
+        _ => (crate::chat::render(t, a.system.as_deref(), text, effort(a)), vec![]),
+    };
     let stop_token_ids = specials(m.engine.info().eos, m.artifact(), t).ends.into_iter().collect();
-    let req = GenerateRequest { sampling: sampling(a, 0), stop_token_ids, ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
+    let req = GenerateRequest { pictures, sampling: sampling(a, 0), stop_token_ids, ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
     let terminal = std::io::stdout().is_terminal();
     let show = |text: &str| match terminal {
         _ if a.json => Ok(()),
@@ -208,6 +224,9 @@ pub fn run(a: RunArgs, colour: bool) -> Result<u8> {
         (None, Some(f)) => Some(std::fs::read_to_string(f).map_err(|e| Fail::new(IO, format!("{}: {e}", f.display())))?),
         (None, None) => None,
     };
+    if !a.image.is_empty() && !a.engine.vision.vision {
+        return Err(Fail::usage("--image needs --vision, and an artifact that has the image encoder"));
+    }
     if a.interactive {
         return crate::interactive::run(&a, given, colour);
     }

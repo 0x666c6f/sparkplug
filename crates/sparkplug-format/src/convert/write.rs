@@ -265,7 +265,7 @@ fn hash_range(file: &File, path: &Path, off: u64, len: u64) -> Result<[u8; 32], 
 /// The length of a file and its BLAKE3 in hexadecimal digits.
 type Digest = (u64, String);
 
-fn hash_file(path: &Path) -> Result<Digest, FormatError> {
+pub(super) fn hash_file(path: &Path) -> Result<Digest, FormatError> {
     let f = File::open(path).map_err(io(path))?;
     let len = f.metadata().map_err(io(path))?.len();
     Ok((len, hex(&hash_range(&f, path, 0, len)?)))
@@ -382,6 +382,7 @@ pub(crate) fn section_flags(key: SecKey) -> u32 {
         SecKey::Trunk | SecKey::Head => SECTION_HOT,
         SecKey::Mtp => SECTION_HOT | SECTION_OPTIONAL,
         SecKey::Embed | SecKey::Experts(_) | SecKey::Ngram => 0,
+        SecKey::Vision => SECTION_OPTIONAL,
     }
 }
 
@@ -591,6 +592,9 @@ fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], f
     }
     if plan.tensors.iter().any(|t| t.src == Src::Q2Codes) {
         flags |= FLAG_HAS_Q2_SCREEN;
+    }
+    if plan.tensors.iter().any(|t| t.section == SecKey::Vision) {
+        flags |= FLAG_HAS_VISION;
     }
     if opts.reproducible {
         flags |= FLAG_REPRODUCIBLE;

@@ -190,10 +190,12 @@ impl Name {
             | b"instructions" | b"reasoning" | b"refusal" | b"delta" | b"logprobs" => Name::Text,
             // What an answer is expected to say, and how many of the drafts that were made of it.
             b"prediction" => Name::Tokens,
-            b"text" | b"calls" | b"ids" => {
+            // Which ones a request shows, and how many were read.
+            b"pictures" => Name::Tokens,
+            b"text" | b"calls" | b"ids" | b"url" => {
                 let mut buf = [0; 16];
                 match (last_word(rest, &mut buf).0, word) {
-                    (b"tool", b"calls") | (b"token", b"ids") | (b"reasoning" | b"summary", b"text") => Name::Tokens,
+                    (b"tool", b"calls") | (b"token", b"ids") | (b"reasoning" | b"summary", b"text") | (b"image", b"url") => Name::Tokens,
                     (b"input" | b"output" | b"prompt" | b"completion" | b"generated", b"text" | b"ids") => Name::Tokens,
                     _ => Name::Nothing,
                 }

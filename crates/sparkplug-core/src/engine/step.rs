@@ -36,6 +36,7 @@ use super::fault::{faulted, numeric_fault, too_many, Faults};
 use super::fifo::{Next, Queued};
 use super::host::{Asked, Drawing, Drawn, HostHead, Path};
 use super::k::{KRule, Need};
+use super::pictures::Desk;
 use super::prefill::Turns;
 use super::window::Drafting;
 use super::*;
@@ -44,6 +45,7 @@ use crate::arch::{
 };
 use crate::backend::{Backend, Dev, GraphCapture, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
+use crate::picture::unmarked;
 use crate::profile::ResolvedProfile;
 use crate::sampled_drafts::{self, Coupled, Records};
 use crate::sampler::{verify_commit, Sampler, SamplerSite};
@@ -117,6 +119,8 @@ pub(super) struct Runner {
     packed_scales: PackedScales,
     /// The numeric faults of the last while: too many end the engine.
     faults: Faults,
+    /// `None` without an image encoder.
+    pub(super) desk: Option<Desk>,
     // Keeps adopted weight memory alive for as long as the backend may read it.
     pub(super) _weights: Arc<dyn WeightStore>,
 }
@@ -551,6 +555,11 @@ impl Runner {
         let moe_blocks = weights.tensors().iter().filter(|t| t.role() == Some(TensorRole::MoeGate) && t.layer < spec.n_blocks).count() as u64;
         let mut bound = arch.bind(weights.as_ref(), &scratch, weights.recipe())?;
         let outputs = bound.outputs();
+        let desk = match backend.pictures() {
+            Some(_) if !bound.takes_pictures() => return Err(EngineError::Config(format!("{} takes no pictures", spec.name))),
+            Some(pictures) => Some(Desk::open(pictures, &spec, backend.as_mut())?),
+            None => None,
+        };
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
         // So does the screened head: without them a device runs the full one.
         let head_screen = backend.caps().head_screen;
@@ -624,6 +633,7 @@ impl Runner {
             bytes: vec![],
             packed_scales,
             faults: Faults::default(),
+            desk,
             _weights: weights,
         })
     }
@@ -887,12 +897,14 @@ impl Runner {
             }
         }
         self.wake(sh, active)?;
-        let read = self.read_prompts(sh, active)?;
+        let encoded = self.encode_pictures(sh, active)?;
+        // A stream waits for one of the two, never for both.
+        let read = !(encoded && active.iter().any(|a| a.phase == Phase::Decode)) && self.read_prompts(sh, active)?;
         // Who waited for a prefix that was read in this round has a slot now, and may decode at once.
         self.wake(sh, active)?;
         let stepped = self.step_streams(sh, active)?;
         self.publish_positions(sh, active);
-        if !stepped && !read && !active.is_empty() {
+        if !stepped && !read && !encoded && !active.is_empty() {
             // Only streams whose clients do not read.
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -976,7 +988,11 @@ impl Runner {
         if a.drafting.takes_host_drafts() {
             a.drafting.host = self.drafters.pop();
             if let Some(h) = a.drafting.host.as_mut() {
-                h.begin(&a.q.req.prompt);
+                match &self.desk {
+                    // What it drafts goes to the device: tokens, no marks.
+                    Some(desk) if !a.q.req.pictures.is_empty() => h.begin(&a.q.req.prompt.iter().map(|&t| unmarked(t, desk.spec.image)).collect::<Vec<_>>()),
+                    _ => h.begin(&a.q.req.prompt),
+                }
                 if !a.q.req.prediction.is_empty() {
                     h.predict(&a.q.req.prediction);
                 }
@@ -1471,7 +1487,7 @@ impl Runner {
     /// Ends a request whose logits were not numbers. That can have begun in any row it has computed, so nobody goes on
     /// from one of them: its slot is cleared, and so is whatever was copied out of it ([`Outcome::Faulted`]). Returns
     /// whether there have been too many of these lately ([`Faults`]).
-    fn isolate(&mut self, sh: &Shared, mut a: Active) -> bool {
+    pub(super) fn isolate(&mut self, sh: &Shared, mut a: Active) -> bool {
         self.vacate(sh, &mut a, Outcome::Faulted);
         sh.count_numeric_fault();
         self.fail(sh, &a, &numeric_fault());

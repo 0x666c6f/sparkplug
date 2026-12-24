@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::format::{manifest_file_name, segment_file_name, DEL_BYTES, EMPTY_FRAME_BYTES, MARKER_FILE, PUT_BYTES, TMP_SUFFIX, TOUCH_BYTES};
-use crate::key::{chain, key_of};
+use crate::key::{chain, child_key, key_of};
 use crate::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
 use crate::testing::{audit, exact, exact_up_to, fill_node, prompt, restore, spill, Collected};
 use crate::vfs::{OpenOpts, Vfs};

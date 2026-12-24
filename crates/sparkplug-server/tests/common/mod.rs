@@ -19,9 +19,14 @@ use sparkplug_core::engine::{
     Timings,
 };
 use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::numerics::bf16_slice_to_f32;
+use sparkplug_core::reference::vision::VisionEncoderWeights;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::{scripted_generation, AfterLaunch, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
+use sparkplug_core::weights::{WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, RetentionLimits, Tokenizer};
+use sparkplug_format::convert::vision::roles;
+use sparkplug_format::fixture::vision;
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::template::{Rendered, Segment};
 use sparkplug_server::{router, AppState, ChatFormat, Grammar, Guard, ServerConfig, TokenSource};
@@ -37,7 +42,29 @@ pub fn artifact() -> &'static [u8] {
     })
 }
 
+/// [`artifact`] with an image encoder, and the three tokens of a picture in its tokenizer.
+pub fn artifact_with_vision() -> &'static [u8] {
+    static A: OnceLock<Vec<u8>> = OnceLock::new();
+    A.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = vision::build_artifact(dir.path(), 7, true).unwrap();
+        std::fs::read(r.output).unwrap()
+    })
+}
+
+/// Opens the image encoder of [`artifact_with_vision`] for pictures of up to `max_patches` patches.
+fn open_pictures(store: &MemStore, reference: &mut ReferenceBackend, max_patches: usize) {
+    let tensors = roles(&vision::config()).into_iter().map(|(role, layer)| {
+        let layer = (layer != LAYER_GLOBAL).then_some(layer);
+        bf16_slice_to_f32(store.tensor(role, layer).unwrap().host)
+    });
+    let encoder = VisionEncoderWeights::of(&vision::config(), tensors.collect()).unwrap();
+    reference.open_pictures(vision::config(), encoder, max_patches).unwrap();
+}
+
 pub struct EngineOptions {
+    /// The model with its image encoder, open for so many patches a picture: four are a token.
+    pub pictures: Option<usize>,
     pub slots: u32,
     pub max_context: u32,
     pub max_concurrency: u32,
@@ -58,6 +85,7 @@ pub struct EngineOptions {
 impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions {
+            pictures: None,
             slots: 2,
             max_context: 1024,
             max_concurrency: 2,
@@ -103,10 +131,13 @@ pub fn no_numbers(mut whose: impl FnMut(&SpkStepCtl) -> bool + Send + 'static) -
 
 /// A tiny-fixture engine on the reference backend, its tokenizer, and the gate of `pause_on`.
 pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
-    let store = Arc::new(MemStore::from_bytes(artifact()).unwrap());
+    let store = Arc::new(MemStore::from_bytes(if o.pictures.is_some() { artifact_with_vision() } else { artifact() }).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let mut reference = ReferenceBackend::new();
+    if let Some(max_patches) = o.pictures {
+        open_pictures(&store, &mut reference, max_patches);
+    }
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: 8 << 20, turn_keep: 4 };
     let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference).unwrap().with_retention(o.retention);
     let mut backend = InterposedBackend::new(reference);
@@ -341,8 +372,18 @@ pub fn scripted(cfg: ServerConfig) -> Rig {
 
 /// [`scripted`] with a choice of the engine behind it, whose health the server reports.
 pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
+    let names = names(&o);
     let (engine, tok, gate) = engine(o);
-    with_script(cfg, engine, tok, gate, &sparkplug_format::fixture::SPECIALS)
+    with_script(cfg, engine, tok, gate, names)
+}
+
+/// The control tokens of the fixture by id.
+fn names(o: &EngineOptions) -> &'static [&'static str] {
+    if o.pictures.is_some() {
+        &vision::VISION_SPECIALS
+    } else {
+        &sparkplug_format::fixture::SPECIALS
+    }
 }
 
 /// [`scripted_over`] with this tokenizer, whose control tokens are `names` by id.
@@ -487,11 +528,11 @@ pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
 /// [`real`] with a say in what stands between the server and the engine.
 pub fn guarded(cfg: ServerConfig, o: EngineOptions, with: impl FnOnce(Guard) -> Guard) -> Rig {
     let cfg = ServerConfig { max_concurrency: o.max_concurrency, ..cfg };
+    let names = names(&o);
     let (engine, tok, gate) = engine(o);
     let info = engine.info();
     let state = AppState::guarded(Arc::new(with(Guard::new(engine.clone()))), Arc::new(tok.clone()), cfg);
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
-    let names = &sparkplug_format::fixture::SPECIALS;
     Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate, names }
 }
 

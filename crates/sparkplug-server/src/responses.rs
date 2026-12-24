@@ -16,7 +16,7 @@ use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
 use crate::prompt::Prompt;
 use crate::response_format::{hold, is_held};
-use crate::schema::{article, conversation, unanswered, Common, Fields, NATIVE_FIELDS};
+use crate::schema::{article, conversation, unanswered, Common, Fields, Limits, NATIVE_FIELDS};
 use crate::template::is_media;
 use crate::template::pyjson::Value;
 use crate::AppState;
@@ -793,7 +793,8 @@ fn shortest(x: f32) -> Json {
 }
 
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
-    let limits = s.limits();
+    // This endpoint has no pictures.
+    let limits = Limits { pictures: None, ..s.limits() };
     let mut body = Fields::read(body)?;
     let common = Common::read(&body, &limits, &[RESPONSE_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
     // What it takes is always said; the field only has to be what it should be.
@@ -832,7 +833,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
-    let Prompt { tokens, start, markup } = rendered;
+    let Prompt { tokens, start, markup, .. } = rendered;
 
     let generate = GenerateRequest { constraint, ..s.generate(tokens, budget, logprobs, &common) };
     let p = &generate.sampling;

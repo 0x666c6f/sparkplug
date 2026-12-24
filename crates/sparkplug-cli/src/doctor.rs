@@ -425,6 +425,7 @@ fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, chunk: u64) -
 fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64) -> String {
     let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
     let ssd_cache = if plan.ssd_cache > 0 { format!(", buffers of the SSD cache {}", size(plan.ssd_cache)) } else { String::new() };
+    let vision = if plan.vision > 0 { format!(", image encoder {}", size(plan.vision)) } else { String::new() };
     let (at_start, on_demand) = match plan.on_demand {
         0 => (String::new(), String::new()),
         late => (
@@ -433,7 +434,7 @@ fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64
         ),
     };
     format!(
-        "{} needed{at_start} (weights {}, {slots} slots of {max_context} tokens {}{on_demand}, checkpoints {}{ram_tier}{ssd_cache}, scratch {}) and {} to stay free, {} available",
+        "{} needed{at_start} (weights {}, {slots} slots of {max_context} tokens {}{on_demand}, checkpoints {}{ram_tier}{ssd_cache}, scratch {}{vision}) and {} to stay free, {} available",
         size(plan.committed()),
         size(plan.weights),
         size(plan.slots),
@@ -867,8 +868,17 @@ mod tests {
     /// latter alone.
     #[test]
     fn memory_on_demand_is_named_as_reserved_and_as_taken() {
-        let whole =
-            Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 0, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: false };
+        let whole = Plan {
+            weights: 30 * GIB,
+            slots: 25 * GIB,
+            on_demand: 0,
+            checkpoints: 4 * GIB,
+            ram_tier: 0,
+            ssd_cache: 0,
+            scratch: GIB,
+            vision: 0,
+            comes_with_use: false,
+        };
         assert_eq!(
             needs(&whole, 8, 131_072, 2 * GIB, 100 * GIB),
             "60.00 GiB needed (weights 30.00 GiB, 8 slots of 131072 tokens 25.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB to stay free, \

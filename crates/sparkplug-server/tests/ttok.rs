@@ -135,6 +135,7 @@ fn layout(rendered: &Rendered) -> Vec<(bool, String)> {
     let pair = |s: &Segment| match s {
         Segment::Special(name) => (true, (*name).to_owned()),
         Segment::Text(text) => (false, text.clone()),
+        Segment::Picture(_) => panic!("a picture in a corpus of texts"),
     };
     rendered.segments.iter().map(pair).collect()
 }

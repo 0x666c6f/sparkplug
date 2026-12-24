@@ -11,6 +11,7 @@ use crate::backend_v3::{V3Call, V3Op};
 use crate::engine::{Event, Generation};
 use crate::error::{BackendError, StateError};
 use crate::ids::{Position, RequestId, SlotId, TokenId};
+use crate::picture::{PictureDigest, PictureInput, PictureSpec};
 use crate::reference::ReferenceBackend;
 use crate::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
 use crate::tree::TreeCall;
@@ -267,6 +268,15 @@ impl Backend for SharedBackend {
     fn has_tree_kernels(&self) -> bool {
         true
     }
+    fn pictures(&self) -> Option<PictureSpec> {
+        self.0.lock().unwrap().pictures()
+    }
+    fn encode_picture(&mut self, picture: &PictureInput) -> Result<(), BackendError> {
+        self.0.lock().unwrap().encode_picture(picture)
+    }
+    fn encode_more(&mut self, rows: u32) -> Result<Option<Dev>, BackendError> {
+        self.0.lock().unwrap().encode_more(rows)
+    }
     fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
         self.0.lock().unwrap().launch_tree(call)
     }
@@ -415,6 +425,15 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn prefill_fp8(&mut self, scratch: Dev, bytes: u64) -> Result<bool, BackendError> {
         self.inner.prefill_fp8(scratch, bytes)
+    }
+    fn pictures(&self) -> Option<PictureSpec> {
+        self.inner.pictures()
+    }
+    fn encode_picture(&mut self, picture: &PictureInput) -> Result<(), BackendError> {
+        self.inner.encode_picture(picture)
+    }
+    fn encode_more(&mut self, rows: u32) -> Result<Option<Dev>, BackendError> {
+        self.inner.encode_more(rows)
     }
     fn has_dense_kernels(&self) -> bool {
         self.inner.has_dense_kernels()
@@ -700,6 +719,15 @@ impl<B: Backend> Backend for DemandBackend<B> {
     fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
         self.inner.s2_pack(experts, image, install)
     }
+    fn pictures(&self) -> Option<PictureSpec> {
+        self.inner.pictures()
+    }
+    fn encode_picture(&mut self, picture: &PictureInput) -> Result<(), BackendError> {
+        self.inner.encode_picture(picture)
+    }
+    fn encode_more(&mut self, rows: u32) -> Result<Option<Dev>, BackendError> {
+        self.inner.encode_more(rows)
+    }
     fn has_dense_kernels(&self) -> bool {
         self.inner.has_dense_kernels()
     }
@@ -755,6 +783,9 @@ impl<P: StatePool> Clone for SharedPool<P> {
 impl<P: StatePool> StatePool for SharedPool<P> {
     fn geometry(&self) -> &StateGeometry {
         &self.geom
+    }
+    fn picture(&mut self, id: TokenId, digest: &PictureDigest) {
+        self.inner.lock().unwrap().picture(id, digest)
     }
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         self.inner.lock().unwrap().acquire_for(prompt, policy, drafts, sink)
@@ -897,6 +928,9 @@ impl PageTabledPool {
 impl StatePool for PageTabledPool {
     fn geometry(&self) -> &StateGeometry {
         self.inner.geometry()
+    }
+    fn picture(&mut self, id: TokenId, digest: &PictureDigest) {
+        self.inner.picture(id, digest)
     }
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         self.inner.acquire_for(prompt, policy, drafts, sink)

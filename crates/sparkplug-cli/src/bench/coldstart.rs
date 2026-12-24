@@ -74,6 +74,8 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         e.cpu_affinity.to_string(),
         "--ram-tier".into(),
         e.ram_tier.to_string(),
+        "--vision-max-pixels".into(),
+        e.vision.vision_max_pixels.to_string(),
     ];
     if let Some(dir) = &e.ssd_cache.dir {
         v.extend(["--ssd-cache".into(), dir.display().to_string(), "--ssd-cache-budget".into(), e.ssd_cache.budget.to_string()]);
@@ -89,6 +91,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         (e.serial_start, "--serial-start"),
         (e.expert_ring, "--expert-ring"),
         (e.on_demand_kv, "--on-demand-kv"),
+        (e.vision.vision, "--vision"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.packed_scales, "--packed-scales"),
         (e.no_head_screen, "--no-head-screen"),
@@ -512,7 +515,7 @@ mod tests {
                      --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
                      --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --step-batch 2 \
                      --mtp-full-batch 3 --expert-ring --on-demand-kv --prefill-fp8 gdp.wqkv_gate,mlp.w2 --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
-                     --ssd-cache-budget 2MiB";
+                     --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000";
         let given: Vec<&str> = given.split_whitespace().collect();
         let cli = Cli::command();
         let flags = |command: &str| cli.find_subcommand(command).unwrap().get_arguments().filter_map(|a| a.get_long()).collect::<BTreeSet<_>>();

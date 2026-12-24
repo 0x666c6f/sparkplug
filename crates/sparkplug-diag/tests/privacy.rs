@@ -3,10 +3,12 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use common::{computed_ms, meta, part, Random};
 use serde_json::{json, Value};
 use sparkplug_core::engine::GenerateRequest;
+use sparkplug_core::picture::{Picture, PictureInput};
 use sparkplug_core::telemetry::{Span, SpanKind, Telemetry};
 use sparkplug_diag::{host_parts, read, write, Part, Reason, Redactor};
 
@@ -177,7 +179,15 @@ fn the_words_of_a_request_go_however_they_are_printed() {
     let one_line = format!("refused {request:?}");
     assert_eq!(clean(&one_line), one_line.replace("[97071, 18793]", "removed").replace("[40961]", "removed"));
     let lines = clean(&format!("refused {request:#?}"));
-    assert!(lines.contains("prompt: removed,\n    prediction: removed,\n    max_new_tokens: 512,"), "{lines}");
+    assert!(lines.contains("prompt: removed,\n    pictures: [],\n    prediction: removed,\n    max_new_tokens: 512,"), "{lines}");
+    // A picture is printed without its pixels. Its size and the beginning of its digest go as well.
+    let image = Arc::new(PictureInput::new(vec![0.5; 3 * 28 * 56], 56, 28).unwrap());
+    request.pictures = vec![Picture { at: 3, image: image.clone() }, Picture { at: 9, image }];
+    for printed in [format!("refused {request:?}"), format!("refused {request:#?}")] {
+        assert!(printed.contains("56 x 28"), "{printed}");
+        let text = clean(&printed);
+        assert!(text.contains("pictures: removed,") && !text.contains("56 x 28") && text.contains("max_new_tokens: 512,"), "{text}");
+    }
 
     let body = json!({"model": "m", "messages": [{"content": [{"text": "my zebra"}]}], "authorization": "Bearer zebra", "input": "zebra", "n": 5});
     assert_eq!(
@@ -205,12 +215,15 @@ fn the_words_of_a_request_go_however_they_are_printed() {
         ),
         (r#"{"prediction": {"content": [{"text": "a b"}], "accepted": 5}}"#, r#"{"prediction": {"content": "removed", "accepted": 5}}"#),
         ("token_ids: [1, 2], reasoning_text: \"a b\"", "token_ids: removed, reasoning_text: \"removed\""),
+        (r#"{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}"#, r#"{"type": "image_url", "image_url": {"url": "removed"}}"#),
+        (r#"{"image_url": "data:image/png;base64,iVBORw0KGgo=", "n": 5}"#, r#"{"image_url": "removed", "n": 5}"#),
     ]);
     // How many there are, and that there are none.
     unchanged(&[
         "energy_per_token=0.123456789 bytes_per_token: 123456789, tokens: 5, input=4, tool_calls: 3",
         r#"{"energy_per_token": 0.123456789, "bytes_per_token": 123456789, "prompt": [], "messages": [], "input": {}, "tool_calls": 3}"#,
         r#"{"tokens": {"prompt": 5, "completion": 7}, "prediction": {"accepted": 5, "rejected": 7, "of": null}}"#,
+        "pictures: 3, pictures_encoded: 5, picture_turns=12, pictures: None, url: \"/v1/messages\"",
         "prompt: [], prediction: [], content: None, the prompt: a text, the user: a person, and an input (see [1])",
         "it ends with a stop token: `ignore_eos` does not go with it, invalid token: expected a string",
         "use --prompt: what to say, and fn chat(&content: &str, &user: Name)",
