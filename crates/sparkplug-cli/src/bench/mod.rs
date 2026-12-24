@@ -1,7 +1,7 @@
 //! `sparkplug bench` (API_AND_CLI.md §4): the suites that measure the gates of SPEC.md §10, each
 //! handing back a [`report::Section`]; this module runs the ones asked for, prints them, writes
 //! the JSON and Markdown reports, compares against a saved report and turns the gates into the
-//! exit code of `--gate`.
+//! exit code.
 //!
 //! `decode`, `prefill` and `soak` run through the in-process engine or, with `--url`, over HTTP
 //! against any OpenAI-compatible server. `smoothness` is always the second kind, and judges no gate. `cold-start` spawns `sparkplug serve`. `exactness` (G-X1)
@@ -10,8 +10,10 @@
 //!
 //! `--k 0,1,2,auto` runs the decode suite once for each K ([`k`]).
 //!
-//! `--gate` exits 0 only when at least one gate was judged and all of them passed. A run no gate
-//! applies to, or one that left the protocol of its gate, establishes nothing and exits 8.
+//! A gate that was judged and failed ends the command with exit code 8, whatever it was asked for: a
+//! caller that reads nothing but the exit code must not take FAIL for a success ([`verdict`]). `--gate`
+//! asks for more, and exits 0 only when at least one gate was judged and all of them passed. A run no
+//! gate applies to, or one that left the protocol of its gate, establishes nothing and exits 8 with it.
 //!
 //! What was measured is kept whatever fails after it. Where several things did, the exit code is that of
 //! the gravest: a suite, then a gate, then a file that could not be written ([`outputs`]).
@@ -27,6 +29,8 @@ pub mod http;
 pub mod k;
 mod outputs;
 mod prefill;
+#[cfg(test)]
+mod reasoning_tests;
 #[cfg(test)]
 mod remote_tests;
 pub mod report;
@@ -177,18 +181,13 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
 
 #[cfg(feature = "cuda")]
 fn device_suite(a: BenchArgs, room: &mut Room) -> Result<u8> {
-    let gate = a.gate;
+    let demanded = a.gate;
     let judged = match a.suite {
-        // Judges G-C0 itself.
-        Suite::Residency => return crate::residency::run(a),
+        Suite::Residency => crate::residency::run(a)?,
         Suite::Parity => device::parity(a, room)?,
         _ => device::kernels(a, room)?,
     };
-    if gate {
-        gate_exit(&[Section { gates: vec![judged], ..Section::default() }])
-    } else {
-        Ok(OK)
-    }
+    verdict(&[Section { gates: vec![judged], ..Section::default() }], demanded).map(|()| OK)
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -196,15 +195,17 @@ fn device_suite(a: BenchArgs, _: &mut Room) -> Result<u8> {
     Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --suite {} measures the CUDA backend: build with --features cuda", name_of(&a.suite))))
 }
 
-/// What `--gate` makes of a run.
-fn gate_exit(sections: &[Section]) -> Result<u8> {
+/// What the gates make of a run. One that failed fails the command, asked for or not. With `--gate` they are
+/// `demanded`: then so does a run that established none.
+fn verdict(sections: &[Section], demanded: bool) -> Result<()> {
     match report::gate_outcome(sections) {
+        GateOutcome::Failed(lines) => Err(Fail::new(GATE_FAILED, format!("bench: {}", lines.join("\n")))),
+        _ if !demanded => Ok(()),
         GateOutcome::Passed(n) => {
             say(format_args!("bench --gate: {n} gate(s) judged, all passed"));
-            Ok(OK)
+            Ok(())
         }
         GateOutcome::NoGates => Err(Fail::new(GATE_FAILED, "bench --gate: no gate applies to what was run, so none was judged")),
-        GateOutcome::Failed(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: {}", lines.join("\n")))),
         GateOutcome::Backend(lines) => {
             Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --gate: the gates of SPEC.md §10 are judged on the CUDA backend only\n{}", lines.join("\n"))))
         }
@@ -363,7 +364,8 @@ fn run_on(mut a: BenchArgs, room: &mut Room, stdout: &mut dyn Write) -> Result<u
         let measured: Vec<&str> = results.sections.iter().map(|s| s.name.as_str()).collect();
         f.message += &format!("\nmeasured before that, and in {}: {}", written.join(" and "), measured.join(", "));
     }
-    let gates = if a.gate && ended.is_ok() { gate_exit(&results.sections).err() } else { None };
+    // A run that ended early has not established what `--gate` asks for, and says why it ended.
+    let gates = verdict(&results.sections, a.gate && ended.is_ok()).err();
     conclude(ended.err().into_iter().chain(gates).chain(results.lost))
 }
 
@@ -392,6 +394,54 @@ mod tests {
         let e = conclude([during("soak")(Fail::new(9, "the device is gone")), late.clone()]).unwrap_err();
         assert_eq!((e.code, e.message.as_str()), (9, "soak: the device is gone\n--report r.json: No space left on device"));
         assert_eq!(conclude([late]).unwrap_err().code, 6);
+    }
+
+    /// Each suite judges its gates in its own way, and all of them come to their exit code here: those of
+    /// the device by [`device_suite`], the others by [`run_on`].
+    #[test]
+    fn a_failed_gate_of_any_suite_is_exit_code_8_with_and_without_the_flag() {
+        use report::{Cmp, Criterion, Gate, Why};
+        let gate = |id: &'static str, value: f64, why: Option<Why>| {
+            Gate::new(id, "a bound", vec![Criterion::new("what it bounds", value, Cmp::AtMost, 1.0, "").withheld(why)])
+        };
+        let of = |name: &str, gates: Vec<Gate>| Section { name: name.into(), gates, ..Section::default() };
+        let code = |sections: &[Section], demanded: bool| verdict(sections, demanded).map_or_else(|f| (f.code, f.message), |()| (OK, String::new()));
+        for suite in Suite::value_variants() {
+            let ids: &[&'static str] = match suite {
+                Suite::Decode => &["G-D0", "G-D1", "G-D2"],
+                Suite::Prefill => &["G-P1", "G-P2"],
+                Suite::ColdStart => &["G-C3"],
+                Suite::Kernels => &["G-D0"],
+                Suite::Parity => &["G-N1"],
+                Suite::Residency => &["G-C0"],
+                Suite::Soak => &["G-S1"],
+                Suite::Exactness => &["G-X1"],
+                Suite::All => &["G-D1", "G-D2", "G-P1", "G-P2", "G-C3", "G-X1", "G-S1"],
+            };
+            let name = name_of(suite);
+            for failed in ids {
+                // Among others that passed, or that nobody could judge.
+                for (others, why) in [(0.0, None), (0.0, Some(Why::Backend)), (0.0, Some(Why::Protocol("too short".into())))] {
+                    let sections: Vec<Section> =
+                        ids.iter().map(|id| of(&name, vec![if id == failed { gate(id, 2.0, None) } else { gate(id, others, why.clone()) }])).collect();
+                    for demanded in [false, true] {
+                        let (exit, says) = code(&sections, demanded);
+                        assert_eq!(exit, GATE_FAILED, "--suite {name}, --gate {demanded}: {says}");
+                        assert!(says.starts_with(&format!("bench: gate {failed} (a bound): FAIL")) && says.matches("gate G-").count() == 1, "{says}");
+                    }
+                }
+            }
+            // What did not fail is only held against a run that was asked to establish it.
+            for (gates, demanded) in [
+                (vec![gate(ids[0], 0.0, None)], OK),
+                (vec![gate(ids[0], 2.0, Some(Why::Protocol("too short".into())))], GATE_FAILED),
+                (vec![gate(ids[0], 2.0, Some(Why::Backend))], DEVICE_UNSUPPORTED),
+                (vec![], GATE_FAILED),
+            ] {
+                let sections = [of(&name, gates)];
+                assert_eq!((code(&sections, false).0, code(&sections, true).0), (OK, demanded), "--suite {name}: {:?}", sections[0].gates);
+            }
+        }
     }
 
     /// What became of a run on a machine with this much memory available before each of its engines.

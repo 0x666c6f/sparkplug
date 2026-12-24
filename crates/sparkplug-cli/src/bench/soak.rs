@@ -179,6 +179,8 @@ pub struct Done {
 struct Inner {
     done: Vec<Done>,
     references: HashMap<u64, Vec<u32>>,
+    /// What each request was answered over HTTP, once for every `max_tokens` it was asked with.
+    answers: HashMap<u64, Vec<Answer>>,
     violations: u64,
     violation_lines: Vec<String>,
     errors: u64,
@@ -191,11 +193,19 @@ pub struct Ledger {
     t0: Instant,
     inner: Mutex<Inner>,
     checks: AtomicU64,
+    /// Answers held against an earlier one to the same request, and those of them that differ.
+    compared: AtomicU64,
+    differing: AtomicU64,
+    /// Turns of the stop scenario over HTTP that had no answer to cut a stop string from.
+    no_stop: AtomicU64,
+    /// Streams that came to their end without `usage`.
+    uncounted: AtomicU64,
 }
 
 impl Ledger {
     pub fn new() -> Ledger {
-        Ledger { t0: Instant::now(), inner: Mutex::new(Inner::default()), checks: AtomicU64::new(0) }
+        let [checks, compared, differing, no_stop, uncounted] = Default::default();
+        Ledger { t0: Instant::now(), inner: Mutex::default(), checks, compared, differing, no_stop, uncounted }
     }
 
     pub fn now(&self) -> f64 {
@@ -247,7 +257,7 @@ impl Ledger {
         let Some(prev) = previous else { return out.to_vec() };
         let common = prev.len().min(out.len());
         let agree = prev[..common] == out[..common];
-        self.check(agree, || {
+        self.agreed(agree, || {
             let at = prev.iter().zip(out).position(|(a, b)| a != b).unwrap_or(common);
             format!("{what}: the same request answered differently from position {at} ({:?} then, {:?} now)", prev.get(at), out.get(at))
         });
@@ -260,6 +270,41 @@ impl Ledger {
 
     pub fn known(&self, key: u64) -> Option<Vec<u32>> {
         self.inner.lock().unwrap().references.get(&key).cloned()
+    }
+
+    /// One answer held against the earlier ones.
+    fn agreed(&self, ok: bool, msg: impl FnOnce() -> String) -> bool {
+        self.compared.fetch_add(1, Ordering::Relaxed);
+        self.differing.fetch_add(u64::from(!ok), Ordering::Relaxed);
+        self.check(ok, msg)
+    }
+
+    /// Holds `now` against every answer the request `key` got before, however many tokens each was asked for
+    /// ([`Answer::departs`]), and keeps it as the one of its `max_tokens` if that has none yet.
+    fn hold(&self, key: u64, what: &str, now: Answer) {
+        let departs = {
+            let mut i = self.inner.lock().unwrap();
+            let earlier = i.answers.entry(key).or_default();
+            let departs = earlier.iter().find_map(|then| then.departs(&now));
+            let first = earlier.is_empty();
+            match earlier.iter_mut().find(|then| then.limit == now.limit) {
+                _ if departs.is_some() => {}
+                None => earlier.push(now),
+                // Of those a client left, the one that got further.
+                Some(then) if then.finish.is_none() && now.text.len() > then.text.len() => *then = now,
+                Some(_) => {}
+            }
+            if first {
+                return;
+            }
+            departs
+        };
+        self.agreed(departs.is_none(), || format!("{what}: the same request answered differently {}", departs.unwrap_or_default()));
+    }
+
+    /// The answer to the request `key` for up to `limit` tokens, if there was one.
+    fn answer(&self, key: u64, limit: u32) -> Option<Answer> {
+        self.inner.lock().unwrap().answers.get(&key)?.iter().find(|a| a.limit == limit).cloned()
     }
 
     fn mode(&self, mode: &'static str) {
@@ -282,6 +327,92 @@ fn key_of(parts: &[&[u32]]) -> u64 {
 
 fn chars(s: &str) -> Vec<u32> {
     s.chars().map(|c| c as u32).collect()
+}
+
+/// The two parts of an answer over HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Reasoning,
+    Content,
+}
+
+/// What a server answered over HTTP, and how it came to its end. Every character is kept with the part it belongs to: an
+/// answer that is cut within its reasoning says nothing about where the reasoning ends.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Answer {
+    text: Vec<(Part, char)>,
+    /// A stream shows in which order the parts came, an answer in one piece does not.
+    in_order: bool,
+    /// The `finish_reason`; `None` if the client left before.
+    finish: Option<String>,
+    /// The `max_tokens` of the request.
+    limit: u32,
+}
+
+impl Answer {
+    fn part(&self, part: Part) -> impl Iterator<Item = char> + '_ {
+        self.text.iter().filter(move |t| t.0 == part).map(|t| t.1)
+    }
+
+    fn content(&self) -> String {
+        self.part(Part::Content).collect()
+    }
+
+    /// Whether the server ended it at `max_tokens`, and not where the model was done.
+    fn at_its_limit(&self) -> bool {
+        self.finish.as_deref() == Some("length")
+    }
+
+    /// Where `now` cannot be an answer to the same request as `self`, whose prompt, temperature and seed are the same and
+    /// whose `max_tokens` may not be. Both show the one text the model has for it, each as far as it goes: with the same
+    /// limit, or once the model was done, the two are equal to the end. Cut at a lower limit, or left by the client, one
+    /// is the beginning of the other.
+    fn departs(&self, now: &Answer) -> Option<String> {
+        let (short, long) = if self.limit <= now.limit { (self, now) } else { (now, self) };
+        let left = short.finish.is_none() || long.finish.is_none();
+        let whole = !left && !(short.at_its_limit() && short.limit < long.limit);
+        // Which of them may end where the other goes on. A model that was done has nothing to add.
+        let open = |a: &Answer| !whole && (a.finish.is_none() || (a.at_its_limit() && (left || std::ptr::eq(a, short))));
+        let (then, new) = (self.shown(!whole), now.shown(!whole));
+        let (in_order, mut at) = (self.in_order && now.in_order, None);
+        if in_order {
+            at = parting(&then, &new, open(self), open(now)).map(|i| (i, then.get(i).or(new.get(i)).map_or(Part::Content, |t| t.0)));
+            // As a place in its part.
+            at = at.map(|(i, part)| (then.iter().take(i).filter(|t| t.0 == part).count(), part));
+        } else {
+            for part in [Part::Reasoning, Part::Content] {
+                let of = |text: &[(Part, char)]| text.iter().filter(|t| t.0 == part).copied().collect::<Vec<_>>();
+                at = at.or(parting(&of(&then), &of(&new), open(self), open(now)).map(|i| (i, part)));
+            }
+        }
+        if let Some((i, part)) = at {
+            let name = if part == Part::Reasoning { "reasoning" } else { "content" };
+            let from = |a: &Answer| a.part(part).skip(i).take(24).collect::<String>();
+            return Some(format!("from character {i} of the {name}: {:?} then, {:?} now (max_tokens {} and {})", from(self), from(now), self.limit, now.limit));
+        }
+        (whole && self.finish != now.finish).then(|| {
+            let name = |a: &Answer| a.finish.clone().unwrap_or_default();
+            format!("at its end: finish_reason {:?} then, {:?} now (max_tokens {} and {})", name(self), name(now), self.limit, now.limit)
+        })
+    }
+
+    /// The text without what only the cut made: the bytes of a character whose last ones were not generated any more
+    /// are a U+FFFD at the end, where a longer answer has the character.
+    fn shown(&self, compared_with_longer: bool) -> Vec<(Part, char)> {
+        let mut text = self.text.clone();
+        if compared_with_longer && self.at_its_limit() && text.last().is_some_and(|t| t.1 == char::REPLACEMENT_CHARACTER) {
+            text.pop();
+        }
+        text
+    }
+}
+
+/// The first place at which two texts are not the same, where each that is `open` may end before the other does.
+fn parting<T: PartialEq>(a: &[T], b: &[T], a_open: bool, b_open: bool) -> Option<usize> {
+    let common = a.len().min(b.len());
+    let differs = a.iter().zip(b).position(|(x, y)| x != y);
+    let ended = (a.len() < b.len() && !a_open) || (b.len() < a.len() && !b_open);
+    differs.or(ended.then_some(common))
 }
 
 /// One of [`WINDOWS`] equal spans of the soak.
@@ -315,7 +446,8 @@ pub fn windows(done: &[Done], duration_s: f64, n: usize) -> Vec<Window> {
     let mut out: Vec<Window> = (0..n).map(|i| Window { start_s: i as f64 * w, end_s: (i + 1) as f64 * w, ..Window::default() }).collect();
     for d in done {
         if let Some(win) = out.get_mut((d.t_end / w) as usize) {
-            win.requests += 1;
+            // A refused request is tried again, and counted by how that ends.
+            win.requests += u64::from(d.outcome != Outcome::Rejected);
             match d.outcome {
                 Outcome::Completed => win.completed += 1,
                 Outcome::Cancelled => win.cancelled += 1,
@@ -884,8 +1016,8 @@ struct Http<'a> {
 /// What one streamed completion delivered.
 #[derive(Default)]
 struct Reply {
-    content: String,
-    reasoning: String,
+    /// What the model wrote, as the deltas brought it.
+    text: Vec<(Part, char)>,
     events: u64,
     usage: Option<Value>,
     finish: Option<String>,
@@ -897,10 +1029,21 @@ impl Reply {
     fn tokens(&self) -> u64 {
         self.usage.as_ref().and_then(|u| u["completion_tokens"].as_u64()).unwrap_or(self.events)
     }
-    /// Everything the model wrote, reasoning first.
-    fn text(&self) -> Vec<u32> {
-        chars(&format!("{}\u{1}{}", self.reasoning, self.content))
+    fn wrote(&mut self, part: Part, text: &str) {
+        self.text.extend(text.chars().map(|c| (part, c)));
     }
+    fn content(&self) -> String {
+        self.text.iter().filter(|t| t.0 == Part::Content).map(|t| t.1).collect()
+    }
+    /// It as the answer to a request for up to `limit` tokens.
+    fn answer(&self, limit: u32) -> Answer {
+        Answer { text: self.text.clone(), in_order: true, finish: self.finish.clone(), limit }
+    }
+}
+
+/// The reasoning in a message or a delta, by either of the names servers have for it.
+fn reasoning_of(v: &Value) -> &str {
+    v["reasoning"].as_str().or(v["reasoning_content"].as_str()).unwrap_or("")
 }
 
 impl Http<'_> {
@@ -917,12 +1060,13 @@ impl Http<'_> {
         Instant::now() <= self.hard_stop
     }
 
-    fn check_usage(&self, kind: Kind, u: &Value, max_tokens: u32) {
+    fn check_usage(&self, kind: Kind, u: &Value, finish: Option<&str>, max_tokens: u32) {
         let (l, name) = (self.ledger, kind.name());
         let n = |k: &str| u[k].as_u64();
         l.check(n("prompt_tokens").is_some() && n("completion_tokens").is_some(), || format!("{name}: usage without token counts: {u}"));
         let (p, c) = (n("prompt_tokens").unwrap_or(0), n("completion_tokens").unwrap_or(0));
         l.check(c <= max_tokens as u64, || format!("{name}: {c} completion tokens with max_tokens {max_tokens}"));
+        l.check(finish != Some("length") || c >= max_tokens as u64, || format!("{name}: finish_reason \"length\" at {c} tokens with max_tokens {max_tokens}"));
         l.check(n("total_tokens").is_none_or(|t| t == p + c), || format!("{name}: total_tokens is not prompt + completion: {u}"));
         l.check(u["prompt_tokens_details"]["cached_tokens"].as_u64().is_none_or(|x| x <= p), || format!("{name}: more cached than prompt tokens: {u}"));
     }
@@ -950,8 +1094,8 @@ impl Http<'_> {
                 }
                 let Some(c) = v["choices"].get(0) else { return true };
                 let d = &c["delta"];
-                reply.content.push_str(d["content"].as_str().unwrap_or(""));
-                reply.reasoning.push_str(d["reasoning"].as_str().or(d["reasoning_content"].as_str()).unwrap_or(""));
+                reply.wrote(Part::Reasoning, reasoning_of(d));
+                reply.wrote(Part::Content, d["content"].as_str().unwrap_or(""));
                 if let Some(f) = c["finish_reason"].as_str() {
                     reply.finish = Some(f.to_string());
                 }
@@ -985,8 +1129,9 @@ impl Http<'_> {
                     if end != SseEnd::HungUp {
                         l.check(end == SseEnd::Done, || format!("{}: the stream ended without [DONE]", kind.name()));
                         l.check(reply.finish.is_some(), || format!("{}: no finish_reason in the stream", kind.name()));
-                        if let Some(u) = &reply.usage {
-                            self.check_usage(kind, u, max_tokens);
+                        match &reply.usage {
+                            Some(u) => self.check_usage(kind, u, reply.finish.as_deref(), max_tokens),
+                            None => _ = l.uncounted.fetch_add(1, Ordering::Relaxed),
                         }
                     }
                     return Some(reply);
@@ -1031,11 +1176,16 @@ impl Http<'_> {
         json!([{"role": "user", "content": text}])
     }
 
+    /// What identifies the answer: the messages and how it is sampled. Not `max_tokens`, which says how much of it comes.
+    fn key(messages: &Value, temperature: f32, seed: u64) -> u64 {
+        key_of(&[&chars(&messages.to_string()), &[temperature.to_bits(), seed as u32]])
+    }
+
     /// A streamed request run to its end and held against every earlier answer to it.
     fn fixed(&self, kind: Kind, messages: Value, max_tokens: u32, temperature: f32, seed: u64) -> Option<Reply> {
-        let key = key_of(&[&chars(&messages.to_string()), &[temperature.to_bits(), seed as u32]]);
+        let key = Self::key(&messages, temperature, seed);
         let reply = self.stream(kind, self.body(messages, max_tokens, temperature, seed), None)?;
-        self.ledger.reference(key, kind.name(), &reply.text());
+        self.ledger.hold(key, kind.name(), reply.answer(max_tokens));
         self.ledger.done(kind, Outcome::Completed, reply.t_first, reply.tokens());
         Some(reply)
     }
@@ -1046,7 +1196,7 @@ impl Http<'_> {
         }
         match self.fixed(Kind::Turn, Value::Array(conv.0.clone()), TURN_NEW, 0.0, 1) {
             Some(reply) => {
-                conv.0.push(json!({"role": "assistant", "content": reply.content}));
+                conv.0.push(json!({"role": "assistant", "content": reply.content()}));
                 conv.0.push(json!({"role": "user", "content": self.follow[(topic + conv.1 as usize) % self.follow.len()]}));
                 conv.1 += 1;
             }
@@ -1058,32 +1208,37 @@ impl Http<'_> {
     /// to where the string first occurs, and the string itself is not returned.
     fn stop_string(&self, topic: usize) {
         let messages = Self::user(&self.short[topic]);
-        let content_key = key_of(&[&chars(&messages.to_string()), &[u32::MAX]]);
-        let known = || self.ledger.known(content_key).map(|c| c.into_iter().filter_map(char::from_u32).collect::<String>());
+        // A stop string is matched on the content alone.
+        let known = || self.ledger.answer(Self::key(&messages, 0.0, 1), SHORT_NEW).map(|a| a.content());
         if known().is_none() {
-            // Learn the answer first, kept by its content: that is what a stop string is matched on.
-            let reply = self.fixed(Kind::Short, messages.clone(), SHORT_NEW, 0.0, 1);
-            if let (Some(reply), None) = (reply, known()) {
-                self.ledger.reference(content_key, "short", &chars(&reply.content));
-            }
+            // Learn the answer first.
+            self.fixed(Kind::Short, messages.clone(), SHORT_NEW, 0.0, 1);
         }
+        let Some(reference) = known() else { return };
         // An answer too short to cut a stop string from is left alone.
-        let Some(reference) = known().filter(|c| c.chars().count() >= 9) else { return };
+        if reference.chars().count() < 9 {
+            self.ledger.no_stop.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let all: Vec<char> = reference.chars().collect();
         let stop: String = all[all.len() / 3..all.len() / 3 + 3].iter().collect();
         let expected = &reference[..reference.find(&stop).unwrap_or(reference.len())];
         let mut body = self.body(messages, SHORT_NEW, 0.0, 1);
         body["stop"] = json!([stop]);
         let Some(reply) = self.stream(Kind::Stop, body, None) else { return };
-        self.ledger.check(reply.content == expected && reply.finish.as_deref() == Some("stop"), || {
-            format!("stop: with stop {stop:?} the content must be {expected:?} and finish \"stop\"; got {:?} and {:?}", reply.content, reply.finish)
+        let content = reply.content();
+        self.ledger.check(content == expected && reply.finish.as_deref() == Some("stop"), || {
+            format!("stop: with stop {stop:?} the content must be {expected:?} and finish \"stop\"; got {content:?} and {:?}", reply.finish)
         });
         self.ledger.done(Kind::Stop, Outcome::Completed, reply.t_first, reply.tokens());
     }
 
     fn disconnect(&self, topic: usize) {
-        let body = self.body(Self::user(&self.short[topic]), CANCEL_NEW, 0.0, 1);
+        let messages = Self::user(&self.short[topic]);
+        let key = Self::key(&messages, 0.0, 1);
+        let body = self.body(messages, CANCEL_NEW, 0.0, 1);
         let Some(reply) = self.stream(Kind::Cancel, body, Some(CANCEL_AFTER as u64)) else { return };
+        self.ledger.hold(key, "cancel", reply.answer(CANCEL_NEW));
         // A short answer may end before the client hangs up; that is a completion.
         let outcome = if reply.end == Some(SseEnd::HungUp) { Outcome::Cancelled } else { Outcome::Completed };
         self.ledger.done(Kind::Cancel, outcome, reply.t_first, reply.events);
@@ -1092,16 +1247,18 @@ impl Http<'_> {
     /// The non-streaming answer to the request the `short` scenario streams: the same text.
     fn plain(&self, topic: usize) {
         let messages = Self::user(&self.short[topic]);
-        let key = key_of(&[&chars(&messages.to_string()), &[0f32.to_bits(), 1]]);
+        let key = Self::key(&messages, 0.0, 1);
         let Some(v) = self.post(Kind::Plain, &self.body(messages, SHORT_NEW, 0.0, 1)) else { return };
         let (l, m) = (self.ledger, &v["choices"][0]["message"]);
         l.check(v["object"] == "chat.completion" && m["role"] == "assistant", || {
             format!("plain: not a chat.completion with an assistant message: {}", excerpt(&v))
         });
         l.check(v["choices"][0]["finish_reason"].is_string(), || format!("plain: no finish_reason: {}", excerpt(&v)));
-        self.check_usage(Kind::Plain, &v["usage"], SHORT_NEW);
-        let reasoning = m["reasoning"].as_str().or(m["reasoning_content"].as_str()).unwrap_or("");
-        l.reference(key, "plain", &chars(&format!("{reasoning}\u{1}{}", m["content"].as_str().unwrap_or(""))));
+        self.check_usage(Kind::Plain, &v["usage"], v["choices"][0]["finish_reason"].as_str(), SHORT_NEW);
+        let mut reply = Reply { finish: v["choices"][0]["finish_reason"].as_str().map(str::to_string), ..Reply::default() };
+        reply.wrote(Part::Reasoning, reasoning_of(m));
+        reply.wrote(Part::Content, m["content"].as_str().unwrap_or(""));
+        l.hold(key, "plain", Answer { in_order: false, ..reply.answer(SHORT_NEW) });
         l.done(Kind::Plain, Outcome::Completed, None, v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
     }
 
@@ -1126,10 +1283,12 @@ impl Http<'_> {
                 l.check(choice["finish_reason"] == "tool_calls", || format!("tools: tool calls with finish_reason {}", choice["finish_reason"]));
             }
             _ => {
-                l.check(m["content"].is_string(), || format!("tools: neither content nor tool calls: {}", excerpt(&v)));
+                // One that is cut within its reasoning has no content, and some servers send null for that.
+                let said = m["content"].is_string() || !reasoning_of(m).is_empty();
+                l.check(said, || format!("tools: neither content nor tool calls: {}", excerpt(&v)));
             }
         }
-        self.check_usage(Kind::Tools, &v["usage"], 64);
+        self.check_usage(Kind::Tools, &v["usage"], choice["finish_reason"].as_str(), 64);
         l.done(Kind::Tools, Outcome::Completed, None, v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
     }
 
@@ -1356,6 +1515,8 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let m = if a.url.is_some() { remote(a, &ledger, duration)? } else { local(a, &ledger, duration, room)? };
     let elapsed_s = ledger.now();
     let checks = ledger.checks.load(Ordering::Relaxed);
+    let (compared, differing) = (ledger.compared.load(Ordering::Relaxed), ledger.differing.load(Ordering::Relaxed));
+    let (no_stop, uncounted) = (ledger.no_stop.load(Ordering::Relaxed), ledger.uncounted.load(Ordering::Relaxed));
     let inner = ledger.inner.into_inner().unwrap();
     let win = windows(&inner.done, duration.as_secs_f64(), WINDOWS.max((a.duration / WINDOW_S) as usize));
     let drift = drift_pct(&win);
@@ -1444,6 +1605,16 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
         "{requests} requests, {tokens} tokens in {elapsed_s:.1} s · {} errors · {} invariant violations in {checks} checks",
         inner.errors, inner.violations
     ));
+    s.notes.push(format!("{compared} answers held against an earlier one to the same request · {differing} of them differ"));
+    if uncounted > 0 {
+        s.notes
+            .push(format!("{uncounted} streams came without usage: their tokens are counted as stream events, a lower bound when one event carries several"));
+    }
+    if no_stop > 0 {
+        s.notes.push(format!(
+            "the stop scenario had nothing to stop in {no_stop} of its turns: that answer has no content of 9 characters within {SHORT_NEW} tokens, as with a model that reasons first"
+        ));
+    }
     s.notes.extend(inner.error_lines.iter().map(|l| format!("error: {l}")));
     s.notes.extend(inner.violation_lines.iter().map(|l| format!("violation: {l}")));
     let memory = Memory::of(&m.samples, duration.as_secs_f64());
@@ -1487,6 +1658,8 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     b.insert("invariant_violations".into(), json!(inner.violations));
     b.insert("violation_lines".into(), json!(inner.violation_lines));
     b.insert("invariant_checks".into(), json!(checks));
+    b.insert("answers_compared".into(), json!(compared));
+    b.insert("answers_differing".into(), json!(differing));
     b.insert("windows".into(), json!(windows_json));
     b.insert("scenarios".into(), Value::Object(kinds_json));
     b.insert("drift_pct".into(), json!(drift));
@@ -1526,7 +1699,8 @@ mod tests {
         ];
         let w = windows(&d, 30.0, 3);
         assert_eq!(w.iter().map(|w| (w.start_s, w.end_s)).collect::<Vec<_>>(), [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]);
-        assert_eq!(w.iter().map(|w| w.requests).collect::<Vec<_>>(), [1, 2, 2]);
+        // One that was refused comes again, and is counted when it has an answer: as in the total of the soak.
+        assert_eq!(w.iter().map(|w| w.requests).collect::<Vec<_>>(), [1, 2, 1]);
         assert_eq!((w[0].completed, w[1].completed, w[1].cancelled, w[2].rejected, w[2].failed), (1, 1, 1, 1, 1));
         assert_eq!(w.iter().map(|w| w.tokens).collect::<Vec<_>>(), [30.0, 23.0, 10.0]);
         assert_eq!(w[0].tok_s(), 3.0);
@@ -1556,6 +1730,116 @@ mod tests {
         assert_eq!(l.checks.load(Ordering::Relaxed), 5);
         let i = l.inner.lock().unwrap();
         assert_eq!((i.violations, i.errors, i.error_lines.len()), (2, 1, 1));
+    }
+
+    /// `r` is reasoning, a `|` stands where the content begins; `finish` as the server says it, or "" if the client left.
+    fn answered(text: &str, finish: &str, limit: u32) -> Answer {
+        let (reasoning, content) = text.split_once('|').unwrap_or((text, ""));
+        let mut r = Reply { finish: (!finish.is_empty()).then(|| finish.to_string()), ..Reply::default() };
+        r.wrote(Part::Reasoning, reasoning);
+        r.wrote(Part::Content, content);
+        r.answer(limit)
+    }
+
+    #[test]
+    fn a_cut_answer_is_the_beginning_of_a_longer_one_in_either_part() {
+        let whole = answered("abcdef|ghijkl", "stop", 24);
+        let same = |a: &Answer, b: &Answer| {
+            assert_eq!(a.departs(b), None, "{a:?} {b:?}");
+            assert_eq!(b.departs(a), None, "{b:?} {a:?}");
+        };
+        // Cut at 12 tokens within the reasoning, right behind it, before the first of the content, and in the content.
+        for short in ["", "a", "abc", "abcdef", "abcdef|", "abcdef|g", "abcdef|ghijkl"] {
+            same(&answered(short, "length", 12), &whole);
+            same(&answered(short, "length", 12), &answered("abcdef|ghijklmn", "length", 24));
+            same(&answered(short, "", 200), &whole);
+            same(&answered(short, "", 200), &answered("abc", "length", 12));
+        }
+        // A character of which not every byte was generated.
+        for (short, long) in [("ab\u{FFFD}", "abé|x"), ("ab|c\u{FFFD}", "ab|c€"), ("ab\u{FFFD}", "ab|x"), ("ab\u{FFFD}", "ab\u{FFFD}|x")] {
+            same(&answered(short, "length", 12), &answered(long, "length", 24));
+        }
+        // A model that is done is done, whatever it was allowed.
+        same(&whole, &answered("abcdef|ghijkl", "stop", 200));
+        // One in one piece does not say in which order its parts came: this model thought twice.
+        let piece = Answer { in_order: false, ..answered("abcd|xy", "stop", 24) };
+        let text = [(Part::Reasoning, "ab"), (Part::Content, "x"), (Part::Reasoning, "cd"), (Part::Content, "y")];
+        let mut twice = Reply { finish: Some("stop".into()), ..Reply::default() };
+        text.iter().for_each(|(part, text)| twice.wrote(*part, text));
+        same(&piece, &twice.answer(24));
+        twice.text.truncate(3);
+        twice.finish = Some("length".into());
+        same(&piece, &twice.answer(12));
+    }
+
+    #[test]
+    fn an_answer_that_is_another_one_is_told_from_one_that_is_cut() {
+        let whole = answered("abcdef|ghijkl", "stop", 24);
+        let from = |a: &Answer, b: &Answer| {
+            let (one, other) = (a.departs(b), b.departs(a));
+            assert_eq!(one.is_some(), other.is_some(), "{a:?} {b:?}");
+            one.unwrap_or_else(|| panic!("{a:?} and {b:?} are no answers to one request"))
+        };
+        for (other, finish, limit, place) in [
+            // At the first token, inside the reasoning, at its end, and in the content.
+            ("xbcdef|ghijkl", "stop", 24, "from character 0 of the reasoning"),
+            ("xb", "length", 12, "from character 0 of the reasoning"),
+            ("abx", "length", 12, "from character 2 of the reasoning"),
+            ("abc|def", "length", 12, "from character 3 of the reasoning"),
+            ("abcdefg", "length", 12, "from character 0 of the content"),
+            ("abcdefg|hijkl", "stop", 24, "from character 0 of the content"),
+            ("abcdef|gx", "length", 12, "from character 1 of the content"),
+            ("abcdef|gx", "", 200, "from character 1 of the content"),
+            // It never thought.
+            ("|ghijkl", "stop", 24, "from character 0 of the reasoning"),
+            ("|abc", "length", 12, "from character 0 of the reasoning"),
+            // As many tokens allowed, and fewer given.
+            ("abcdef|gh", "stop", 24, "from character 2 of the content"),
+            ("abcdef|gh", "length", 24, "from character 2 of the content"),
+            // Done at 24 tokens, and not at 200.
+            ("abcdef|ghijkl", "length", 200, "at its end: finish_reason \"stop\" then, \"length\" now"),
+            ("abcdef|ghijkl", "length", 24, "at its end: finish_reason \"stop\" then, \"length\" now"),
+            ("abcdef|ghijkl\u{FFFD}", "length", 24, "from character 6 of the content"),
+            // Done at 12 tokens, and not at 24.
+            ("abcdef|gh", "stop", 12, "from character 2 of the content"),
+        ] {
+            let says = from(&whole, &answered(other, finish, limit));
+            assert!(says.starts_with(place), "{other:?} {finish:?} {limit}: {says}");
+            let piece = Answer { in_order: false, ..whole.clone() };
+            if limit == 24 {
+                assert!(piece.departs(&answered(other, finish, limit)).is_some(), "in one piece, against {other:?} {finish:?} {limit}");
+            }
+        }
+        let says = from(&whole, &answered("abc|def", "length", 12));
+        assert_eq!(says, "from character 3 of the reasoning: \"def\" then, \"\" now (max_tokens 24 and 12)");
+    }
+
+    #[test]
+    fn every_answer_is_held_against_all_the_earlier_ones_to_its_request() {
+        let l = Ledger::new();
+        let so_far = || (l.compared.load(Ordering::Relaxed), l.differing.load(Ordering::Relaxed), l.inner.lock().unwrap().violations);
+        l.hold(7, "turn", answered("abc", "length", 12));
+        assert_eq!(so_far(), (0, 0, 0), "there was nothing to hold it against");
+        l.hold(7, "short", answered("abcdef|gh", "length", 24));
+        l.hold(7, "turn", answered("abc", "length", 12));
+        l.hold(7, "cancel", answered("a", "", 200));
+        l.hold(7, "cancel", answered("abcdef|ghij", "", 200));
+        l.hold(8, "short", answered("xyz", "length", 24));
+        assert_eq!(so_far(), (4, 0, 0));
+        assert_eq!(l.answer(7, 24).map(|a| a.content()), Some("gh".into()));
+        assert!(l.answer(7, 200).is_some_and(|a| a.content() == "ghij") && l.answer(9, 24).is_none(), "of those that were left the longest");
+        // Another one is a violation, and does not become what the next are held against.
+        l.hold(7, "short", answered("abcdef|gx", "length", 24));
+        l.hold(7, "turn", answered("abd", "length", 12));
+        l.hold(7, "short", answered("abcdef|gh", "length", 24));
+        assert_eq!(so_far(), (7, 2, 2));
+        let i = l.inner.lock().unwrap();
+        assert!(
+            i.violation_lines[0].starts_with("short: the same request answered differently from character 1 of the content: \"h\""),
+            "{:?}",
+            i.violation_lines
+        );
+        assert_eq!(i.answers[&7].len(), 3, "one for each max_tokens");
     }
 
     #[test]

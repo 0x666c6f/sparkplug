@@ -124,6 +124,7 @@ struct Run {
     ids: Vec<TokenId>,
     tok_s: f64,
     mean_a: f64,
+    mode: String,
 }
 
 fn generate(m: &Loaded, prompt: &[TokenId], max_tokens: u32, k: K) -> Result<Run> {
@@ -131,16 +132,16 @@ fn generate(m: &Loaded, prompt: &[TokenId], max_tokens: u32, k: K) -> Result<Run
     let t0 = Instant::now();
     let mut g = m.engine.submit(req)?;
     let mut ids = vec![];
-    let mean_a = loop {
+    let (mean_a, mode) = loop {
         match next_event(g.next_blocking()) {
             Event::Tokens { ids: new, .. } => ids.extend(new.iter().copied()),
-            Event::Finished { timings, .. } => break timings.mean_a,
+            Event::Finished { timings, .. } => break (timings.mean_a, timings.mode.name().to_string()),
             Event::Failed(e) => return Err(failed(&e)),
             Event::Started { .. } => {}
         }
     };
     let tok_s = ids.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
-    Ok(Run { ids, tok_s, mean_a })
+    Ok(Run { ids, tok_s, mean_a, mode })
 }
 
 /// The prompts of a run: `--prompt`, the non-empty lines of `--prompt-file`, or the built-in set.
@@ -206,9 +207,10 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let info = target::local_info(&m, artifact);
     // `--mtp-k 0` names what every K is held against, so the gate's is held against it.
     let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info().max_k);
-    let mut s = Section { name: "exactness".into(), target: info.clone(), mode: "speculative".into(), k: Some(k), ..Section::default() };
+    let mut s = Section { name: "exactness".into(), target: info.clone(), k: Some(k), ..Section::default() };
     let mut t = Table::new("", &["prompt", "prompt_tokens", "tokens", "k0_tok_s", "k_tok_s", "mean_a", "identical", "first_difference"]);
     let (mut differing, mut short, mut rows, mut tokens, mut steps) = (0usize, 0usize, vec![], 0u64, 0.0f64);
+    let mut modes: Vec<String> = vec![];
     for (i, text) in texts.iter().enumerate() {
         let prompt = crate::chat::render(&m.tokenizer, None, text, None);
         let exact = generate(&m, &prompt, a.max_tokens, K::Fixed(0)).map_err(|f| Fail::new(f.code, format!("prompt {i} at K = 0: {}", f.message)))?;
@@ -218,6 +220,9 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
         differing += first.is_some() as usize;
         short += (exact.ids.len() != a.max_tokens as usize) as usize;
         tokens += spec.ids.len() as u64;
+        if !modes.contains(&spec.mode) {
+            modes.push(spec.mode.clone());
+        }
         if spec.mean_a > 0.0 {
             steps += spec.ids.len() as f64 / spec.mean_a;
         }
@@ -237,6 +242,8 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
         }));
     }
     s.tables.push(t);
+    // Of the runs at K: a router that prunes more makes them lossy, and an artifact without a drafter exact.
+    s.mode = target::mode_of(&modes);
     s.lost = m.finish_trace().err();
     let screens = Screens::of(&m, artifact)?;
     s.headline = format!(

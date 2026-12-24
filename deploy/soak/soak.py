@@ -686,7 +686,8 @@ def steady(o, result, server, collector):
         joined(rude, 10)
     if not server.alive():
         raise Stop("there is nothing left to look at")
-    if code != 0:
+    # 8: they came to the end, and found something. What that was is in their report, and is judged from it below.
+    if code not in (0, 8):
         # Then most of the steps above are missing, and to wait for what they bring would be in vain.
         raise Stop(f"the clients did not come to an end (exit code {code}): see bench.log")
     if asker.ident:

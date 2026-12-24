@@ -1,12 +1,14 @@
 //! `sparkplug bench` end to end (API_AND_CLI.md §4): every suite that runs without a device, on
 //! the tiny fixture through the reference backend and over HTTP against the stub server; the
-//! reports; `--compare`; and what `--gate` exits with.
+//! reports; `--compare`; and what a gate and `--gate` exit with.
 mod common;
 
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use common::stub::{Fault, Options, Stub};
-use common::{bin, code, fixture, run, s, stderr, stdout, Server};
+use common::{bin, code, fixture, run, s, stderr, stdout, turn, Server};
 use serde_json::Value;
 
 /// The prompt of G-D1 and G-D2, the baseline's at c1.
@@ -598,6 +600,63 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     // The device suites measure a device, not a server.
     assert_eq!(code(&bench_url(&open.url, "kernels", &[])), 2);
     assert_eq!(code(&bench_url(&open.url, "residency", &[])), 2);
+}
+
+/// Nobody has to ask for the gates to be told that one has failed: a script that looks at the exit code alone took a
+/// FAIL for a success. The gates of `cold-start`, `kernels`, `parity` and `residency` are judged on the device only: that
+/// one of theirs ends the command in the same way is a unit test of the crate.
+#[test]
+fn a_failed_gate_ends_the_command_with_8_whether_it_was_asked_for_or_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("failed.json");
+    let failed = |o: &std::process::Output, suite: &str, id: &str| {
+        assert_eq!(code(o), 8, "--suite {suite}: {}\n{}", stdout(o), stderr(o));
+        assert!(stderr(o).contains(&format!("bench: gate {id} (")) && stderr(o).contains("FAIL ("), "--suite {suite}: {}", stderr(o));
+        assert!(stdout(o).contains(&format!("gate {id} (")), "--suite {suite}: {}", stdout(o));
+        let r = json(&report);
+        assert_eq!((r["verdict"].as_str(), gate(&r, id)["verdict"].as_str()), (Some("fail"), Some("fail")), "--suite {suite}");
+        std::fs::remove_file(&report).unwrap();
+    };
+    // 256 tokens in 2.6 s, where 110 a second are asked for; 5,960 tokens of a prompt in 1.9 s instead of 1.703.
+    let slow = Options { token_delay: Duration::from_millis(10), ..Options::default() };
+    let late = Options { prompt_token_delay: Duration::from_micros(320), ..Options::default() };
+    let unstable = Options { fault: Fault::Unstable, ..Options::default() };
+    let prefill = ["--prefill-tokens", "5960", "--prompt-file", C1];
+    let soak = ["--duration", "1", "--max-concurrency", "4"];
+    for (suite, id, options, flags) in [
+        ("decode", "G-D1", slow, &prefill[2..]),
+        ("prefill", "G-P1", late.clone(), &[&prefill[..2], &["--passes", "1"]].concat()),
+        ("soak", "G-S1", unstable.clone(), &soak),
+        ("all", "G-P1", late, &[&prefill[..], &soak].concat()),
+        ("all", "G-S1", unstable, &[&prefill[..], &soak].concat()),
+    ] {
+        let stub = Stub::start(options);
+        failed(&bench_url(&stub.url, suite, &[flags, &["--report", s(&report)]].concat()), suite, id);
+    }
+    // The model changes while the two runs of a prompt are compared.
+    let artifact = dir.path().join("turning.splug");
+    std::fs::copy(&fixture().artifact, &artifact).unwrap();
+    let mut c = bin();
+    c.args(["bench", s(&artifact), "--backend", "reference", "--max-context", "1024", "--suite", "exactness", "--max-tokens", "64", "--report", s(&report)]);
+    let mut running = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    while running.try_wait().unwrap().is_none() {
+        turn(&artifact);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    failed(&running.wait_with_output().unwrap(), "exactness", "G-X1");
+}
+
+/// The mode is the one the engine ran, as in every other suite: a router that prunes more is not `speculative`.
+#[test]
+fn bench_exactness_is_tagged_with_the_mode_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("mode.json");
+    for (flags, mode) in [(&[][..], "speculative"), (&["--router-min-k", "1", "--router-cum-mass", "0.1"], "lossy")] {
+        let common = ["--max-tokens", "4", "--prompt", "One two three", "--report", s(&report)];
+        let o = bench(&fixture().artifact, "exactness", &[&common[..], flags].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert_eq!(json(&report)["mode"], mode, "{flags:?}");
+    }
 }
 
 /// Against the real `serve`, whose `/metrics` the stub only imitates: the report says what ran.

@@ -72,7 +72,7 @@ warmup = true
 | 5 | insufficient memory for the requested configuration, `--memory-reserve` included. Also a device that runs out of memory while the weights are placed on it |
 | 6 | I/O error: a file that cannot be read or written, a port that cannot be bound, a stdout that takes nothing |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
-| 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
+| 8 | verification failed (`convert --verify`), or a gate of `bench` was judged and failed, with `--gate` or without it. With `--gate` also a gate that was not established |
 | 9 | device fault during serving: a device error, a crash of the engine or non-finite logits that keep coming (the fourth request within 5 minutes, [ARCHITECTURE.md](ARCHITECTURE.md) §9.4), while answering requests or while draining; any fault in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`). Also a device that fails while the weights are placed on it; a request of `run` or `bench` that the engine gave up, as for non-finite logits; and a kernel that `--backend shadow` finds out of tolerance or that the device does not run, in `bench --suite parity`, in `export-taps` and at the end of `run`, which has printed its answer by then and puts the table and the verdict on stderr. `serve --backend shadow` goes on and keeps its exit code: it warns in the log when it finds more comparisons out of tolerance, and puts the same table and verdict on stderr when it stops |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
@@ -326,7 +326,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
-| `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
+| `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
@@ -398,8 +398,8 @@ number measured under a lossy setting is never compared with a lossless one by a
 it — in the header, in the report (`runtime_profile` and `runtime_profile_requested`, also under
 `target`; what the command asked for under `config.engine.profile`), in every decode pass, and as a
 difference in `--compare` when two reports disagree — so a `moe` number is never read as a `dense` one
-([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)). Requests use `ignore_eos` so every pass
-emits exactly `--max-tokens` tokens. On the reference backend `decode`'s gate line reads `not judged`
+([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)). Requests of `decode` and `prefill` use `ignore_eos` so every
+pass emits exactly `--max-tokens` tokens; of the servers behind `--url` only sparkplug's are asked for it. On the reference backend `decode`'s gate line reads `not judged`
 because the CPU oracle's speed is not a sparkplug number.
 
 ```
@@ -415,14 +415,42 @@ names (`target.git_sha`). `tools/prod_bench/ledger.py` turns a report into a row
 their own, without the UUID and the configuration; of these only that of `kernels` has the git sha and
 `host_load`. That of `cold-start` has no UUID.
 
+**Over HTTP** a client sees events and not tokens, and what a figure means follows from that:
+
+- TTFT is the time to the first token. The first token of a model that reasons is a mark without text; a sparkplug server
+  sends the role with the first token whether it has text or not, and that is what is timed, as in process. Of another
+  server it is the first event with text. If none comes, as with one token to a prompt, TTFT is the time to the end of the
+  answer, and a note says so.
+- Decode-only tok/s is the tokens of `usage` after the first ÷ the time after TTFT. Behind a server that is not sparkplug's
+  the tokens before the first text are in the count and their time is not, so the rate of a model that reasons is a
+  little too high there. Without `usage` tokens are counted as events, a lower bound; a note says that too.
+- The first pass is `cold` only if the server restored less than 64 tokens of its prompt. Else it is `first`, and the
+  report has no `cold.*` metrics. A server that does not report `cached_tokens` is taken at its word that there were none.
+- `mean_accepted_tokens`, like mean active k, is of the decode steps between two reads of `/metrics`: those of these passes
+  if nobody else asks the server.
+- p95 and p99 are nearest-rank values: of fewer than 100 gaps, p99 is the largest one.
+
+**What the soak compares.** Every answer is held against all the earlier ones to the same messages, temperature and seed.
+Over HTTP its reasoning and its content are two texts. With the same `max_tokens`, or once the model was done, both have
+to be equal to the last character, and `finish_reason` too. An answer that was cut at a lower `max_tokens`, or that the
+client left, has to be the beginning of the longer one: cut within the reasoning it has no content, and says nothing
+about where the reasoning ends. A half-sent character (U+FFFD) at such a cut is no difference. The report has
+`answers_compared` and `answers_differing`. `finish_reason` `length` below `max_tokens` is a violation as well. The stop
+scenario cuts its string from the content of an answer of 24 tokens; a note says how often a model that reasons had none. The
+tokens of a request that the client left are counted as its events. A refused request is tried again, and is one request.
+
+Reports over HTTP from before this (without `figures`) mean something else by TTFT and decode-only tok/s of a model that
+reasons, by a cold pass, by `mean_accepted_tokens` and by a soak's violations. `--compare` lists that as a difference.
+
 **Files and failures.** What is wrong with a file of the command is said before the first suite: a report of
 `--compare` that cannot be read (exit 6) or is none (2), a `--report`, `--report-md` or `--trace-out` that cannot
 be written (6), and one that would overwrite another file of the command (2). Only `--report` may name the file
 of `--compare`. `--report-md` and `--compare` do not go with `kernels`, `parity` and `residency` (2), whose own
 report is JSON. When a suite fails, the reports keep the suites before it and say under `incomplete` with what
 `exit_code` the run ended, and `why`. A run that measured nothing writes no report, and one that ended early does
-not replace the one it was compared with. The exit code is that of the suite that failed, else that of `--gate`,
-else 6 for a file that could not be written.
+not replace the one it was compared with. The exit code is that of the suite that failed, else that of the
+gates (8 where one failed; with `--gate` also as above), else 6 for a file that could not be written. A failed gate
+costs no report: both files are written before the command ends with 8.
 
 **Memory.** A local run opens an engine of its own, all in one process, for each suite but `cold-start` and
 `residency`, and for each K of `--k`. Before each of them `bench` holds what the engine will take, by the memory plan

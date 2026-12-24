@@ -24,6 +24,7 @@ use sparkplug_core::tokenizer::Tokenizer;
 
 use super::k::{self, K};
 use super::off_default;
+use super::prefill::CACHE_GRAIN;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
 use super::room::Room;
 use super::target::{self, Drafts, Pass, Remote};
@@ -69,13 +70,10 @@ fn seed_of(seeds: &[u64], pass: u32) -> u64 {
     seeds[(pass.saturating_sub(1) as usize) % seeds.len()]
 }
 
+/// Not a number if there are none.
 fn mean(xs: impl Iterator<Item = f64>) -> f64 {
     let v: Vec<f64> = xs.collect();
-    if v.is_empty() {
-        0.0
-    } else {
-        v.iter().sum::<f64>() / v.len() as f64
-    }
+    v.iter().sum::<f64>() / v.len() as f64
 }
 
 /// What was measured, whatever measured it.
@@ -169,11 +167,15 @@ fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resu
     if passes.iter().any(|p| p.completion_tokens != a.max_tokens as u64) {
         notes.push(format!("not every pass produced {} tokens (the server stopped early): tok/s of such a pass is not comparable", a.max_tokens));
     }
+    let unseen = passes.iter().filter(|p| p.ttft_unseen).count();
+    if unseen > 0 {
+        notes.push(format!("{unseen} pass(es) streamed no text, so their TTFT is the time to the end of the answer"));
+    }
     let mut extra = Map::new();
-    if let Some(m) = after.as_deref().and_then(|t| target::metric(t, "sparkplug_mean_accepted_tokens")) {
+    // Of the steps of these passes, on a server that nobody else asks meanwhile.
+    if let Some(m) = target::mean_a_between(before.as_deref(), after.as_deref()) {
         extra.insert("mean_accepted_tokens".into(), json!(m));
     }
-    // Of the steps of these passes, on a server that nobody else asks meanwhile.
     if let Some(k) = target::mean_active_k_between(before.as_deref(), after.as_deref()) {
         extra.insert("mean_active_k".into(), json!(k));
     }
@@ -374,8 +376,14 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: 
         ],
     );
     let mut passes = vec![];
+    // A server that has seen the prompt before, or an engine with a cache on the SSD, does not prefill it again.
+    let cold = m.passes.first().filter(|p| p.cached_tokens < CACHE_GRAIN);
     for (i, p) in m.passes.iter().enumerate() {
-        let kind = if i == 0 { "cold" } else { "warm" };
+        let kind = match i {
+            0 if cold.is_some() => "cold",
+            0 => "first",
+            _ => "warm",
+        };
         let pass_mode = p.mode.clone().unwrap_or_else(|| mode.clone());
         let seed = seed_of(&a.seeds, i as u32);
         let itl = p.itl.unwrap_or_default();
@@ -412,10 +420,20 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: 
     }
     s.tables.push(t);
     s.notes = m.notes.clone();
-    s.notes.push(format!(
-        "warm mean ({} passes, mode {mode}): ttft {warm_ttft_ms:.3} ms, {warm_incl:.1} tok/s incl. TTFT, {warm_decode:.1} decode tok/s",
-        a.warm_passes
-    ));
+    if a.warm_passes > 0 {
+        s.notes.push(format!(
+            "warm mean ({} passes, mode {mode}): ttft {warm_ttft_ms:.3} ms, {warm_incl:.1} tok/s incl. TTFT, {warm_decode:.1} decode tok/s",
+            a.warm_passes
+        ));
+    } else {
+        s.notes.push("no warm pass was run (--warm-passes 0), so there is no warm mean".into());
+    }
+    if let (None, Some(first)) = (cold, m.passes.first()) {
+        s.notes.push(format!(
+            "no pass was cold: {} of the {} prompt tokens of the first one came from the prefix cache, so there is no cold TTFT",
+            first.cached_tokens, first.prompt_tokens
+        ));
+    }
     if let (Some(K::Auto), Some(d)) = (m.k, m.drafts) {
         s.notes.push(format!("the engine chose K: {:.2} drafts a step", d.per_step()));
     }
@@ -453,7 +471,7 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: 
         s.metric("warm.gap_p99_ms_worst", worst(|q| q.p99));
         s.metric("warm.gap_max_ms", worst(|q| q.max));
     }
-    if let Some(cold) = m.passes.first() {
+    if let Some(cold) = cold {
         s.metric("cold.ttft_ms", cold.ttft_s * 1e3);
         s.metric("cold.tok_s_incl_ttft", cold.tok_s_incl_ttft());
     }

@@ -76,6 +76,66 @@ fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
     assert!(matches!(gate_outcome(std::slice::from_ref(&short)), GateOutcome::NotEstablished(_)));
 }
 
+#[test]
+fn a_first_pass_from_the_prefix_cache_is_not_called_cold() {
+    let stub = Stub::start(Options { prefix_cache: true, ..Options::default() });
+    let of = |temperature: f32, name: &str| {
+        decode::run(&args(&stub.url, &["--suite", "decode", "--prompt-file", C1]), None, temperature, name, &mut Room::new()).unwrap()
+    };
+    let kinds = |s: &Section| s.body["passes"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let cold = |s: &Section| s.metrics.iter().filter(|(name, _)| name.contains(".cold.")).count();
+    let says = |s: &Section| s.notes.iter().any(|n| n.starts_with("no pass was cold: "));
+    let once = of(0.0, "decode");
+    assert_eq!((kinds(&once)[0].as_str(), cold(&once), says(&once)), ("cold", 2, false), "{:?}", once.metrics);
+    // As the second run of `--suite all` does, and every K of an axis after the first.
+    let again = of(0.6, "decode-t0.6");
+    assert_eq!((kinds(&again)[0].as_str(), cold(&again), says(&again)), ("first", 0, true), "{:?}", again.metrics);
+    assert!(kinds(&again)[1..].iter().all(|k| k == "warm") && again.gates[0].verdict() == Verdict::Pass, "{}", again.gates[0].line());
+}
+
+#[test]
+fn accepted_tokens_are_those_of_the_steps_measured() {
+    let stub = Stub::start(Options { past_steps: 100_000, ..Options::default() });
+    let s = decode::run(&args(&stub.url, &["--suite", "decode", "--passes", "1"]), None, 0.0, "decode", &mut Room::new()).unwrap();
+    let of = s.body["mean_accepted_tokens"].as_f64().unwrap();
+    assert!((of - 2.25).abs() < 1e-6, "{of}: the server's own mean is over the steps of everybody before");
+}
+
+#[test]
+fn a_run_without_a_warm_pass_has_no_warm_mean() {
+    let stub = Stub::start(Options::default());
+    let s = decode::run(&args(&stub.url, &["--suite", "decode", "--prompt-file", C1, "--warm-passes", "0"]), None, 0.0, "decode", &mut Room::new()).unwrap();
+    assert_eq!(s.body["warm_mean"], serde_json::json!({"ttft_ms": null, "tok_s_incl_ttft": null, "decode_tok_s": null}));
+    assert!(s.notes.iter().any(|n| n.starts_with("no warm pass was run")) && !s.notes.iter().any(|n| n.contains("warm mean (")), "{:?}", s.notes);
+    assert!(s.gates[0].verdict() == Verdict::NotJudged && !s.gates[0].line().contains("measured: "), "{}", s.gates[0].line());
+}
+
+/// The first token of a model that reasons has no text. One that answers with that token alone never shows when it came.
+#[test]
+fn a_first_token_without_text_is_timed_where_the_server_says_that_it_came() {
+    let slow = Options { marked: true, token_delay: Duration::from_millis(200), ..Options::default() };
+    let of = |options: Options, tokens: &str| {
+        let stub = Stub::start(options);
+        decode::run(&args(&stub.url, &["--suite", "decode", "--passes", "1", "--max-tokens", tokens]), None, 0.0, "decode", &mut Room::new()).unwrap()
+    };
+    // Three tokens take 400 ms after the first, whatever else the machine does.
+    let after_the_first = |s: &Section| {
+        let p = &s.body["passes"][1];
+        p["total_s"].as_f64().unwrap() - p["ttft_ms"].as_f64().unwrap() / 1e3
+    };
+    let ours = after_the_first(&of(slow.clone(), "3"));
+    assert!(ours > 0.3, "{ours} s of decoding: the first token was taken for the second");
+    // Another server sends its role before there is a token: the first text is the first sign of one.
+    let external = Options { residency: None, ..slow };
+    let theirs = of(external.clone(), "3");
+    assert!(after_the_first(&theirs) < ours && !theirs.notes.iter().any(|n| n.contains("streamed no text")), "{:?}", theirs.notes);
+    let silent = of(external.clone(), "1");
+    assert!(silent.notes.iter().any(|n| n.starts_with("2 pass(es) streamed no text")), "{:?}", silent.notes);
+    let stub = Stub::start(Options { token_delay: Duration::ZERO, ..external });
+    let s = prefill::run(&args(&stub.url, &["--suite", "prefill", "--prefill-tokens", "64", "--passes", "2"]), &mut Room::new()).unwrap();
+    assert!(s.notes.iter().any(|n| n.starts_with("probe 64: 2 run(s) streamed no text")), "{:?}", s.notes);
+}
+
 /// The decode suite over an axis of K, one section for each.
 fn over(mut a: BenchArgs, axis: &[K]) -> Vec<Section> {
     check_axis(&a, axis).expect("the server takes the axis");
@@ -312,10 +372,24 @@ fn smoothness_says_what_it_cannot_measure() {
 }
 
 #[test]
+fn a_soak_says_when_its_tokens_were_not_counted_by_the_server() {
+    let says = |s: &Section| s.notes.iter().any(|n| n.contains(" streams came without usage: "));
+    let (_, s) = soak_of(Options { fault: Fault::NoUsage, ..Options::default() }, "1");
+    assert!(says(&s) && count(&s, "invariant_violations") == 0, "{:#?}", s.notes);
+    let (_, s) = soak_of(Options::default(), "1");
+    assert!(!says(&s), "{:#?}", s.notes);
+}
+
+#[test]
 fn backpressure_is_not_an_error() {
     let (stub, s) = soak_of(Options { max_active: 2, token_delay: Duration::from_micros(500), ..Options::default() }, "1");
     assert!(stub.refused() > 0, "four clients on a server of two: some were refused");
     assert_eq!((count(&s, "errors"), count(&s, "invariant_violations")), (0, 0), "{:#?}", s.notes);
+    // Each of them came again, and is one request: in the windows as in the total.
+    let windows = s.body["windows"].as_array().unwrap();
+    let of_all = |key: &str| windows.iter().map(|w| w[key].as_u64().unwrap()).sum::<u64>();
+    assert!(of_all("rejected") > 0 && of_all("requests") == of_all("completed") + of_all("cancelled") + of_all("failed"), "{windows:?}");
+    assert!(of_all("requests") <= count(&s, "requests"), "{windows:?}");
     let refused: u64 = s.body["scenarios"].as_object().unwrap().values().map(|k| k["rejected"].as_u64().unwrap()).sum();
     assert!(refused > 0 && refused <= stub.refused(), "a request that waits is counted as refused once");
     assert!(stub.counters.max_active_seen.load(std::sync::atomic::Ordering::SeqCst) <= 2);

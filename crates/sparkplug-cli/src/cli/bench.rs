@@ -20,8 +20,9 @@ pub struct BenchArgs {
     /// Bearer token for --url.
     #[arg(long, env = "SPARKPLUG_API_KEY", hide_env_values = true, value_name = "KEY")]
     pub api_key: Option<String>,
-    /// Exit 8 if a gate of the selected suites fails or is not established; exit 4 when the
-    /// backend cannot be judged (the reference backend).
+    /// Exit 0 only if at least one gate was judged and all of them passed: 8 also when one is not
+    /// established by this run, 4 when the backend cannot be judged (the reference backend). A gate that
+    /// is judged and fails is exit code 8 without this flag too.
     #[arg(long)]
     pub gate: bool,
     /// Machine-readable results. If a suite fails, those of the suites before it, and why the run is
