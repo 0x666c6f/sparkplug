@@ -482,6 +482,9 @@ All notable changes to this project are documented in this file. The format is b
   Codex CLI sends one after a goal was made, and every later request of that conversation was refused.
 - The name of a tool may have 128 characters, as in the APIs of Anthropic and OpenAI. It was 64, and one MCP server with a
   longer name was enough for every request of Claude Code or Codex CLI to be refused.
+- A request whose client left before a row of its prompt was computed no longer holds its slot against conversations, and
+  neither does one with `x_cache: "use_only"` that started cold. The next cold start takes that slot, as it does after
+  `bypass`. A conversation went first, and with a hint of the cache the slot stayed for as long as the hint lived.
 
 ## [0.1.0] - 2026-12-22
 

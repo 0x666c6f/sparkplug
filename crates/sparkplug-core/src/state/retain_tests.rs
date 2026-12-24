@@ -638,3 +638,41 @@ fn an_agents_conversation_is_resumed_instead_of_read_again() {
 fn pct(f: &Found) -> f64 {
     100.0 * f.restored_tokens as f64 / f.prompt_tokens as f64
 }
+
+/// A client leaves while its prompt is still in the queue of the prefill, or before a row of it was committed. There
+/// is nothing in its slot to resume from, so its hint keeps nothing: the next request has that slot, and not that of
+/// a conversation.
+#[test]
+fn a_client_that_leaves_before_anything_was_computed_keeps_no_slot() {
+    for hinted in [NONE, hint(CachePriority::Normal, 3_600), hint(HIGH, 3_600)] {
+        let mut r = Rig::new(2, 64);
+        let first = r.short(1, &NONE);
+        let lease = r.p.acquire_for(&seq(2, 200), CachePolicy::UseAndStore, true, &mut r.b).unwrap();
+        if hinted.asks() {
+            r.p.retain(&lease, &hinted);
+        }
+        let left = lease.slot;
+        assert_ne!(left, first.slot);
+        r.p.release(lease, Outcome::Cancelled);
+        assert_eq!((r.p.history(left).len(), r.kept(left)), (0, None), "{hinted:?}");
+        assert_eq!(r.short(3, &NONE).slot, left, "{hinted:?}: the empty slot goes before the conversation");
+        assert!(r.holds(1), "{hinted:?}");
+    }
+}
+
+/// A request that reads the cache and stores nothing leaves no checkpoint after a cold start, whatever it asks for.
+#[test]
+fn a_request_that_stored_nothing_keeps_no_slot() {
+    for hinted in [NONE, hint(HIGH, 3_600)] {
+        let mut r = Rig::new(2, 64);
+        let first = r.short(1, &NONE);
+        let prompt = seq(2, 200);
+        let (lease, ran) = r.open_with(&prompt, &hinted, CachePolicy::UseOnly).unwrap();
+        assert_ne!(ran.slot, first.slot);
+        r.close(lease, &prompt, &seq(3, 10));
+        assert!(r.p.checkpoints(ran.slot).is_empty());
+        assert_eq!(r.kept(ran.slot), None, "{hinted:?}");
+        assert_eq!(r.short(4, &NONE).slot, ran.slot, "{hinted:?}");
+        assert!(r.holds(1), "{hinted:?}");
+    }
+}
