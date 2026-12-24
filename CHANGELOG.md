@@ -171,6 +171,7 @@ All notable changes to this project are documented in this file. The format is b
 - `/v1/responses` takes `namespace` tools, in which Codex CLI has the functions of its features and of MCP servers. The model
   knows the function `f` of the namespace `ns` as `ns__f`, and the client gets `name` and `namespace` apart. Every request of
   Codex CLI 0.178.0 was refused without them ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.11).
+- [docs/CODING_AGENTS.md](docs/CODING_AGENTS.md): how to use Claude Code and Codex CLI with a Sparkplug server.
 - `cargo run -p sparkplug-server --example scripted`: a server whose answers come from a file, for trying a client without a
   model. No program that is built for use has any of it.
 

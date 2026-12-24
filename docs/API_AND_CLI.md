@@ -1284,19 +1284,7 @@ Anthropic's words, `prompt is too long: 140213 tokens > 131072 maximum`: Claude 
 
 A path below `/v1/messages` that the server does not have (`/v1/messages/batches`) is a 404 of §6.9.
 
-**Claude Code.**
-
-```bash
-sparkplug serve /models/nemochonk-nano.splug --port 18001 --api-key local-key
-export ANTHROPIC_BASE_URL=http://127.0.0.1:18001 ANTHROPIC_API_KEY=local-key
-export ANTHROPIC_MODEL=nemochonk-nano ANTHROPIC_DEFAULT_HAIKU_MODEL=nemochonk-nano
-export CLAUDE_CODE_ATTRIBUTION_HEADER=0
-export ENABLE_PROMPT_CACHING_1H=1   # sub-agents and tools that take longer than five minutes
-claude
-```
-
-`CLAUDE_CODE_ATTRIBUTION_HEADER=0` leaves out a line at the head of the system prompt that differs between conversations, so
-that they can share what the cache has of it.
+**Claude Code**: [CODING_AGENTS.md](CODING_AGENTS.md) has its variables, and what of it has been tried.
 
 ## 7. Compatibility with the baseline deployment
 

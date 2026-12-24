@@ -1,0 +1,110 @@
+# Claude Code and Codex CLI with Sparkplug
+
+Both clients work with a Sparkplug server as their only model. Claude Code speaks `/v1/messages`
+([API_AND_CLI.md](API_AND_CLI.md) §6.14), Codex CLI speaks `/v1/responses` (§6.11).
+
+What this page says was run with Claude Code 2.1.354 and codex-cli 0.178.0 in their non-interactive modes (`claude -p`,
+`codex exec`), against the real server code with scripted answers in the place of the model (see the end of this page). Both
+read two files, repaired one, ran a check and said what it printed. **Neither has been tried with the real model yet**: how
+well it uses their tools, and how fast, is not known. All numbers here are `[MEASURED-CPU]` from these runs. The tokens were
+counted with another vocabulary of the same kind (`tekken`), so the model's own counts differ somewhat.
+
+## The server
+
+```bash
+sparkplug serve /models/nemochonk-nano.splug --port 18001 --api-key local-key
+```
+
+The context is 131,072 tokens unless `--max-context` says otherwise. The settings below tell each client the same number.
+
+## Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:18001 ANTHROPIC_AUTH_TOKEN=local-key
+export ANTHROPIC_MODEL=nemochonk-nano ANTHROPIC_DEFAULT_HAIKU_MODEL=nemochonk-nano
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+claude
+```
+
+| Variable | What it changes |
+|---|---|
+| `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` | where the server is, and its `--api-key`; any word if it has none |
+| `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` | the served name, for the conversation and for small tasks beside it |
+| `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | the context of the server. Without it Claude Code takes 1,000,000 tokens for granted; it then sums the conversation up only after the server has refused a prompt as too long. Both ways went well with a server whose context was 40,000 tokens |
+| `CLAUDE_CODE_ATTRIBUTION_HEADER=0` | leaves out a line at the head of the system prompt that differs from one conversation to the next. Without it two conversations had 21 of 11,605 prompt tokens in common, with it 9,327 of 11,575 |
+| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` | no connections to other hosts. Without it the client tried `api.anthropic.com` |
+| `ENABLE_PROMPT_CACHING_1H=1` | optional: asks the server to keep the conversation's state for an hour and not for five minutes, for tools and sub-agents that take long (§6.14) |
+
+`claude -p` says `[claude-code:unrecognized_model]` on stderr. That is only about the name.
+
+Tool search may stay on. Claude Code then begins with 11,679 tokens of prompt and not with 19,431, and what it finds later
+is added behind them. `ENABLE_TOOL_SEARCH=false` puts all tools at the top.
+
+## Codex CLI
+
+`~/.codex/config.toml`, or `config.toml` in the directory that `CODEX_HOME` names:
+
+```toml
+model = "nemochonk-nano"
+model_provider = "sparkplug"
+model_context_window = 131072
+web_search = "disabled"
+
+[model_providers.sparkplug]
+name = "Sparkplug"
+base_url = "http://127.0.0.1:18001/v1"
+env_key = "SPARKPLUG_API_KEY"
+wire_api = "responses"
+```
+
+```bash
+export SPARKPLUG_API_KEY=local-key
+codex
+```
+
+| Setting | What it changes |
+|---|---|
+| `web_search = "disabled"` | needed. Otherwise Codex sends OpenAI's own search tool with every request, and the server, which cannot search, refuses it |
+| `model_context_window` | needed for long work. With it Codex sums the conversation up in time; without it the turn ended with "Codex ran out of room in the model's context window" (at 40,000 tokens too) |
+| `wire_api = "responses"` | the only one that Codex has |
+
+Codex tries `chatgpt.com`, `ab.chatgpt.com`, `github.com` and `api.github.com` beside the server. With these lines it did not:
+
+```toml
+[analytics]
+enabled = false
+
+[features]
+plugins = false
+```
+
+It warns that it has no "model metadata" for the name and takes its defaults. The runs were not hurt by that.
+
+## Known limits
+
+- Text only. A picture is refused, and so are the tools that Anthropic's or OpenAI's servers run.
+- Codex runs commands in a sandbox that needs unprivileged user namespaces. Where Ubuntu forbids them
+  (`kernel.apparmor_restrict_unprivileged_userns = 1`) every command fails with `bwrap: loopback: Failed RTM_NEWADDR`. That
+  has nothing to do with the server. `--sandbox danger-full-access` runs the commands without any protection: only where
+  nothing can be lost.
+- An answer that `max_tokens` cuts short: Claude Code asks for the rest by itself, Codex ends the turn with "Incomplete
+  response returned, reason: max_output_tokens".
+- Within a conversation a prompt begins with what the turn before it had. In the runs of the task above only its last 8 to 118
+  tokens were new with Claude Code, and its last 46 to 133 with Codex. Claude Code writes its own `Edit` calls anew in the
+  history, so the rest of such a call is among them.
+- Once the model has called Codex's `create_goal`, Codex asks again and again until it calls `update_goal`. A model that
+  forgets this fills its context.
+
+## Trying a client without a model
+
+`scripted` is a server whose answers come from a file. The HTTP, the chat template, the tool parser and the streaming are
+the real ones:
+
+```bash
+cargo run -p sparkplug-server --example scripted -- play.json --port 18001 --log prompts.jsonl
+```
+
+The first lines of [`examples/scripted.rs`](../crates/sparkplug-server/examples/scripted.rs) say what `play.json` looks like.
+`prompts.jsonl` has every prompt, and how much of it an earlier one had already.
