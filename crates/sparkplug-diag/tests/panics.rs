@@ -1,7 +1,8 @@
 //! The hook for panics. It belongs to the whole process, so this file has one test.
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
+use sparkplug_core::panics::excused;
 use sparkplug_core::telemetry::Telemetry;
 use sparkplug_diag::{count_panics, fault, panics, Where};
 
@@ -87,4 +88,31 @@ fn a_panic_is_counted_and_noted_without_the_words_of_a_request() {
     assert_eq!(fault["panics"]["last"][7]["message"], "internal error: entered unreachable code (…)");
     assert!(!fault.to_string().contains("naïve"));
     println!("{}", serde_json::to_string_pretty(&fault["panics"]).unwrap());
+
+    // A library that panics over a client's file: no count, no note, nothing printed. What the same thread does before
+    // and after it, and another one while the library runs, is counted, noted and printed as ever.
+    let both = Arc::new(Barrier::new(2));
+    let theirs = both.clone();
+    let decoder = std::thread::Builder::new().name("tokio-decoder".into()).spawn(move || {
+        assert!(std::panic::catch_unwind(|| panic!("before the library")).is_err());
+        let over_a_file = excused(|| {
+            theirs.wait();
+            // The other thread panics here.
+            theirs.wait();
+            panic!("over a damaged file")
+        });
+        assert_eq!(over_a_file, None::<()>);
+        assert_eq!(excused(|| 7), Some(7));
+        panic!("behind the library");
+    });
+    both.wait();
+    on_thread("tokio-other", || panic!("beside the library"));
+    both.wait();
+    assert!(decoder.unwrap().join().is_err());
+    let p = panics();
+    assert_eq!((p.engine, p.http, p.background), (1, 4, 8));
+    assert_eq!(told.each_ref().map(|n| n.load(SeqCst)), [1, 4, 8]);
+    assert_eq!(BEFORE.load(SeqCst), 13);
+    let last: Vec<_> = p.last[5..].iter().map(|n| (n.place, n.message.as_str())).collect();
+    assert_eq!(last, ["before the library", "beside the library", "behind the library"].map(|message| (Where::Http, message)));
 }
