@@ -29,7 +29,7 @@
  * take to arrive. A decode window of 2 … 4 rows (the sampled token and its drafts) over such a
  * matrix takes `k_linear_u4_rows`, which gives every row the bits it has alone.
  *
- * Prefill (M > 8) is a blocked GEMM on the BF16 tensor core, `k_linear_gemm`: a block owns 16 tiles
+ * Prefill, whatever M, is a blocked GEMM on the BF16 tensor core, `k_linear_gemm`: a block owns 16 tiles
  * (one per warp) × 144 activation rows. The activations of a 256-column window sit in shared memory
  * as B fragments, the BF16 words as stored; a warp turns each weight line into an A fragment of
  * exact operands — INT4 codes less their zero point by one addition to a pair of BF16, E4M3 codes
@@ -1097,15 +1097,16 @@ SpkStatus launch_u4_window(SpkRt* rt, const LinP& p) {
 }
 
 /* `steps`: the rows of a step program (K03). Every row then has the bits it has alone, whatever the
- * number of rows; prefill (K04) takes the GEMM over 8 rows. */
+ * number of rows. So does a row of a prefill (K04), which is always the GEMM's: how many rows a pass
+ * has depends on the prompts read beside it, and K03's sums run in another order. */
 template <int FMT>
 SpkStatus launch_tiles(SpkRt* rt, LinP p, uint32_t ksplit_hint, bool commit, bool steps) {
   SPK_TRY(allow_smem<FMT>(rt));
   const uint32_t tiles = p.n / 16u, groups = p.k / 32u;
   const uint32_t rows = p.m;
-  if (FMT == W_INT4 && u4_applies(p, rows, commit)) return launch_u4(rt, p);
-  if (FMT == W_INT4 && !commit && (steps || rows <= kU4MaxRows) && u4_applies(p, 1u, false)) return launch_u4_window(rt, p);
-  if (commit || steps || rows <= 8u) {
+  if (FMT == W_INT4 && (commit || steps) && u4_applies(p, rows, commit)) return launch_u4(rt, p);
+  if (FMT == W_INT4 && !commit && steps && u4_applies(p, 1u, false)) return launch_u4_window(rt, p);
+  if (commit || steps) {
     /* Weight-stationary: as many rows per pass as the activations fit beside the tables. */
     const uint32_t ks = decode_ksplit(FMT, ksplit_hint, tiles, groups, p.k);
     uint32_t per = commit ? 1u : min(rows, 8u);
@@ -1188,8 +1189,8 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
       if (!steps && spk_linear_fp8_takes(a)) return spk_linear_fp8(rt, a);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
-      /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */
-      if (!commit && !steps && a->rows > 8u && w.n % 16u == 0 && w.k % 32u == 0) {
+      /* Prefill: the tensor-core GEMM over 16-row "tiles" (the router gate). */
+      if (!commit && !steps && w.n % 16u == 0 && w.k % 32u == 0) {
         p.stride = 32ull * w.k;
         SPK_TRY(tiles_aligned(rt, p, what));
         return launch_tiles<W_BF16>(rt, p, a->ksplit, commit, steps);

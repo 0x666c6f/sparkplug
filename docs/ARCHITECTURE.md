@@ -1044,6 +1044,11 @@ the fault at the latest if the device no longer answers its own teardown.
   counter-based generator). `--draft-rule residual` gives I8 up for the requests it applies to, at a
   temperature above 0: the distribution of their text is the one of K = 0, the tokens of a seed are not
   ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §5.3). It is off unless asked for.
+  **It does not depend on the other requests either**, those it decodes with or those that share its prefill passes: the
+  rows of a prefill have the same bits however the prompt is cut into passes and whatever else is in them
+  ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). What stays is a tolerance between the two kinds of pass: a position that a
+  decode step computed, and that a later prompt finds in the cache, agrees with the prefill of that position to the
+  kernels' parity bound, not to the bit.
   **With `--prefill-fp8` this is a statement about one configuration, not across the switch.** The switch
   changes the state a prefill pass leaves (FP8 activations for the classes named, [CUDA_KERNELS.md](CUDA_KERNELS.md)
   K04), so the tokens of a prompt may differ from those without it, and a position that a prefill pass computed

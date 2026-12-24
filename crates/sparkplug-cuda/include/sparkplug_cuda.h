@@ -346,8 +346,8 @@ typedef struct SpkLinearArgs {
   uint32_t reserved;                                 /* M0: explicit tail padding. Bit 0: SPK_LINEAR_FP8 */
 } SpkLinearArgs;
 /* SpkLinearArgs.reserved, K04 only. SPK_LINEAR_FP8 asks for the FP8 tensor core (k04_fp8.cu): a LOSSY path, which
- * rounds the activations to E4M3 and is outside K04's parity bound. K04 takes it for a call of more than 8 rows
- * over an INT4G32_T16 or MXFP8_T16 matrix with N >= SPK_FP8_MIN_N and K a multiple of 64, epilogue NONE,
+ * rounds the activations to E4M3 and is outside K04's parity bound. K04 takes it for a call of any number of
+ * rows over an INT4G32_T16 or MXFP8_T16 matrix with N >= SPK_FP8_MIN_N and K a multiple of 64, epilogue NONE,
  * CLAMPED_RELU2_BF16 (a clamp that is a power of two, 0.5 to 256) or ADD_BF16, y and add aligned to 8 bytes; any
  * other call it computes as without the bit. K03 ignores the bit. The operands need spk_rt_linear_fp8 first. */
 enum { SPK_LINEAR_FP8 = 1u, SPK_FP8_MIN_N = 1024u, SPK_FP8_ROW_TAIL = 16u };
@@ -370,6 +370,11 @@ typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
                                                        * chunk_rows · top_k slots; 0: one for every route */
   uint32_t top_k;                                     /* M0: routes per row */
 } SpkExpertArgs;
+
+/* SpkExpertArgs.flags bit 1, K08 only: the rows are a prefill pass's, and are all computed as those of a long
+ * pass. K08 sums a step's rows in another order, and a row of a prompt must not depend on how many rows are
+ * read with it. */
+enum { SPK_EXPERT_PREFILL = 2u };
 
 /* K09 and K10 on CUDA need `records`: f32 scratch of heads × rows × R floats, with
  * R = roundup(householder + 1, 4) + householder × (key_dim + value_dim) + key_dim

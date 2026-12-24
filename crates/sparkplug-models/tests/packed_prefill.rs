@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use common::dense::{same_bits, Seam};
 use common::slots::{Options, Slots};
 use common::*;
-use sparkplug_core::backend::{KernelCall, SPK_DSA_APPEND};
+use sparkplug_core::backend::{KernelCall, SPK_DSA_APPEND, SPK_EXPERT_PREFILL};
 use sparkplug_core::engine::{emitted_tokens, GenerateRequest};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::weights::TensorFormat;
@@ -189,4 +189,42 @@ fn a_fifth_grid_checkpoint_waits_for_free_staging() {
         assert_eq!(r.backend.read_bytes(addr, r.recurrent_bytes as usize), checkpoint_bytes(&single, 64));
     }
     assert_eq!(r.engine.stats().prefill_passes, 2);
+}
+
+/// A row's bits must not depend on how many rows are read with it, and that is the neighbours' doing (I8). The device's
+/// kernels sum the few rows of a step in another order than the many of a prefill, so every launch of a prefill says
+/// that it is one, whatever its rows: K05 by the control block it is not given, K08 by a flag, and K12 gets no room
+/// to split a row's sum. A step's launches do not.
+#[test]
+fn a_prefill_of_a_few_rows_asks_for_the_sums_of_a_long_one() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let calls = Arc::new(Mutex::new(vec![]));
+        let (log, mut prefill) = (calls.clone(), false);
+        let after = Box::new(move |call: &KernelCall<'_>, _: &mut dyn sparkplug_core::backend::Backend| {
+            let marked = match call {
+                KernelCall::EmbedGather(a) => {
+                    prefill = a.ids != 0 && a.streams != 0;
+                    return;
+                }
+                KernelCall::RouterTopk(a) => a.ctl == 0,
+                KernelCall::Mxfp4Moe(a) => a.flags & SPK_EXPERT_PREFILL != 0,
+                KernelCall::SmqaAttend(a) => a.parts == 0 && a.parts_floats == 0,
+                KernelCall::LinearPrefill(_) | KernelCall::W25Prefill(_) => true,
+                KernelCall::LinearDecode(_) | KernelCall::W25Decode(_) => false,
+                _ => return,
+            };
+            log.lock().unwrap().push((prefill, marked, call.family()));
+        });
+        let r = rig_with(RigOptions { recipe, max_prefill_rows: 16, after: Some(after), ..Default::default() });
+        // Passes of 16 and of 3 rows, then steps.
+        r.run(fixed(&prompt(1, 20), 3));
+        assert_eq!(r.engine.stats().prefill_passes, 2);
+        let calls = calls.lock().unwrap();
+        let experts = if recipe == RecipeId::MXFP4 { "K08" } else { "K07" };
+        for family in ["K04", "K05", experts, "K12"] {
+            assert!(calls.iter().any(|c| c.0 && c.2 == family), "{recipe:?}: no {family} in a prefill");
+        }
+        let wrong: Vec<_> = calls.iter().filter(|c| c.0 != c.1).collect();
+        assert!(wrong.is_empty() && calls.iter().any(|c| !c.0), "{recipe:?}: (in a prefill, launched as one, family): {wrong:?}");
+    }
 }

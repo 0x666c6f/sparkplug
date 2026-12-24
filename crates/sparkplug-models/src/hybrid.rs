@@ -422,8 +422,8 @@ impl HybridArch {
 /// Rows of the indexer-score scratch (`idx_scores`).
 const SCORE_ROWS: u32 = 256;
 /// Rows the attention scratch (`attn_parts`) lets K12 split over one block per 32 selected
-/// positions, at least: a whole window, whose rows K12 sums as it sums one alone. A pass of more
-/// rows gets fewer blocks per row.
+/// positions, at least: a whole window, whose rows K12 sums as it sums one alone. A prefill pass has
+/// one block per row.
 const PART_ROWS: u32 = WindowLimits::MAX_ROWS;
 /// Rows per entry of `mtp_row`.
 const MTP_ROWS: u32 = 5;
@@ -1273,8 +1273,8 @@ impl BoundHybrid {
 
     /// [`Self::linear`], with `class` for a matrix of the trunk that is of a class of `--prefill-fp8`: in a prefill
     /// pass, with the class enabled and operand scratch for the pass's rows, the call asks K04 for the FP8 tensor
-    /// core. Which calls K04 then takes that way is its own rule ([`SpkLinearArgs::takes_fp8`]): none of 8 rows or
-    /// fewer. A step never asks.
+    /// core. Which calls K04 then takes that way is its own rule ([`SpkLinearArgs::takes_fp8`]), which does not
+    /// ask for the number of rows. A step never asks.
     #[allow(clippy::too_many_arguments)]
     fn linear_as(&self, sink: &mut dyn Backend, pass: Pass, class: Option<Fp8Class>, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
         let fp8 = matches!(pass, Pass::Prefill(_))
@@ -1615,7 +1615,9 @@ impl BoundHybrid {
     }
 
     /// K12 over `pass.rows()` rows: the queries from `qkv`, the selection from `sel`, the result
-    /// into `attn`.
+    /// into `attn`. A prefill hands it no `parts`: K12 would split a row's sum over more blocks the fewer rows a
+    /// segment has, which is another order of the sum, and how many rows are left for a segment is up to the
+    /// other prompts of the pass.
     fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let att = SpkSmqaArgs {
@@ -1643,6 +1645,8 @@ impl BoundHybrid {
                     qkv: b.qkv + bf16_rows(r, (dm.attn_heads + 2) * dm.head_dim),
                     sel: b.sel + r as u64 * dm.idx_topk as u64 * 4,
                     out: b.attn + bf16_rows(r, dm.attn_heads * dm.head_dim),
+                    parts: 0,
+                    parts_floats: 0,
                     ..att
                 };
                 sink.launch(&KernelCall::SmqaAttend(&local))?;
@@ -1713,7 +1717,7 @@ impl BoundHybrid {
             clamp: dm.clamp,
             rows,
             chunk_rows: rows.min(b.moe_h_rows),
-            flags: 0,
+            flags: if matches!(pass, Pass::Prefill(_)) { SPK_EXPERT_PREFILL } else { 0 },
             top_k: dm.top_k,
         };
         let call = match (m.w25, pass) {

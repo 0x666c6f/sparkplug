@@ -335,13 +335,12 @@ fn the_fp8_path_over_more_than_one_slab() {
 }
 
 /// A call that asks for the path and is not one of its rule has K04's bits, on the device as in the reference:
-/// 8 rows, fewer than 1,024 output rows, a K that is no multiple of 64, an epilogue the path has not, a clamp
+/// fewer than 1,024 output rows, a K that is no multiple of 64, an epilogue the path has not, a clamp
 /// that is no power of two, and an output off its 8-byte boundary.
 #[test]
 fn a_call_outside_the_rule_of_the_fp8_path_has_the_bits_of_k04() {
     let (mut cuda, _) = fp8_backends(256, 608);
-    let cases: [(usize, usize, usize, u32, f32, usize); 7] = [
-        (1024, 64, 8, SPK_EPI_NONE, 0.0, 0),
+    let cases: [(usize, usize, usize, u32, f32, usize); 6] = [
         (1008, 64, 61, SPK_EPI_NONE, 0.0, 0),
         (1024, 96, 61, SPK_EPI_NONE, 0.0, 0),
         (1024, 64, 61, SPK_EPI_F32, 0.0, 0),
@@ -360,8 +359,13 @@ fn a_call_outside_the_rule_of_the_fp8_path_has_the_bits_of_k04() {
         }
         // And one that the rule does cover is another result.
         let (bytes, x) = (pack(fmt, 1024, 64), activations(1024, 64, 61));
-        let [asked, plain] = [SPK_LINEAR_FP8, 0].map(|reserved| stored_as(&mut cuda, fmt, &bytes, 1024, 64, &x, SPK_EPI_NONE, 0.0, 0, reserved));
+        let mut run = |x: &[u8], reserved| stored_as(&mut cuda, fmt, &bytes, 1024, 64, x, SPK_EPI_NONE, 0.0, 0, reserved);
+        let [asked, plain] = [SPK_LINEAR_FP8, 0].map(|reserved| run(&x, reserved));
         assert!(asked != plain, "{fmt:?}: the path did not run");
+        // Its first rows are the same ones in a call that has no others.
+        for rows in [1, 8, 9, 26] {
+            assert!(run(&x[..rows * 64 * 2], SPK_LINEAR_FP8) == asked[..rows * 1024 * 2], "{fmt:?}: {rows} rows are not those of a longer pass");
+        }
     }
 }
 

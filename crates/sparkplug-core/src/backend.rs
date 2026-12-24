@@ -646,7 +646,7 @@ pub const SPK_FP8_ROW_TAIL: u32 = 16;
 
 impl SpkLinearArgs {
     /// Whether K04 computes this call on the FP8 tensor core: it asks for it ([`SPK_LINEAR_FP8`]), it is all
-    /// rows of more than 8, the matrix is tiled with at least [`SPK_FP8_MIN_N`] rows and K a multiple of 64,
+    /// rows, however few, the matrix is tiled with at least [`SPK_FP8_MIN_N`] rows and K a multiple of 64,
     /// the epilogue is one the path has, and four outputs and their addends can move as 8 bytes. A function
     /// of the call alone, the same in the device's launcher (`spk_linear_fp8_takes`) and here, so that a
     /// reference computes what a device does. A decode step (K03) never takes the path.
@@ -655,7 +655,6 @@ impl SpkLinearArgs {
         let clamp = if self.clamp == 0.0 { 16.0 } else { self.clamp };
         self.reserved & SPK_LINEAR_FP8 != 0
             && self.row_sel == SPK_ROWS_ALL
-            && self.rows > 8
             && tiled.contains(&w.format)
             && w.n >= SPK_FP8_MIN_N
             && w.n % 16 == 0
@@ -736,6 +735,10 @@ pub struct SpkExpertArgs {
     /// M0 addition (in the former tail padding): routes per row.
     pub top_k: u32,
 }
+
+/// `SpkExpertArgs::flags`, K08 only: the rows are a prefill pass's, and are all computed as those of a long pass. K08
+/// sums a step's rows in another order, and a row of a prompt must not depend on how many rows are read with it.
+pub const SPK_EXPERT_PREFILL: u32 = 2;
 
 impl SpkExpertArgs {
     /// Whether `h` has a slot for every route (see `chunk_rows`).

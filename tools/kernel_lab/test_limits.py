@@ -170,6 +170,7 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     SpkRouterArgs a = {};
     const uint32_t e = u(), d = u();
     a.gate = weight(SPK_FMT_RAW_BF16, e, d), a.top_k = u(), a.rows = u(), a.entry_rows = u();
+    if (u()) a.ctl = (SpkStepCtl*)mem(); /* a step's rows */
     a.bias = mem(), a.x = mem(), a.logits = mem(), a.ids = mem(), a.weights = mem(), a.groups = mem(), a.row_sel = SPK_ROWS_ALL;
     return spk_k_router_topk(rt, &a);
   }
@@ -393,7 +394,7 @@ def step_calls(g):
             if window and (rows % window or rows // window > MOST_STREAMS):
                 continue
             yield f"embed {rows} {g.d_model} 1 {window}", lambda r=rows, w=window: limits.k01(g, r, w or r)
-            yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window}", lambda r=rows, w=window: limits.k05(g, r, w)
+            yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window} 1", lambda r=rows, w=window: limits.k05(g, r, w)
             yield f"head {g.vocab} {g.d_model} {rows} {window} 512 0", lambda r=rows, w=window: limits.k13_screen(g, r, w)
             yield f"draft {g.shortlist} {g.d_model} {rows} {window} 256 0", lambda r=rows, w=window: limits.l1(g, r, w, cap=256)
             yield f"dsa 0 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_append(g, r, entry_rows=w)
@@ -423,19 +424,18 @@ def step_calls(g):
 def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 4960, 8192)):
     gdp = f"{g.gdp_heads} {g.key_dim} {g.value_dim} {g.householder} {g.d_model}"
     dsa = f"{g.attn_heads} {g.head_dim} {g.idx_heads} {g.idx_dim} {g.idx_topk} {g.d_model} {limits.SCORE_ROWS} {limits.MAX_CONTEXT}"
-    parts = limits.STEP_ROWS * limits.smqa_row_floats(g.attn_heads, g.head_dim, limits.ceil_div(g.idx_topk, 32))
     for rows in passes:
         for m in limits.matrices(g).values():
             yield linear_call(m, rows, steps=False)
         yield f"embed {rows} {g.d_model} 0 0", lambda r=rows: limits.k01(g, r)
-        yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0", lambda r=rows: limits.k05(g, r)
+        yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0 0", lambda r=rows: limits.k05(g, r, steps=False)
         yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
         yield f"ring {limits.ring_rows(g)} 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.expert_ring(g, r)
         yield f"gdp_prefill {rows} {gdp}", lambda r=rows: limits.k10(g, r)
         yield f"dsa 0 {rows} 0 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
         for start in (0, 1000, 8192):
             yield f"dsa 1 {rows} 0 0 {start} {dsa}", lambda r=rows, s=start: limits.k11_topk(g, r, start=s)
-        yield f"smqa {rows} 0 {g.attn_heads} {g.head_dim} {g.idx_topk} {parts}", lambda r=rows: limits.k12(g, r)
+        yield f"smqa {rows} 0 {g.attn_heads} {g.head_dim} {g.idx_topk} 0", lambda r=rows: limits.k12(g, r, parts_floats=0)
 
 
 def calls_of(g, *ops):

@@ -519,7 +519,7 @@ class Prefill(Program):
                 self.call("dsa append", limits.k11_append(g, rows, from_ctl=False))
                 self.linear("wq_b")
                 self.call("dsa top-k", limits.k11_topk(g, rows, start, pairs=self.pairs))
-                self.call("attention", limits.k12(g, rows))
+                self.call("attention", limits.k12(g, rows, parts_floats=0))
                 self.linear("dsa_o_proj")
             if b["ffn"] is None:
                 continue
@@ -528,7 +528,7 @@ class Prefill(Program):
                 self.linear("mlp_w1")
                 self.linear("mlp_w2")
             else:
-                self.call("router", limits.k05(g, rows))
+                self.call("router", limits.k05(g, rows, steps=False))
                 self.linear("latent_down")
                 self.call("experts", limits.k07(g, rows))
                 self.linear("latent_up")

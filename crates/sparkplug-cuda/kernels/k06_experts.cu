@@ -25,14 +25,14 @@
  * first value of every slot with a sentinel NaN, W2 overwrites the routed ones, and the reduction
  * zero-fills the slots that still carry it. The CUDA kernels therefore need both scratch buffers.
  *
- * W25 over more than 8 rows (prefill) takes `k_expert_gemm`: the blocked GEMM of K04
+ * W25 in prefill, whatever the rows, takes `k_expert_gemm`: the blocked GEMM of K04
  * (k03_linear.cu) over the routes of an expert — a block owns 24 tiles × 96 routes, stages a
  * 256-column window of the routes' activations as B fragments and of each tile's code words in
  * shared memory, and keeps the accumulators in registers. The template above reads two words of
  * different rows per lane and 16-column block and its B fragments from 8 rows of global memory per
  * MMA, which the memory system charges per request.
  *
- * A decode window (at most kLineRows tokens: the sampled row and its drafts at c1) takes
+ * A decode window (the sampled row and its drafts at c1) takes
  * `k_expert_line` instead, W25 and MXFP4 (the drafter's experts): there every lane of the
  * template above reads one word of a different row per MMA, and the memory system charges per
  * request (M1_NOTES.md §5.2). The line kernel reads each code line once, as one coalesced load,
@@ -51,7 +51,9 @@
 
 namespace {
 
-constexpr uint32_t kLineRows = 4;         /* rows of a prefill window `k_expert_line` takes */
+/* Rows of a prefill pass `k_expert_line` takes: none. Its sums run in another order than the GEMM's, and a row's
+ * bits would depend on how many rows of other prompts are read with it. */
+constexpr uint32_t kLineRows = 0;
 constexpr uint32_t kStepRows = 32;        /* rows of a step program at most (SPK_STEP_ROWS), all of which it or k06_batch.cu takes */
 constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES; /* the same for the drafter (K08), whose step programs have a row per entry */
 constexpr uint32_t kLineAhead = 1;        /* pairs of code lines a warp of `k_expert_line` has in flight (2: no gain) */
@@ -1068,13 +1070,18 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
   if (a->rows <= line_rows && lines_fit<FMT>(p1, p2)) {
     /* A call of kLineRows is a prefill's (K07), which has kernels of its own for more rows. */
     const bool batch = line_rows > kLineRows && spk_expert_batch_takes(a);
+    if (a->flags & SPK_EXPERT_PREFILL) { /* a few rows of a prefill (K08): what more of them take, below */
+      SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
+      SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));
+      return spk_expert_reduce_launch(rt, a, p1.k);
+    }
     SpkStatus s = batch ? spk_expert_batch(rt, a) : launch_line<FMT, 1>(rt, p1);
     if (!batch && s == SPK_OK) s = launch_line<FMT, 2>(rt, p2);
     if (s != SPK_OK) { /* W1's queue is W2's to set back; a capture that failed never runs */
       if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
       return s;
     }
-  } else if (a->rows <= 8u) {
+  } else if (line_rows > kLineRows && a->rows <= 8u && !(a->flags & SPK_EXPERT_PREFILL)) {
     SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
   } else if (FMT == X_W25 && xg_fits(p1, p2)) {

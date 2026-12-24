@@ -69,9 +69,9 @@
       "k_expert_batch_w2": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 35948}
     },
     "k06_experts.cu": {
-      "k_expert<0,1,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 5768},
+      "k_expert<0,1,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
       "k_expert<0,1,4>": {"registers": 72, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
-      "k_expert<0,2,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 4232},
+      "k_expert<0,2,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
       "k_expert<0,2,4>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_expert<1,1,1>": {"registers": 48, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_expert<1,1,4>": {"registers": 68, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},

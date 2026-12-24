@@ -158,8 +158,9 @@ fn noise(i: usize) -> f32 {
 
 /// What the reference makes of a call K04 takes on the FP8 path: for every row the exact product of the stored
 /// weights with the row's activations as E4M3 operands, times the row's scale, through the epilogue. That is
-/// another result than K04's, a few percent of a row away. A call the rule does not hold for (8 rows, a step,
-/// a call that does not ask) is K04's, bit for bit.
+/// another result than K04's, a few percent of a row away. A call the rule does not hold for (a step, a call
+/// that does not ask) is K04's, bit for bit. How many rows it has does not matter: a row of a pass of 8 is that of a
+/// longer one.
 #[test]
 fn the_reference_rounds_the_activations_of_a_call_the_path_takes_and_of_no_other() {
     let (n, k, rows) = (1024usize, 128usize, 12usize);
@@ -230,10 +231,10 @@ fn the_reference_rounds_the_activations_of_a_call_the_path_takes_and_of_no_other
             let (y, e) = (bf16_slice_to_f32(&got), bf16_slice_to_f32(&exact));
             let rel = (y.iter().zip(&e).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / e.iter().map(|b| (*b as f64).powi(2)).sum::<f64>()).sqrt();
             assert!(rel > 2e-3 && rel < 0.1, "{format:?}, epilogue {epilogue}: {rel:.3e} from K04");
-            // Not a call of the path: a step, and a pass of 8 rows.
+            // Not a call of the path: a step.
             assert!(run(asks, false) == run(plain, false), "{format:?}, epilogue {epilogue}: a step with the bit");
-            let (eight, eight_plain) = (SpkLinearArgs { rows: 8, ..asks }, SpkLinearArgs { rows: 8, ..plain });
-            assert!(!eight.takes_fp8() && run(eight, true) == run(eight_plain, true), "{format:?}, epilogue {epilogue}: 8 rows with the bit");
+            let eight = run(SpkLinearArgs { rows: 8, ..asks }, true);
+            assert!(eight == got[..eight.len()], "{format:?}, epilogue {epilogue}: 8 rows with the bit");
         }
     }
 }

@@ -293,7 +293,6 @@ fn the_bounds_of_a_window_are_within_those_the_cuda_kernels_name() {
         // nothing is held to. More rows go to their batch kernels.
         ("include/sparkplug_m2.h", "SPK_M2_SCREEN_ROWS", EXACT_WINDOW_ROWS),
         ("kernels/k03_linear.cu", "kU4MaxRows", EXACT_WINDOW_ROWS),
-        ("kernels/k06_experts.cu", "kLineRows", EXACT_WINDOW_ROWS),
         ("kernels/k11_dsa.cu", "kSmqaDecodeRows", device),
         ("kernels/k09_decode.cu", "kMaxRows", device),
         // K09 stores the state after a window's first row, and of the rows behind it only what changed.

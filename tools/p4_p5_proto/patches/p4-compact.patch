@@ -121,7 +121,7 @@ index 16df11d..0795441 100644
 +    spk_launch(rt, k_expert_gather, a->rows, 256, 4u * (p1.k + 8u + a->top_k), reduce_args(a, p1.k), p1.entry_of);
 +    return spk_launched(rt, "expert gather_norm");
 +#endif
-   } else if (a->rows <= 8u) {
+   } else if (line_rows > kLineRows && a->rows <= 8u && !(a->flags & SPK_EXPERT_PREFILL)) {
      SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
      SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
 @@ -1032,15 +1084,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui

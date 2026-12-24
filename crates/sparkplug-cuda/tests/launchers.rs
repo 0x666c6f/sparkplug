@@ -219,7 +219,7 @@ fn fusion(format: TensorFormat) -> SpkLinearArgs {
 
 fn router(rows: u32) -> SpkRouterArgs {
     let gate = weight(RawBf16, 512, 3072);
-    SpkRouterArgs { gate, bias: mem(), x: mem(), logits: mem(), ids: mem(), weights: mem(), groups: mem(), top_k: 10, rows, ..Default::default() }
+    SpkRouterArgs { ctl: mem(), gate, bias: mem(), x: mem(), logits: mem(), ids: mem(), weights: mem(), groups: mem(), top_k: 10, rows, ..Default::default() }
 }
 
 fn experts(format: TensorFormat, rows: u32) -> SpkExpertArgs {
@@ -399,7 +399,7 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_linear_prefill", words(&linear(tiles(Int4G32T16), 256)), vec!["k_linear_gemm"]),
         ("spk_k_linear_prefill", words(&linear(tiles(RawBf16), 256)), vec!["k_linear_gemm"]),
         ("spk_k_router_topk", words(&router(3)), vec!["k_router_gate", "k_router_select"]),
-        ("spk_k_router_topk", words(&router(256)), vec!["k_linear_gemm", "k_router_select", "k_router_fill"]),
+        ("spk_k_router_topk", words(&SpkRouterArgs { ctl: 0, ..router(256) }), vec!["k_linear_gemm", "k_router_select", "k_router_fill"]),
         ("spk_k_w25_decode", words(&experts(W25Q2, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
         ("spk_k_w25_decode", words(&experts(W25Q2, 12)), vec!["k_expert_batch_w1", "k_expert_batch_w2", "k_expert_reduce"]),
         ("spk_k_w25_prefill", words(&experts(W25Q2, 256)), vec!["k_expert_gemm", "k_expert_gemm", "k_expert_reduce"]),
@@ -474,8 +474,13 @@ fn no_number_of_rows_makes_a_launch_that_cuda_refuses() {
 
 #[test]
 fn without_one_of_its_buffers_a_call_launches_nothing() {
-    // Two can be left out: K05 then writes no record of the groups, and K12 gives a row one block.
-    let optional = [("spk_k_router_topk", offset_of!(SpkRouterArgs, groups) / 8), ("spk_k_smqa_attend", offset_of!(SpkSmqaArgs, parts) / 8)];
+    // Three can be left out: K05 then writes no record of the groups, or takes the rows for a prefill's, and K12 gives a
+    // row one block.
+    let optional = [
+        ("spk_k_router_topk", offset_of!(SpkRouterArgs, groups) / 8),
+        ("spk_k_router_topk", offset_of!(SpkRouterArgs, ctl) / 8),
+        ("spk_k_smqa_attend", offset_of!(SpkSmqaArgs, parts) / 8),
+    ];
     for (launcher, args, _) in calls() {
         for at in (0..args.len()).filter(|&at| args[at] >> 48 == BUFFER >> 48 && !optional.contains(&(launcher, at))) {
             let mut args = args.clone();
@@ -679,19 +684,18 @@ fn the_fp8_path_takes_the_calls_of_its_rule_and_no_others() {
             }
         }
     }
-    // Two formats, three shapes, six row counts, five epilogues with a clamp it takes, one alignment.
-    assert_eq!(taken, 2 * 3 * 6 * 5);
+    // Two formats, three shapes, eight row counts, five epilogues with a clamp it takes, one alignment.
+    assert_eq!(taken, 2 * 3 * 8 * 5);
     assert_eq!(left, 3 * 7 * 8 * 10 * 2 * 2 - taken);
 }
 
-/// The rule in words, on the model's largest matrix: more than 8 rows, 1,024 output rows or more, the three
+/// The rule in words, on the model's largest matrix: any number of rows, 1,024 output rows or more, the three
 /// epilogues of a trunk's prefill, and never a decode step.
 #[test]
 fn the_fp8_rule_is_the_one_the_documents_state() {
     let asks = |w: SpkWeight, rows: u32| SpkLinearArgs { reserved: SPK_LINEAR_FP8, ..linear(w, rows) };
     let wqkv = weight(Int4G32T16, 18_432, 3072);
-    assert!(asks(wqkv, 9).takes_fp8() && asks(wqkv, 5960).takes_fp8());
-    assert!(!asks(wqkv, 8).takes_fp8() && !asks(wqkv, 1).takes_fp8());
+    assert!([1, 8, 9, 5960].iter().all(|&rows| asks(wqkv, rows).takes_fp8()));
     assert!(asks(weight(Mxfp8T16, 1024, 3072), 9).takes_fp8() && !asks(weight(Mxfp8T16, 1008, 3072), 9).takes_fp8());
     assert!(!asks(weight(Mxfp8T16, 768, 3072), 5960).takes_fp8(), "moe.latent_down");
     assert!(!asks(weight(RawBf16, 4096, 3072), 5960).takes_fp8() && !asks(weight(W25Q2, 4096, 768), 5960).takes_fp8());
