@@ -71,6 +71,7 @@ pub use conn::configure_socket;
 pub use errors::ApiError;
 pub use guard::{Guard, Memory};
 pub use metrics::{Outcome, ServerMetrics};
+pub use pictures::DEFAULT_PICTURE_BUDGET;
 pub use prompt::{Renderer, Specials};
 pub use schema::ReasoningEffort;
 pub use selfcheck::{Checked, KnownAnswer};
@@ -150,6 +151,9 @@ pub struct ServerConfig {
     pub queue_timeout: Option<Duration>,
     /// The most a stream may hold for a client that reads more slowly than the model writes.
     pub max_stream_backlog_bytes: usize,
+    /// `--vision-request-budget`: bytes of host memory for the pictures of all requests that wait or are being read. With
+    /// an engine that has an image encoder.
+    pub picture_budget: u64,
     /// The architecture's prompt dialect.
     pub dialect: ChatDialect,
     /// The chat format of a model that has one of its own; it counts instead of the dialect.
@@ -182,6 +186,7 @@ impl Default for ServerConfig {
             client_timeout: Some(Duration::from_secs(30)),
             queue_timeout: None,
             max_stream_backlog_bytes: 8 << 20,
+            picture_budget: DEFAULT_PICTURE_BUDGET,
             dialect: ChatDialect::MistralV15,
             format: None,
             end_tokens: vec![],
@@ -323,7 +328,7 @@ impl AppState {
         let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
         let inbox = inbox::Inbox::new(LARGE_BODIES, cfg.max_body_bytes, cfg.client_timeout);
         let vocabulary = OnceLock::new();
-        let pictures = info.pictures.map(pictures::Pictures::new);
+        let pictures = info.pictures.map(|spec| pictures::Pictures::new(spec, cfg.picture_budget, engine.config().max_new_pictures));
         AppState(Arc::new(Inner {
             pictures,
             engine,
@@ -376,6 +381,11 @@ impl AppState {
     /// How prompts are laid out for the served model.
     pub fn renderer(&self) -> &Renderer {
         &self.0.renderer
+    }
+
+    /// The bytes that requests hold for their pictures now, and those they may. `None` without an image encoder.
+    pub(crate) fn picture_bytes(&self) -> Option<(u64, u64)> {
+        self.0.pictures.as_ref().map(pictures::Pictures::bytes)
     }
 
     /// What a request is held to.

@@ -215,7 +215,7 @@ class Refusals(unittest.TestCase):
         self.assertEqual(connection.getresponse().status, 200)
         for length in (1025, 5 << 20):
             said = self.refused("request_too_large", None, "POST", "/v1/chat/completions", body.ljust(length))
-            self.assertEqual(said, "the body exceeds 1024 bytes")
+            self.assertEqual(said, "the body exceeds 1024 bytes: `--max-body-bytes` sets that")
         # Who has no key learns nothing about it, and the rest of the body does not become the next request.
         self.refused("invalid_api_key", None, "POST", "/v1/chat/completions", body.ljust(1025), key=None)
 

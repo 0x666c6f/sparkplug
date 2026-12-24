@@ -687,7 +687,11 @@ async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     for path in POSTED {
         let (s, v) = post(&app, path, &big).await;
         assert_eq!((s, &v["error"]["code"]), (StatusCode::PAYLOAD_TOO_LARGE, &json!("request_too_large")), "{path}");
-        assert_eq!((&v["error"]["type"], &v["error"]["message"]), (&json!("invalid_request_error"), &json!("the body exceeds 4096 bytes")), "{path}");
+        assert_eq!(
+            (&v["error"]["type"], &v["error"]["message"]),
+            (&json!("invalid_request_error"), &json!("the body exceeds 4096 bytes: `--max-body-bytes` sets that")),
+            "{path}"
+        );
     }
 }
 

@@ -2,18 +2,26 @@
 //! an engine that has one open.
 //!
 //! A picture comes with the request. The server never fetches one: what a URL points to is the client's to read.
-//! Whatever limits the work is checked before the work it limits: how many there are before the first is decoded, the
-//! size of the file before its base64 is, and the pixels, which the file says at its beginning, before any of them.
+//! Whatever limits the work is checked before the work it limits: how many are new and how large all are before the first
+//! is decoded, the size of the file before its base64 is, and the pixels, which the file says at its beginning, before
+//! any of them.
+//!
+//! An agent sends all pictures of its conversation with every turn. One that was read before is known by its text, so
+//! that it is not decoded again: the engine has its rows, or reads the file once more in the rare case that it has lost
+//! them.
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::iter::repeat_n;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::picture::{PictureInput, PictureSpec};
-use sparkplug_core::reference::vision_preprocess::{image_token_counts, preprocess_rgb, preprocess_rgba, ImageTokenCounts, VisionPreprocessConfig};
+use sparkplug_core::picture::{PictureDigest, PictureFile, PictureInput, PictureSpec};
+use sparkplug_core::reference::vision_preprocess::{
+    image_token_counts, preprocess_rgb, preprocess_rgba, ImageTokenCounts, PreprocessedImage, VisionPreprocessConfig,
+};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
@@ -21,15 +29,16 @@ use zune_jpeg::JpegDecoder;
 use crate::template::pyjson::Value;
 use crate::template::{ErrorKind, TemplateError};
 
-/// Pictures in one request.
-const MAX_PICTURES: usize = 8;
 /// Bytes of the file of one.
 const MAX_FILE_BYTES: usize = 10 << 20;
 /// Pixels of one as it comes, before it is scaled down.
 const MAX_PIXELS: u64 = 4096 * 4096;
-/// Bytes of the pictures that all requests hold until their prompts are read, as the encoder takes them: 12 for a
-/// pixel. A queue of requests with eight each would take many times that.
-const MAX_HELD_BYTES: u64 = 1 << 30;
+/// How many files the server knows again. Each takes some 200 bytes.
+const KNOWN: usize = 16_384;
+
+/// `--vision-request-budget` if nothing else is said: the largest requests of a server with 16 places have 384 MiB of
+/// files in 32 MiB of base64 each.
+pub const DEFAULT_PICTURE_BUDGET: u64 = 512 << 20;
 
 type Result<T> = std::result::Result<T, TemplateError>;
 
@@ -55,15 +64,64 @@ impl PicturePart {
 
 /// The picture in a PNG or JPEG file, for a program that has read it itself. The limits are those of a request.
 pub fn read_picture(spec: PictureSpec, file: &[u8]) -> Result<PicturePart> {
-    Pictures::new(spec).of_file(file)
+    Pictures::new(spec, u64::MAX, u32::MAX).of_file(file.to_vec())
 }
+
+/// What a picture is known by before anything of it is decoded: a digest of its base64.
+type Name = [u8; 32];
 
 /// Reads the pictures of requests for an encoder of `spec`.
 #[derive(Debug)]
 pub(crate) struct Pictures {
     spec: PictureSpec,
-    /// Those of requests that are not done with them.
-    held: Mutex<Vec<Weak<PictureInput>>>,
+    /// Bytes that all requests may hold for their pictures (`--vision-request-budget`).
+    budget: u64,
+    /// The pictures of one request that may be new (`--vision-max-new-pictures`).
+    max_new: u32,
+    /// Those of requests that are not done with them, and the bytes of each.
+    held: Mutex<Vec<(Weak<PictureInput>, u64)>>,
+    known: Mutex<Known>,
+}
+
+/// The pictures that were read last.
+#[derive(Debug, Default)]
+struct Known {
+    seen: HashMap<Name, Seen>,
+    order: VecDeque<Name>,
+}
+
+/// A picture that was read, without its pixels.
+#[derive(Debug, Clone)]
+struct Seen {
+    /// The picture itself, while a request still has it.
+    image: Weak<PictureInput>,
+    digest: PictureDigest,
+    size: (u32, u32),
+    rows: u32,
+    columns: u32,
+    config: VisionPreprocessConfig,
+}
+
+/// The file of a picture that was decoded before, for the engine to do it again.
+struct File {
+    bytes: Vec<u8>,
+    config: VisionPreprocessConfig,
+}
+
+impl PictureFile for File {
+    fn pixels(&self) -> std::result::Result<Vec<f32>, String> {
+        let pixels = pixels(&self.bytes, |_, _| Ok(())).map_err(|e| e.message)?;
+        Ok(scaled(&self.config, &pixels)?.chw)
+    }
+}
+
+/// What the encoder reads of the pixels of a file.
+fn scaled(config: &VisionPreprocessConfig, p: &Pixels) -> std::result::Result<PreprocessedImage, String> {
+    if p.alpha {
+        preprocess_rgba(config, &p.bytes, p.width, p.height)
+    } else {
+        preprocess_rgb(config, &p.bytes, p.width, p.height)
+    }
 }
 
 /// Pixels of a file, row by row.
@@ -84,34 +142,89 @@ fn is_picture(part: &Value) -> bool {
     matches!(part.get("type").and_then(Value::as_str), Some("image_url" | "image"))
 }
 
-impl Pictures {
-    pub fn new(spec: PictureSpec) -> Pictures {
-        Pictures { spec, held: Mutex::default() }
-    }
+/// The base64 of a content part: OpenAI's `image_url`, or Mistral's `image`, whose value is that alone.
+fn base64_of(part: &Value) -> Result<&str> {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
+    let value = part.get(kind);
+    let text = match value {
+        // `detail` is there too, and says nothing to this encoder, which has one way to look.
+        Some(object @ Value::Object(_)) if kind == "image_url" => object.get("url"),
+        value => value,
+    };
+    let Some(text) = text.and_then(Value::as_str) else {
+        let wants = if kind == "image_url" { "an `image_url` with a string `url`" } else { "a string `image`" };
+        return refuse(ErrorKind::Malformed, format!("a content part of type {kind:?} needs {wants}"));
+    };
+    data(text, kind == "image_url")
+}
 
-    /// Refuses a conversation with too many of them, before one is read.
-    pub fn count(&self, messages: &[Value]) -> Result<()> {
-        let parts = messages.iter().filter_map(|m| m.get("content")?.as_array()).flatten();
-        match parts.filter(|part| is_picture(part)).count() {
-            n if n > MAX_PICTURES => refuse(ErrorKind::Malformed, format!("{n} pictures in one request: {MAX_PICTURES} are the most")),
-            _ => Ok(()),
+/// The digest that the base64 of a file is known by.
+fn name(base64: &str) -> Name {
+    *blake3::hash(base64.as_bytes()).as_bytes()
+}
+
+/// What a request hears that has too many new pictures, of the server or of the engine.
+pub(crate) fn too_many_new(new: u32, most: u32) -> String {
+    format!("the image encoder would have to read {new} pictures for this request, and {most} are the most: `--vision-max-new-pictures` sets that")
+}
+
+impl Known {
+    fn note(&mut self, name: Name, seen: Seen) {
+        if self.seen.insert(name, seen).is_none() {
+            self.order.push_back(name);
+        }
+        if self.order.len() > KNOWN {
+            self.order.pop_front().map(|oldest| self.seen.remove(&oldest));
         }
     }
+}
 
-    /// The picture of a content part: OpenAI's `image_url`, or Mistral's `image`, whose value is the base64 alone.
+impl Pictures {
+    pub fn new(spec: PictureSpec, budget: u64, max_new: u32) -> Pictures {
+        Pictures { spec, budget, max_new, held: Mutex::default(), known: Mutex::default() }
+    }
+
+    fn held(&self) -> MutexGuard<'_, Vec<(Weak<PictureInput>, u64)>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The bytes that requests hold now, and those they may.
+    pub fn bytes(&self) -> (u64, u64) {
+        (live(&mut self.held()), self.budget)
+    }
+
+    /// Holds a conversation to its limits before one of its pictures is read. How many it has in all is up to the
+    /// context, which each of them takes tokens of.
+    pub fn check(&self, messages: &[Value]) -> Result<()> {
+        let parts = messages.iter().filter_map(|m| m.get("content")?.as_array()).flatten().filter(|part| is_picture(part));
+        // What is wrong with a part is said where it is read.
+        let files: Vec<&str> = parts.filter_map(|part| base64_of(part).ok()).collect();
+        let bytes: u64 = files.iter().map(|base64| base64.len() as u64 / 4 * 3).sum();
+        if bytes > self.budget {
+            let why = format!(
+                "the pictures of this request are {bytes} bytes of files, and those of all requests together may be {}: `--vision-request-budget` sets that",
+                self.budget
+            );
+            return refuse(ErrorKind::Malformed, why);
+        }
+        if files.len() > self.max_new as usize {
+            let names: HashSet<Name> = files.iter().map(|base64| name(base64)).collect();
+            let known = self.known();
+            let new = names.iter().filter(|name| !known.seen.contains_key(*name)).count();
+            if new > self.max_new as usize {
+                return refuse(ErrorKind::Malformed, too_many_new(new as u32, self.max_new));
+            }
+        }
+        Ok(())
+    }
+
+    /// The picture of a content part.
     pub fn read(&self, part: &Value) -> Result<PicturePart> {
-        let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
-        let value = part.get(kind);
-        let text = match value {
-            // `detail` is there too, and says nothing to this encoder, which has one way to look.
-            Some(object @ Value::Object(_)) if kind == "image_url" => object.get("url"),
-            value => value,
-        };
-        let Some(text) = text.and_then(Value::as_str) else {
-            let wants = if kind == "image_url" { "an `image_url` with a string `url`" } else { "a string `image`" };
-            return refuse(ErrorKind::Malformed, format!("a content part of type {kind:?} needs {wants}"));
-        };
-        self.decode(data(text, kind == "image_url")?)
+        self.decode(base64_of(part)?)
     }
 
     /// The picture in the base64 of a file.
@@ -119,26 +232,75 @@ impl Pictures {
         if base64.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
             return too_large();
         }
-        match STANDARD.decode(base64) {
-            Ok(file) => self.of_file(&file),
-            Err(e) => refuse(ErrorKind::Malformed, format!("a picture that is not base64: {e}")),
+        let name = name(base64);
+        let seen = self.known().seen.get(&name).cloned();
+        if let Some((seen, image)) = seen.as_ref().and_then(|seen| Some((seen, seen.image.upgrade()?))) {
+            // Another request has it, or this one has it twice.
+            return Ok(PicturePart { image, rows: seen.rows, columns: seen.columns });
         }
+        let bytes = STANDARD.decode(base64).map_err(|e| TemplateError { kind: ErrorKind::Malformed, message: format!("a picture that is not base64: {e}") })?;
+        let Some(seen) = seen else {
+            let (part, config) = self.of_new_file(bytes)?;
+            self.note(name, &part, config);
+            return Ok(part);
+        };
+        let part = PicturePart { image: self.in_file(seen.digest, seen.size, seen.config, bytes)?, rows: seen.rows, columns: seen.columns };
+        self.note(name, &part, seen.config);
+        Ok(part)
+    }
+
+    fn note(&self, name: Name, part: &PicturePart, config: VisionPreprocessConfig) {
+        let PicturePart { image, rows, columns } = part;
+        let (digest, size) = (*image.digest(), (image.width(), image.height()));
+        self.known().note(name, Seen { image: Arc::downgrade(image), digest, size, rows: *rows, columns: *columns, config });
     }
 
     /// From a file to the encoder's input.
-    fn of_file(&self, file: &[u8]) -> Result<PicturePart> {
+    fn of_file(&self, file: Vec<u8>) -> Result<PicturePart> {
+        self.of_new_file(file).map(|(part, _)| part)
+    }
+
+    /// The same, and how it was scaled.
+    fn of_new_file(&self, file: Vec<u8>) -> Result<(PicturePart, VisionPreprocessConfig)> {
         if file.len() > MAX_FILE_BYTES {
             return too_large();
         }
-        let pixels = pixels(file, |width, height| self.room(width, height))?;
-        let (width, height) = (pixels.width, pixels.height);
-        let (config, _) = self.size(width, height)?;
-        let made = if pixels.alpha { preprocess_rgba(&config, &pixels.bytes, width, height) } else { preprocess_rgb(&config, &pixels.bytes, width, height) };
-        let made = made.and_then(|p| Ok((PictureInput::new(p.chw, p.width as u32, p.height as u32)?, p.counts)));
+        let pixels = pixels(&file, |width, height| self.room(width, height, file.len() as u64))?;
+        let (config, _) = self.size(pixels.width, pixels.height)?;
+        let made = scaled(&config, &pixels).and_then(|p| Ok((PictureInput::new(p.chw, p.width as u32, p.height as u32)?, p.counts)));
         let (image, counts) = made.map_err(|why| TemplateError { kind: ErrorKind::Malformed, message: why })?;
+        let (digest, size) = (*image.digest(), (image.width(), image.height()));
+        // The encoder is about to ask for the pixels. They stay as long as that leaves half of the room to files, which
+        // are what a request cannot do without.
+        let image = match self.hold(image, size.0 as u64 * size.1 as u64 * 12, self.budget / 2) {
+            Some(image) => image,
+            None => self.in_file(digest, size, config, file)?,
+        };
+        Ok((PicturePart { image, rows: counts.height_tokens as u32, columns: counts.width_tokens as u32 }, config))
+    }
+
+    /// A picture that stays in its file.
+    fn in_file(&self, digest: PictureDigest, size: (u32, u32), config: VisionPreprocessConfig, bytes: Vec<u8>) -> Result<Arc<PictureInput>> {
+        let held = bytes.len() as u64;
+        let image = PictureInput::in_file(digest, size, Arc::new(File { bytes, config }));
+        self.hold(image, held, self.budget).map_or_else(|| self.busy(), Ok)
+    }
+
+    /// Counts a picture of so many bytes among those that are held, until nobody has it any more. `None` if all of them
+    /// would then take more than `most`.
+    fn hold(&self, image: PictureInput, bytes: u64, most: u64) -> Option<Arc<PictureInput>> {
+        let mut held = self.held();
+        if live(&mut held) + bytes > most {
+            return None;
+        }
         let image = Arc::new(image);
-        self.held.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&image));
-        Ok(PicturePart { image, rows: counts.height_tokens as u32, columns: counts.width_tokens as u32 })
+        held.push((Arc::downgrade(&image), bytes));
+        Some(image)
+    }
+
+    fn busy<T>(&self) -> Result<T> {
+        let why = format!("the pictures of other requests take the {} bytes that there are for them: `--vision-request-budget` sets that", self.budget);
+        refuse(ErrorKind::Busy, why)
     }
 
     /// How the published preprocessing scales a picture of this size, with the longest side at which it has no more
@@ -156,20 +318,23 @@ impl Pictures {
         refuse(ErrorKind::Malformed, format!("a picture of {width} by {height} pixels does not fit into {most} tokens"))
     }
 
-    /// Whether a picture of this size may be decoded.
-    fn room(&self, width: usize, height: usize) -> Result<()> {
+    /// Whether a picture of this size, in a file of so many bytes, may be decoded.
+    fn room(&self, width: usize, height: usize, file: u64) -> Result<()> {
         if width as u64 * height as u64 > MAX_PIXELS {
             return refuse(ErrorKind::Malformed, format!("a picture of {width} by {height} pixels: {MAX_PIXELS} pixels are the most"));
         }
-        let (_, counts) = self.size(width, height)?;
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|p| p.strong_count() > 0);
-        let bytes: u64 = held.iter().filter_map(Weak::upgrade).map(|p| p.chw().len() as u64 * 4).sum();
-        if bytes + (counts.resized_width * counts.resized_height * 12) as u64 > MAX_HELD_BYTES {
-            return refuse(ErrorKind::Busy, "the pictures of other requests take all the room there is for them");
+        self.size(width, height)?;
+        if live(&mut self.held()).saturating_add(file) > self.budget {
+            return self.busy();
         }
         Ok(())
     }
+}
+
+/// Forgets the pictures that nobody has any more, and says how many bytes the others are.
+fn live(held: &mut Vec<(Weak<PictureInput>, u64)>) -> u64 {
+    held.retain(|(image, _)| image.strong_count() > 0);
+    held.iter().map(|(_, bytes)| bytes).sum()
 }
 
 /// The base64 in `text`: behind the head of a `data:` URL, which an `image_url` has to be.
@@ -299,6 +464,10 @@ mod tests {
         file
     }
 
+    fn open(spec: PictureSpec) -> Pictures {
+        Pictures::new(spec, DEFAULT_PICTURE_BUDGET, 8)
+    }
+
     fn all(_: usize, _: usize) -> Result<()> {
         Ok(())
     }
@@ -418,7 +587,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_scaled_down_to_what_the_encoder_is_open_for() {
-        let shape = |spec: PictureSpec, w, h| Pictures::new(spec).size(w, h).map(|(_, c)| (c.width_tokens, c.height_tokens));
+        let shape = |spec: PictureSpec, w, h| open(spec).size(w, h).map(|(_, c)| (c.width_tokens, c.height_tokens));
         // As the published preprocessing has them, as long as they fit.
         assert_eq!(shape(SPEC, 1036, 1036), Ok((37, 37)));
         assert_eq!(shape(SPEC, 1540, 672), Ok((55, 24)));
@@ -428,10 +597,8 @@ mod tests {
             let (columns, rows) = shape(SPEC, w, h).unwrap();
             assert!(columns * rows <= 1369 && columns.max(rows) <= 55, "{w} by {h}: {columns} by {rows}");
             // One step more would not have fitted.
-            let next = VisionPreprocessConfig {
-                max_image_size: Pictures::new(SPEC).size(w, h).unwrap().0.max_image_size + 28,
-                ..VisionPreprocessConfig::nemochonk_nano()
-            };
+            let next =
+                VisionPreprocessConfig { max_image_size: open(SPEC).size(w, h).unwrap().0.max_image_size + 28, ..VisionPreprocessConfig::nemochonk_nano() };
             assert!(next.max_image_size > 1540 || image_token_counts(&next, w, h).unwrap().num_img_tokens > 1369, "{w} by {h}");
         }
         assert_eq!(shape(PictureSpec { max_tokens: 1, ..SPEC }, 500, 400), Ok((1, 1)));
@@ -439,7 +606,7 @@ mod tests {
 
     #[test]
     fn what_is_too_large_is_refused_before_it_is_decoded() {
-        let pictures = Pictures::new(SPEC);
+        let pictures = open(SPEC);
         let read = |base64: &str| refusal(pictures.decode(base64)).1;
         // Not base64, but nobody looks at that.
         assert!(read(&"!".repeat(MAX_FILE_BYTES / 3 * 4 + 100)).contains("more than 10485760 bytes"));
@@ -453,34 +620,144 @@ mod tests {
         assert!(read(&STANDARD.encode(png_head(4096, 4096))).contains("cannot be read"));
     }
 
-    #[test]
-    fn a_request_has_a_number_of_pictures_at_most_and_all_of_them_a_size() {
-        let pictures = Pictures::new(SPEC);
-        let messages = |n: usize| {
-            let part = r#"{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "a"}"#;
-            let message = format!(r#"{{"role": "user", "content": [{}]}}"#, vec![part; n / 2].join(","));
-            pyjson::parse(&format!("[{message}, {{\"content\": \"image\"}}, {message}]")).unwrap()
-        };
-        assert_eq!(pictures.count(messages(8).as_array().unwrap()), Ok(()));
-        assert!(refusal(pictures.count(messages(10).as_array().unwrap())).1.contains("10 pictures"));
+    fn conversation(files: &[String]) -> Value {
+        let part = |file: &String| format!(r#"{{"type": "image", "image": "{file}"}}, {{"type": "text", "text": "a"}}"#);
+        let message = |file: &String| format!(r#"{{"role": "user", "content": [{}]}}"#, part(file));
+        let messages: Vec<String> = files.iter().map(message).chain([r#"{"content": "image"}"#.into()]).collect();
+        pyjson::parse(&format!("[{}]", messages.join(","))).unwrap()
+    }
 
-        // What requests hold counts until they let go of it.
-        let one = STANDARD.encode(png_of(1, 1, png::ColorType::Rgb, png::BitDepth::Eight, &[1, 2, 3]));
-        let held = pictures.decode(&one).unwrap();
-        assert_eq!((held.rows, held.columns, held.image.width(), held.image.height()), (1, 1, 28, 28));
-        let large = Arc::new(PictureInput::new(vec![0.0; 3 * 28 * 28 * 100], 28 * 100, 28).unwrap());
-        pictures.held.lock().unwrap().extend(repeat_n(Arc::downgrade(&large), MAX_HELD_BYTES as usize / (12 * 28 * 28 * 100)));
-        assert_eq!(pictures.decode(&one).err().map(|e| e.kind), None, "there is a little room left");
-        pictures.held.lock().unwrap().push(Arc::downgrade(&large));
-        assert_eq!(refusal(pictures.decode(&one)).0, ErrorKind::Busy);
-        drop(large);
-        assert!(pictures.decode(&one).is_ok());
-        assert_eq!(pictures.held.lock().unwrap().len(), 2, "the one still held, and the last, which is gone by now");
+    /// Files of pictures of 28 by 28 pixels, each with a grey of its own.
+    fn greys(n: u8) -> Vec<String> {
+        (0..n).map(|grey| STANDARD.encode(png_of(28, 28, png::ColorType::Grayscale, png::BitDepth::Eight, &[grey; 28 * 28]))).collect()
+    }
+
+    /// Only pictures that the server has not seen before are new, and one that is there twice is one.
+    #[test]
+    fn a_conversation_may_have_any_number_of_pictures_and_so_many_new_ones() {
+        let pictures = Pictures::new(SPEC, DEFAULT_PICTURE_BUDGET, 3);
+        let files = greys(40);
+        let check = |files: &[String]| pictures.check(conversation(files).as_array().unwrap());
+        assert_eq!(check(&files[..3]), Ok(()));
+        assert_eq!(check(&vec![files[0].clone(); 50]), Ok(()));
+        let (kind, why) = refusal(check(&files[..4]));
+        assert_eq!(kind, ErrorKind::Malformed);
+        assert!(why.contains("would have to read 4 pictures") && why.contains("3 are the most: `--vision-max-new-pictures`"), "{why}");
+        for (n, file) in files.iter().enumerate() {
+            assert_eq!(check(&files[..n + 1]), Ok(()), "turn {n}");
+            pictures.decode(file).unwrap();
+        }
+        assert!(check(&files).is_ok() && check(&[&files[..], &greys(44)[40..]].concat()).is_err());
+        // What cannot be read is for the one who reads it to refuse.
+        assert_eq!(check(&vec!["https://example.com/a.png".into(); 4]), Ok(()));
+    }
+
+    #[test]
+    fn a_picture_that_was_read_before_is_known_by_its_file() {
+        let pictures = Pictures::new(SPEC, DEFAULT_PICTURE_BUDGET, 8);
+        let [file, other] = [0, 1].map(|n| greys(2)[n].clone());
+        let first = pictures.decode(&file).unwrap();
+        assert!(!first.image.is_in_file());
+        let shared = pictures.decode(&file).unwrap();
+        assert!(Arc::ptr_eq(&first.image, &shared.image), "one that a request still has");
+        let pixels = first.image.chw().to_vec();
+        let shape = (first.rows, first.columns, *first.image.digest());
+        drop((first, shared));
+        assert_eq!(pictures.bytes(), (0, DEFAULT_PICTURE_BUDGET));
+
+        let again = pictures.decode(&file).unwrap();
+        assert!(again.image.is_in_file(), "nobody has looked at its pixels");
+        assert_eq!((again.rows, again.columns, *again.image.digest()), shape);
+        assert_eq!(pictures.bytes().0, STANDARD.decode(&file).unwrap().len() as u64);
+        assert_eq!(again.image.with_pixels().unwrap().chw(), pixels);
+        assert_ne!(pictures.decode(&other).unwrap().image.digest(), again.image.digest());
+    }
+
+    #[test]
+    fn the_server_forgets_the_oldest_of_the_files_it_knows() {
+        let mut known = Known::default();
+        let image = PictureInput::new(vec![0.0; 3 * 28 * 28], 28, 28).unwrap();
+        let config = VisionPreprocessConfig::nemochonk_nano();
+        let seen = Seen { image: Weak::new(), digest: *image.digest(), size: (28, 28), rows: 1, columns: 1, config };
+        let name = |n: usize| *blake3::hash(&n.to_le_bytes()).as_bytes();
+        for n in (0..KNOWN).chain([1, 1, KNOWN, KNOWN + 1]) {
+            known.note(name(n), seen.clone());
+        }
+        assert_eq!((known.seen.len(), known.order.len()), (KNOWN, KNOWN));
+        assert_eq!([0, 1, 2, KNOWN + 1].map(|n| known.seen.contains_key(&name(n))), [false, false, true, true]);
+    }
+
+    /// What requests hold counts until they let go of it: pixels, as long as there is much room, and else the files.
+    #[test]
+    fn requests_hold_so_many_bytes_of_pictures_and_no_more() {
+        const PIXELS: u64 = 12 * 28 * 28;
+        let files = greys(100);
+        let size = |file: &String| STANDARD.decode(file).unwrap().len() as u64;
+        let all: u64 = files.iter().map(size).sum();
+        // Half of it is room for three with their pixels, and the other half for the files of 60 or so.
+        let budget = 7 * PIXELS;
+        assert!(all < budget && all > PIXELS, "{all} bytes of files");
+        let pictures = Pictures::new(SPEC, budget, 100);
+        let mut held = vec![];
+        for file in &files {
+            held.push(pictures.decode(file).unwrap());
+            assert!(pictures.bytes().0 <= budget);
+        }
+        assert_eq!(held.iter().filter(|p| !p.image.is_in_file()).count(), 3);
+        assert_eq!(pictures.bytes().0, 3 * PIXELS + files[3..].iter().map(size).sum::<u64>());
+        // Each is what it would be with its pixels.
+        let alone = Pictures::new(SPEC, DEFAULT_PICTURE_BUDGET, 100);
+        for (file, p) in files.iter().zip(&held).skip(3).step_by(20) {
+            let want = alone.decode(file).unwrap();
+            assert_eq!((p, p.image.with_pixels().unwrap().chw()), (&want, want.image.chw()));
+        }
+
+        // Others wait their turn, and hear which option it is.
+        let rest = budget - pictures.bytes().0;
+        let filler = Arc::new(PictureInput::new(vec![0.0; 3 * 28 * 28], 28, 28).unwrap());
+        pictures.held().push((Arc::downgrade(&filler), rest));
+        let late = greys(101).pop().unwrap();
+        // One that is there takes nothing.
+        assert!(pictures.decode(&files[50]).is_ok());
+        let (kind, why) = refusal(pictures.decode(&late));
+        assert!(kind == ErrorKind::Busy && why.contains(&format!("{budget} bytes")) && why.contains("`--vision-request-budget`"), "{why}");
+        drop(filler);
+        assert!(pictures.decode(&late).is_ok());
+        drop(held);
+        assert_eq!(pictures.bytes(), (0, budget));
+
+        // A request that could never be served hears that, and does not try again.
+        let small = Pictures::new(SPEC, all - 1, 100);
+        let (kind, why) = refusal(small.check(conversation(&files).as_array().unwrap()));
+        assert!(kind == ErrorKind::Malformed && why.contains("`--vision-request-budget`"), "{why}");
+        assert_eq!(small.check(conversation(&files[..50]).as_array().unwrap()), Ok(()));
+    }
+
+    /// Any number of requests at a time.
+    #[test]
+    fn threads_that_read_pictures_hold_no_more_than_the_budget() {
+        let files = greys(64);
+        let budget = 30_000;
+        let pictures = Pictures::new(SPEC, budget, 64);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (pictures, files) = (&pictures, &files);
+                s.spawn(move || {
+                    for round in 0..40 {
+                        let read = (0..8).map(|i| pictures.decode(&files[(t * 8 + round * 5 + i) % 64]));
+                        let held: Vec<_> = read.filter_map(|p| p.map_err(|e| assert_eq!(e.kind, ErrorKind::Busy)).ok()).collect();
+                        assert!(pictures.bytes().0 <= budget);
+                        assert!(held.iter().all(|p| p.image.with_pixels().is_ok()));
+                    }
+                });
+            }
+        });
+        assert_eq!(pictures.bytes().0, 0);
     }
 
     #[test]
     fn a_part_is_read_in_both_of_its_forms() {
-        let pictures = Pictures::new(SPEC);
+        let pictures = open(SPEC);
         let one = STANDARD.encode(png_of(2, 1, png::ColorType::Rgba, png::BitDepth::Eight, &[1, 2, 3, 255, 9, 9, 9, 0]));
         let read = |part: String| pictures.read(&pyjson::parse(&part).unwrap());
         let url = format!("data:image/png;base64,{one}");
@@ -506,7 +783,7 @@ mod tests {
         let golden = |name| std::fs::read(format!("{}/../../tests/golden/ttok/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let tokenizer = Tekken::from_toktab(TokTab::from_tekken_json(&golden("tekken_mini.json")).unwrap()).unwrap();
         let template = MistralV15::reference(SettingsBuilder::nemochonk());
-        let pictures = Pictures::new(PictureSpec { width: 4, stride: 8, max_side: 64, max_tokens: 64, ..SPEC });
+        let pictures = open(PictureSpec { width: 4, stride: 8, max_side: 64, max_tokens: 64, ..SPEC });
         // A picture is written as its size. What is in it does not matter here.
         fn sent(v: &mut serde_json::Value) {
             if v["type"] == "picture" {
