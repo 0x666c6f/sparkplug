@@ -60,6 +60,7 @@ TREE = {
     "tools/ci/cpu_suite.py": "import sys\nprint('the suite ran', *sys.argv[1:])\n",
     "tools/ci/hygiene.py": "print('hygiene ran')\n",
     "tools/kernel_lab/report.py": "print('the budget was checked')\n",
+    "tools/p4_p5_proto/proto.py": "import sys\nprint('the prototypes ran', *sys.argv[1:])\n",
     "tools/prod_bench/ledger.py": "print('the ledger was checked')\n",
     # Not an importable directory: discovery finds its tests by their files.
     "sdk/python/tests/test_client.py": GOOD,
@@ -94,7 +95,7 @@ class Stages(unittest.TestCase):
         status, out = self.ci("--no-model-files", *stages, files={HYGIENE: SKIPS})
         self.assertEqual((status, out.splitlines()[-1]), (0, "== ci: passed: test kernels sdk tools hygiene"), out)
         self.assertIn("skipped 'no recording'\nOK (skipped=1)\n", out)
-        for line in ("the suite ran --no-model-files", "no nvcc: the kernel budget was not checked", "the ledger was checked", "hygiene ran"):
+        for line in ("the suite ran --no-model-files", "no nvcc: the kernel budget was not checked", "the prototypes ran test --quick", "the ledger was checked", "hygiene ran"):
             self.assertIn(line, out)
         # A new file of tests that no stage runs is one that nobody runs.
         ran = {}
@@ -163,14 +164,19 @@ class Stages(unittest.TestCase):
             (first, FAILS, ("tools", "kernels")),
             (last, None, ("tools",)),
             ("tools/kernel_lab/report.py", "raise SystemExit(1)\n", ("kernels",)),
+            ("tools/p4_p5_proto/proto.py", "raise SystemExit(1)\n", ("kernels",)),
             ("tools/prod_bench/ledger.py", "raise SystemExit(1)\n", ("tools",)),
         ):
             with self.subTest(name):
                 status, out = self.ci(*stages, files={name: text, "bin/nvcc": PROGRAM}, NVCC="{root}/bin/nvcc")
                 self.assertEqual((status, out.splitlines()[-1]), (1, f"== ci: FAILED: {' '.join(stages)}"), out)
-                for stage, check in (("tools", "the ledger was checked"), ("kernels", "the budget was checked")):
+                for stage, script, check in (
+                    ("tools", "tools/prod_bench/ledger.py", "the ledger was checked"),
+                    ("kernels", "tools/kernel_lab/report.py", "the budget was checked"),
+                    ("kernels", "tools/p4_p5_proto/proto.py", "the prototypes ran"),
+                ):
                     # The rest of the stage runs all the same.
-                    self.assertEqual(check in out, stage in stages and text != "raise SystemExit(1)\n", out)
+                    self.assertEqual(check in out, stage in stages and script != name, out)
 
     def test_a_suite_has_what_lies_beside_it_and_nothing_of_the_callers(self):
         # Those of tests/ share a module, and do not put their directory on the path for it.

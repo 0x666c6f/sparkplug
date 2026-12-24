@@ -8,7 +8,7 @@ g++ 13, nvcc 13.0 for `compile`, rustc for that and for one comparison of `test`
 ./proto.py test                  # every CPU test, in full
 ./proto.py test --quick          # the same tests, smaller
 ./proto.py test p4_ring s2_exhaustive   # some of them
-./proto.py mutants               # 30 kernels with a bug put in, one at a time: a test must fail for each
+./proto.py mutants               # 32 kernels with a bug put in, one at a time: a test must fail for each
 ./proto.py mutants p4_order      # those of one test
 ./proto.py compile --log FILE    # nvcc -c for sm_121a: registers, stack, spills, and build.rs's lint of the SASS
 ./savings.py                     # the byte tables of the document

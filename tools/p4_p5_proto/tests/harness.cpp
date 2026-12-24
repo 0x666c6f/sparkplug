@@ -146,6 +146,15 @@ Groups::Groups(std::vector<Route> r, uint32_t n_exp, uint32_t rows_, uint32_t k)
   rec[0] = (int32_t)groups;
 }
 
+void Groups::too_many() const {
+  const uint32_t limit = n_experts + (rows * top_k + 15) / 16, slots = n_experts * 32 + rows * top_k, n = (uint32_t)routes.size();
+  int32_t* const rec = mem.as<int32_t>();
+  int32_t *expert = rec + 1, *count = expert + limit, *token = count + limit, *slot = token + slots;
+  rec[0] = INT32_MAX;
+  expert[groups] = 0, count[groups] = -1;
+  token[n] = 0, slot[n] = 0, ((float*)(slot + slots))[n] = 0.5f;
+}
+
 std::vector<Route> random_routes(Rng& rng, uint32_t rows, uint32_t top_k, uint32_t pool, uint32_t least, uint32_t most, bool scattered) {
   CHECK(least <= most && min(most, pool) <= top_k, "%u to %u of %u experts for %u slots", least, most, pool, top_k);
   std::vector<Route> r;

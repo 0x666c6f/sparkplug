@@ -308,7 +308,7 @@ of their own: `test_proto.py`, `test_savings.py` and `test_transpile.py`.
 | `p4_order` | the ring's waits, counts and fences, read from the kernel's text, in *every* order in which ten small rings (1 to 3 blocks, 1 or 2 places) can run where a thread's writes come out late and in any order, a read may give any value since the thread's last fence, and not every block is resident: 6.5 million states | W2 reads its chunk and nothing else, no sum in `y` is lost, the counters end at zero, and some block can always go on |
 | `emulator` | a diverged warp, a write past shared memory or a buffer, a load off its boundary, data used before `cp.async` is done, a missing barrier, a stack that overflows; a launch with more threads or shared memory than the device takes or the kernel may have | each is seen, for its own reason |
 | | `main`'s kernels against the plain definition of an expert | within 1.7e-3 (BF16) |
-| `proto.py mutants` | 30 kernels with one bug each: 15 of S2, 3 of variant A, 12 of the ring | all 30 are caught |
+| `proto.py mutants` | 32 kernels with one bug each: 16 of S2, 3 of variant A, 13 of the ring | all 32 are caught |
 
 **The crates** `[MEASURED-CPU]`. With both leads the stages fmt, clippy, cuda, kernels and sdk of `tools/ci/ci.sh
 --no-model-files` pass. In its stage `test` 3,162 tests passed and one failed on a busy machine, which has no part in

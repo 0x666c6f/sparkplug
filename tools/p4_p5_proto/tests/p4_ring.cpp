@@ -84,8 +84,10 @@ static void too_little_room() {
 int main(int argc, char** argv) {
   const bool quick = options(argc, argv, {"--quick"})[0];
   std::vector<std::function<void()>> parts = {too_little_room};
+  const auto strays = [] { compare(11, 1, 3, 5, {5, 95, 3, 17, 0, 0, 0}, 240, 10, "with routes of rows, slots and experts there are not", true); };
   if (quick) {
     for (uint32_t seed = 1; seed <= 6; seed++) parts.push_back([=] { compare(seed, seed % 3, 2 + seed % 4, 5, {5, 100, 3, 17, 0, 9, 2, 30}, 240, 10, "a few chunks"); });
+    parts.push_back(strays);
   } else {
     /* Groups of one route, of a full chunk, of one more, and nobody. */
     const std::vector<uint32_t> edges = {1, 96, 97, 0, 8, 49, 200, 3};
@@ -93,7 +95,7 @@ int main(int argc, char** argv) {
     parts.push_back([=] { compare(2, 1, 7, 7, edges, 256, 10, "more blocks"); });
     parts.push_back([=] { compare(3, 2, 6, 2, edges, 256, 10, "blocks that are not resident at once"); });
     parts.push_back([=] { compare(4, 0, 1, 1, {5, 100, 20}, 240, 10, "one block"); });
-    parts.push_back([=] { compare(11, 1, 3, 5, {5, 95, 3, 17, 0, 0, 0}, 240, 10, "with routes of rows, slots and experts there are not", true); });
+    parts.push_back(strays);
     /* Many small chunks: laps of the ring. */
     for (uint32_t seed = 5; seed < 11; seed++)
       parts.push_back([=] {

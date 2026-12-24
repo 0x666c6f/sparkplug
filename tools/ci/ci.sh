@@ -65,8 +65,9 @@ stage() {
     # does not call nvcc: no toolkit is needed.
     cuda) SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings ;;
     test) python_tests tools/ci/test_cpu_suite.py && python3 -IB tools/ci/cpu_suite.py "${suite_args[@]}" ;;
-    # Launch plans, and the registers and spills of the CUDA kernels against their budget (docs/KERNEL_LAB.md).
-    # Without nvcc the tests skip what needs it, and there is nothing to hold against the budget.
+    # Launch plans, the registers and spills of the CUDA kernels against their budget (docs/KERNEL_LAB.md), and what the
+    # expert kernels compute, on the CPU. Without nvcc the tests skip what needs it, and there is nothing to hold against
+    # the budget.
     kernels)
       local t code=0
       for t in tools/kernel_lab/test_*.py; do python_tests "$t" || code=1; done
@@ -75,6 +76,9 @@ stage() {
       else
         echo "no nvcc: the kernel budget was not checked"
       fi
+      # Kernels of the crate and the prototypes of P4 and P5, run on the CPU. In this smaller form the tests notice every
+      # bug of `proto.py mutants`.
+      P4P5_JOBS=$jobs python3 -IB tools/p4_p5_proto/proto.py test --quick || code=1
       return $code
       ;;
     sdk) python_tests sdk/python/tests ;;
