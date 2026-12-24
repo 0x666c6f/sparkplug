@@ -627,6 +627,8 @@ All notable changes to this project are documented in this file. The format is b
   digit, and `%+1` for U+0001.
 - A piece of text of 256 bytes or more that is a token of the vocabulary is encoded as that token, as shorter ones
   were. It was cut into the tokens that merges come to.
+- A tokenizer with a token of 64 KB is refused when it is opened. A server started with it, but had no index of its tokens
+  for structured output: making one panics.
 
 ## [0.1.0] - 2026-12-22
 
