@@ -15,6 +15,7 @@ use crate::cli::{ReasoningEffort, RunArgs};
 use crate::export_taps::{compared, Parity};
 use crate::fail::{message_of, print, say, Fail, Result, DEVICE_FAULT, IO, OK};
 use crate::model::{self, next_event, Loaded, PoolArgs};
+use crate::serve::forget_what_is_in_doubt;
 
 /// `--ssd-cache`: how long the end of a run may take to save its prefix.
 const SAVE_GRACE: Duration = Duration::from_secs(30);
@@ -35,10 +36,12 @@ fn end_as(mut m: Loaded, a: &RunArgs, came: Result<()>, parity: Option<Parity>) 
     if let Some(parity) = &parity {
         parity.say();
     }
-    came?;
-    if let Some(parity) = &parity {
-        parity.verdict("this is no answer of the device alone")?;
+    let verdict = parity.map_or(Ok(()), |parity| parity.verdict("this is no answer of the device alone"));
+    if verdict.is_err() {
+        // The engine has not waited for the end to save it.
+        forget_what_is_in_doubt(&m, m.ssd_since);
     }
+    came.and(verdict)?;
     let saved = match a.engine.ssd_cache.dir {
         Some(_) => m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {}", message_of(&e)))),
         None => Ok(()),
@@ -290,6 +293,53 @@ mod tests {
         assert_eq!(ends(Ok(()), Some(lacking)), Err((DEVICE_FAULT, said.into())));
         // Of two failures the first one counts.
         assert_eq!(ends(Err(Fail::new(IO, "stdout: Broken pipe (os error 32)")), Some(wrong)).unwrap_err().0, IO);
+    }
+
+    /// The engine saves the state of a conversation as soon as it has nothing else to do, so at the end of a chat most of
+    /// it is on the drive. Of a device that computes wrong things, no later run may resume from that.
+    #[test]
+    fn what_a_faulty_device_has_saved_is_gone_for_the_next_run() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = sparkplug_core::RecipeId::W25_INT4_MXFP8;
+        sparkplug_format::fixture::build_artifact(dir.path(), 7, recipe).unwrap();
+        let artifact = dir.path().join(format!("tiny-{}.splug", recipe.name()));
+        let cache = dir.path().join("cache");
+        let argv = [
+            "sparkplug",
+            "run",
+            artifact.to_str().unwrap(),
+            "-p",
+            "x",
+            "--cpu-affinity",
+            "off",
+            "--max-context",
+            "1024",
+            "--ssd-cache",
+            cache.to_str().unwrap(),
+        ];
+        let crate::cli::Command::Run(a) = crate::cli::Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
+        let prompt = |first: u32| (0..300).map(|i| first + i % 90).collect::<Vec<u32>>();
+        // How many tokens of the prompt came from the drive, and what the run ended with.
+        let ask = |prompt: Vec<u32>, parity: Option<Parity>| {
+            let m = model::open_ready(&a.artifact, &a.engine, &PoolArgs::single()).unwrap();
+            let ssd = m.ssd.clone().unwrap();
+            let before = ssd.mark();
+            let events = m.engine.submit(GenerateRequest::greedy(prompt, 2)).unwrap().collect_blocking();
+            let cached = events.iter().find_map(|e| if let Event::Started { cached_tokens, .. } = e { Some(*cached_tokens) } else { None });
+            let since = Instant::now();
+            while cached == Some(0) && (ssd.mark() == before || ssd.has_work()) {
+                assert!(since.elapsed() < Duration::from_secs(60), "nothing is saved");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (cached.unwrap(), end_as(m, &a, Ok(()), parity).map_err(|f| f.code))
+        };
+        let wrong = Parity { launches: 40, failed: 1, failures: vec!["K03 y: cos 0.9 < 0.999".into()], ..Default::default() };
+        assert_eq!(ask(prompt(1), None), (0, Ok(OK)));
+        assert_eq!(ask(prompt(100), Some(wrong)), (0, Err(DEVICE_FAULT)));
+        assert_eq!(ask(prompt(100), None), (0, Ok(OK)), "nobody resumes from what the faulty run computed");
+        // The drive keeps what the others have saved.
+        assert!(ask(prompt(1), None).0 >= 256 && ask(prompt(100), None).0 >= 256);
     }
 
     #[test]

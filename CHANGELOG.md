@@ -504,6 +504,32 @@ All notable changes to this project are documented in this file. The format is b
   Codex CLI sends one after a goal was made, and every later request of that conversation was refused.
 - The name of a tool may have 128 characters, as in the APIs of Anthropic and OpenAI. It was 64, and one MCP server with a
   longer name was enough for every request of Claude Code or Codex CLI to be refused.
+- A request whose client left before a row of its prompt was computed no longer holds its slot against conversations, and
+  neither does one with `x_cache: "use_only"` that started cold. The next cold start takes that slot, as it does after
+  `bypass`. A conversation went first, and with a hint of the cache the slot stayed for as long as the hint lived.
+- RAM tier: a restore point whose hint is renewed counts once against the share of its `prompt_cache_key`, and one that
+  gets no share takes no hint from the others. In both cases restore points lost their hints though there was room.
+- `x_cache_ttl_s: 0` asks for nothing with an `x_cache_priority` of `high` or `low` too. It was taken for five minutes.
+- A conversation whose last message is to be continued is refused with 400 if the assistant has made a tool call right
+  before it that has no result, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. Its prompt ended in the old
+  call, so the answer could be a call that the model had not made; with `tools` it was a 500, or a 400 about
+  `response_format`.
+- `finish_reason` is `tool_calls` for a call that the budget has cut also where `tool_choice` asks for a call and no tool is
+  strict, as API_AND_CLI.md §6.5 says. It was `length` where the answer is held to the names of the tools.
+- `/v1/messages`: the `input` of a `tool_use` is what the model wrote, as in a stream. `{"x": NaN}` came as
+  `{"x": null}`, and now comes as `_invalid_json`; a number too large for a double came as `null` too.
+- `/v1/messages` takes 1,024 `stop_sequences` at most. Each one is looked for at every token, and a request could bring
+  millions.
+- `/v1/messages` refuses `output_format`, the earlier name of `output_config.format`, with 400. It was ignored, and
+  nothing held the answer to the schema.
+- SSD prefix cache: a read ahead that fails is counted in `read_errors` also where the restore ends before it needs it.
+- The answers of `--self-check` belong to the `--prefill-fp8` they were recorded with. `auto` leaves out a file of another
+  setting with a warning, and a named one exits 2. Prefill with that flag may choose other tokens, so a sound server could
+  end with exit code 9.
+- `export-taps --streams-out` that fails before the first row leaves no file behind. The same command then exited 6, since
+  its own empty files were there.
+- `run --backend shadow --ssd-cache` that ends with a comparison out of tolerance deletes what it has saved in the SSD
+  prefix cache. The engine saves whenever it is idle, so a chat had left most of its state there.
 
 ## [0.1.0] - 2026-12-22
 

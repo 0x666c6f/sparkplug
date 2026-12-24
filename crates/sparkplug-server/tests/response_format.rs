@@ -285,6 +285,24 @@ async fn a_strict_call_that_is_cut_says_so() {
     ends(&native(Grammar::MuseGlimmer, server_config()), &muse, "<|eot|>").await;
 }
 
+/// The same where a call is asked for by its name. What follows it is held to the names of the tools then, and that says
+/// nothing of the arguments of one that is not strict.
+#[tokio::test]
+async fn a_call_asked_for_by_name_that_is_cut_says_so() {
+    let rig = scripted(server_config());
+    for (strict, cut) in [(true, "length"), (false, "tool_calls")] {
+        let tool = json!([{"type": "function", "function": {"name": "f", "strict": strict, "parameters": {"properties": {"n": {"type": "string"}}}}}]);
+        for (stream, parallel) in [(false, true), (true, true), (false, false)] {
+            let named = r#"{"type": "function", "function": {"name": "f"}}"#;
+            let body = ask(&format!(r#""max_tokens": 90, "tools": {tool}, "tool_choice": {named}, "parallel_tool_calls": {parallel}, "stream": {stream}"#));
+            rig.say(&[&[r#"{"n": "a"#]]);
+            let finish =
+                if stream { assemble(&chunks_of(&rig.stream(&body).await)).finish_reason.unwrap() } else { message(&rig.complete(&body).await).1.to_owned() };
+            assert_eq!(finish, cut, "strict: {strict}, parallel: {parallel}, stream: {stream}");
+        }
+    }
+}
+
 /// A call that is required is made, and it is one of the tools, whether or not one of them is strict.
 #[tokio::test]
 async fn a_call_that_is_required_is_made() {

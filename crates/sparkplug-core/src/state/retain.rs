@@ -74,15 +74,15 @@ pub struct CacheRetention {
     pub key: Option<CacheKey>,
     pub priority: CachePriority,
     /// How long after the request has ended the hint lives. `None` with a priority other than
-    /// [`CachePriority::Normal`] is the pool's default lifetime; `None` or zero with
-    /// [`CachePriority::Normal`] asks for nothing.
+    /// [`CachePriority::Normal`] is the pool's default lifetime, and with [`CachePriority::Normal`] it asks
+    /// for nothing. Zero asks for nothing, whatever the priority.
     pub ttl: Option<Duration>,
 }
 
 impl CacheRetention {
     /// Whether the hint asks for anything: a key alone does not.
     pub fn asks(&self) -> bool {
-        self.priority != CachePriority::Normal || self.ttl.is_some_and(|ttl| !ttl.is_zero())
+        self.ttl.map_or(self.priority != CachePriority::Normal, |ttl| !ttl.is_zero())
     }
 }
 
@@ -111,7 +111,7 @@ impl RetentionLimits {
         if !hint.asks() || self.max_ttl.is_zero() {
             return None;
         }
-        let ttl = hint.ttl.filter(|ttl| !ttl.is_zero()).unwrap_or(self.default_ttl).min(self.max_ttl);
+        let ttl = hint.ttl.unwrap_or(self.default_ttl).min(self.max_ttl);
         Some(Kept { key: hint.key, priority: hint.priority, ttl, until: Duration::MAX })
     }
 
@@ -225,6 +225,9 @@ mod tests {
         assert!(CacheRetention { ttl: Some(s(1)), ..Default::default() }.asks());
         assert!(CacheRetention { priority: CachePriority::Low, ..Default::default() }.asks());
         assert!(CacheRetention { priority: CachePriority::High, ..Default::default() }.asks());
+        // A client that says zero seconds means it, whatever its priority: the pool's own lifetime is for one that says none.
+        let zero = CacheRetention { priority: CachePriority::High, ttl: Some(Duration::ZERO), ..Default::default() };
+        assert!(!zero.asks() && RetentionLimits::default().grant(&zero).is_none());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Timings, Usage};
 use sparkplug_core::{ByteTokenizer, CacheKey, CacheRetention, EngineError, Rejected, RetentionLimits, Tokenizer};
 use sparkplug_server::schema::ReasoningEffort;
-use sparkplug_server::{Grammar, ServerConfig};
+use sparkplug_server::{Grammar, Outcome, ServerConfig};
 
 const PATH: &str = "/v1/messages";
 const COUNT: &str = "/v1/messages/count_tokens";
@@ -340,7 +340,7 @@ async fn a_stream_is_named_events_without_a_last_word() {
 async fn a_stream_adds_up_to_the_answer_in_one_piece() {
     let rig = scripted(server_config());
     let tools = json!([weather(), {"name": "f", "input_schema": {"type": "object"}}]);
-    let scripts: [&[&[&str]]; 7] = [
+    let scripts: [&[&[&str]]; 10] = [
         &[&["Yes.", "</s>"]],
         &[&["</s>"]],
         &[&["[THINK]", "Hm.", "[/THINK]", "</s>"]],
@@ -349,6 +349,10 @@ async fn a_stream_adds_up_to_the_answer_in_one_piece() {
         // Arguments that are not JSON, and none at all.
         &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": ", "</s>"]],
         &[&["A"], &["[TOOL_CALLS]", "f", "[ARGS]", "</s>"]],
+        // Python would read the first of these, and JSON has no such number. The others are JSON.
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": NaN}", "</s>"]],
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", "{\"x\": 12345678901234567890123, \"y\": \"\\u00e9\"}", "</s>"]],
+        &[&["[TOOL_CALLS]", "f", "[ARGS]", " {\"x\":\n[1.50, null]}", "</s>"]],
     ];
     for steps in scripts {
         let fields = json!({"messages": user("q"), "tools": tools, "thinking": {"type": "adaptive"}});
@@ -367,6 +371,9 @@ async fn a_stream_adds_up_to_the_answer_in_one_piece() {
     rig.say(scripts[6]);
     let v = answer(&rig, json!({"messages": user("q"), "tools": tools})).await;
     assert_eq!(v["content"][1]["input"], json!({}));
+    rig.say(scripts[7]);
+    let v = answer(&rig, json!({"messages": user("q"), "tools": tools})).await;
+    assert_eq!(v["content"][0]["input"], json!({"_invalid_json": "{\"x\": NaN}"}), "and not {{\"x\": null}}");
 }
 
 #[tokio::test]
@@ -874,6 +881,7 @@ async fn the_sampling_and_the_stop_sequences_reach_the_engine() {
         (json!({"stop_sequences": "A"}), "`stop_sequences` must be an array of strings, none of them empty"),
         (json!({"stop_sequences": ["A", ""]}), "`stop_sequences` must be an array of strings, none of them empty"),
         (json!({"stop_sequences": [1]}), "`stop_sequences` must be an array of strings, none of them empty"),
+        (json!({"stop_sequences": vec!["~"; 1_025]}), "`stop_sequences` must have at most 1024 strings, not 1025"),
         (json!({"stop": ["A"]}), "`stop` is not supported: this endpoint has `stop_sequences`"),
         (json!({"metadata": {"user_id": 7}}), "`metadata.user_id` must be a string, not a number"),
         (json!({"metadata": "me"}), "`metadata` must be an object, not a string"),
@@ -889,10 +897,14 @@ async fn the_sampling_and_the_stop_sequences_reach_the_engine() {
     assert!(invalid(&rig, PATH, &message(with(&fields, json!({"temperature": 3})))).await.contains("temperature"));
     // Nothing to connect to is nothing to refuse.
     answer(&rig, with(&fields, json!({"mcp_servers": []}))).await;
+    // As the first versions of this API's structured outputs had it: nobody would hold the answer to it.
+    let lenient = scripted(server_config());
+    let early = json!({"output_format": {"type": "json_schema", "schema": {"type": "object"}}});
+    let (status, _, says) = refusal(&lenient, PATH, &message(with(&fields, early))).await;
+    assert!(status == 400 && says.contains("`output_format`") && says.contains("`output_config.format`"), "{status}: {says}");
     // A field that nobody knows is one that a server which looks at every field refuses.
     let says = invalid(&rig, PATH, &message(with(&fields, json!({"speed": "fast"})))).await;
     assert!(says.contains("speed"), "{says}");
-    let lenient = scripted(server_config());
     answer(&lenient, with(&fields, json!({"speed": "fast", "service_tier": "auto", "context_management": {}}))).await;
 }
 
@@ -1046,6 +1058,23 @@ async fn a_request_that_is_not_one_is_refused_in_the_words_of_the_api() {
     let messages = after(json!([{"type": "tool_result", "tool_use_id": "zzzzzzzzz", "content": "x"}]));
     let says = invalid(&rig, PATH, &message(json!({"messages": messages, "tools": [weather()]}))).await;
     assert_eq!(says, "Unexpected tool call id in tool results");
+    // A call without a result, and behind it a text to be gone on with. The template makes a turn of the two, whose
+    // prompt ends in the call: the answer would be a call that the model never made, or an error of the server.
+    let old = json!({"type": "tool_use", "id": "a1B2c3D4e", "name": "old", "input": {"x": 1}});
+    let text = json!({"type": "text", "text": "So"});
+    let thought = json!({"type": "thinking", "thinking": "Hm.", "signature": SIGNATURE});
+    for turns in [
+        json!([{"role": "assistant", "content": [old, thought, text]}]),
+        json!([{"role": "assistant", "content": [old]}, {"role": "assistant", "content": "So"}]),
+        json!([{"role": "assistant", "content": [call]}, {"role": "assistant", "content": [text]}]),
+    ] {
+        let messages: Vec<Value> = user("q").as_array().unwrap().iter().chain(turns.as_array().unwrap()).cloned().collect();
+        for tools in [json!({}), json!({"tools": [weather()]})] {
+            rig.say(&[&["</s>"]]);
+            let says = invalid(&rig, PATH, &message(with(&tools, json!({"messages": messages})))).await;
+            assert!(says.contains("tool call") && says.contains("no result"), "{turns}: {says}");
+        }
+    }
     // No JSON, no object, no model, not this server's model.
     let (status, kind, _) = refusal(&rig, PATH, "{\"model\": ").await;
     assert_eq!((status, kind.as_str()), (400, "invalid_request_error"));
@@ -1220,6 +1249,21 @@ async fn every_error_is_in_the_envelope_of_the_api() {
     }
     let (status, _, text) = request.await.unwrap();
     assert_eq!((status.as_u16(), error_of(&serde_json::from_str(&text).unwrap())), (500, ("api_error".to_owned(), "lost".to_owned())));
+    // A request for whose state the device has no memory (`--on-demand-kv`) is told to come again, like one that finds
+    // the queue full, and it counts as refused.
+    let full = || Event::Failed(EngineError::OutOfMemory("no memory for 4096 positions".into()));
+    let refused = rig.state.metrics().outcome(Outcome::Rejected);
+    let request = start(false);
+    rig.source.feed(3).await.send(full()).await.unwrap();
+    let (status, headers, text) = request.await.unwrap();
+    let (kind, why) = error_of(&serde_json::from_str(&text).unwrap());
+    assert_eq!((status.as_u16(), kind.as_str(), why.contains("no memory for 4096 positions")), (429, "rate_limit_error", true), "{text}");
+    assert!(headers.iter().any(|(name, seconds)| name == "retry-after" && seconds == "5"), "{headers:?}");
+    let request = start(true);
+    rig.source.feed(4).await.send(full()).await.unwrap();
+    let events = events_of(&request.await.unwrap().2);
+    assert_eq!((events.len(), &events[0]["type"], &events[0]["error"]["type"]), (1, &json!("error"), &json!("rate_limit_error")), "{events:?}");
+    assert_eq!(rig.state.metrics().outcome(Outcome::Rejected), refused + 2);
 }
 
 /// A client that waits is told that the server is there, in a way that the API has for it.
@@ -1390,7 +1434,9 @@ async fn a_mark_reaches_the_engine_as_a_lifetime() {
     let mut counts = vec![];
     for fields in [json!({"messages": user("q")}), block(five), large] {
         for headers in [&[VERSION][..], &[VERSION, SUB_AGENT][..]] {
-            counts.push(call(&rig.app, sent(COUNT, headers, &message(fields.clone()))).await.2);
+            let (status, _, text) = call(&rig.app, sent(COUNT, headers, &message(fields.clone()))).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            counts.push(text);
         }
     }
     assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
@@ -1592,7 +1638,10 @@ async fn a_count_is_the_length_of_the_prompt_and_asks_the_engine_for_nothing() {
     assert!(counted > 4096, "{counted}");
     let (status, kind, says) = refusal(&rig, PATH, &message(long)).await;
     assert_eq!((status, kind.as_str()), (400, "invalid_request_error"), "{says}");
+    // It stops counting once the prompt is too long, so it names no more than there are.
+    let named: usize = says.split(' ').find_map(|word| word.parse().ok()).unwrap();
     assert!(says.starts_with("prompt is too long: ") && says.ends_with(" tokens > 1024 maximum"), "{says}");
+    assert!((1_025..=counted).contains(&named), "{says}");
     // What is wrong with the request is wrong with its count.
     assert_eq!(invalid(&rig, COUNT, &body(json!({}))).await, "`messages` is required");
     assert_eq!(invalid(&rig, COUNT, &json!({"messages": user("q")}).to_string()).await, "`model` is required");

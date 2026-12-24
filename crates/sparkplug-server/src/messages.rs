@@ -30,7 +30,7 @@ use crate::json::Json;
 use crate::panics::caught;
 use crate::parser::Piece;
 use crate::prompt::{Conversation, Prompt};
-use crate::response_format::hold;
+use crate::response_format::{hold, is_held};
 use crate::schema::{article, conversation, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::{self, Value};
 use crate::template::{is_media, Grammar};
@@ -798,11 +798,18 @@ fn format(body: &Fields) -> Result<Option<Value>, ApiError> {
     Ok(Some(object([("type", string("json_schema")), ("json_schema", held)])))
 }
 
-/// `stop_sequences`: as many as the request likes, none of them empty.
+/// The most `stop_sequences` of a request: every one of them is looked for at every token.
+const MAX_STOP_SEQUENCES: usize = 1_024;
+
+/// `stop_sequences`: none of them empty.
 fn stop_sequences(body: &Fields) -> Result<Vec<String>, ApiError> {
     let invalid = || ApiError::invalid_value("stop_sequences", "`stop_sequences` must be an array of strings, none of them empty");
     match body.get("stop_sequences") {
         None => Ok(vec![]),
+        Some(Value::Array(list)) if list.len() > MAX_STOP_SEQUENCES => {
+            let message = format!("`stop_sequences` must have at most {MAX_STOP_SEQUENCES} strings, not {}", list.len());
+            Err(ApiError::invalid_value("stop_sequences", message))
+        }
         Some(Value::Array(list)) => list.iter().map(|stop| stop.as_str().filter(|stop| !stop.is_empty()).map(str::to_owned).ok_or_else(invalid)).collect(),
         Some(_) => Err(invalid()),
     }
@@ -926,8 +933,11 @@ enum Block {
 
 /// The arguments of a call as the `input` of a `tool_use` block, which is an object.
 fn input_json(arguments: &str) -> Json {
-    match pyjson::parse(arguments) {
-        Ok(input @ Value::Object(_)) => Json::from(&input),
+    // As the model wrote them, which is what a stream sends: read and written again, a number that no float has would be
+    // another one here, or `null`.
+    let is_json = || serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_ok();
+    match arguments.trim_start().starts_with('{') && is_json() {
+        true => Json::Written(arguments.trim().to_owned()),
         // A tool without parameters, called without a word.
         _ if arguments.trim().is_empty() => Json::Object(vec![]),
         _ => Json::object([(INVALID_INPUT, arguments.into())]),
@@ -1111,7 +1121,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, begun: 0, open: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
-    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: None };
+    let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })
 }
 
@@ -1376,10 +1386,18 @@ mod tests {
 
     #[test]
     fn the_arguments_of_a_call_are_an_object_or_said_to_be_none() {
-        assert_eq!(input_json(r#"{"b": 2, "a": [1.5, "x"]}"#).compact(), r#"{"b":2,"a":[1.5,"x"]}"#);
+        assert_eq!(input_json(r#"{"b": 2, "a": [1.5, "x"]}"#).compact(), r#"{"b": 2, "a": [1.5, "x"]}"#);
         assert_eq!(input_json("").compact(), "{}");
         assert_eq!(input_json(" \n").compact(), "{}");
         assert_eq!(input_json(r#"{"city": "Par"#).compact(), r#"{"_invalid_json":"{\"city\": \"Par"}"#);
         assert_eq!(input_json("[1]").compact(), r#"{"_invalid_json":"[1]"}"#);
+        // No number of JSON's, which would be `null` here: a client would run the call with that.
+        for not_json in [r#"{"x": NaN}"#, r#"{"x": -Infinity}"#] {
+            assert_eq!(input_json(not_json).get(INVALID_INPUT).map(Json::compact), Some(Json::from(not_json).compact()));
+        }
+        // And one that is too large for a float, which is JSON all the same: the client reads it as the stream's.
+        assert_eq!(input_json(r#"{"x": 1e999}"#).compact(), r#"{"x": 1e999}"#);
+        let deep = format!("{{\"x\": {}1{}}}", "[".repeat(300), "]".repeat(300));
+        assert_eq!(input_json(&deep).compact(), deep);
     }
 }

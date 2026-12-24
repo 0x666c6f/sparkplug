@@ -1182,6 +1182,19 @@ fn a_read_that_fails_once_costs_nothing() {
     assert_eq!(audit(&cache).unwrap(), 8);
 }
 
+/// The drive reads the next run while one is verified. If that one is damaged, nobody looks at the next run, but the
+/// read of it failed all the same.
+#[test]
+fn a_read_ahead_that_fails_is_counted_also_where_nobody_needs_it() {
+    let (rig, cache, tokens) = six_strips();
+    rig.damage(&entry(&cache, Kind::Kv, 8).loc, |rec| rec[RECORD_HEADER_BYTES + 100] ^= 0x10);
+    fail_a_read(&rig, 1, std::io::ErrorKind::Other);
+    let _ = restore(&cache, &tokens, 0, 50, STRIDE);
+    assert_eq!(rig.sim.pending_faults(), 0, "the read ahead has met it");
+    let s = cache.stats();
+    assert_eq!((s.corrupt_records, s.read_errors), (1, 1));
+}
+
 /// A record that fails twice in a row is given up. Without memory the kernel has not asked the drive, though, and
 /// that says nothing about the record: the next request may have it.
 #[test]

@@ -140,6 +140,12 @@ impl Wanted<'_> {
     }
 }
 
+/// Whether an answer to this conversation that has come to its end is complete, the calls in it included: it is held to
+/// a format or to the parameters of a strict tool. One that is held to the names of the tools alone is not.
+pub(crate) fn is_held(conversation: &Conversation) -> bool {
+    !Wanted::of(conversation, &Start::Content).is_nothing()
+}
+
 /// Whether `tool_choice` asks for a call and leaves the model a name to write: that of the call the prompt has begun, or
 /// that of another one behind it. A model that is not held to the tools would write any name there, or a text.
 fn names_a_call(start: &Start, max_calls: usize) -> bool {

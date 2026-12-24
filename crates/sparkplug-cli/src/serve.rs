@@ -360,9 +360,9 @@ async fn drain(m: &Loaded, guard: &Guard, grace_ends: Instant, stall: Option<Dur
     }
 }
 
-/// What the engine has computed since the last self-check that passed does not outlive this process.
-fn forget_what_is_in_doubt(m: &Loaded, guard: &Guard) {
-    let (Some(ssd), Some(since)) = (&m.ssd, guard.trusted()) else { return };
+/// What the engine has computed since it was last known to be right does not outlive this process.
+pub(crate) fn forget_what_is_in_doubt(m: &Loaded, since: Option<u64>) {
+    let (Some(ssd), Some(since)) = (&m.ssd, since) else { return };
     match ssd.distrust(since, DISTRUST_TIMEOUT) {
         Ok(n) => tracing::warn!("--ssd-cache: {n} records deleted, all that were saved since the engine was last known to be right"),
         Err(e) => tracing::error!("--ssd-cache: {e}. Delete that directory before the next start"),
@@ -481,7 +481,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         }
     });
     if guard.is_wrong() {
-        forget_what_is_in_doubt(&m, &guard);
+        forget_what_is_in_doubt(&m, guard.trusted());
     }
     if let Some(t) = traces {
         t.finish(EXPORT_GRACE);

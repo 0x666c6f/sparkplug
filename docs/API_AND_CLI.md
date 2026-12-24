@@ -152,7 +152,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--cpu-affinity off\|auto\|LIST` | `off` | which CPUs the threads run on ([OPS_DEPLOY.md](OPS_DEPLOY.md) §4). `off` leaves that to the system. `auto` takes the fast ones of a machine that has slower ones too, the best cluster of them for the engine thread and the others for all other threads: 15–19 and 5–9 on a GB10. A list such as `5-9,15-19` is for all threads alike; one that is none exits 2. What cannot be had is no error: the log says what came of it. Linux only. The tokens are the same either way. Also `SPARKPLUG_CPU_AFFINITY`, and on `run` and `bench` |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
-| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13), at intervals, and at once when a request has ended with `numeric_fault` (§6.9); a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact and these router flags. A `FILE` that is not for them exits 2 |
+| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13), at intervals, and at once when a request has ended with `numeric_fault` (§6.9); a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact, these router flags and this `--prefill-fp8`. A `FILE` that is not for them exits 2 |
 | `--self-check-interval SECS` | `3600` | seconds between two self-checks of a running server; 0 leaves the ones at the start, on request and after a numeric fault |
 | `--self-check-record` | off | do not serve: verify the checksums of all weights, ask the engine for the answers, write them to the file of `--self-check` and exit. For a machine whose answers are known to be right. A file that is there keeps its prompts and gets new answers |
 | `--stall-timeout SECS` | `120`; `0` on the reference backend | an engine that has work and gets nowhere for this long hangs: the open requests get 500 `device_fault`, and the exit code is 9; 0 waits for ever |
@@ -222,7 +222,7 @@ loads no weights and needs no GPU.
 | `ssd_cache` | with `--ssd-cache` only: whether that directory can be used, and whether 16 GiB are free on its drive, below which nothing is saved. It does not see that another server has the cache open |
 | `trace_out` | with `--trace-out` only: whether that file can be written, and is none that `serve` reads |
 | `port` | `--host` and `--port` |
-| `self_check` | whether there are known answers, and whether they are those of this artifact and these router flags |
+| `self_check` | whether there are known answers, and whether they are those of this artifact, these router flags and this `--prefill-fp8` |
 
 A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
 is named. A finding comes with one line of advice. The checks run in the order in which `serve` meets what they
@@ -627,7 +627,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
 | `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
 | `prompt_cache_key` | string | yes | names the requests that belong together, such as the turns of one conversation. It asks for nothing by itself; it bounds what one key can keep (below). It does not decide what a prompt finds in the cache: that is a matter of its tokens |
 | `prompt_cache_retention` | `"in_memory"` \| `"24h"` \| `"30m"` \| `"90s"` … | yes | how long after its end the state of the request is kept in preference to that of others; `"in_memory"` is five minutes. Cut to `--cache-retention-max` |
-| `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention` |
+| `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention`. 0 asks for nothing, whatever the priority |
 | `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else. Without a time it holds for five minutes |
 
 **Keeping the state of a conversation that waits.** While an agent waits for a tool, the sub-agents it started use
@@ -1306,7 +1306,7 @@ headers are ignored.
 |---|---|
 | `model` | required, a served name (§6.6); Claude Code has to be told one, see below |
 | `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
-| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks |
+| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks, and so it cannot stand between a `tool_use` and its `tool_result` there |
 | `system` | a string, or `text` blocks |
 | blocks of the user | `text`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
@@ -1314,7 +1314,7 @@ headers are ignored.
 | `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
 | `thinking` | an effort, since the model has no budget of tokens to think with. Absent or `disabled`: `reasoning_effort` `none`, whatever `--default-reasoning-effort` says; Muse-Glimmer always thinks, so there it is `low`. In Mistral's format `none` only leaves the effort out of the prompt: NemoChonk-Nano may think all the same, and then the answer has the `thinking` block. `adaptive`: the default. `enabled` with `budget_tokens` (≥ 1024 and below `max_tokens`): `low` below 4,096 tokens, `high` below 32,768, else `max`. `output_config.effort` decides instead where thinking is on. An effort that the model's format does not have becomes the nearest: `medium` is `low` except with Muse-Glimmer; `xhigh` is `max` in Mistral's format, `max` is `xhigh` in the other two. `display` is ignored: the thinking is always there in full |
 | `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
-| `stop_sequences` | strings, none empty, as many as wanted |
+| `stop_sequences` | at most 1,024 strings, none empty |
 | `temperature`, `top_p`, `top_k`, `stream` | as in §6.1, on both versions |
 | `metadata` | `user_id` must be a string: the group whose requests share one allowance in the cache, as `prompt_cache_key` in §6.1 |
 | `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |
@@ -1324,7 +1324,7 @@ headers are ignored.
 `document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server
 tool, the MCP blocks, a `text` with `citations`, and block types the server does not know. Tools with another `type` than
 `custom` (`web_search_…`, `bash_…`, `text_editor_…`, `code_execution_…`, `computer_…`): the server has none of Anthropic's.
-`mcp_servers`, `container`, `thread`, and OpenAI's `stop`. Other fields it does not know (`context_management`,
+`mcp_servers`, `container`, `thread`, OpenAI's `stop`, and `output_format`, which is `output_config.format` now. Other fields it does not know (`context_management`,
 `service_tier`) are ignored; at the top of a request `--strict-requests` refuses them, and with
 them Claude Code.
 

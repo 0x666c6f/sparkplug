@@ -513,6 +513,20 @@ fn a_backend_that_is_not_there_is_named() {
     let (code, why) = bench.refused();
     assert!(code == DEVICE_UNSUPPORTED && why.contains("residency Device needs the CUDA backend"), "{why}");
     assert!(!bench.args.output.exists());
+    // Nor the files of the streams: the same command would find them there the next time, and refuse them.
+    let streams = bench.dir.path().join("streams");
+    (bench.args.streams_after, bench.args.streams_out) = (vec![0], Some(streams.clone()));
+    assert_eq!(bench.refused().0, DEVICE_UNSUPPORTED);
+    assert!(!streams.exists());
+    // Of a directory that was there, only what this command has put into it.
+    fs::create_dir(&streams).unwrap();
+    fs::write(streams.join("mine"), "x").unwrap();
+    assert_eq!(bench.refused().0, DEVICE_UNSUPPORTED);
+    assert_eq!(fs::read_dir(&streams).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["mine"]);
+    fs::write(streams.join("streams_after_00.bf16"), "of another").unwrap();
+    assert_eq!(bench.refused().0, IO);
+    assert_eq!(fs::read_dir(&streams).unwrap().count(), 2, "and no streams.json");
+    (bench.args.streams_after, bench.args.streams_out) = (vec![], None);
     bench.args.engine.residency = crate::cli::Residency::Auto;
     if !sparkplug_cuda::compiled_with_cuda() {
         for (backend, says) in [(BackendChoice::Cuda, "the CUDA backend is not available"), (BackendChoice::Shadow, "needs a build with --features cuda")] {

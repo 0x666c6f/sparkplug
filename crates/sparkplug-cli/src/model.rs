@@ -112,6 +112,8 @@ pub struct Loaded {
     pub plan: Plan,
     /// The SSD prefix cache of `--ssd-cache`, which outlives the process.
     pub ssd: Option<SsdMonitor>,
+    /// Where this engine's own records begin in it.
+    pub ssd_since: Option<u64>,
     /// Where this load's timeline starts ([`startup::origin`]).
     origin: Instant,
     store: Arc<MmapStore>,
@@ -609,6 +611,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         state_plan_bytes,
         geometry,
         plan,
+        ssd_since: ssd.as_ref().and_then(SsdMonitor::mark),
         ssd,
         origin,
         store,
