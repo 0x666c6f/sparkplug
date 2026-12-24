@@ -6,6 +6,7 @@
 //! size of the file before its base64 is, and the pixels, which the file says at its beginning, before any of them.
 use std::io::Cursor;
 use std::iter::repeat_n;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, Weak};
 
 use base64::engine::general_purpose::STANDARD;
@@ -189,7 +190,15 @@ fn data(text: &str, url: bool) -> Result<&str> {
 }
 
 /// Decodes a file, by what it is and not by what it is called. `room` is asked once the size is known.
+///
+/// A decoder that panics refuses the picture: a damaged JPEG file overflows a sum of zune-jpeg's portable transform,
+/// which stops a build with overflow checks.
 fn pixels(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels> {
+    catch_unwind(AssertUnwindSafe(|| decoded(file, room)))
+        .unwrap_or_else(|_| refuse(ErrorKind::Malformed, "a picture that cannot be read: its file is damaged"))
+}
+
+fn decoded(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels> {
     if file.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(file, room)
     } else if file.starts_with(b"\xff\xd8\xff") {
