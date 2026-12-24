@@ -406,7 +406,8 @@ the decisions a client meets:
     with strict tools, since a stop string is looked for in the content alone (400 `invalid_value`).
 51. **`ignore_eos`** is for measurements: the answer has as many tokens as its budget allows, whatever the
     model says, and only a stop string ends it before. It excludes everything an answer can be held to, which
-    is over when it is complete (400 `invalid_value`).
+    is over when it is complete (400 `invalid_value`). The prompt that `echo` and `logprobs` list (item 35) is
+    a constraint for the engine too, and `ignore_eos` goes with that one: the answer behind the prompt is free.
 52. **An answer that cannot go on** is a 400, or the error event of a stream that has begun. Schemas that lead
     there are refused before, so this is for want of a token: the model has none for a text that conforms. The
     engine goes on, and the request counts as `rejected`, though it was admitted.

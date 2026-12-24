@@ -694,7 +694,9 @@ What a step does with it:
   refuses schemas that have such places (§3.1).
 - **A token that was not allowed never comes to `commit`.** Should the engine break that promise all the same, the
   session allows nothing from there on, so that request ends with an error, and the engine and the others go on.
-- **`ignore_eos` and a constraint** exclude each other, since a constrained text ends with a stop token.
+- **`ignore_eos` and a grammar** exclude each other, since a text under a grammar ends with a stop token. The one
+  constraint that `ignore_eos` goes with is a `Dictation` (`GenerateRequest::dictated` is not 0), with which
+  `/v1/completions` lists the tokens of an echoed prompt: behind the dictated text anything may come.
 - **`EngineStats`** counts the tokens drawn again (`redrawn`) and the drafts of certain text by themselves
   (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
   drafters achieve. `/metrics` has `redrawn` as `constraint_redrawn_total` since #112. It has the drafts of a window
