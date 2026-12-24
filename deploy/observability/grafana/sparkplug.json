@@ -2486,6 +2486,85 @@
           "legendFormat": "{{reason}}"
         }
       ]
+    },
+    {"id": 56, "type": "row", "title": "Against the day before", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 120}, "panels": []},
+    {
+      "id": 57,
+      "type": "timeseries",
+      "title": "Step time against the day before, by shape",
+      "description": "Mean time of a decode step over an hour \u00f7 that of the same hour a day earlier, for the same number of streams and drafts. 100 % is as fast as then. A shape that did not run in both hours has no line.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 121},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "(sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_sum{instance=\"$instance\"}[1h])) / sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[1h]))) / (sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_sum{instance=\"$instance\"}[1h] offset 1d)) / sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[1h] offset 1d)))",
+          "legendFormat": "{{streams}} streams, {{k}} drafts"
+        }
+      ]
+    },
+    {
+      "id": 58,
+      "type": "timeseries",
+      "title": "Pause between two pieces of text against the day before, by number of streams",
+      "description": "Mean pause over an hour \u00f7 that of the same hour a day earlier, by the streams that wrote together (at most so many). It moves with the prompts that arrive too, which the panel beside it does not.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 121},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "(sum by (streams) (rate(sparkplug_stream_gap_seconds_sum{instance=\"$instance\"}[1h])) / sum by (streams) (rate(sparkplug_stream_gap_seconds_count{instance=\"$instance\"}[1h]))) / (sum by (streams) (rate(sparkplug_stream_gap_seconds_sum{instance=\"$instance\"}[1h] offset 1d)) / sum by (streams) (rate(sparkplug_stream_gap_seconds_count{instance=\"$instance\"}[1h] offset 1d)))",
+          "legendFormat": "{{streams}} streams"
+        }
+      ]
     }
   ]
 }

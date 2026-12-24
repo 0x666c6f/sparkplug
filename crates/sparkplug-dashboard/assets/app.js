@@ -1100,6 +1100,7 @@ function speed(d, fresh) {
       ['Time for a token', us(l.tpot_us?.p50), l.tpot_us && 'median'],
     ]));
   byStreams(d);
+  stability(d);
   shapes(d);
   drafts(d);
   masks(d);
@@ -1151,6 +1152,16 @@ function byStreams(d) {
   put('s-by-streams', rows.length > 0 && table(['Streams', 'Pauses', 'p50', 'p95', 'p99', 'Longest', 'Tokens in each piece', 'Slowest to median'], rows.map(s => [
     { n: fixed(s.streams) }, { n: fixed(s.us.n) }, { n: us(s.us.p50) }, { n: us(s.us.p95) }, { n: us(s.us.p99) }, { n: us(s.us.max) },
     { n: fixed(s.tokens_per_piece, 2) }, { n: s.streams > 1 ? percent(s.fairness) : 'alone' }])));
+}
+
+/** Nothing to compare in the first twenty minutes, and never on a server of an earlier version. */
+function stability(d) {
+  const rows = d.frame.latency.stability ?? [];
+  $('s-stability-card').hidden = !rows.length;
+  const change = v => (v > 0 ? '+' : '') + percent(v, 1);
+  const course = (c, format) => [{ n: format(c.first) }, { n: format(c.now) }, { n: change(c.change) }, { n: percent(c.spread, 1) }];
+  put('s-stability', rows.length > 0 && table(['Streams', 'Drafts', 'Periods', 'Tokens a second at first', 'now', 'Change', 'Spread', 'Pause p99 at first', 'now', 'Change', 'Spread'], rows.map(s => [
+    { n: fixed(s.streams) }, { n: fixed(s.k) }, { n: fixed(s.periods) }, ...course(s.tokens_per_s, rate), ...course(s.pause_p99_us, us)])));
 }
 
 function shapes(d) {

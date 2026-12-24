@@ -52,6 +52,8 @@ pub(crate) struct Step {
     pub accepted: u32,
     pub emitted: u32,
     pub source: DraftSource,
+    /// It captured its graph, which the steps after it replay.
+    pub graph: bool,
 }
 
 /// What a span says; `None` for a kind that says nothing here.
@@ -67,7 +69,7 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
         SpanKind::PrefillChunk => What::Prefilled { reached: small(a[0].saturating_add(a[1])), rows: small(a[1]) },
         SpanKind::FirstToken => What::First { positions: small(a[0].saturating_add(1)) },
         SpanKind::DecodeStep => {
-            let w = StepShapeWord::unpack(a[1]);
+            let (w, note) = (StepShapeWord::unpack(a[1]), StepNote::unpack(a[3]));
             What::Step(Step {
                 position: small(a[0]),
                 streams: w.batch as u32,
@@ -76,7 +78,8 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
                 // A window that the host or a constraint wrote may be of K = 0 and still say how many of its drafts were kept.
                 accepted: w.n_acc.min(w.k) as u32,
                 emitted: w.n_emit as u32,
-                source: StepNote::unpack(a[3]).source,
+                source: note.source,
+                graph: note.graph_us > 0,
             })
         }
         SpanKind::BatchStep => What::Tick,
@@ -141,8 +144,10 @@ mod tests {
         assert_eq!(of(SpanKind::PrefillChunk, [640, 259, 0, 0]), What::Prefilled { reached: 899, rows: 259 });
         assert_eq!(of(SpanKind::FirstToken, [899, 0, 0, 0]), What::First { positions: 900 });
         let word = StepShapeWord { batch: 8, graph_batch: 4, k: 2, rows: 3, n_emit: 2, n_acc: 1 }.pack();
-        let step = Step { position: 1000, streams: 8, rows: 3, drafted: 2, accepted: 1, emitted: 2, source: DraftSource::Lookup };
+        let step = Step { position: 1000, streams: 8, rows: 3, drafted: 2, accepted: 1, emitted: 2, source: DraftSource::Lookup, graph: false };
         assert_eq!(of(SpanKind::DecodeStep, [1000, word, 40, 2]), What::Step(step));
+        let captured = StepNote { source: DraftSource::Lookup, graph_us: 90_000, ..Default::default() }.pack();
+        assert_eq!(of(SpanKind::DecodeStep, [1000, word, 40, captured]), What::Step(Step { graph: true, ..step }));
         assert_eq!(of(SpanKind::BatchStep, [8, 4, 2, 0]), What::Tick);
         assert_eq!(of(SpanKind::Submitted, [900, 256, 2, STREAM | IGNORE_EOS]), What::Submitted { prompt: 900, max_new: 256, k: 2, flags: 9 });
         for ending in Ending::ALL {
@@ -158,7 +163,7 @@ mod tests {
     #[test]
     fn drafts_that_nobody_is_named_for_do_not_count() {
         let word = StepShapeWord { batch: 1, graph_batch: 1, k: 0, rows: 5, n_emit: 5, n_acc: 4 }.pack();
-        let step = Step { position: 70, streams: 1, rows: 5, drafted: 0, accepted: 0, emitted: 5, source: DraftSource::None };
+        let step = Step { position: 70, streams: 1, rows: 5, drafted: 0, accepted: 0, emitted: 5, source: DraftSource::None, graph: false };
         assert_eq!(event(&span(SpanKind::DecodeStep, [70, word, 0, 0])).unwrap().what, What::Step(step));
     }
 
@@ -172,7 +177,7 @@ mod tests {
         let unknown = What::Finished { finish: "failed", tokens: u32::MAX, cached: 0, kv_bytes: u64::MAX };
         assert_eq!(of(SpanKind::Finished, [u64::MAX, u64::MAX, 0, u64::MAX]), unknown);
         let word = StepShapeWord { n_acc: 9, ..StepShapeWord::unpack(u64::MAX) }.pack();
-        let step = Step { position: u32::MAX, streams: 255, rows: 255, drafted: 255, accepted: 9, emitted: 255, source: DraftSource::None };
+        let step = Step { position: u32::MAX, streams: 255, rows: 255, drafted: 255, accepted: 9, emitted: 255, source: DraftSource::None, graph: true };
         assert_eq!(of(SpanKind::DecodeStep, [u64::MAX, word, 0, u64::MAX]), What::Step(step));
     }
 

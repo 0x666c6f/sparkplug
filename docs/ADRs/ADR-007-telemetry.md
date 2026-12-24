@@ -120,6 +120,15 @@ speculative or lossy ones.
     restart nothing is known of what was lost before.
   - *Why no text.* The tokens of evicted prompts would answer better and be a second store of what users wrote. The
     fingerprints are salted per process, cannot be read back and never leave it.
+- **Stability over hours.** A rate over a day says more about the traffic than about the server, so a period is compared
+  only with periods of the same shape: the number of streams and the drafts in the window. `sparkplug-live`
+  (`stability.rs`) sums up periods of ten minutes by shape and keeps three numbers of each: tokens ÷ time in the
+  steps, and p50 and p99 of the pause between two pieces. A shape counts in a period if its steps took ten seconds of it.
+  The frame has, for the eight shapes with the most periods, the first period, the latest, the change between them and the
+  spread. *How far back:* the first period stays for as long as the server runs, the others for 24 hours, and a restart
+  begins anew. The history that the page draws (600 seconds, 1,440 minutes) mixes the shapes and could not answer this.
+  `/metrics` needs nothing new: the time by shape and the pause by streams are there, and Prometheus looks back as far as
+  it keeps its data.
 - **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
   `/proc/meminfo` (total, available, page cache, dirty, anonymous, committed, swap used) and the HTTP connection

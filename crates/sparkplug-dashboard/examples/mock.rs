@@ -930,6 +930,7 @@ impl World {
                         fairness: (n > 1).then_some(0.93),
                     })
                     .collect(),
+                stability: self.stability(),
                 pauses: mean_streams.map(|n| {
                     let lost = (n - 1.0).max(0.0) * all.reading_ms;
                     let lost_ms = BTreeMap::from([("prompt".into(), lost), ("restore_ram".into(), 0.03 * lost), ("unknown".into(), 0.01 * lost)]);
@@ -1049,6 +1050,30 @@ impl World {
             unexplained_bytes: Some((9.03e8 + taken) as i64),
             host_trend_bytes_per_h: Some(if self.play == Play::LowMemory { 5.4e6 } else { 1.2e5 }),
             vram: dense.then_some(Vram { total_bytes: 25_757_220_864, used_bytes: 18_420_000_000, free_bytes: 7_337_220_864 }),
+        }
+    }
+
+    /// One stream, four and eight, since the engine started: a little slower with the hours.
+    fn stability(&self) -> Vec<Stability> {
+        let periods = ((self.now - self.started) / (10.0 * MINUTE)) as u32;
+        let course = |first: f64, by: f64| Course { first, now: first * by, change: by - 1.0, spread: 1.6 * (by - 1.0).abs() };
+        let row = |streams: usize| {
+            let (k, ms, tokens) = step(self.play, streams);
+            Stability {
+                streams: streams as u32,
+                k,
+                periods: periods.min(144),
+                first_unix_ms: (self.started + 10.0 * MINUTE) as u64,
+                now_unix_ms: (self.started + f64::from(periods) * 10.0 * MINUTE) as u64,
+                tokens_per_s: course(streams as f64 * tokens * 1000.0 / ms, 0.983),
+                pause_p50_us: course(ms * 1000.0, 1.012),
+                pause_p99_us: course(ms * 1400.0, 1.07),
+            }
+        };
+        if periods < 2 {
+            vec![]
+        } else {
+            [1, 4, 8].map(row).into()
         }
     }
 
@@ -1350,7 +1375,16 @@ fn unrecorded(f: Frame) -> Frame {
             ..f.decode
         },
         prefill: Prefill { tokens_per_s: never(), busy_ratio: 0.0, ..f.prefill },
-        latency: Latency { itl_us: None, tpot_us: None, ttft_us: BTreeMap::new(), itl_columns: None, steps: vec![], pauses: None, by_streams: vec![] },
+        latency: Latency {
+            itl_us: None,
+            tpot_us: None,
+            ttft_us: BTreeMap::new(),
+            itl_columns: None,
+            steps: vec![],
+            pauses: None,
+            by_streams: vec![],
+            stability: vec![],
+        },
         memory: Memory { rows, slots, ..f.memory },
         bandwidth: None,
         requests: vec![],

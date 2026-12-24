@@ -67,6 +67,11 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
   clients change the beginning of their prompts, a date or a list of tools perhaps; the records of the requests say at which
   token. `no_checkpoint` of a few dozen tokens for each request is normal.
 
+- **Slower than yesterday.** The row "Against the day before" holds an hour against the same hour a day earlier, at the same
+  number of streams and drafts, so a busier day does not look like a slower server. It goes back as far as Prometheus keeps
+  its data. A step that is slower at its shape is the machine's doing or the text's (a longer context); pauses that
+  are longer while steps are not come from what arrives meanwhile, which the row "Smoothness" divides.
+
 ## Alerts
 
 Critical: nobody is served. Warning: clients notice. Info: worth a look.

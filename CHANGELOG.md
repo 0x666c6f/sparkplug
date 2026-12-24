@@ -191,6 +191,9 @@ All notable changes to this project are documented in this file. The format is b
   gave up, and a prompt that leaves the closest cached one at some position. The record of a request has the split and the
   position as `cache_loss`, the `restore` span the main reason, and the dashboard shows both
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.8).
+- `sparkplug-live` and the Speed page of the dashboard: whether the engine still writes as it did at first. For each number of
+  streams and drafts, the rate and the pauses of the first ten minutes against the latest, and how far apart the periods of the last
+  24 hours are. The Grafana dashboard has the step time and the pauses against the same hour of the day before.
 
 ### Changed
 

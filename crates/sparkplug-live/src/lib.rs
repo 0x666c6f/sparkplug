@@ -23,6 +23,7 @@ mod rates;
 mod requests;
 mod sampler;
 pub mod schema;
+mod stability;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]

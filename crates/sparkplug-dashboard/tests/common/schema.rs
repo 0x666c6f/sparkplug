@@ -158,6 +158,26 @@ pub struct Latency {
     pub pauses: Option<PauseSplit>, // the long pauses of the last 60 s; None where no stream wrote
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_streams: Vec<StreamsDist>, // the last 60 s
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stability: Vec<Stability>, // empty until a shape ran in two periods of ten minutes
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Course {
+    pub first: f64,
+    pub now: f64,
+    pub change: f64, // now / first - 1
+    pub spread: f64, // (highest - lowest) / median of the periods of 24 h
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stability {
+    pub streams: u32,
+    pub k: u32,
+    pub periods: u32,
+    pub first_unix_ms: u64,
+    pub now_unix_ms: u64,
+    pub tokens_per_s: Course,
+    pub pause_p50_us: Course, // between two pieces of text of a stream
+    pub pause_p99_us: Course,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamsDist {

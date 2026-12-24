@@ -232,7 +232,7 @@ impl Fake {
                     let emitted = (1 + accepted).min(s.left);
                     let (streams, drafted, accepted) = (n as u32, rows - 1, emitted - 1);
                     let source = if drafted > 0 { DraftSource::Mtp } else { DraftSource::None };
-                    (What::Step(Step { position: s.position, streams, rows, drafted, emitted, accepted, source }), emitted)
+                    (What::Step(Step { position: s.position, streams, rows, drafted, emitted, accepted, source, graph: false }), emitted)
                 } else {
                     s.begun = true;
                     (What::First { positions: s.prompt }, 1)

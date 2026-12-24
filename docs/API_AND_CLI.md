@@ -1092,6 +1092,17 @@ The record of a request (`--trace-out`) has it as `cache_loss`, `null` if nothin
 token is kept for this: a fingerprint is 28 bits of a hash that begins with a random number of the process, in a table of
 4 MB (another 4 MB with an SSD prefix cache) that is not written anywhere.
 
+**Over the hours.** Whether the server still writes as it did at first is only to be seen at the same shape: so many streams,
+and windows with room for so many drafts (*K*). From these series, hold an hour of `decode_step_by_shape_seconds` and of
+`stream_gap_seconds` against an earlier one (`offset 1d`), as far back as Prometheus keeps its data. The live figures of
+`sparkplug-live` need no Prometheus. They divide the time since the server started into periods of ten minutes. For each shape
+whose steps took ten seconds of a period or more, a period has the tokens of all streams ÷ the time in these steps, and
+p50 and p99 of the gap between two pieces, right within 1 %. Steps that captured a graph are left out. `latency.stability` of a
+frame then has for each shape, from its second period on, each figure in its first period (`first`) and its latest (`now`),
+`change` (`now ÷ first − 1`) and `spread` ((highest − lowest) ÷ median) of the periods of the last 24 hours. So it looks back to
+the start of the server for the comparison, 24 hours for the spread, and never past a restart. It has the eight shapes
+with the most periods.
+
 The acceptance rate (`mtp_accepted_total ÷ mtp_drafted_total`), the mean active k and the cached-token
 ratio are the three numbers the study had to dig out of the baseline's counters to explain its
 throughput `[STUDY §1.7, §3.2, §3.6, §4.2]`; here they are first-class. A Grafana dashboard and alert rules

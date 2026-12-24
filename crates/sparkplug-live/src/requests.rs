@@ -691,7 +691,7 @@ mod tests {
     }
 
     fn step(position: u32, emitted: u32) -> What {
-        What::Step(Step { position, streams: 1, rows: 3, drafted: 2, emitted, accepted: emitted - 1, source: Default::default() })
+        What::Step(Step { position, streams: 1, rows: 3, drafted: 2, emitted, accepted: emitted - 1, ..Default::default() })
     }
 
     /// Of the 100 tokens of [`begin`], ten were cached and could not be resumed.
@@ -720,7 +720,7 @@ mod tests {
     fn what_a_constraint_was_certain_of_was_not_guessed() {
         let mut t = table();
         begin(&mut t, 7, 2, 10);
-        let forced = Step { position: 100, streams: 1, rows: 5, drafted: 4, accepted: 4, emitted: 5, source: DraftSource::Forced };
+        let forced = Step { position: 100, streams: 1, rows: 5, drafted: 4, accepted: 4, emitted: 5, source: DraftSource::Forced, graph: false };
         t.apply(&event(7, 2, [50, 60], What::Step(forced)));
         let r = row(&t, 7, 60);
         assert_eq!((r.output_tokens, r.k, r.acceptance), (6, 4, None));

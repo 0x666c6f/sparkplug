@@ -492,6 +492,37 @@ fn how_unequal_the_streams_were_stands_beside_their_pauses() {
     assert_eq!(b.s.frame().latency.by_streams[0].fairness, Some(0.75));
 }
 
+/// One stream without drafts writes a token every 18.2 ms for ten minutes, and then every 36.4 ms for as long: half as fast as at
+/// first. A step that captured its graph for ten seconds is no part of it.
+#[test]
+fn an_engine_that_got_slower_is_held_against_its_own_beginning() {
+    let mut b = Bench::new();
+    b.fake.begin(100, 1_000_000);
+    b.run(300, SECOND, &mut |f| f.round(1, took));
+    let what = What::Step(Step { position: 100, streams: 1, rows: 1, emitted: 1, graph: true, ..Default::default() });
+    b.input.events = vec![Event { request: 9_999, slot: 9, mode: Default::default(), start: b.now, end: b.now + 10 * SECOND, what }];
+    b.input.second = false;
+    b.s.tick(b.now, &mut b.input, &|_| None);
+    b.run(300, SECOND, &mut |f| f.round(1, took));
+    assert_eq!(b.s.frame().latency.stability, [], "one period has nothing to be held against");
+    b.run(600, SECOND, &mut |f| f.round(1, |n, entries| 2 * took(n, entries)));
+    let of = b.s.frame().latency.stability;
+    let [one] = &of[..] else { panic!("{of:?}") };
+    let start = EPOCH / 1000;
+    assert_eq!((one.streams, one.k, one.periods, one.first_unix_ms, one.now_unix_ms), (1, 0, 2, start + 600_000, start + 1_200_000));
+    let near = |a: f64, b: f64| assert!((a / b - 1.0).abs() < 0.01, "{a}, not {b}: {one:?}");
+    let Course { first, now, change, spread } = one.tokens_per_s;
+    near(first, 1e6 / 18_200.0);
+    near(now, 1e6 / 36_400.0);
+    near(change, -0.5);
+    // 27.47 apart, around a median of 41.21.
+    near(spread, 2.0 / 3.0);
+    for pause in [one.pause_p50_us, one.pause_p99_us] {
+        near(pause.first, 18_260.0);
+        near(pause.now, 36_460.0);
+    }
+}
+
 /// Whoever asks for one request gets the row that the frame has.
 #[test]
 fn the_page_of_a_request_and_the_table_say_the_same() {

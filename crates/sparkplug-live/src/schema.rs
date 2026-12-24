@@ -191,6 +191,38 @@ pub struct Latency {
     /// The time between two pieces of text of a stream, by the streams that decoded with it: the last 60 s.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_streams: Vec<StreamsDist>,
+    /// Whether the engine still writes as it did at first, shape by shape. Empty until a shape ran in two periods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stability: Vec<Stability>,
+}
+
+/// A figure in the first period of ten minutes that has it, and in the latest.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Course {
+    pub first: f64,
+    pub now: f64,
+    /// `now` ÷ `first` − 1.
+    pub change: f64,
+    /// (Highest − lowest) ÷ median of the periods of the last 24 hours.
+    pub spread: f64,
+}
+
+/// The steps of one shape over the hours: so many streams, and a window with room for `k` drafts. A period of ten minutes counts
+/// if they took ten seconds of it or more. Steps that captured a graph are left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stability {
+    pub streams: u32,
+    pub k: u32,
+    /// Those of the last 24 hours that count.
+    pub periods: u32,
+    /// When the first of all and the latest ended.
+    pub first_unix_ms: u64,
+    pub now_unix_ms: u64,
+    /// Tokens of all streams ÷ time in these steps.
+    pub tokens_per_s: Course,
+    /// The time between two pieces of text of a stream.
+    pub pause_p50_us: Course,
+    pub pause_p99_us: Course,
 }
 
 /// How evenly streams write when so many write at once. A step gives a stream one piece: a token, or several where drafts were
