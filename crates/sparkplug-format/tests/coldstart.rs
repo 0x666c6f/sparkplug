@@ -179,6 +179,18 @@ struct FlakyDevice {
     inner: ReferenceBackend,
     damaged: usize,
     copies: usize,
+    /// The copy, counted from 0, that the device refuses.
+    refuses: Option<usize>,
+    /// Another mapping of the file: address and bytes. Of each copy, `launches` has its bytes and the pages of the
+    /// file in memory when it began.
+    watch: Option<(u64, u64)>,
+    launches: Vec<(u64, usize)>,
+}
+
+impl FlakyDevice {
+    fn new(damaged: usize) -> FlakyDevice {
+        FlakyDevice { inner: ReferenceBackend::new(), damaged, copies: 0, refuses: None, watch: None, launches: vec![] }
+    }
 }
 
 impl Backend for FlakyDevice {
@@ -188,6 +200,12 @@ impl Backend for FlakyDevice {
         Some(SpkDeviceInfo { pageable_memory_access: 1, pageable_uses_host_page_tables: 1, ..info })
     }
     fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        if let Some((addr, len)) = self.watch {
+            self.launches.push((bytes, resident(addr, len).0));
+        }
+        if self.refuses == Some(self.copies) {
+            return Err(BackendError::Device("refused".into()));
+        }
         // SAFETY: the loader passes a range of its own mapping.
         let mut data = unsafe { std::slice::from_raw_parts(src as *const u8, bytes as usize) }.to_vec();
         if self.copies < self.damaged {
@@ -249,7 +267,7 @@ fn a_damaged_device_copy_is_repeated_and_then_refused() {
     let path = tiny(dir.path());
     let opts = OpenOptions { residency: ResidencyPolicy::Device, ..OpenOptions::default() };
     let sections = |damaged: usize| {
-        let mut device = FlakyDevice { inner: ReferenceBackend::new(), damaged, copies: 0 };
+        let mut device = FlakyDevice::new(damaged);
         let opened = MmapStore::open_on(&path, opts, &mut device);
         (opened, device)
     };
@@ -369,4 +387,74 @@ fn inflate_writes_a_conforming_scaled_artifact() {
         assert_eq!(a.tensor(TensorRole::HeadInt4, None).unwrap().host, b.tensor(TensorRole::HeadInt4, None).unwrap().host);
         assert_eq!(Tekken::from_store(&b).unwrap().vocab_size(), fixture::VOCAB as u32);
     }
+}
+
+/// An artifact with two sections of 70 MiB more, which are holes: no page of them is in memory before somebody reads it.
+fn with_holes(dir: &Path) -> std::path::PathBuf {
+    let scaled = dir.join("scaled.splug");
+    fixture::inflate(&tiny(dir), &scaled, Scale { index_bytes: 4 << 20, extra_sections: 2, extra_section_bytes: 70 << 20, materialize: false }).unwrap();
+    scaled
+}
+
+/// A file and its copy do not always fit into memory side by side. So the pages are read in only a little ahead of their
+/// copy, and a kernel never has more than 64 MiB to read: one that has to wait for the drive over a whole
+/// section was stopped by the driver, and the start with it.
+#[test]
+fn the_file_is_read_in_only_a_little_ahead_of_its_copy() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    let file = std::fs::File::open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    // SAFETY: a new read-only mapping of a file that nobody changes; it stays until the process ends.
+    let addr = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&file), 0) };
+    assert_ne!(addr, libc::MAP_FAILED);
+    let before = resident(addr as u64, len).0;
+    assert!((before as u64) < 16 * MIB / 4096, "{before} pages of the holes were in memory before the load");
+    for threads in [8, 1] {
+        assert!(sparkplug_format::pagecache::drop_file(&file));
+        let mut device = FlakyDevice { watch: Some((addr as u64, len)), ..FlakyDevice::new(0) };
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, populate_threads: threads, populate_ahead: 0, ..OpenOptions::default() };
+        let (store, rep) = MmapStore::open_on(&path, opts, &mut device).unwrap();
+        // The last bytes of a section, fewer than 16, are written.
+        let rest = rep.device_bytes - device.launches.iter().map(|l| l.0).sum::<u64>();
+        assert!(rest < 16 * device.launches.len() as u64, "{threads} threads: {rest} bytes were not copied");
+        let mut copied = 0;
+        for (k, &(bytes, pages)) in device.launches.iter().enumerate() {
+            assert!(bytes <= 64 * MIB, "{threads} threads: launch {k} reads {bytes} bytes");
+            // What was copied, this chunk, and the index region with the small sections.
+            let most = copied + bytes + 16 * MIB;
+            assert!(
+                pages as u64 * 4096 <= most,
+                "{threads} threads: {pages} pages in memory at launch {k}, which is {} bytes ahead",
+                pages as u64 * 4096 - copied
+            );
+            copied += bytes;
+        }
+        assert!(device.launches.len() > 4);
+        drop(store);
+    }
+}
+
+/// A load that fails while threads still wait to read on ends, with the reason.
+#[test]
+fn a_load_that_fails_with_the_file_half_read_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    let opts = OpenOptions { residency: ResidencyPolicy::Device, populate_ahead: 0, ..OpenOptions::default() };
+    let mut device = FlakyDevice { refuses: Some(1), ..FlakyDevice::new(0) };
+    let refused = MmapStore::open_on(&path, opts, &mut device).map(|_| ());
+    assert!(matches!(&refused, Err(FormatError::Device(m)) if m.contains("refused")), "{refused:?}");
+    assert_eq!(device.inner.mem().allocated_bytes(), 0);
+
+    // The file gets shorter behind the reader's back: an error of the file, not a signal.
+    let (prepared, rep) = MmapStore::prepare(&path, &opts).unwrap();
+    let sections = prepared.section_ranges();
+    let cut = sections.iter().map(|(_, addr, _)| addr - prepared.bytes().as_ptr() as u64).max().unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
+    let mut device = FlakyDevice::new(0);
+    let short = prepared.place_on(opts, &mut device, rep).map(|_| ());
+    assert!(matches!(&short, Err(FormatError::Io(m)) if m.contains("MADV_POPULATE_READ")), "{short:?}");
+    assert!(device.copies > 2, "it had taken memory for several sections");
+    assert_eq!(device.inner.mem().allocated_bytes(), 0);
 }
