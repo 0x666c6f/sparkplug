@@ -29,7 +29,9 @@ impl Rng {
     pub fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
-    pub fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+    // Not `of: &'a [T]`: where a `&str` is wanted, rustc 1.85 then looks for a `[str]`.
+    pub fn pick<'a, T>(&mut self, of: &'a (impl AsRef<[T]> + ?Sized)) -> &'a T {
+        let of = of.as_ref();
         &of[self.below(of.len())]
     }
 }
