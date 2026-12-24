@@ -1624,5 +1624,5 @@ async fn main() {
         let _ = tokio::signal::ctrl_c().await;
         mock.say("bye", r#"{"reason":"stopped"}"#.into());
     };
-    axum::serve(listener, app).with_graceful_shutdown(stop).await.expect("serves");
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(stop).await.expect("serves");
 }

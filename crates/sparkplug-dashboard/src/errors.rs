@@ -41,6 +41,13 @@ impl ApiError {
         ApiError::new(StatusCode::FORBIDDEN, "permission_error", "cross_site_request", message)
     }
 
+    /// 403: nobody has said that other machines may ask.
+    pub fn other_machine() -> ApiError {
+        let message = "the dashboard answers only to the machine it runs on, and not through a proxy; to see it from another one, forward the port with \
+                       ssh -L, or start the server with --dashboard-allow-other-machines";
+        ApiError::new(StatusCode::FORBIDDEN, "permission_error", "other_machine", message)
+    }
+
     /// 403: without a key, a name could be one that somebody else has pointed at this machine.
     pub fn foreign_host() -> ApiError {
         let message =
@@ -60,12 +67,19 @@ impl ApiError {
 
     /// 429.
     pub fn bundle_in_progress() -> ApiError {
-        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "bundle_in_progress", "a bundle is being made already; retry shortly").after(2)
+        let message = "a bundle is being made or fetched already; retry shortly";
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "bundle_in_progress", message).after(2)
     }
 
     /// 500.
     pub fn internal(message: &'static str) -> ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal_error", message)
+    }
+
+    /// 503: so many answers are on their way already that there is no room for another.
+    pub fn too_many_answers(places: usize) -> ApiError {
+        let message = format!("{places} answers of the dashboard are on their way already; retry shortly");
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "too_many_answers", message).after(2)
     }
 
     /// 503: every place for a viewer is taken.

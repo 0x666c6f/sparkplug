@@ -1,6 +1,9 @@
-//! Who gets in: with and without a key, by the name in `Host`, and from another website.
+//! Who gets in: from which machine, with and without a key, by the name in `Host`, and from another website.
 mod common;
 
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
 use axum::Router;
 use common::*;
 use sparkplug_dashboard::{router, Access};
@@ -102,12 +105,62 @@ async fn another_website_gets_nothing_with_or_without_a_key() {
     assert!(headers.keys().all(|name| !name.as_str().starts_with("access-control-")), "{headers:?}");
 }
 
+/// A browser that does not say `cross-site`, because the address is not one it trusts, still says whose page it shows.
+#[tokio::test]
+async fn a_page_of_another_origin_gets_nothing_with_or_without_a_key() {
+    let key = ("authorization", "Bearer s3cret");
+    for (app, headers) in [(app(None), vec![]), (app(Some("s3cret")), vec![key])] {
+        let from = |origin| [&headers[..], &[("host", "127.0.0.1:8000"), ("origin", origin)]].concat();
+        for uri in PAGE.into_iter().chain(DATA).chain([STREAM]) {
+            assert_eq!(status(&app, uri, &from("http://127.0.0.1:8000")).await, 200, "{uri}");
+            for foreign in ["https://example.com", "http://127.0.0.1:3000", "http://localhost:8000", "null"] {
+                assert_eq!(status(&app, uri, &from(foreign)).await, 403, "{uri} from {foreign}");
+            }
+        }
+    }
+    let (_, _, body) = ask(&app(None), "GET", DATA[0], &[("origin", "https://example.com")]).await;
+    assert_eq!(error(&body).0, "cross_site_request");
+}
+
+/// The rule against DNS rebinding holds for the machine itself as well: that is where the browser is.
+#[tokio::test]
+async fn other_machines_get_in_only_if_they_may() {
+    let from = |peer: &str| Some(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    let key = ("authorization", "Bearer s3cret");
+    for (with_key, headers) in [(None, vec![]), (Some("s3cret"), vec![key]), (Some("s3cret"), vec![])] {
+        let closed = app(with_key);
+        let open: Router = router(Script::new(), Access { key: with_key.map(str::to_owned), other_machines: true, ..Access::default() });
+        for uri in PAGE.into_iter().chain(DATA).chain([STREAM, "/dashboard/"]) {
+            let method = if uri == STREAM { "HEAD" } else { "GET" };
+            let here = ask_from(&closed, from("[::1]:50000"), method, uri, &headers).await.0;
+            // Another machine; one by the way of a proxy on this one; and somebody of whom nobody knows where they are.
+            let passed_on = [&headers[..], &[("x-forwarded-for", "192.168.1.20")]].concat();
+            for (peer, headers) in
+                [(from("192.168.1.20:50000"), &headers), (from("[fe80::1]:50000"), &headers), (from("127.0.0.1:50000"), &passed_on), (None, &headers)]
+            {
+                let (status, _, body) = ask_from(&closed, peer, method, uri, headers).await;
+                assert_eq!(status.as_u16(), 403, "{uri} from {peer:?}");
+                assert!(method == "HEAD" || error(&body).0 == "other_machine", "{uri} from {peer:?}");
+                assert_eq!(ask_from(&open, peer, method, uri, headers).await.0, here, "{uri} from {peer:?}, who may");
+            }
+        }
+        // Whoever may come from elsewhere still has to name the server, and to come from no other website.
+        let (elsewhere, foreign) = (from("192.168.1.20:50000"), if with_key.is_none() { 403 } else { 200 });
+        assert_eq!(ask_from(&open, elsewhere, "GET", "/dashboard", &[("host", "spark.example.com")]).await.0.as_u16(), foreign);
+        assert_eq!(ask_from(&open, elsewhere, "GET", "/dashboard", &[("sec-fetch-site", "cross-site")]).await.0.as_u16(), 403);
+    }
+    let (_, _, body) = ask_from(&app(None), from("192.168.1.20:50000"), "GET", "/dashboard", &[]).await;
+    assert!(error(&body).1.contains("--dashboard-allow-other-machines") && error(&body).1.contains("ssh -L"), "it says what to do: {}", error(&body).1);
+}
+
 #[tokio::test]
 async fn whoever_checks_on_the_server_needs_neither_key_nor_name() {
     for app in [app(None), app(Some("s3cret"))] {
         for headers in [vec![], vec![("host", "spark.example.com")], vec![("host", "10.0.0.7:8000")]] {
             assert_eq!(status(&app, "/readyz", &headers).await, 200);
         }
+        let elsewhere = Some(ConnectInfo(([192, 168, 1, 20], 50_000).into()));
+        assert_eq!(ask_from(&app, elsewhere, "GET", "/readyz", &[("x-forwarded-for", "10.0.0.7")]).await.0.as_u16(), 200);
     }
 }
 
