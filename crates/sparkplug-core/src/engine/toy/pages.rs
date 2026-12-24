@@ -101,6 +101,7 @@ fn the_wait_for_pages_is_a_wait_in_the_queue() {
     let counts = |s: EngineStats| (s.active, s.queued);
     assert_eq!(counts(e.stats()), (1, 3));
     std::thread::sleep(PAUSE);
+    assert_eq!(waits.each_ref().map(|g| e.is_queued(g.id)), [true; 3]);
     // One leaves without ever having had a slot.
     let [second, third, leaves] = waits;
     leaves.cancel();

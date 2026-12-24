@@ -660,6 +660,8 @@ All notable changes to this project are documented in this file. The format is b
 - With `--kv-pool`, the pages that several conversations of one `prompt_cache_key` have in common count once in the half of the
   pool that the key may keep. They counted once for each, so agents with the same long instructions lost what they had asked
   to keep while they held much less than half.
+- With `--kv-pool`, a server that shuts down ends a request that waits for room in the pool at once, like those in the queue. It
+  went on to wait, and could still begin during the drain, only to be cut off at the end of `--shutdown-grace`.
 
 ## [0.1.0] - 2026-12-22
 

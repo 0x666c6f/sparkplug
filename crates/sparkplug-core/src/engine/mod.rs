@@ -655,16 +655,11 @@ impl Engine {
         EngineStats { queued: queued as u32, active: active as u32, ..locked(&self.shared.stats).clone() }
     }
 
-    /// Whether request `id` still waits in the queue. Once [`Engine::stats`] counts it as active it does not:
+    /// Whether request `id` still waits in the queue, or has left it and waits for pages of the pool that the slots share
+    /// (ADR-017), its own turn or that of one before it. Once [`Engine::stats`] counts it as active it does not:
     /// its transitions say so only a moment later, and are forgotten after a while.
     pub fn is_queued(&self, id: RequestId) -> bool {
         self.shared.fifo.holds(id)
-    }
-
-    /// Whether request `id` has no slot because others have to end first: it is in the queue, or it has left it and
-    /// waits for pages of the pool that the slots share (ADR-017), its own turn or that of one before it.
-    pub fn waits_for_others(&self, id: RequestId) -> bool {
-        self.shared.fifo.waits(id)
     }
 
     /// The state transitions recorded for a request.

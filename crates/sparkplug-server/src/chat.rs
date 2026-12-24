@@ -795,7 +795,7 @@ impl Run {
     /// the slot, when the prompt has been read.
     fn waits_for_a_slot(&self) -> bool {
         self.live.iter().all(|&i| match &self.choices[i].stage {
-            Stage::Generating(generation, _) => self.s.engine().waits_for_others(generation.id),
+            Stage::Generating(generation, _) => self.s.engine().is_queued(generation.id),
             _ => true,
         })
     }

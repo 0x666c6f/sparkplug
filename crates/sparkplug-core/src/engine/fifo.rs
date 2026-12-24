@@ -143,20 +143,15 @@ impl Fifo {
         g.items.drain(..).collect()
     }
 
-    /// Whether request `id` waits here: until the moment it counts as active.
+    /// Whether request `id` waits, here or for pages: until the moment it counts as active.
     pub fn holds(&self, id: RequestId) -> bool {
-        locked(&self.inner).items.iter().any(|q| q.id == id)
+        let g = locked(&self.inner);
+        g.items.iter().any(|q| q.id == id) || g.short_of_pages.contains(&id)
     }
 
     /// These of the requests the engine took have no slot yet, and wait until others give pages back.
     pub fn short_of_pages(&self, ids: SmallVec<[RequestId; 16]>) {
         locked(&self.inner).short_of_pages = ids;
-    }
-
-    /// Whether request `id` waits for others to end: here, or for their pages.
-    pub fn waits(&self, id: RequestId) -> bool {
-        let g = locked(&self.inner);
-        g.items.iter().any(|q| q.id == id) || g.short_of_pages.contains(&id)
     }
 
     /// The requests that wait, for pages too, and those that have a slot, at one moment.
