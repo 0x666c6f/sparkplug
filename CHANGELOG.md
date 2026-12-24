@@ -623,6 +623,8 @@ All notable changes to this project are documented in this file. The format is b
   was told 67,108,864. Models that run on the device are not affected: that kernel takes at most 16 heads.
 - A stream of `/v1/messages` sends no `partial_json` for a call whose arguments are blanks alone. The same answer in
   one piece has `{}`, but blanks are no JSON to a client that puts the pieces together.
+- A `$ref` in a schema with an escape such as `%+1` is refused as no reference. A sign was taken for a hexadecimal
+  digit, and `%+1` for U+0001.
 
 ## [0.1.0] - 2026-12-22
 
