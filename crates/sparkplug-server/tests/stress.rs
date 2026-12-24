@@ -547,7 +547,9 @@ async fn every_request_is_accounted_for(slots: u32) {
     })
     .await;
     let (begun, mut have_begun) = tokio::sync::mpsc::channel(16);
-    let cut_off = together((0..slots / 4).map(|_| traffic.clone().is_cut_off(begun.clone())));
+    // Only these clients have `begun`: when they have failed, nobody waits for them.
+    let traffic = &traffic;
+    let cut_off = together((0..slots / 4).map(move |_| traffic.clone().is_cut_off(begun.clone())));
     for _ in 0..slots / 4 {
         have_begun.recv().await.unwrap();
     }

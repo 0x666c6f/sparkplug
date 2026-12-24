@@ -1189,7 +1189,7 @@ async fn accepted_sockets_get_tcp_nodelay() {
         s.read_to_string(&mut last).await.unwrap();
     }
     let _ = tx.send(());
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(STUCK, server).await.expect("the server does not end").unwrap().unwrap();
     assert!(last.contains("sparkplug_http_connections_total 2\n"), "{last}");
     assert!(last.contains("sparkplug_http_connections_nodelay_total 2\n"), "{last}");
 }
@@ -1239,7 +1239,7 @@ async fn extra_routes_get_what_every_route_has() {
     tokio::time::timeout(STUCK, s.read_to_string(&mut answer)).await.expect("the connection ends with the answer").unwrap();
     assert!(answer.starts_with("HTTP/1.1 200 ") && answer.contains("\r\nconnection: close\r\n") && answer.ends_with("\r\n\r\n64"), "{answer}");
     let _ = stop.send(());
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(STUCK, server).await.expect("the server does not end").unwrap().unwrap();
 }
 
 #[tokio::test]

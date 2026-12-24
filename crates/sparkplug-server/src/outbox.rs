@@ -186,6 +186,11 @@ mod tests {
         std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(frames), cx)).await
     }
 
+    /// Why the reader is gone, which nobody has to wait for long.
+    async fn gone(out: &mut Outbox) -> Gone {
+        timeout(1_000 * LIMIT, out.gone()).await.expect("nobody says that the reader is gone")
+    }
+
     #[tokio::test(start_paused = true)]
     async fn every_frame_arrives_once_and_in_order_however_the_reader_paces_itself() {
         let (mut out, mut frames) = outbox(1 << 20, Some(LIMIT));
@@ -228,7 +233,7 @@ mod tests {
         // Now it stops.
         (0..8).for_each(|i| out.push(frame(i)).unwrap());
         let since = Instant::now();
-        assert_eq!(out.gone().await, Gone::Silent(LIMIT));
+        assert_eq!(gone(&mut out).await, Gone::Silent(LIMIT));
         assert!((LIMIT..=LIMIT + MS).contains(&since.elapsed()), "{:?}", since.elapsed());
         assert_eq!(out.clear().await, Err(Gone::Silent(LIMIT)));
         // Whoever reads on finds what was handed over, and then that it is not all.
@@ -249,7 +254,7 @@ mod tests {
         assert_eq!(next(&mut frames).await.unwrap().unwrap(), frame(0));
         assert!(timeout(1_000 * LIMIT, out.clear()).await.is_err(), "one of the two still waits");
         drop(frames);
-        assert_eq!(out.gone().await, Gone::Left);
+        assert_eq!(gone(&mut out).await, Gone::Left);
     }
 
     #[tokio::test(start_paused = true)]
@@ -259,9 +264,9 @@ mod tests {
         assert!(timeout(1_000 * LIMIT, out.gone()).await.is_err());
         assert_eq!(out.push(frame(0)), Err(Gone::Behind(44)));
         drop(frames);
-        assert_eq!(out.gone().await, Gone::Left);
+        assert_eq!(gone(&mut out).await, Gone::Left);
         let (mut out, frames) = outbox(40, None);
         drop(frames);
-        assert_eq!((out.push(frame(0)), out.gone().await), (Err(Gone::Left), Gone::Left));
+        assert_eq!((out.push(frame(0)), gone(&mut out).await), (Err(Gone::Left), Gone::Left));
     }
 }

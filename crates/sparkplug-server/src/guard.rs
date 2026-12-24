@@ -631,6 +631,10 @@ mod tests {
 
     #[tokio::test]
     async fn events_pass_in_order_up_to_the_last_or_the_order_to_end() {
+        const STUCK: Duration = Duration::from_secs(60);
+        async fn next(from: &mut Receiver<Event>) -> Option<Event> {
+            tokio::time::timeout(STUCK, from.recv()).await.expect("neither an event nor the end")
+        }
         let order = Arc::new(Order::default());
         let pass = |n| {
             let (engine, from) = tokio::sync::mpsc::channel(n);
@@ -643,18 +647,18 @@ mod tests {
         for event in [tokens(1), tokens(1), last()] {
             engine.try_send(event).unwrap();
         }
-        assert_eq!((request.recv().await, request.recv().await), (Some(tokens(1)), Some(tokens(1))));
-        assert_eq!((request.recv().await, request.recv().await), (Some(last()), None));
-        passing.await.unwrap();
+        assert_eq!((next(&mut request).await, next(&mut request).await), (Some(tokens(1)), Some(tokens(1))));
+        assert_eq!((next(&mut request).await, next(&mut request).await), (Some(last()), None));
+        tokio::time::timeout(STUCK, passing).await.expect("it goes on").unwrap();
         // The engine's thread is gone, and has said nothing.
         let (engine, mut request, _) = pass(8);
         drop(engine);
-        assert_eq!(request.recv().await, None);
+        assert_eq!(next(&mut request).await, None);
         // The request is gone: the engine's channel closes, so that it notices.
         let (engine, request, passing) = pass(8);
         drop(request);
         engine.send(tokens(1)).await.unwrap();
-        passing.await.unwrap();
+        tokio::time::timeout(STUCK, passing).await.expect("it goes on").unwrap();
         assert!(engine.is_closed());
         // The order ends one that waits for the engine, one whose client does not read, and one that comes later.
         let (_silent, mut request, passing) = pass(8);
@@ -667,12 +671,12 @@ mod tests {
         order.give(EngineError::Stopped);
         order.give(EngineError::Device("a second one".into()));
         let ended = Some(Event::Failed(EngineError::Stopped));
-        assert_eq!((request.recv().await, request.recv().await), (ended.clone(), None));
-        engine.closed().await;
-        assert_eq!((unread.recv().await, unread.recv().await), (Some(tokens(1)), ended.clone()));
+        assert_eq!((next(&mut request).await, next(&mut request).await), (ended.clone(), None));
+        tokio::time::timeout(STUCK, engine.closed()).await.expect("the engine is not told");
+        assert_eq!((next(&mut unread).await, next(&mut unread).await), (Some(tokens(1)), ended.clone()));
         let (engine, mut request, _) = pass(8);
         engine.try_send(tokens(1)).unwrap();
-        assert_eq!(request.recv().await, ended, "what the engine says does not count any more");
+        assert_eq!(next(&mut request).await, ended, "what the engine says does not count any more");
     }
 
     #[test]

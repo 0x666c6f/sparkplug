@@ -156,6 +156,11 @@ mod tests {
         Event::Finished { reason: FinishReason::Cancelled, usage: Usage::default(), timings: Timings::default() }
     }
 
+    /// Nothing here takes a moment, unless it waits for ever.
+    async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(60), what).await.expect("it waits for ever")
+    }
+
     fn started() -> Event {
         Event::Started { prompt_tokens: 1, cached_tokens: 0, queue_wait: Default::default() }
     }
@@ -180,7 +185,7 @@ mod tests {
         drop(back);
         let back = places.claim().expect("whoever stopped waiting left it to others").back();
         feed.events.try_send(last()).unwrap();
-        back.await;
+        soon(back).await;
         assert!(places.claim().is_none());
     }
 
@@ -225,7 +230,7 @@ mod tests {
             places.give_up(over);
             Err(Rejected::QueueFull)
         });
-        admitted.await.unwrap();
+        soon(admitted).await.unwrap();
         assert_eq!(asked, 2);
         // The same for whoever only looks.
         let (generation, feed) = scripted_generation(3, 4);
