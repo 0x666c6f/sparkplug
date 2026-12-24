@@ -5678,6 +5678,35 @@
         },
         "description": "A call that the model made."
       },
+      "MessagesToolReference": {
+        "type": "object",
+        "required": [
+          "type",
+          "tool_name"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_reference"
+          },
+          "tool_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "That of a tool in `tools`."
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "A tool that another one has found: the model reads its definition here."
+      },
       "MessagesToolResult": {
         "type": "object",
         "required": [
@@ -5702,7 +5731,14 @@
               {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/MessagesText"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesToolReference"
+                    }
+                  ]
                 }
               },
               {
@@ -5866,6 +5902,13 @@
               "null"
             ],
             "description": "`true`: the `input` of a call conforms to `input_schema`. If that cannot be enforced, the request is refused, and the error names the keyword. Default: `false`."
+          },
+          "defer_loading": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: the model does not see the tool before a `tool_reference` names it. One tool at least is there from the beginning. In other chat formats than Mistral's all are."
           },
           "cache_control": {
             "anyOf": [

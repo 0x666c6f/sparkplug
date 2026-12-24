@@ -297,6 +297,8 @@ RULES = (
     "`thinking.budget_tokens` must be less than `max_tokens`",
     r"what a conversation begins with is the `system` of the request",
     "the schema of `output_config.format` cannot be enforced",
+    "at least one tool must have defer_loading=false",
+    "Tool reference '.*' not found in available tools",
 )
 
 

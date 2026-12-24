@@ -973,7 +973,7 @@ async fn content_that_is_not_served_is_refused_by_its_type() {
     let says = invalid(&rig, PATH, &message(json!({"messages": result(image), "tools": [weather()]}))).await;
     assert_eq!(says, format!("`messages[2].content[0].content[1]` is of type \"image\": {text_only}"));
     let says = invalid(&rig, PATH, &message(json!({"messages": result(json!([{"type": "tool_reference", "tool_name": "x"}])), "tools": [weather()]}))).await;
-    assert_eq!(says, "`messages[2].content[0].content[0]` is of type \"tool_reference\": the result of a tool is text");
+    assert_eq!(says, "`messages[2].content[0].content[0]`: Tool reference 'x' not found in available tools");
     // A block of the other one, and one that nobody has.
     let says =
         invalid(&rig, PATH, &message(json!({"messages": [{"role": "user", "content": [{"type": "tool_use", "id": "a", "name": "f", "input": {}}]}]}))).await;
