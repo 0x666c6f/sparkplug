@@ -855,10 +855,10 @@ mod tests {
         };
         let (without, with) = (plan(&[]), plan(&["--ssd-cache", cache.to_str().unwrap()]));
         assert_eq!((without.ssd_cache, Plan { ssd_cache: 0, ..with }), (0, without), "and nothing else of the plan changes");
-        // Three chunks to write and two buffers to read into, of 32 MiB each, and 8 MiB of staging.
-        assert_eq!((size(with.ssd_cache), with.total()), ("168.0 MiB".into(), without.total() + with.ssd_cache));
+        // Three chunks to write and two buffers to read into, of 32 MiB each, 8 MiB of staging and 4 MiB of fingerprints.
+        assert_eq!((size(with.ssd_cache), with.total()), ("172.0 MiB".into(), without.total() + with.ssd_cache));
         let said = needs(&with, 8, 4096, 0, GIB);
-        assert!(said.contains(", buffers of the SSD cache 168.0 MiB, scratch "), "{said}");
+        assert!(said.contains(", buffers of the SSD cache 172.0 MiB, scratch "), "{said}");
         assert!(!needs(&without, 8, 4096, 0, GIB).contains("SSD"));
     }
 

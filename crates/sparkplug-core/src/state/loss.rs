@@ -70,6 +70,10 @@ impl Default for LostPrefixes {
 }
 
 impl LostPrefixes {
+    /// Host memory of the table that [`LostPrefixes::default`] makes. The system gives a page of it when the first
+    /// fingerprint falls there.
+    pub const BYTES: u64 = (ENTRIES * size_of::<u32>()) as u64;
+
     /// `entries` is a power of two.
     pub fn with_entries(entries: usize) -> LostPrefixes {
         debug_assert!(entries.is_power_of_two());

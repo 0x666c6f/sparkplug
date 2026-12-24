@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::state::HostStatePool;
+use sparkplug_core::state::{HostStatePool, LostPrefixes};
 use sparkplug_ssd_cache::sim::SimFs;
 use sparkplug_ssd_cache::{SsdCacheConfig, SsdPrefixCache, SsdStatePool};
 
@@ -74,7 +74,7 @@ fn the_buffers_of_an_open_cache_are_those_that_are_planned() {
         let slots = HostStatePool::new(geometry, common::Setup::default().pool, &mut backend).unwrap();
         let names = common::names(&geometry);
         let planned = cfg.buffer_bytes(&names.layout());
-        assert!(planned >= at_least, "{planned} bytes for {cfg:?}");
+        assert!(planned >= at_least + LostPrefixes::BYTES, "{planned} bytes for {cfg:?}, with 4 MiB of fingerprints");
         let before = HELD.get();
         let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(common::DIR), &names, cfg.clone()).unwrap();
         let pool = SsdStatePool::new(slots, cache, &cfg).unwrap();

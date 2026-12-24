@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use sparkplug_core::state::Trace;
+use sparkplug_core::state::{LostPrefixes, Trace};
 
 use crate::format::{align_up, Kind, Layout, Loc, RecordError, RecordHeader, BLOCK, DEL_BYTES, EMPTY_FRAME_BYTES, RECORD_HEADER_BYTES};
 use crate::index::{Index, Node, Pin, Rec};
@@ -141,13 +141,15 @@ impl std::fmt::Debug for SsdCacheConfig {
 
 impl SsdCacheConfig {
     /// Host memory of the buffers that a store of these sizes and the pool before it hold from the open on: the
-    /// chunks, the two read buffers of a restore and the staging of KV strips. The system gives their pages when they
-    /// are first written to. The index is not in it: that has the size of what is on the drive.
+    /// chunks, the two read buffers of a restore, the staging of KV strips and the fingerprints of what the drive gave
+    /// up. The system gives their pages when they are first written to. The index is not in it: that has the size of
+    /// what is on the drive.
     pub fn buffer_bytes(&self, layout: &Layout) -> u64 {
         let (chunk, read_buffer) = Sizes::buffers(self, layout);
         let (chunk, read_buffer) = (AlignedBuf::allocation(chunk), AlignedBuf::allocation(read_buffer));
         let staging = staging_strips(self.staging_bytes, layout.strip_bytes).saturating_mul(layout.strip_bytes);
-        chunk.saturating_mul(self.chunks as u64).saturating_add(read_buffer.saturating_mul(2)).saturating_add(staging)
+        let buffers = chunk.saturating_mul(self.chunks as u64).saturating_add(read_buffer.saturating_mul(2));
+        buffers.saturating_add(staging).saturating_add(LostPrefixes::BYTES)
     }
 }
 
