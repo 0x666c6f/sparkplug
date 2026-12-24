@@ -29,6 +29,11 @@
 //! entry has beyond its own drafts are there only because of its neighbours, and nothing of them
 //! may reach its stream. In half of the cases, and in ISO-6, they are made as different as can be.
 //!
+//! **Whose memory the KV rows are in.** Each case runs twice: with memory of its own for every slot, and with one pool
+//! of pages for all of them (ADR-017), which has room for every conversation in some cases and in others has them
+//! wait for each other. There a slot's rows are found through its page table, a prefix that several requests have is
+//! the same pages for all of them, and the guard refuses a launch that writes into one of those.
+//!
 //! `SPARKPLUG_ISOLATION_CASES=n` runs `n` times the cases.
 mod common;
 
@@ -50,7 +55,7 @@ use sparkplug_core::error::BackendError;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::numerics::f32_to_bf16_bytes;
 use sparkplug_core::reference::k09::GdpState;
-use sparkplug_core::state::Outcome;
+use sparkplug_core::state::{KvPoolConfig, Outcome, PoolStats};
 use sparkplug_core::telemetry::HeadFallback;
 use sparkplug_core::testing::{SharedBackend, SharedPool};
 use sparkplug_core::weights::HostRegion;
@@ -92,6 +97,8 @@ struct Setup {
     /// The rows of a program that no entry verifies read out as zeros. All logits are alike there:
     /// a screen keeps every token, more than a cap below the vocabulary allows.
     blank_padding: bool,
+    /// The positions of the KV pool that the slots share; `None`: each has memory of its own.
+    kv_pool: Option<u64>,
 }
 
 /// A request of a case. Its sampling seed is its own: the trace knows it by that.
@@ -276,11 +283,20 @@ impl Watch {
         Ok(())
     }
 
-    /// KV rows and indexer keys of the first `n` positions in `slot`, for `layers` layers.
+    /// KV rows and indexer keys of the first `n` positions in `slot`, for `layers` layers. With a page table: of those
+    /// that it has pages for.
     fn kv(&self, b: &SharedBackend, slot: SlotId, layers: usize, n: usize) -> Vec<Vec<u8>> {
         let (v, g) = (&self.views[slot as usize], &self.geom);
         let kv = (0..layers).flat_map(|l| [(v.kv_rows[l], g.kv_row_bytes), (v.index_keys[l], g.index_key_bytes)]);
-        kv.map(|(at, row)| b.read_bytes(at, n * row as usize)).collect()
+        if v.page_table == 0 {
+            return kv.map(|(at, row)| b.read_bytes(at, n * row as usize)).collect();
+        }
+        let page = 1usize << SPK_KV_PAGE_SHIFT;
+        let names = b.read_bytes(v.page_table, n.div_ceil(page) * 4);
+        let names = names.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).take_while(|&p| p != SPK_KV_PAGE_UNMAPPED);
+        // The rows of the first `n` positions that a page has.
+        let pages: Vec<(u64, usize)> = names.enumerate().map(|(i, p)| (p as u64 * page as u64, page.min(n - i * page))).collect();
+        kv.map(|(at, row)| pages.iter().flat_map(|&(p, rows)| b.read_bytes(at + p * row as u64, rows * row as usize)).collect()).collect()
     }
 
     /// The GDP state a step with the control block `ctl` starts from, as a checkpoint would have it.
@@ -575,11 +591,20 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
     let mut backend = SharedBackend::new();
     backend.0.lock().unwrap().mem_mut().guard_slots(guarded);
     let pool = PoolConfig { slots: s.slots, capacity_tokens: s.max_context as u64, checkpoint_budget: s.checkpoint_budget, turn_keep: 8 };
-    let mut pool = HostStatePool::new(geom, pool, &mut backend).unwrap();
-    // A lease tells where a slot is; one that failed leaves the slot as it was.
-    let leases: Vec<_> = (0..s.slots).map(|_| pool.acquire(&[0], CachePolicy::Bypass, &mut backend).unwrap()).collect();
-    let views = leases.iter().map(|l| pool.slot_view(l)).collect();
-    leases.into_iter().for_each(|l| pool.release(l, Outcome::Faulted));
+    let mut pool = match s.kv_pool {
+        Some(positions) => HostStatePool::shared(geom, pool, KvPoolConfig::of(positions), &mut backend).unwrap(),
+        None => HostStatePool::new(geom, pool, &mut backend).unwrap(),
+    };
+    // A lease tells where a slot is; one that failed leaves the slot as it was. A small pool of pages has none for all slots.
+    let mut lease = pool.acquire(&[0], CachePolicy::Bypass, &mut backend).unwrap();
+    let own = lease.slot;
+    let view = |slot| {
+        lease.slot = slot;
+        pool.slot_view(&lease)
+    };
+    let views = (0..s.slots).map(view).collect();
+    lease.slot = own;
+    pool.release(lease, Outcome::Faulted);
     let pool = SharedPool::new(pool);
     let layers = |a: &Ask| geom.kv_layers as usize - !a.speculates(s) as usize;
     let seed = |a: &Ask| a.request.sampling.seed;
@@ -660,6 +685,8 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
             Some(i) => {
                 let last = w.steps[&seed(&asks[i])].last().unwrap();
                 let end = match (history.len(), asks[i].leaves) {
+                    // Its pages went with it.
+                    (0, _) if s.kv_pool.is_some() => 0,
                     // The token emitted last is no input.
                     (0, None) => asks[i].request.prompt.len() + emitted_tokens(&events[i]).len() - 1,
                     (0, Some(_)) => last.position as usize,
@@ -700,6 +727,11 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         ("requests that met a stop token", finished(FinishReason::Stop)),
         ("clients gone", st.cancelled),
     ]);
+    if s.kv_pool.is_some() {
+        assert_eq!((p.pages.reserved, p.pages.idle), (0, p.pages.total - p.pages.free), "nobody runs, and every page is free or somebody's: {:?}", p.pages);
+        assert_eq!(st.ended_for_pages, 0, "a request has room for all of its context before it starts");
+        return Ok(Run { events, steps, slots, seen: of_the_pool(&p, st.waited_for_pages), full: programs(w.full) });
+    }
     let full = programs(w.full);
     if s.named() {
         let kinds = [
@@ -739,6 +771,18 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         seen.insert("documents read by another request", events.iter().take(s.slots as usize).filter(|e| shared(e)).count() as u64);
     }
     Ok(Run { events, steps, slots, seen, full })
+}
+
+/// What a run with a shared pool is for.
+fn of_the_pool(p: &PoolStats, waited: u64) -> Seen {
+    Seen::from([
+        ("prefixes forked", p.forks),
+        ("prefixes resumed in place", p.in_place),
+        ("pages copied", p.pages.copies),
+        ("conversations given up for their pages", p.pages.evicted),
+        ("conversations kept without a slot", p.pages.published as u64),
+        ("requests that waited for pages", waited),
+    ])
 }
 
 /// A request alone: at K = 0, which tells what it emits; and with its drafts, if it has any.
@@ -938,6 +982,7 @@ impl Setup {
             // Room for hundreds of checkpoints, or for five.
             checkpoint_budget: if case % 3 == 2 { 21 << 10 } else { 1 << 20 },
             blank_padding: case / 4 % 2 == 0,
+            kv_pool: None,
         }
     }
 
@@ -979,7 +1024,17 @@ impl Setup {
             max_context: 1024,
             checkpoint_budget: 1 << 20,
             blank_padding: false,
+            kv_pool: None,
         }
+    }
+
+    /// The same with one pool of pages for all slots: with room for the whole context of each, for more, and for that
+    /// of one, of half and of three quarters of them.
+    fn pooled(&self, case: usize) -> Setup {
+        let each = (self.max_context as u64).next_multiple_of(KvPoolConfig::PAGE);
+        let slots = self.slots as u64;
+        let of = [slots, slots.div_ceil(2), slots + 2, (slots * 3).div_ceil(4), 1][case % 5];
+        Setup { kv_pool: Some(of * each), ..self.clone() }
     }
 
     /// Whether the requests pick their windows.
@@ -988,7 +1043,7 @@ impl Setup {
     }
 
     fn alone(&self) -> Setup {
-        Setup { slots: 1, policy: KPolicy::Fixed, ..self.clone() }
+        Setup { slots: 1, policy: KPolicy::Fixed, kv_pool: None, ..self.clone() }
     }
 }
 
@@ -1157,20 +1212,31 @@ fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
 /// Draws and runs `cases` cases with `slots` slots, whose windows the requests name or the engine picks.
 fn hold(slots: u32, cases: usize, named: bool) {
     let times: usize = std::env::var("SPARKPLUG_ISOLATION_CASES").map_or(1, |n| n.parse().expect("a number of times"));
-    let mut seen = Seen::new();
+    let [mut seen, mut pooled] = [Seen::new(), Seen::new()];
     for case in 0..cases * times {
         let (s, asks, alone) = draw(slots, case, named);
-        let ran = run(&s, &asks, None, true).and_then(|r| compare(&s, &asks, &r, &alone).map(|()| r.seen));
-        let ran = ran.unwrap_or_else(|e| panic!("{slots} slots, case {case}: {e}\n{s:?}"));
-        ran.into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
+        for (s, seen) in [(s.pooled(case), &mut pooled), (s, &mut seen)] {
+            let ran = run(&s, &asks, None, true).and_then(|r| compare(&s, &asks, &r, &alone).map(|()| r.seen));
+            let ran = ran.unwrap_or_else(|e| panic!("{slots} slots, case {case}: {e}\n{s:?}"));
+            ran.into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
+        }
     }
-    println!("{slots} slots: {seen:?}");
+    println!("{slots} slots: {seen:?}\nwith one pool: {pooled:?}");
     // A lone slot has no neighbour that pads its windows, forks from it or reads for it, and its few requests leave
     // room for their checkpoints.
-    let of_others =
-        ["rows no entry verifies", "programs of both samplers' requests", "prefixes forked", "documents read by another request", "checkpoints evicted"];
+    let of_others = [
+        "rows no entry verifies",
+        "programs of both samplers' requests",
+        "prefixes forked",
+        "documents read by another request",
+        "checkpoints evicted",
+        "pages copied",
+        "requests that waited for pages",
+    ];
     let missing: Vec<_> = seen.iter().filter(|(what, n)| **n == 0 && (slots > 1 || !of_others.contains(what))).collect();
     assert!(missing.is_empty(), "{slots} slots: the cases have no {missing:?}");
+    let missing: Vec<_> = pooled.iter().filter(|(what, n)| **n == 0 && (slots > 1 || !of_others.contains(what))).collect();
+    assert!(missing.is_empty(), "{slots} slots with one pool: the cases have no {missing:?}");
 }
 
 /// ISO-1: four slots.
@@ -1249,6 +1315,13 @@ fn iso4_a_launch_with_another_slots_record_is_found() {
         }
         // There is no eleventh.
         assert_eq!(t.with(Some(Fault::Record { launch: 10, entry: 0, by: 1 }), true), Ok(()));
+
+        // Slots that share a pool are told apart by their page tables, where the arrays are everybody's.
+        let t = Telling { setup: t.setup.pooled(0), ..t };
+        assert_eq!(t.with(None, true), Ok(()));
+        for (fault, found) in faults.iter().zip(parallel(&faults, |&f| t.with(Some(f), true))) {
+            assert!(found.as_ref().is_err_and(|e| e.contains("the slot record the state of slot")), "{slots} slots with one pool, {fault:?}: {found:?}");
+        }
     }
 }
 
