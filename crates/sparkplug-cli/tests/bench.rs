@@ -608,14 +608,12 @@ fn bench_over_http_measures_any_openai_compatible_server() {
 #[test]
 fn a_failed_gate_ends_the_command_with_8_whether_it_was_asked_for_or_not() {
     let dir = tempfile::tempdir().unwrap();
-    let report = dir.path().join("failed.json");
-    let failed = |o: &std::process::Output, suite: &str, id: &str| {
+    let failed = |o: &std::process::Output, report: &Path, suite: &str, id: &str| {
         assert_eq!(code(o), 8, "--suite {suite}: {}\n{}", stdout(o), stderr(o));
-        assert!(stderr(o).contains(&format!("bench: gate {id} (")) && stderr(o).contains("FAIL ("), "--suite {suite}: {}", stderr(o));
+        assert!(stderr(o).lines().any(|l| l.contains(&format!("gate {id} (")) && l.contains("FAIL (")), "--suite {suite}: {}", stderr(o));
         assert!(stdout(o).contains(&format!("gate {id} (")), "--suite {suite}: {}", stdout(o));
-        let r = json(&report);
+        let r = json(report);
         assert_eq!((r["verdict"].as_str(), gate(&r, id)["verdict"].as_str()), (Some("fail"), Some("fail")), "--suite {suite}");
-        std::fs::remove_file(&report).unwrap();
     };
     // 256 tokens in 2.6 s, where 110 a second are asked for; 5,960 tokens of a prompt in 1.9 s instead of 1.703.
     let slow = Options { token_delay: Duration::from_millis(10), ..Options::default() };
@@ -623,18 +621,25 @@ fn a_failed_gate_ends_the_command_with_8_whether_it_was_asked_for_or_not() {
     let unstable = Options { fault: Fault::Unstable, ..Options::default() };
     let prefill = ["--prefill-tokens", "5960", "--prompt-file", C1];
     let soak = ["--duration", "1", "--max-concurrency", "4"];
-    for (suite, id, options, flags) in [
+    let runs = [
         ("decode", "G-D1", slow, &prefill[2..]),
         ("prefill", "G-P1", late.clone(), &[&prefill[..2], &["--passes", "1"]].concat()),
         ("soak", "G-S1", unstable.clone(), &soak),
         ("all", "G-P1", late, &[&prefill[..], &soak].concat()),
         ("all", "G-S1", unstable, &[&prefill[..], &soak].concat()),
-    ] {
-        let stub = Stub::start(options);
-        failed(&bench_url(&stub.url, suite, &[flags, &["--report", s(&report)]].concat()), suite, id);
-    }
+    ];
+    // Side by side: the stub waits most of the time, and one that is held up is only slower.
+    std::thread::scope(|scope| {
+        for (i, (suite, id, options, flags)) in runs.into_iter().enumerate() {
+            let (failed, report) = (&failed, dir.path().join(format!("{i}.json")));
+            scope.spawn(move || {
+                let stub = Stub::start(options);
+                failed(&bench_url(&stub.url, suite, &[flags, &["--report", s(&report)]].concat()), &report, suite, id);
+            });
+        }
+    });
     // The model changes while the two runs of a prompt are compared.
-    let artifact = dir.path().join("turning.splug");
+    let (artifact, report) = (dir.path().join("turning.splug"), dir.path().join("exactness.json"));
     std::fs::copy(&fixture().artifact, &artifact).unwrap();
     let mut c = bin();
     c.args(["bench", s(&artifact), "--backend", "reference", "--max-context", "1024", "--suite", "exactness", "--max-tokens", "64", "--report", s(&report)]);
@@ -643,7 +648,7 @@ fn a_failed_gate_ends_the_command_with_8_whether_it_was_asked_for_or_not() {
         turn(&artifact);
         std::thread::sleep(Duration::from_millis(20));
     }
-    failed(&running.wait_with_output().unwrap(), "exactness", "G-X1");
+    failed(&running.wait_with_output().unwrap(), &report, "exactness", "G-X1");
 }
 
 /// The mode is the one the engine ran, as in every other suite: a router that prunes more is not `speculative`.

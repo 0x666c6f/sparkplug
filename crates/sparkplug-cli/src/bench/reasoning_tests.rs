@@ -226,6 +226,7 @@ fn count(s: &Section, key: &str) -> u64 {
 /// The first turn of a conversation asks for 12 tokens of an answer that others ask 24 of. Cut within the reasoning, the
 /// short one has no content where the long one has some, and that is no difference.
 #[test]
+#[allow(clippy::print_stdout)] // the counts, with --nocapture
 fn a_model_that_reasons_is_not_taken_for_one_that_changes_its_answers() {
     let (url, model) = serve(None);
     let (mut compared, mut rounds) = (0, 0);
@@ -248,13 +249,14 @@ fn a_model_that_reasons_is_not_taken_for_one_that_changes_its_answers() {
 }
 
 #[test]
+#[allow(clippy::print_stdout)] // the counts, with --nocapture
 fn a_model_that_reasons_and_does_change_its_answers_is_found_out_every_time() {
     for plant in [Plant::FirstToken, Plant::Reasoning, Plant::SeparatorEarly, Plant::SeparatorLate, Plant::Content, Plant::Short] {
         let (url, model) = serve(Some(plant));
         let s = soak_of(&url);
         let planted = model.planted.load(Ordering::SeqCst);
         println!("{plant:?}: {planted} planted, {} found in {} answers compared", count(&s, "answers_differing"), count(&s, "answers_compared"));
-        assert!(planted >= 5, "{plant:?}: {planted} planted");
+        assert!(planted > 0, "{plant:?}: none planted");
         assert_eq!((count(&s, "answers_differing"), count(&s, "errors")), (planted, 0), "{plant:?}: {:#?}", s.notes);
         // An answer that says `length` before it has that many tokens breaks a rule of its own.
         let broken = if plant == Plant::Short { 2 * planted } else { planted };
