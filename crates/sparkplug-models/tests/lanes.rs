@@ -29,7 +29,7 @@ use sparkplug_core::error::{BackendError, WeightError};
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::reference::{Mem, ReferenceBackend};
-use sparkplug_core::testing::InterposedBackend;
+use sparkplug_core::testing::{GatedEngine, InterposedBackend};
 use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig};
 use sparkplug_format::convert::inventory::{tensors, Dims};
@@ -616,7 +616,7 @@ fn generate(recipe: RecipeId, k: u8, requests: u32) -> Seen {
         dual_stream: true,
         ..Default::default()
     };
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) }).unwrap();
+    let engine = GatedEngine::new(&gate, Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) }).unwrap());
     // More tokens than the indexer selects, so that it has to choose, and no two prompts alike.
     let prompt = |i: u32| -> Vec<TokenId> { (0..24).map(|t| if t == 0 { 1 } else { 20 + (t * (7 + i)) % 400 }).collect() };
     // The first one runs for longer, so that the others are there before it ends.
