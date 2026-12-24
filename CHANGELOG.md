@@ -177,6 +177,28 @@ All notable changes to this project are documented in this file. The format is b
 - [docs/CODING_AGENTS.md](docs/CODING_AGENTS.md): how to use Claude Code and Codex CLI with a Sparkplug server.
 - `cargo run -p sparkplug-server --example scripted`: a server whose answers come from a file, for trying a client without a
   model. No program that is built for use has any of it.
+- `/metrics` says why streams pause: `stream_pauses_total` and `stream_pause_lost_seconds_total` divide the long gaps between
+  two tokens (0.1 s or more) by what the engine did meanwhile: read another prompt, gave out a slot, restored from RAM or
+  the SSD, captured a graph, ran a slow step or the steps of others, waited for the client, or unknown. The page of a
+  request has its worst pauses with their causes, the bottleneck answer has a part `pauses`, and the spans `restore`,
+  `first_token` and `decode_step` of the flight record have `from`, `graph_us` and `client_waited` where they apply
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.8).
+- `/metrics` says how evenly streams write, by how many write at once: `stream_gap_seconds`, `stream_gap_max_seconds`,
+  `stream_piece_tokens_total` and, for the slowest stream against the median one, `stream_fairness_ratio`. The Speed page of
+  the dashboard has the same as a table, with exact percentiles of the last minute.
+- `/metrics` says why prompt tokens were read and not restored: `prefix_cache_read_tokens_total` and
+  `prefix_cache_losses_total` tell apart new text, tokens behind the last checkpoint, tokens that a slot, the RAM tier or the SSD
+  gave up, and a prompt that leaves the closest cached one at some position. The record of a request has the split and the
+  position as `cache_loss`, the `restore` span the main reason, and the dashboard shows both
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.8).
+- `sparkplug-live` and the Speed page of the dashboard: whether the engine still writes as it did at first. For each number of
+  streams and drafts, the rate and the pauses of the first ten minutes against the latest, and how far apart the periods of the last
+  24 hours are. The Grafana dashboard has the step time and the pauses against the same hour of the day before.
+- `sparkplug bench --suite smoothness --url URL`: 1, 4 and 8 streams (`--streams`) write while never-seen prompts of four lengths,
+  the turns of a growing conversation and a prompt with a changing beginning arrive. It reports the pauses between two pieces of text, the
+  time lost by cause, the slowest stream against the median one, the time to the first token by what the cache had, and why the
+  other tokens were read, in both reports and for `--compare`. The same seed sends the same requests. It judges no gate
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
 
 ### Changed
 

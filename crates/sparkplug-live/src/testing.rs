@@ -205,7 +205,7 @@ impl Fake {
         let (who, came) = ((id, slot), self.now);
         self.event((id, 0), came, came, What::Submitted { prompt, max_new: tokens, k: 1, flags: crate::events::STREAM });
         self.event(who, came, came + 40, What::Admitted { prompt });
-        self.event(who, came + 40, came + 240, What::Restored { cached: 0, prompt, cache: CacheOutcome::Miss });
+        self.event(who, came + 40, came + 240, What::Restored { cached: 0, prompt, cache: CacheOutcome::Miss, loss: None });
         self.now += 240;
         for reached in (0..prompt).step_by(1024).map(|from| (from + 1024).min(prompt)) {
             let rows = reached - (reached - 1) / 1024 * 1024;
@@ -232,7 +232,7 @@ impl Fake {
                     let emitted = (1 + accepted).min(s.left);
                     let (streams, drafted, accepted) = (n as u32, rows - 1, emitted - 1);
                     let source = if drafted > 0 { DraftSource::Mtp } else { DraftSource::None };
-                    (What::Step(Step { position: s.position, streams, rows, drafted, emitted, accepted, source }), emitted)
+                    (What::Step(Step { position: s.position, streams, rows, drafted, emitted, accepted, source, graph: false }), emitted)
                 } else {
                     s.begun = true;
                     (What::First { positions: s.prompt }, 1)

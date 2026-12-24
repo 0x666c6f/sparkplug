@@ -405,6 +405,7 @@ fn a_prompt_that_finds_no_memory_fails_alone() {
     assert_eq!((at_rest(&e), st.out_of_memory, st.numeric_faults), (Health::Ready, 1, 0));
     assert_eq!((st.failed, st.refused), (1, 1), "no fault ended it");
     assert_eq!(endings(&e), [Ending::Rejected], "nor do its spans say so");
+    assert_eq!(crate::telemetry::LossReason::ALL.map(|why| e.telemetry().read_tokens(why)), [0; 7], "what it read counts for nothing");
     assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 2 * CHUNK, "{mem:?}");
     // The four passes that found memory are a cache like any other, and the first to give it back.
     let ev = e.submit(GenerateRequest::greedy(vec![1], 12)).unwrap().collect_blocking();

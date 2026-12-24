@@ -12,7 +12,8 @@ use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::StateError;
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
+use sparkplug_core::state::{CachePolicy, CachePriority, CacheRetention, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
+use sparkplug_core::telemetry::{LossReason, RestoreSource};
 
 use sparkplug_ssd_cache::key::key_of;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
@@ -1292,4 +1293,73 @@ fn every_counter_has_its_series() {
         assert!(l[0].starts_with(&format!("# HELP sparkplug_ssd_prefix_cache_{name} ")) && l[0].ends_with('.'), "{}", l[0]);
         assert_eq!((l[1], l[2]), (&*format!("# TYPE sparkplug_ssd_prefix_cache_{name} {kind}"), &*format!("sparkplug_ssd_prefix_cache_{sample}")));
     }
+}
+
+// ---- why a prompt is read ----------------------------------------------------------------------
+
+/// What the lease of a request says of the tokens it reads, by reason, and the first position nobody had.
+fn why(e: &mut Engine, prompt: &[TokenId]) -> (u64, Vec<(&'static str, u32)>) {
+    let r = e.acquire(prompt, UseAndStore).unwrap();
+    let loss = r.lease.known.and_then(|k| k.loss(r.restored, r.prompt_len)).expect("something is read");
+    e.finish(r, &[], Outcome::Ok);
+    (loss.at, LossReason::ALL.into_iter().map(|r| (r.name(), loss.tokens[r as usize])).filter(|(_, n)| *n > 0).collect())
+}
+
+/// With nothing in RAM, all that is known of a prompt is what the drive has, in strips of 64 tokens.
+#[test]
+fn a_prompt_that_the_drive_has_in_part_says_so() {
+    let mut e = Engine::new();
+    let prompt = stream(1, 1_000);
+    assert_eq!(why(&mut e, &prompt), (0, vec![("never_seen", 999)]));
+    e.idle();
+    assert_eq!(e.restore_points(), [960, 999]);
+
+    // It resumes at the 999 and goes on: all the rest is new.
+    let mut e = e.restart();
+    assert_eq!(why(&mut e, &cat(&[&prompt, &stream(2, 201)])), (999, vec![("never_seen", 201)]));
+    // Ten strips are the same, and 60 tokens of the next. No restore point is that early.
+    let mut e = e.restart();
+    assert_eq!(why(&mut e, &cat(&[&prompt[..700], &stream(3, 300)])), (640, vec![("no_checkpoint", 640), ("differs", 359)]));
+    // The slot has all of that but its last token, which no step has taken in: the drive is not asked for ten more.
+    assert_eq!(why(&mut e, &cat(&[&prompt[..700], &stream(3, 300), &stream(4, 10)])), (999, vec![("never_seen", 10)]));
+}
+
+/// The drive has room for one conversation, and the only slot for one too.
+#[test]
+fn a_prompt_that_the_drive_gave_up_says_so() {
+    let mut setup = Setup::default();
+    setup.pool.slots = 1;
+    // Sixteen KV strips of 12 KiB and two GDP checkpoints of 8 each, and not twice that.
+    setup.ssd.budget_bytes = 400 << 10;
+    let mut e = Engine::with(setup);
+    let [first, second] = [1, 2].map(|id| stream(id, 1_000));
+    for prompt in [&first, &second] {
+        assert_eq!(why(&mut e, prompt), (0, vec![("never_seen", 999)]));
+        e.idle();
+    }
+    assert!(e.ssd().store.evicted_checkpoints > 0);
+    // The slot had 999 tokens, 39 more than the whole strips of the drive, which had those for longer.
+    let r = why(&mut e, &cat(&[&first, &stream(3, 101)]));
+    assert_eq!(r, (0, vec![("evicted_slot", 39), ("evicted_ssd", 960), ("never_seen", 101)]));
+}
+
+/// The hints decide which slot goes, with a drive behind them too. Before anything is written there, the slot is the place
+/// that gave the text up. After that nothing is lost: the drive has it.
+#[test]
+fn a_text_that_made_way_for_a_kept_one_was_lost_from_its_slot_or_not_at_all() {
+    let mut e = Engine::new();
+    let [main, a, b] = [1, 2, 3].map(|id| stream(id, 1_000));
+    let r = e.acquire(&main, UseAndStore).unwrap();
+    e.pool.retain(&r.lease, &CacheRetention { priority: CachePriority::High, ..CacheRetention::default() });
+    e.finish(r, &[], Outcome::Ok);
+    // Two slots: the second text goes for the third, although the first was used longer ago.
+    for prompt in [&a, &b] {
+        assert_eq!(why(&mut e, prompt), (0, vec![("never_seen", 999)]));
+    }
+    assert_eq!(why(&mut e, &a), (0, vec![("evicted_slot", 999)]));
+    // Now the drive takes what the slots have, and the third text comes once more: it went before that.
+    e.idle();
+    assert_eq!(why(&mut e, &b), (0, vec![("evicted_slot", 999)]));
+    let r = e.acquire(&a, UseAndStore).unwrap();
+    assert_eq!((r.lease.from, r.restored, r.lease.known.and_then(|k| k.loss(r.restored, r.prompt_len))), (RestoreSource::Ssd, 999, None));
 }

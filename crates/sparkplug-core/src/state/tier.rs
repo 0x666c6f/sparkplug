@@ -45,6 +45,7 @@ use crate::error::{BackendError, StateError};
 use crate::ids::{Position, TokenId};
 
 use super::arena::{Arena, Frames};
+use super::loss::Place;
 use super::retain::{standing, Kept, Standing, PLAIN};
 use super::tree::{common, NodeId, Point, Tree, ROOT, STRIP};
 
@@ -422,7 +423,7 @@ impl Tier {
         let kept = self.within_share(tree, slot.kept, new as u64 + self.state_frames as u64, None, plan);
         if new as u64 + self.state_frames as u64 > self.frames.total() as u64 || !self.make_room(tree, &way, held, kept, plan) {
             self.counts.refused.fetch_add(1, Relaxed);
-            tree.prune(node);
+            tree.prune(node, None);
             return Ok(());
         }
 
@@ -433,7 +434,7 @@ impl Tier {
         if copied.is_err() {
             // Nothing in the tree says that these frames hold anything.
             kv.into_iter().chain(point.state).for_each(|run| self.frames.give(run));
-            tree.prune(node);
+            tree.prune(node, None);
             return copied;
         }
         for (&n, frame) in way[held..].iter().zip(kv.into_iter().flatten()) {
@@ -597,7 +598,7 @@ impl Tier {
             let frame = tree[at].frame.take().expect("a strip of the tier");
             tree[at].drafted = false;
             self.frames.give(frame..frame + 1);
-            tree.prune(at);
+            tree.prune(at, Some(Place::Ram));
             at = up;
         }
         self.counts.strips.fetch_sub(strips as u64, Relaxed);
@@ -625,7 +626,7 @@ impl Tier {
             tree[n].drafted = false;
             self.frames.give(frame..frame + 1);
             self.counts.strips.fetch_sub(1, Relaxed);
-            tree.prune(n);
+            tree.prune(n, Some(Place::Ram));
         }
     }
 
@@ -1031,7 +1032,7 @@ mod tests {
             let lost: Vec<_> = points.iter().map(|&at| (at, self.state.map(|s| s.all()))).collect();
             let slot = Losing { path: &path, history: tokens, drafted: tokens.len() as Position, arena: &self.slot, kept: self.kept, now: self.now };
             self.tier.save(&mut self.tree, &slot, &lost, pin, &mut self.b).unwrap();
-            self.tree.cut(0, 0);
+            self.tree.cut(0, 0, &[]);
             self.tier.check(&self.tree);
         }
 
@@ -1396,7 +1397,7 @@ mod tests {
                 }
                 if rng.one_in(4) {
                     // Another slot that has some of the same strips.
-                    r.tree.cut(1, 0);
+                    r.tree.cut(1, 0, &[]);
                     r.tree.sync(1, &conversation(&mut rng));
                 }
                 let mut points: Vec<Position> = (1..=len / GRID).map(|i| i * GRID).filter(|_| rng.one_in(3)).collect();

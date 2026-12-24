@@ -3,6 +3,7 @@
 use super::oracle::{mix, Rng};
 use super::*;
 use crate::reference::ReferenceBackend;
+use crate::telemetry::RestoreSource;
 use crate::testing::{DemandBackend, DemandMemory, UNCOMMITTED};
 
 const CHUNK: u64 = 4096;
@@ -397,10 +398,29 @@ fn the_ram_tier_is_not_on_demand_and_fills_a_slot_that_is() {
     assert_eq!(r.mem.stats().committed_bytes, chunks_of(200));
     let again = [&a[..], &seq(3, 20)[..]].concat();
     let lease = r.p.acquire(&again, CachePolicy::UseAndStore, &mut r.b).unwrap();
-    assert_eq!((lease.restored_to, r.p.stats().tier.restores), (256, 1));
+    assert_eq!((lease.restored_to, lease.from, r.p.stats().tier.restores), (256, RestoreSource::Ram, 1));
     assert!(r.holds(lease.slot, 256, 0xAA) && r.committed(lease.slot) >= 256);
     r.nothing_left_from(lease.slot, 256);
     r.b.audit();
+}
+
+/// Memory for two slots of three. The third request takes that of an idle slot, and not of the one that is kept: the next
+/// request of the other conversation hears that a slot gave it up.
+#[test]
+fn what_an_idle_slot_gives_its_memory_for_is_lost_from_a_slot() {
+    use crate::telemetry::LossReason::{EvictedSlot, NeverSeen};
+    let mut r = Rig::new(3, 2 * SLOT);
+    let lost = |lease: &SlotLease| lease.known.and_then(|k| k.loss(lease.restored_to, CAPACITY)).unwrap().tokens;
+    let mut main = r.p.acquire(&seq(1, CAPACITY as usize), CachePolicy::UseAndStore, &mut r.b).unwrap();
+    r.p.retain(&main, &CacheRetention { priority: CachePriority::High, ..CacheRetention::default() });
+    r.write(&mut main, &seq(1, CAPACITY as usize), CAPACITY, 0x11).unwrap();
+    r.p.release_with_backend(main.clone(), Outcome::Ok, &mut r.b);
+    let other = r.turn(&seq(2, CAPACITY as usize), CachePolicy::UseAndStore, Outcome::Ok, 0, 0x22);
+    assert_eq!([lost(&main), lost(&other)].map(|l| l[NeverSeen as usize]), [1023; 2]);
+    r.turn(&seq(3, CAPACITY as usize), CachePolicy::UseAndStore, Outcome::Ok, 0, 0x33);
+    assert_eq!((r.committed(main.slot), r.committed(other.slot)), (CAPACITY, 0));
+    let again = r.turn(&seq(2, CAPACITY as usize), CachePolicy::UseAndStore, Outcome::Ok, 0, 0x22);
+    assert_eq!((again.restored_to, lost(&again)[EvictedSlot as usize]), (0, 1023));
 }
 
 /// The byte of token `t` at position `at`, in every element of its rows. None is a zero, [`UNCOMMITTED`] or [`DRAFT`].

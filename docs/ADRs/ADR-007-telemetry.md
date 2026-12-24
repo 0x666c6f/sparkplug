@@ -2,7 +2,8 @@
 
 **Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by
 streams, K and draft source, traces over OTLP/HTTP with JSON where this ADR said gRPC, and a dashboard
-and alert rules that a test holds to `/metrics`)
+and alert rules that a test holds to `/metrics`; 2026-12-24: what the engine did in each long pause of a
+stream, how evenly streams write by how many there are, and why the prefix cache did not save a prompt)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
@@ -43,9 +44,10 @@ speculative or lossy ones.
   records and counts them; the engine never waits. Budget: **< 0.5 % of a step** (45 µs of a 9 ms
   step); a record costs well under 1 µs (unit-tested bound: 5 µs).
 - **Spans:** `submitted` (a request has come in: prompt tokens, `max_new_tokens`, K, and whether it
-  streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
+  streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore, and the place the tokens came from), `prefill_chunk` (every pass:
   start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
-  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine
+  `n_acc`, head rescore candidates, mode; the time in it that went to capturing a graph, and whether its stream
+  had been left out for its client, where there is any), `batch_step` (the decode steps of one engine
   tick: B, graph batch, K), `finished` (from submit to end: how it ended, completion and cached tokens, KV bytes).
   `submitted` and `finished` are the first and the last span of every request that got an id, one that never ran
   included, so that a reader of the ring knows at any time which requests there are. (2026-12-23: a `decode_step` also
@@ -56,7 +58,7 @@ speculative or lossy ones.
 - **Exact per-request record** (`RequestRecord`, one per request, handed to the recorder over a channel
   before the client sees the end of its stream): queue wait; restore time; exact cached tokens, shared
   prefix and **cache outcome** (`miss`, `repeat` = the whole prompt was cached, `continuation` = a
-  cached conversation is extended); every prefill chunk; TTFT; completion tokens; decode steps; step
+  cached conversation is extended); why the rest of the prompt was read; every prefill chunk; TTFT; completion tokens; decode steps; step
   time and **ITL/TPOT p50/p95/p99/max** from exact order statistics (not buckets); MTP drafted and
   accepted per draft position (0–6: a window holds up to seven drafts); **`mean_a`** = tokens committed per decode step
   = `1 + mean accepted drafts` (exactly 1.0 at K = 0); head rescore candidates; KV bytes held; largest
@@ -86,6 +88,55 @@ speculative or lossy ones.
 - **Client-side smoothness.** `GapTracker` records the gap between consecutive events of one stream —
   SSE events over HTTP, or `Tokens` events in-process — and reports p50/p95/p99/max. `sparkplug bench`
   reports it per pass next to engine-side ITL; the server exports `sparkplug_sse_event_gap_seconds`.
+- **The cause of a pause.** The spans say what the engine did between two tokens of a stream, because its thread
+  does one thing at a time. `Pauses` (`telemetry/pauses.rs`) keeps one sum per cause of the work done so far, and
+  a gap is the difference of two such sums; it needs no search in the ring and a fixed amount of memory per
+  stream. Three causes no span told: which tier a restore read, whether a step captured its graph, and whether a
+  stream was left out because its client did not read. They went into free bits of the words that the spans carry
+  already (`RestoreNote`, `StepNote`), so the engine writes no span more and no span is larger. The pauses are
+  worked out by whoever reads the ring: the `/metrics` page when it is asked for, and `sparkplug-live` for the
+  page of a request, the frame and the bottleneck answer. What is not covered by a span is `unknown`, a cause of
+  its own. The definitions are in [API_AND_CLI.md](../API_AND_CLI.md) §6.8.
+  - *Why not on the engine's thread,* where the same sums would cost an addition or two: the spans have it all, and
+    work on that thread needs a reason. The price is that a server nobody scrapes for longer than the ring lasts
+    misses pauses, which `stream_pause_spans_missed_total` counts.
+- **Smoothness by number of streams.** `itl_seconds` mixes one stream with sixteen, and a mean time per token hides
+  that drafts make text come in pieces. `Smoothness` (`telemetry/smooth.rs`) takes the same gaps as the pauses, by
+  the reader and not by the engine, and keeps by five classes of streams: a histogram of the time between two pieces,
+  the tokens in them, the longest gap of the last five minutes, and the tokens of the slowest stream ÷ those of the
+  median one over ten seconds. Classes, because sixteen labels × 30 buckets are 500 series; `sparkplug-live` has
+  exact percentiles for every number of streams over the last minute.
+- **Why cached tokens were lost.** A lookup knows what is cached, not what was: a conversation that was evicted a minute
+  ago and one that nobody ever had are both a miss. So the prefix cache notes a fingerprint of every strip of 64 tokens
+  that its last holder gives up, with the place (`state/loss.rs`), and one of the text that ended within a strip. A
+  lookup follows its prompt through the tree as before and then through the fingerprints. The lease carries the answer
+  (`SlotLease::known`), the pool behind the SSD adds what the drive has or had, and the engine puts the split into the
+  request's record and into free bits of the word that the `restore` span has already.
+  - *Cost.* All of it is part of giving out a slot, none of a step: one hash per token of a strip that enters the tree,
+    and one entry of a table per strip that leaves it. The tables have a fixed size, 4 MB each, and are made with the pool. The
+    drive's is in the memory plan of `serve`, with the buffers of the SSD cache. With an SSD prefix cache, a request that
+    has 64 tokens or more that are not in RAM walks the drive's index once more.
+  - *What it cannot know.* The table forgets: an entry that another fingerprint has overwritten answers "perhaps", and
+    the tokens are `unknown`. So is what follows a lost strip, because the strip that came next is not noted with it. After a
+    restart nothing is known of what was lost before.
+  - *A place, not a policy.* Retention hints decide which slot or restore point goes first, and nothing else about it. So a
+    text whose hint ran out, or that made way for a kept one, has the reason of the place that gave it up last.
+  - *A refused request counts for nothing.* It ends as `rejected`, also when it has run and found no memory or a constraint
+    that allows no token. What it read stays cached: the same prompt sent again counts what it reads itself, no more.
+  - *Less than a strip in common is no shared text.* Behind a chat template every prompt begins with the same few tokens,
+    and each new conversation would count as one that had left a cached text there. So it is new text, unless a cached text
+    has the second strip of the prompt too: then something of the same length has changed near the beginning, a date perhaps.
+  - *Why no text.* The tokens of evicted prompts would answer better and be a second store of what users wrote. The
+    fingerprints are salted per process, cannot be read back and never leave it.
+- **Stability over hours.** A rate over a day says more about the traffic than about the server, so a period is compared
+  only with periods of the same shape: the number of streams and the drafts in the window. `sparkplug-live`
+  (`stability.rs`) sums up periods of ten minutes by shape and keeps three numbers of each: tokens ÷ time in the
+  steps, and p50 and p99 of the pause between two pieces. A shape counts in a period if its steps took ten seconds of it.
+  The frame has, for the eight shapes with the most periods, the first period, the latest, the change between them and the
+  spread. *How far back:* the first period stays for as long as the server runs, the others for 24 hours, and a restart
+  begins anew. The history that the page draws (600 seconds, 1,440 minutes) mixes the shapes and could not answer this.
+  `/metrics` needs nothing new: the time by shape and the pause by streams are there, and Prometheus looks back as far as
+  it keeps its data.
 - **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
   `/proc/meminfo` (total, available, page cache, dirty, anonymous, committed, swap used) and the HTTP connection

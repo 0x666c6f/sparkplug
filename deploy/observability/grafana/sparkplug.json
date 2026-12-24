@@ -1979,6 +1979,592 @@
           "legendFormat": "not read"
         }
       ]
+    },
+    {"id": 46, "type": "row", "title": "Smoothness", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 94}, "panels": []},
+    {
+      "id": 47,
+      "type": "timeseries",
+      "title": "Time lost in long pauses, by cause",
+      "description": "Seconds per second, summed over the streams: 0.1 is one stream that stands still for a tenth of the time. A long pause is a gap of 0.1 s or more between two tokens, of which at least half is not the usual time of the stream's own step.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 95},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "prompt"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "slot"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "restore_ram"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#5fc9b4"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "restore_ssd"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "graph"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "slow_step"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "other_steps"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "client"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#c98bb9"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "unknown"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8a8a8a"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (cause) (rate(sparkplug_stream_pause_lost_seconds_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{cause}}"
+        }
+      ]
+    },
+    {
+      "id": 48,
+      "type": "timeseries",
+      "title": "Long pauses per minute, by main cause",
+      "description": "Each counts under what took the most of it.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 95},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "prompt"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "slot"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "restore_ram"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#5fc9b4"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "restore_ssd"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "graph"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "slow_step"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "other_steps"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "client"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#c98bb9"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "unknown"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8a8a8a"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * sum by (cause) (rate(sparkplug_stream_pauses_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{cause}}"
+        }
+      ]
+    },
+    {
+      "id": 49,
+      "type": "timeseries",
+      "title": "Pause between two pieces of text, p99, by number of streams",
+      "description": "A step gives a stream one piece of text. The streams that decoded in the same tick, at most so many.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 95},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (streams, le) (rate(sparkplug_stream_gap_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "type": "timeseries",
+      "title": "Longest pause in five minutes, by number of streams",
+      "description": "The longest time between two pieces of text of one stream.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 103},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams) (sparkplug_stream_gap_max_seconds{instance=\"$instance\"})",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 51,
+      "type": "timeseries",
+      "title": "Tokens per piece, by number of streams",
+      "description": "1 without drafts; more where drafts are accepted.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 103},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams) (rate(sparkplug_stream_piece_tokens_total{instance=\"$instance\"}[$__rate_interval])) / sum by (streams) (rate(sparkplug_stream_gap_seconds_count{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 52,
+      "type": "timeseries",
+      "title": "Slowest stream against the median one",
+      "description": "Tokens of the slowest stream divided by those of the median one, over ten seconds that they wrote together: 1 if all wrote alike. The mean, by number of streams.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 103},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams) (rate(sparkplug_stream_fairness_ratio_sum{instance=\"$instance\"}[5m])) / sum by (streams) (rate(sparkplug_stream_fairness_ratio_count{instance=\"$instance\"}[5m]))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {"id": 53, "type": "row", "title": "Lost prompt tokens", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 111}, "panels": []},
+    {
+      "id": 54,
+      "type": "timeseries",
+      "title": "Prompt tokens that were read, by why",
+      "description": "never_seen is new text. All else is or was in the prefix cache: after the last checkpoint, given up by a slot, the RAM tier or the SSD, or behind the token where the prompt leaves the closest cached text.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 112},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "no_checkpoint"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8a8a8a"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_slot"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ram"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#5fc9b4"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ssd"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "differs"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "unknown"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "never_seen"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (reason) (rate(sparkplug_prefix_cache_read_tokens_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 55,
+      "type": "timeseries",
+      "title": "Requests that lost cached tokens, a minute",
+      "description": "Each request under the reason that cost it the most tokens.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 112},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "fillOpacity": 85,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "no_checkpoint"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8a8a8a"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_slot"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ram"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#5fc9b4"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "evicted_ssd"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "differs"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "unknown"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * sum by (reason) (rate(sparkplug_prefix_cache_losses_total{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {"id": 56, "type": "row", "title": "Against the day before", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 120}, "panels": []},
+    {
+      "id": 57,
+      "type": "timeseries",
+      "title": "Step time against the day before, by shape",
+      "description": "Mean time of a decode step over an hour \u00f7 that of the same hour a day earlier, for the same number of streams and drafts. 100 % is as fast as then. A shape that did not run in both hours has no line.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 121},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "(sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_sum{instance=\"$instance\"}[1h])) / sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[1h]))) / (sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_sum{instance=\"$instance\"}[1h] offset 1d)) / sum by (streams, k) (rate(sparkplug_decode_step_by_shape_seconds_count{instance=\"$instance\"}[1h] offset 1d)))",
+          "legendFormat": "{{streams}} streams, {{k}} drafts"
+        }
+      ]
+    },
+    {
+      "id": 58,
+      "type": "timeseries",
+      "title": "Pause between two pieces of text against the day before, by number of streams",
+      "description": "Mean pause over an hour \u00f7 that of the same hour a day earlier, by the streams that wrote together (at most so many). It moves with the prompts that arrive too, which the panel beside it does not.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 121},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "(sum by (streams) (rate(sparkplug_stream_gap_seconds_sum{instance=\"$instance\"}[1h])) / sum by (streams) (rate(sparkplug_stream_gap_seconds_count{instance=\"$instance\"}[1h]))) / (sum by (streams) (rate(sparkplug_stream_gap_seconds_sum{instance=\"$instance\"}[1h] offset 1d)) / sum by (streams) (rate(sparkplug_stream_gap_seconds_count{instance=\"$instance\"}[1h] offset 1d)))",
+          "legendFormat": "{{streams}} streams"
+        }
+      ]
     }
   ]
 }

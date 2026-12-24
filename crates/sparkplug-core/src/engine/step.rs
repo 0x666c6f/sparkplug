@@ -50,8 +50,8 @@ use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::speculation::{program_rows, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
-    mtp_observe, CacheOutcome, ChunkRecord, DraftSource, Ending, HeadFallback, LiveCounters, Mode, PanicSite, Quantiles, RequestRecord, SpanKind, StateGauges,
-    StepShapeWord, MTP_POSITIONS,
+    mtp_observe, CacheLoss, CacheOutcome, ChunkRecord, DraftSource, Ending, HeadFallback, LiveCounters, Mode, PanicSite, Quantiles, RequestRecord, SpanKind,
+    StateGauges, StepNote, StepShapeWord, MTP_POSITIONS,
 };
 use crate::weights::{Residency, TensorRole, WeightStore};
 
@@ -91,6 +91,8 @@ pub(super) struct Runner {
     pub(super) costs: Option<StepCosts>,
     /// Step programs run so far.
     pub(super) programs: u64,
+    /// The time the step that runs has spent capturing graphs, µs.
+    captured_us: u64,
     /// The requests whose step control blocks and slot records are in control memory, by entry.
     pub(super) residents: Vec<Option<RequestId>>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
@@ -244,6 +246,7 @@ pub(super) struct Trace {
     pub(super) restore_us: u64,
     pub(super) shared_prefix: u64,
     pub(super) cache: CacheOutcome,
+    pub(super) loss: Option<CacheLoss>,
     pub(super) chunks: Vec<ChunkRecord>,
     pub(super) step_us: Vec<u64>,
     pub(super) itl_us: Vec<u64>,
@@ -257,6 +260,8 @@ pub(super) struct Trace {
     /// The drafter ran, if only to keep its rows, in a step that had room for a draft.
     pub(super) drafter: bool,
     pub(super) max_batch: u32,
+    /// It was left out of a round since its last token: its client had not read what was there.
+    pub(super) waited: bool,
 }
 
 /// What becomes of a request after its step.
@@ -596,6 +601,7 @@ impl Runner {
                 KPolicy::Priced(costs) => Some(costs),
             },
             programs: 0,
+            captured_us: 0,
             residents: vec![None; sizes.controls],
             cfg,
             backend,
@@ -688,6 +694,7 @@ impl Runner {
                 let g = self.capture(shape);
                 let us = t.elapsed().as_micros() as u64;
                 self.graphs.insert(shape, g);
+                self.captured_us += us;
                 sh.stat(|s| {
                     s.step_graphs += g.is_some() as u64;
                     s.graph_capture_us += us;
@@ -896,7 +903,14 @@ impl Runner {
     /// there was one.
     fn step_streams(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
         self.grow_slots(sh, active)?;
-        let decoding: SmallVec<[StepEntry; 16]> = active.iter_mut().filter(|a| a.phase == Phase::Decode && a.heard()).map(|a| self.step_entry(a)).collect();
+        let mut decoding = SmallVec::<[StepEntry; 16]>::new();
+        for a in active.iter_mut().filter(|a| a.phase == Phase::Decode) {
+            if a.heard() {
+                decoding.push(self.step_entry(a));
+            } else {
+                a.tr.waited = true;
+            }
+        }
         if decoding.is_empty() {
             return Ok(false);
         }
@@ -1009,6 +1023,7 @@ impl Runner {
         self.place(run.iter().map(|a| &**a), changed)?;
         let pre: Ctls = run.iter().map(|a| a.ctl).collect();
         let t = Instant::now();
+        self.captured_us = 0;
         let mut head = HeadMode::Full;
         if plan.class.screened {
             let every = self.cfg.head.audit_every;
@@ -1142,6 +1157,7 @@ impl Runner {
         sh.tel.head_step(screened, candidates);
         a.tr.k_max = a.tr.k_max.max(k);
         let ran = a.drafting.ran();
+        let note = StepNote { source: ran.source, waited: std::mem::take(&mut a.tr.waited), graph_us: self.captured_us };
         sh.stat(|s| {
             s.steps += !first as u64;
             s.step_time_total_s += if first { 0.0 } else { dur.as_secs_f64() };
@@ -1156,7 +1172,7 @@ impl Runner {
         if first {
             // Its time is the first token's, not a decode step's: `steps` and what is averaged
             // over it begin with the next one.
-            sh.tel.span(SpanKind::FirstToken, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [pre.position, 0, 0, 0]);
+            sh.tel.span(SpanKind::FirstToken, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [pre.position, shape.pack(), 0, note.pack()]);
             a.timings.ttft = a.t_admit.elapsed() + a.timings.queue_wait;
             let prompt_tokens = a.q.req.prompt.len() as u32;
             a.send(Event::Started { prompt_tokens, cached_tokens: a.usage.cached_tokens, queue_wait: a.timings.queue_wait })?;
@@ -1181,7 +1197,7 @@ impl Runner {
         }
         a.tr.committed += 1 + kept as u64;
         a.tr.step_us.push(dur.as_micros() as u64);
-        sh.tel.step_from(ran.source, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
+        sh.tel.step_from(note, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;
         if stopped {
             return Ok(Some(FinishReason::Stop));
@@ -1370,6 +1386,8 @@ impl Runner {
             cached_tokens: a.usage.cached_tokens,
             shared_prefix: a.tr.shared_prefix,
             cache: a.tr.cache,
+            // One that is refused counts for nothing. What it read stays cached, if it comes again.
+            loss: a.tr.loss.filter(|_| ending != Ending::Rejected),
             queue_wait_us: a.timings.queue_wait.as_micros() as u64,
             restore_us: a.tr.restore_us,
             prefill_us: a.tr.chunks.iter().map(|c| c.dur_us).sum(),

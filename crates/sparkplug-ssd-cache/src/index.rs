@@ -12,6 +12,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
+use sparkplug_core::state::{LostPrefixes, Place, Trace};
+
 use crate::format::{strip_start, Kind, Loc, Op};
 use crate::key::Key;
 
@@ -78,7 +80,7 @@ impl Node {
         Node { parent, position, kv, ckpt: None, children: vec![], ends: vec![], pins: 0, quarantined: false }
     }
 
-    fn is_leaf(&self) -> bool {
+    pub fn is_leaf(&self) -> bool {
         self.children.is_empty() && self.ends.is_empty()
     }
 
@@ -142,13 +144,31 @@ pub(crate) struct Index {
     live_bytes: u64,
     strips: u64,
     checkpoints: u64,
+    /// Fingerprints of the nodes that were removed.
+    lost: LostPrefixes,
+}
+
+/// What tells a prefix from another among those that were lost: SHA-256 output again.
+fn mark(key: &Key) -> u64 {
+    u64::from_le_bytes(key.0[..8].try_into().expect("eight bytes"))
 }
 
 impl Index {
     pub fn new(root: Key, stride: u64) -> Index {
         let mut nodes = KeyMap::default();
         nodes.insert(root, Node::new(root, 0, None));
-        Index { root, stride, nodes, lru: BTreeMap::new(), positions: HashMap::new(), clock: 0, live_bytes: 0, strips: 0, checkpoints: 0 }
+        let (lru, positions, lost) = (BTreeMap::new(), HashMap::new(), LostPrefixes::default());
+        Index { root, stride, nodes, lru, positions, clock: 0, live_bytes: 0, strips: 0, checkpoints: 0, lost }
+    }
+
+    /// Whether there was a node `key` that went.
+    pub fn lost(&self, key: &Key) -> Trace {
+        self.lost.trace(mark(key))
+    }
+
+    /// A node went.
+    fn gone(&mut self, key: &Key, position: u64) {
+        self.lost.note(mark(key), Place::Ssd, position % self.stride != 0);
     }
 
     pub fn root(&self) -> Key {
@@ -316,6 +336,7 @@ impl Index {
             self.live_bytes -= rec.loc.stored_bytes;
             self.strips -= 1;
             self.unlink(&n.parent, &key);
+            self.gone(&key, n.position);
             key = n.parent;
         }
     }
@@ -371,6 +392,7 @@ impl Index {
         while let Some(k) = stack.pop() {
             self.take_ckpt(&k, out);
             let Some(n) = self.nodes.remove(&k) else { continue };
+            self.gone(&k, n.position);
             if let Some(rec) = n.kv {
                 out.push(Removed { kind: Kind::Kv, key: k, loc: rec.loc });
                 self.live_bytes -= rec.loc.stored_bytes;

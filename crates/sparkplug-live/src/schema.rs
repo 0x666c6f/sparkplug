@@ -185,6 +185,70 @@ pub struct Latency {
     pub itl_columns: Option<Columns>,
     /// The last 60 s; a step counts once per stream, as on `/metrics`.
     pub steps: Vec<ShapeDist>,
+    /// The long pauses of the last 60 s; `None` where no stream wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<PauseSplit>,
+    /// The time between two pieces of text of a stream, by the streams that decoded with it: the last 60 s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_streams: Vec<StreamsDist>,
+    /// Whether the engine still writes as it did at first, shape by shape. Empty until a shape ran in two periods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stability: Vec<Stability>,
+}
+
+/// A figure in the first period of ten minutes that has it, and in the latest.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Course {
+    pub first: f64,
+    pub now: f64,
+    /// `now` ÷ `first` − 1.
+    pub change: f64,
+    /// (Highest − lowest) ÷ median of the periods of the last 24 hours.
+    pub spread: f64,
+}
+
+/// The steps of one shape over the hours: so many streams, and a window with room for `k` drafts. A period of ten minutes counts
+/// if they took ten seconds of it or more. Steps that captured a graph are left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stability {
+    pub streams: u32,
+    pub k: u32,
+    /// Those of the last 24 hours that count.
+    pub periods: u32,
+    /// When the first of all and the latest ended.
+    pub first_unix_ms: u64,
+    pub now_unix_ms: u64,
+    /// Tokens of all streams ÷ time in these steps.
+    pub tokens_per_s: Course,
+    /// The time between two pieces of text of a stream.
+    pub pause_p50_us: Course,
+    pub pause_p99_us: Course,
+}
+
+/// How evenly streams write when so many write at once. A step gives a stream one piece: a token, or several where drafts were
+/// accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamsDist {
+    pub streams: u32,
+    /// The time between two pieces.
+    pub us: Dist,
+    pub tokens_per_piece: f64,
+    /// Tokens of the slowest stream ÷ those of the median one, of so many streams that wrote together for ten seconds: the
+    /// lowest of the last minute. `None` where there was no such time.
+    pub fairness: Option<f64>,
+}
+
+/// What streams lost in their long pauses: gaps between two tokens of 0.1 s or more, of which at least half was not the
+/// usual time of the stream's own step.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PauseSplit {
+    pub n: u32,
+    /// By what the engine did meanwhile: `prompt`, `slot`, `restore_ram`, `restore_ssd`, `graph`, `slow_step`, `other_steps`,
+    /// `client`, `unknown`. Two streams that wait for the same thing both count.
+    pub lost_ms: BTreeMap<String, f64>,
+    /// The time that streams wrote, long pauses included: from token to token, summed over them.
+    pub written_ms: f64,
+    pub window_s: u32,
 }
 
 /// At most 48 columns of equal width; the last one holds everything above.
@@ -325,6 +389,9 @@ pub struct Request {
     pub mode: String,
     /// `miss`, `repeat`, `continuation`; `None` while it waits.
     pub cache: Option<String>,
+    /// Why it had to read tokens that are or were cached; `None` if it read none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_loss: Option<Loss>,
     /// `stream`, `constrained`, `logprobs`, `ignore_eos`, `stalled`, `repeats`.
     pub flags: Vec<String>,
     pub tokens_per_s: Option<f64>,
@@ -340,6 +407,35 @@ pub struct Request {
     pub decode_ms: f64,
     /// `stop`, `length`, `cancelled`, `rejected`, `failed`.
     pub finish: Option<String>,
+    /// Its longest pauses of 0.1 s or more, at most five, the longest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<StreamPause>,
+}
+
+/// What a request lost of what the prefix cache has or had of its prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loss {
+    /// The one that cost the most: `no_checkpoint`, `evicted_slot`, `evicted_ram`, `evicted_ssd`, `differs`, `unknown`.
+    pub reason: String,
+    /// The first position of the prompt that no cached text had.
+    pub at: u32,
+    /// Tokens that were read for this reason.
+    pub tokens: u32,
+}
+
+/// A long pause between two tokens, as [`PauseSplit`] counts them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamPause {
+    /// When the token before it was there, from the request's arrival on.
+    pub at_ms: f64,
+    pub ms: f64,
+    /// What took the most of it.
+    pub cause: String,
+    /// All that took part of it. The rest is the usual time of its own step.
+    pub lost_ms: BTreeMap<String, f64>,
+    /// Prompt rows of others that were read in it.
+    pub rows: u32,
+    pub streams: u32,
 }
 
 /// `/debug/requests/{id}`: at most 512 spans.

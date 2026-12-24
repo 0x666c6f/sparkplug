@@ -25,9 +25,11 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use sparkplug_core::state::{LostPrefixes, Trace};
+
 use crate::format::{align_up, Kind, Layout, Loc, RecordError, RecordHeader, BLOCK, DEL_BYTES, EMPTY_FRAME_BYTES, RECORD_HEADER_BYTES};
 use crate::index::{Index, Node, Pin, Rec};
-use crate::key::{child_key, Key, Namespace};
+use crate::key::{chain, child_key, Key, Namespace};
 use crate::vfs::{AlignedBuf, VFile, Vfs};
 use crate::SsdCacheError;
 
@@ -139,13 +141,15 @@ impl std::fmt::Debug for SsdCacheConfig {
 
 impl SsdCacheConfig {
     /// Host memory of the buffers that a store of these sizes and the pool before it hold from the open on: the
-    /// chunks, the two read buffers of a restore and the staging of KV strips. The system gives their pages when they
-    /// are first written to. The index is not in it: that has the size of what is on the drive.
+    /// chunks, the two read buffers of a restore, the staging of KV strips and the fingerprints of what the drive gave
+    /// up. The system gives their pages when they are first written to. The index is not in it: that has the size of
+    /// what is on the drive.
     pub fn buffer_bytes(&self, layout: &Layout) -> u64 {
         let (chunk, read_buffer) = Sizes::buffers(self, layout);
         let (chunk, read_buffer) = (AlignedBuf::allocation(chunk), AlignedBuf::allocation(read_buffer));
         let staging = staging_strips(self.staging_bytes, layout.strip_bytes).saturating_mul(layout.strip_bytes);
-        chunk.saturating_mul(self.chunks as u64).saturating_add(read_buffer.saturating_mul(2)).saturating_add(staging)
+        let buffers = chunk.saturating_mul(self.chunks as u64).saturating_add(read_buffer.saturating_mul(2));
+        buffers.saturating_add(staging).saturating_add(LostPrefixes::BYTES)
     }
 }
 
@@ -547,6 +551,19 @@ impl Drop for Handle {
             let _ = t.join();
         }
     }
+}
+
+/// What the SSD prefix cache knows of a prompt ([`SsdPrefixCache::held`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// Leading tokens it has, whether a request can resume there or not.
+    pub there: u64,
+    /// Whether anything it has goes on from there. The prompt does not go the same way, or not for a whole strip.
+    pub goes_on: bool,
+    /// Leading tokens it had once, if more than it has.
+    pub lost: u64,
+    /// It never had the strip that comes after those, as far as it knows.
+    pub sure: bool,
 }
 
 /// What opening found and did.
@@ -1210,6 +1227,30 @@ impl SsdPrefixCache {
         drop(st);
         add(&sh.counters.lookup_hits, 1);
         Some(Restore { sh: sh.clone(), tx: self.link().tx.clone(), enough, have: floor, plan, pin: Some(pin) })
+    }
+
+    /// What the index has of `tokens`, and what it had of them, by whole strips: to say why a prompt is read. No
+    /// restore point is looked for, and nothing counts as used.
+    pub fn held(&self, tokens: &[u32]) -> Held {
+        let sh = self.sh();
+        let stride = sh.layout.stride as u64;
+        let st = sh.lock();
+        let mut held = Held { there: 0, goes_on: false, lost: 0, sure: true };
+        for (key, end) in chain(sh.ns.key(), tokens, stride as usize).zip((1..).map(|n| n * stride)) {
+            if let Some(node) = st.index.usable(&key).filter(|_| held.lost == 0) {
+                (held.there, held.goes_on) = (end, !node.is_leaf());
+                continue;
+            }
+            match st.index.lost(&key) {
+                Trace::Lost { .. } => held.lost = end,
+                trace => {
+                    // One that is there and cannot be read is no news either.
+                    held.sure = trace == Trace::Never && st.index.get(&key).is_none();
+                    break;
+                }
+            }
+        }
+        held
     }
 
     /// How many of `keys` — `key(stride)`, `key(2·stride)`, … of one path — are nodes, counted

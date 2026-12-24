@@ -3,6 +3,8 @@
 //! ring behind counts the records it lost (ADR-007).
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
+use super::{CacheOutcome, DraftSource, LossReason};
+
 /// What a span measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -10,14 +12,14 @@ pub enum SpanKind {
     /// `args`: prompt tokens.
     QueueWait = 0,
     /// Prefix-cache lookup and restore (`StatePool::acquire`). `args`: cached tokens, shared prefix,
-    /// prompt tokens, `CacheOutcome` code.
+    /// prompt tokens, [`RestoreNote`].
     Restore = 1,
     /// One eager prefill pass. `args`: start position, rows, pass index.
     PrefillChunk = 2,
-    /// Last prompt row's head + first sample. `args`: position.
+    /// Last prompt row's head + first sample. `args`: position, packed shape and [`StepNote`] as in a decode step.
     FirstToken = 3,
     /// One decode step of one slot. `args`: position, packed shape (see [`StepShapeWord`]),
-    /// head candidates, `DraftSource` code.
+    /// head candidates, [`StepNote`].
     DecodeStep = 4,
     /// The decode steps of one engine tick, over every decoding slot. `args`: batch size, graph batch, K.
     BatchStep = 5,
@@ -97,6 +99,99 @@ impl StepShapeWord {
     pub fn unpack(w: u64) -> StepShapeWord {
         let b = w.to_le_bytes();
         StepShapeWord { batch: b[0], graph_batch: b[1], k: b[2], rows: b[3], n_emit: b[4], n_acc: b[5] }
+    }
+}
+
+/// Where a request's cached tokens came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[repr(u8)]
+pub enum RestoreSource {
+    /// Nowhere: nothing was restored.
+    #[default]
+    Nothing = 0,
+    /// A slot of the pool, in place or copied.
+    Slot = 1,
+    /// The RAM tier.
+    Ram = 2,
+    /// The SSD prefix cache.
+    Ssd = 3,
+}
+
+impl RestoreSource {
+    pub const ALL: [RestoreSource; 4] = [RestoreSource::Nothing, RestoreSource::Slot, RestoreSource::Ram, RestoreSource::Ssd];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RestoreSource::Nothing => "nothing",
+            RestoreSource::Slot => "slot",
+            RestoreSource::Ram => "ram",
+            RestoreSource::Ssd => "ssd",
+        }
+    }
+}
+
+/// The last word of a [`SpanKind::Restore`]: the outcome in the first byte, as it always was, and where the tokens
+/// came from in the second. What was lost has the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RestoreNote {
+    pub cache: CacheOutcome,
+    pub from: RestoreSource,
+    /// What the request lost: tokens that the prefix cache has or had, and that it read all the same.
+    pub loss: Option<LossNote>,
+}
+
+/// The reason that cost a request the most tokens, how many, and the first position that no cached text had
+/// ([`super::CacheLoss`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossNote {
+    pub reason: LossReason,
+    pub at: u64,
+    pub tokens: u64,
+}
+
+/// Bits for a number of tokens in the word: four million of them, and a larger number counts as that.
+const TOKENS: u32 = 22;
+
+impl RestoreNote {
+    pub fn pack(self) -> u64 {
+        let most = (1 << TOKENS) - 1;
+        let loss = self.loss.map_or(0, |l| (l.reason as u64 + 1) << 16 | l.at.min(most) << 20 | l.tokens.min(most) << (20 + TOKENS));
+        self.cache as u64 | (self.from as u64) << 8 | loss
+    }
+    pub fn unpack(w: u64) -> RestoreNote {
+        let [cache, from, ..] = w.to_le_bytes();
+        let reason = (w >> 16 & 0xf).checked_sub(1).and_then(|r| LossReason::ALL.get(r as usize).copied());
+        RestoreNote {
+            cache: CacheOutcome::from_code(cache as u64),
+            from: RestoreSource::ALL.get(from as usize).copied().unwrap_or_default(),
+            loss: reason.map(|reason| LossNote { reason, at: w >> 20 & ((1 << TOKENS) - 1), tokens: w >> (20 + TOKENS) }),
+        }
+    }
+}
+
+/// The last word of a step's span: who drafted in the first byte, as it always was, and what else happened on the way
+/// to it that no other span says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StepNote {
+    pub source: DraftSource,
+    /// The stream was left out of a round since its last token, because its client had not read what was there.
+    pub waited: bool,
+    /// The part of the step's time in which its program was captured as a graph.
+    pub graph_us: u64,
+}
+
+impl StepNote {
+    pub fn pack(self) -> u64 {
+        self.source as u64 | (self.waited as u64) << 8 | self.graph_us.min(u64::MAX >> 16) << 16
+    }
+    pub fn unpack(w: u64) -> StepNote {
+        StepNote { source: DraftSource::from_code(w & 0xff), waited: w >> 8 & 1 != 0, graph_us: w >> 16 }
+    }
+}
+
+impl From<DraftSource> for StepNote {
+    fn from(source: DraftSource) -> StepNote {
+        StepNote { source, ..Default::default() }
     }
 }
 
@@ -265,6 +360,31 @@ mod tests {
     fn shape_word_packs_six_fields() {
         let w = StepShapeWord { batch: 3, graph_batch: 4, k: 0, rows: 1, n_emit: 1, n_acc: 0 };
         assert_eq!(StepShapeWord::unpack(w.pack()), w);
+    }
+
+    #[test]
+    fn the_last_words_come_back_and_begin_with_the_code_that_was_there_alone() {
+        for cache in CacheOutcome::ALL {
+            assert_eq!(RestoreNote::unpack(cache as u64), RestoreNote { cache, ..Default::default() });
+            for from in RestoreSource::ALL {
+                let n = RestoreNote { cache, from, loss: None };
+                assert_eq!(RestoreNote::unpack(n.pack()), n);
+                for reason in LossReason::LOST {
+                    let n = RestoreNote { loss: Some(LossNote { reason, at: 4_194_303, tokens: 1 }), ..n };
+                    assert_eq!(RestoreNote::unpack(n.pack()), n);
+                }
+            }
+        }
+        // More than the word has room for counts as the most it can say.
+        let huge = RestoreNote { loss: Some(LossNote { reason: LossReason::Differs, at: 1, tokens: u64::MAX }), ..Default::default() };
+        assert_eq!(RestoreNote::unpack(huge.pack()).loss, Some(LossNote { reason: LossReason::Differs, at: 1, tokens: 4_194_303 }));
+        for source in DraftSource::ALL {
+            assert_eq!(StepNote::unpack(source as u64), StepNote { source, ..Default::default() });
+            let n = StepNote { source, waited: true, graph_us: 1_234_567 };
+            assert_eq!(StepNote::unpack(n.pack()), n);
+        }
+        let long = StepNote { graph_us: u64::MAX, ..Default::default() };
+        assert_eq!(StepNote::unpack(long.pack()), StepNote { graph_us: u64::MAX >> 16, ..long }, "no other field changes");
     }
 
     /// The hot-path budget of ADR-007: < 0.5 % of a 9 ms step is 45 µs; a record costs well under 1 µs.

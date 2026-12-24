@@ -54,6 +54,27 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
 - **Quantiles are estimates** from buckets. Between 5 and 150 ms no step bucket is wider than a tenth of its lower
   bound. The mean is exact, and `SparkplugStepSlower` uses it.
 
+- **Why a stream stands still.** The row "Smoothness" divides the time that streams lost in long pauses by what the engine
+  did meanwhile ([API_AND_CLI.md](../../docs/API_AND_CLI.md) §6.8). `prompt`: lower `--interleaved-prefill-rows`.
+  `restore_ssd`: a larger `--ram-tier`. `client`: not the server's to change. The counters are made at each scrape from the
+  last 16,384 spans, so keep the interval at 15 s.
+
+- **Smooth for one, uneven for eight.** The panels by number of streams use the classes 1, 2, 4, 8 and 16 (at most so many).
+  With drafts, a slowest stream at 0.8 of the median one is no fault: its text was harder to guess.
+
+- **Prompts are read again.** The row "Lost prompt tokens" divides what was read by why. `evicted_slot`: more slots, a
+  `--ram-tier`, or a hint of the client that says which conversations to keep
+  ([API_AND_CLI.md](../../docs/API_AND_CLI.md) §6.1). `evicted_ram`: a larger tier, or `--ssd-cache`. `evicted_ssd`: a
+  larger `--ssd-cache-budget`. `differs`: the clients change the beginning of their prompts, a date or a list of tools
+  perhaps; the records of the requests say at which token. A new conversation behind a system prompt that others have
+  too is `differs` as well: nothing is wrong with that. `no_checkpoint` of a few dozen tokens for each request is
+  normal.
+
+- **Slower than yesterday.** The row "Against the day before" holds an hour against the same hour a day earlier, at the same
+  number of streams and drafts, so a busier day does not look like a slower server. It goes back as far as Prometheus keeps
+  its data. A step that is slower at its shape is the machine's doing or the text's (a longer context); pauses that
+  are longer while steps are not come from what arrives meanwhile, which the row "Smoothness" divides.
+
 ## Alerts
 
 Critical: nobody is served. Warning: clients notice. Info: worth a look.

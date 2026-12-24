@@ -80,7 +80,7 @@
     </section>
     <section id="o-limits" class="card w12">
       <div class="card-head"><div><h3>What holds it back</h3><p>Where the time goes. The largest part is worth working on first.</p></div></div>
-      <div class="pair"><div id="o-throughput"></div><div id="o-first"></div></div>
+      <div class="pair"><div id="o-throughput"></div><div id="o-first"></div><div id="o-pauses"></div></div>
     </section>
     <section class="card w12">
       <div class="card-head"><div><h3>Streams</h3><p>A row for each slot: its request, and where the time of that request went</p></div>
@@ -189,6 +189,14 @@
       <div class="card-head"><div><h3>First token, next turn</h3><p><span class="in-chart">A dot</span><span class="in-table">A row</span> is one of the last 256 requests</p></div></div>
       <div class="plot"></div>
     </section>
+    <section id="s-by-streams-card" class="card w12" hidden>
+      <div class="card-head"><div><h3>Pauses by number of streams</h3><p>Between two pieces of text of a stream, in the last 60 s, by how many streams wrote at once. The last column compares the slowest of them with the median one over ten seconds: 100 % if all wrote alike.</p></div></div>
+      <div id="s-by-streams" class="scroll"></div>
+    </section>
+    <section id="s-stability-card" class="card w12" hidden>
+      <div class="card-head"><div><h3>Over the hours</h3><p>The first ten minutes in which so many streams wrote with so many drafts, and the last ones. The spread is how far apart all such periods of the last 24 hours are: highest less lowest, of the median.</p></div></div>
+      <div id="s-stability" class="scroll"></div>
+    </section>
     <section class="card w12">
       <div class="card-head"><div><h3>Steps by shape</h3><p>Of the last 60 s. A step writes for several streams at once, and tries up to so many drafts for each.</p></div></div>
       <div id="s-shapes" class="scroll tall"></div>
@@ -224,6 +232,7 @@
     <section id="r-one-card" class="card w12" hidden>
       <div class="card-head"><div><h3 id="r-one-title"></h3><p>What happened to it, from its arrival on</p></div><a class="button" href="#requests">Close</a></div>
       <div id="r-one-facts"></div>
+      <div id="r-one-pauses"></div>
       <div id="r-one" class="inner"><div class="card-head"><div><h3>Passes and steps</h3><p class="in-chart">The taller a block of “Writing”, the longer that step took</p></div></div><div class="plot"></div></div>
       <p id="r-one-note" class="note"></p>
     </section>

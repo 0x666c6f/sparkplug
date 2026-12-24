@@ -584,6 +584,11 @@ impl World {
                 k: if self.play == Play::Dense { 0 } else { 2 },
                 mode: if self.play == Play::Dense { "lossless_k0" } else { "speculative" }.into(),
                 cache: Some(cache.into()),
+                cache_loss: (cache != "miss").then(|| Loss {
+                    reason: "no_checkpoint".into(),
+                    at: old.min(prompt),
+                    tokens: old.min(prompt.saturating_sub(1)).saturating_sub(cached),
+                }),
                 flags,
                 tokens_per_s: None,
                 acceptance: None,
@@ -596,6 +601,7 @@ impl World {
                 prefill_ms: 0.0,
                 decode_ms: 0.0,
                 finish: None,
+                pauses: vec![],
             };
             let s = Running { r, client: i, wants, ends, written: 0.0, reading: 0.0, lately: VecDeque::new() };
             if self.queue.len() < QUEUE {
@@ -622,6 +628,10 @@ impl World {
             self.count(&format!("prefix_cache_lookups_total{{result=\"{kind}\"}}"), 1.0);
             self.count("prefix_cache_restored_tokens_total", f64::from(s.r.cached_tokens));
             self.count("prefix_cache_recomputed_tokens_total", f64::from(s.r.prompt_tokens - s.r.cached_tokens));
+            let lost = s.r.cache_loss.as_ref().map_or(0, |l| l.tokens);
+            self.count("prefix_cache_read_tokens_total{reason=\"no_checkpoint\"}", f64::from(lost));
+            self.count("prefix_cache_losses_total{reason=\"no_checkpoint\"}", f64::from(u8::from(lost > 0)));
+            self.count("prefix_cache_read_tokens_total{reason=\"never_seen\"}", f64::from((s.r.prompt_tokens - s.r.cached_tokens).saturating_sub(lost + 1)));
             // What a tier counts is what it adds to the places before it.
             let helped = self.dice.roll();
             if self.play == Play::Dense {
@@ -911,6 +921,21 @@ impl World {
                 ttft_us,
                 itl_columns: (steps >= 1.0).then(|| columns(&itl)),
                 steps: shapes.iter().map(shape).collect(),
+                // Every stream but the one whose prompt it is waits for a pass.
+                by_streams: (shapes.iter().filter(|(_, n)| *n >= 1.0))
+                    .map(|&(n, steps)| StreamsDist {
+                        streams: n as u32,
+                        us: dist(&times(&[(n, steps)]), 60),
+                        tokens_per_piece: step(self.play, n).2,
+                        fairness: (n > 1).then_some(0.93),
+                    })
+                    .collect(),
+                stability: self.stability(),
+                pauses: mean_streams.map(|n| {
+                    let lost = (n - 1.0).max(0.0) * all.reading_ms;
+                    let lost_ms = BTreeMap::from([("prompt".into(), lost), ("restore_ram".into(), 0.03 * lost), ("unknown".into(), 0.01 * lost)]);
+                    PauseSplit { n: (lost / 290.0) as u32, lost_ms, written_ms: n * all_ms, window_s: 60 }
+                }),
             },
             memory: self.memory(),
             bandwidth,
@@ -1025,6 +1050,30 @@ impl World {
             unexplained_bytes: Some((9.03e8 + taken) as i64),
             host_trend_bytes_per_h: Some(if self.play == Play::LowMemory { 5.4e6 } else { 1.2e5 }),
             vram: dense.then_some(Vram { total_bytes: 25_757_220_864, used_bytes: 18_420_000_000, free_bytes: 7_337_220_864 }),
+        }
+    }
+
+    /// One stream, four and eight, since the engine started: a little slower with the hours.
+    fn stability(&self) -> Vec<Stability> {
+        let periods = ((self.now - self.started) / (10.0 * MINUTE)) as u32;
+        let course = |first: f64, by: f64| Course { first, now: first * by, change: by - 1.0, spread: 1.6 * (by - 1.0).abs() };
+        let row = |streams: usize| {
+            let (k, ms, tokens) = step(self.play, streams);
+            Stability {
+                streams: streams as u32,
+                k,
+                periods: periods.min(144),
+                first_unix_ms: (self.started + 10.0 * MINUTE) as u64,
+                now_unix_ms: (self.started + f64::from(periods) * 10.0 * MINUTE) as u64,
+                tokens_per_s: course(streams as f64 * tokens * 1000.0 / ms, 0.983),
+                pause_p50_us: course(ms * 1000.0, 1.012),
+                pause_p99_us: course(ms * 1400.0, 1.07),
+            }
+        };
+        if periods < 2 {
+            vec![]
+        } else {
+            [1, 4, 8].map(row).into()
         }
     }
 
@@ -1326,7 +1375,16 @@ fn unrecorded(f: Frame) -> Frame {
             ..f.decode
         },
         prefill: Prefill { tokens_per_s: never(), busy_ratio: 0.0, ..f.prefill },
-        latency: Latency { itl_us: None, tpot_us: None, ttft_us: BTreeMap::new(), itl_columns: None, steps: vec![] },
+        latency: Latency {
+            itl_us: None,
+            tpot_us: None,
+            ttft_us: BTreeMap::new(),
+            itl_columns: None,
+            steps: vec![],
+            pauses: None,
+            by_streams: vec![],
+            stability: vec![],
+        },
         memory: Memory { rows, slots, ..f.memory },
         bandwidth: None,
         requests: vec![],

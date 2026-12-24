@@ -4,12 +4,13 @@
 //! span, the engine's own count of its requests says that a row is left over, and its log how the request ended.
 use std::collections::{BTreeMap, VecDeque};
 
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, LossNote, Mode};
 
 use crate::dist::dist;
 use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM};
+use crate::pauses::Worst;
 use crate::rates::SECOND;
-use crate::schema::{Dist, Phase, Request, SlotUse};
+use crate::schema::{Dist, Loss, Phase, Request, SlotUse};
 
 /// Open rows in a frame, and rows that the engine is asked about in one second.
 const SHOWN: usize = 64;
@@ -89,6 +90,7 @@ struct Row {
     slot: Option<u32>,
     mode: Mode,
     cache: Option<CacheOutcome>,
+    loss: Option<LossNote>,
     flags: u64,
     prompt: u32,
     cached: u32,
@@ -129,6 +131,7 @@ impl Row {
             slot: None,
             mode: Mode::default(),
             cache: None,
+            loss: None,
             flags: 0,
             prompt: 0,
             cached: 0,
@@ -207,6 +210,8 @@ pub(crate) struct Table {
     /// Tokens of finished requests that no span told.
     missed: i64,
     restored: u64,
+    /// The long pauses of the open rows.
+    pub worst: Worst,
     scratch: Vec<u32>,
 }
 
@@ -226,6 +231,7 @@ impl Table {
             stepped: 0,
             missed: 0,
             restored: 0,
+            worst: Worst::default(),
             scratch: Vec::with_capacity(GAPS),
         }
     }
@@ -254,8 +260,8 @@ impl Table {
             What::Admitted { prompt } => {
                 (r.prompt, r.submitted, r.came, r.admitted, r.phase) = (prompt, e.start, true, Some(e.end), Phase::Restoring);
             }
-            What::Restored { cached, prompt, cache } => {
-                (r.prompt, r.cached, r.reached, r.positions, r.cache) = (prompt, cached, cached, cached, Some(cache));
+            What::Restored { cached, prompt, cache, loss } => {
+                (r.prompt, r.cached, r.reached, r.positions, r.cache, r.loss) = (prompt, cached, cached, cached, Some(cache), loss);
                 r.restore += e.end - e.start;
                 r.phase = Phase::Prefilling;
                 self.restored += cached as u64;
@@ -373,6 +379,7 @@ impl Table {
                     self.missed += tokens as i64 - r.output_tokens as i64;
                     (r.output_tokens, r.cached_tokens, r.kv_bytes, r.finish) = (tokens, cached, kv_bytes, Some(finish.into()));
                     (r.submitted_unix_ms, r.age_ms, r.mode) = (self.sizes.unix_ms(e.start), (e.end - e.start) / 1000, e.mode.name().into());
+                    r.cache_loss = r.cache_loss.take().filter(|_| finish != Ending::Rejected.name());
                     let done = r.clone();
                     self.tell(done);
                     return;
@@ -387,6 +394,8 @@ impl Table {
             r.last = r.last.max(e.end); // nobody saw the last ones: they came until its end
         }
         (r.output, r.cached, r.submitted, r.came, r.mode) = (tokens, cached, e.start, true, e.mode);
+        // As in the engine's record: one that is refused has lost nothing.
+        r.loss = r.loss.filter(|_| finish != Ending::Rejected.name());
         if let Some(positions) = kv_bytes.checked_div(self.sizes.kv_per_position) {
             r.positions = u32::try_from(positions).unwrap_or(u32::MAX);
         }
@@ -404,6 +413,7 @@ impl Table {
         }
         let mut done = self.show(&row, at, at, false);
         (done.state, done.finish) = (Phase::Done, finish.map(Into::into));
+        self.worst.forget(row.id);
         if let Some(slot) = row.slot.and_then(|s| self.slots.get_mut(s as usize)).filter(|s| s.request == Some(row.id)) {
             (slot.active, slot.positions) = (false, row.positions);
         }
@@ -493,6 +503,8 @@ impl Table {
     /// The percentiles of the open rows. Once a second is often enough.
     pub fn percentiles(&mut self) {
         (0..self.open.len()).for_each(|i| self.p95(i));
+        let open = &self.open;
+        self.worst.keep(|id| open.binary_search_by_key(&id, |r| r.id).is_ok());
     }
 
     fn show(&self, r: &Row, now: u64, known: u64, repeats: bool) -> Request {
@@ -526,6 +538,7 @@ impl Table {
             k: r.k,
             mode: r.mode.name().into(),
             cache: r.cache.map(|c| c.name().into()),
+            cache_loss: r.loss.map(|l| Loss { reason: l.reason.name().into(), at: l.at as u32, tokens: l.tokens as u32 }),
             flags: flags.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_string()).collect(),
             tokens_per_s: r.trail.as_ref().and_then(|t| t.rate(known)),
             acceptance: (r.drafted > 0).then(|| r.accepted as f64 / r.drafted as f64),
@@ -538,6 +551,7 @@ impl Table {
             prefill_ms: ms(r.prefill),
             decode_ms: r.first.map_or(0.0, |first| ms(now.max(first) - first)),
             finish: None,
+            pauses: self.worst.show(r.id, r.submitted),
         }
     }
 
@@ -663,6 +677,8 @@ fn expire(waits: &mut VecDeque<Wait>, now: u64) {
 mod tests {
     use std::cell::Cell;
 
+    use sparkplug_core::telemetry::LossReason;
+
     use super::*;
     use crate::testing::Dice;
 
@@ -678,15 +694,18 @@ mod tests {
     }
 
     fn step(position: u32, emitted: u32) -> What {
-        What::Step(Step { position, streams: 1, rows: 3, drafted: 2, emitted, accepted: emitted - 1, source: Default::default() })
+        What::Step(Step { position, streams: 1, rows: 3, drafted: 2, emitted, accepted: emitted - 1, ..Default::default() })
     }
+
+    /// Of the 100 tokens of [`begin`], ten were cached and could not be resumed.
+    const LOSS: Option<LossNote> = Some(LossNote { reason: LossReason::NoCheckpoint, at: 50, tokens: 10 });
 
     /// From its arrival to its first token: 100 tokens of prompt, 40 of them cached. It came at `at` ms and got its token 30 ms later.
     fn begin(t: &mut Table, id: u64, slot: u32, at: u64) {
         let cache = CacheOutcome::Continuation;
         t.apply(&event(id, 0, [at, at], What::Submitted { prompt: 100, max_new: 500, k: 2, flags: STREAM | LOGPROBS }));
         t.apply(&event(id, slot, [at, at + 5], What::Admitted { prompt: 100 }));
-        t.apply(&event(id, slot, [at + 5, at + 7], What::Restored { cached: 40, prompt: 100, cache }));
+        t.apply(&event(id, slot, [at + 5, at + 7], What::Restored { cached: 40, prompt: 100, cache, loss: LOSS }));
         t.apply(&event(id, slot, [at + 7, at + 20], What::Prefilled { reached: 100, rows: 60 }));
         t.apply(&event(id, slot, [at + 20, at + 30], What::First { positions: 100 }));
     }
@@ -704,7 +723,7 @@ mod tests {
     fn what_a_constraint_was_certain_of_was_not_guessed() {
         let mut t = table();
         begin(&mut t, 7, 2, 10);
-        let forced = Step { position: 100, streams: 1, rows: 5, drafted: 4, accepted: 4, emitted: 5, source: DraftSource::Forced };
+        let forced = Step { position: 100, streams: 1, rows: 5, drafted: 4, accepted: 4, emitted: 5, source: DraftSource::Forced, graph: false };
         t.apply(&event(7, 2, [50, 60], What::Step(forced)));
         let r = row(&t, 7, 60);
         assert_eq!((r.output_tokens, r.k, r.acceptance), (6, 4, None));
@@ -726,6 +745,7 @@ mod tests {
         assert_eq!((r.state, r.slot, r.cached_tokens, r.prefilled_tokens, r.output_tokens), (Phase::Decoding, Some(2), 40, 100, 1));
         assert_eq!((r.queue_ms, r.restore_ms, r.prefill_ms, r.decode_ms, r.ttft_ms), (5.0, 2.0, 13.0, 5.0, Some(30.0)));
         assert_eq!((r.cache.as_deref(), r.kv_bytes, r.ring_bytes, r.mode.as_str()), (Some("continuation"), 1000, 700, "speculative"));
+        assert_eq!(r.cache_loss, Some(Loss { reason: "no_checkpoint".into(), at: 50, tokens: 10 }));
         assert_eq!((t.counts(), t.restored()), ([1, 0], 40));
 
         // The gap runs from the end of the token before, whatever the engine did in between.
@@ -745,6 +765,25 @@ mod tests {
         assert_eq!(t.first_tokens(100 * MS)["continuation"].p50, 30_000);
         assert_eq!(t.tokens(100 * MS).unwrap().p50, 31_000 / 4, "31 ms for the four tokens after the first");
         assert!(t.first_tokens(400 * SECOND).is_empty() && t.tokens(400 * SECOND).is_none(), "five minutes later");
+    }
+
+    /// It ran and found no memory, or its constraint allowed no token. Whether the row is still open or not.
+    #[test]
+    fn a_request_that_was_refused_lost_nothing() {
+        for (finish, lost) in [("stop", true), ("failed", true), ("rejected", false)] {
+            for closed in [false, true] {
+                let mut t = table();
+                begin(&mut t, 7, 2, 10);
+                assert!(row(&t, 7, 45).cache_loss.is_some());
+                if closed {
+                    let row = t.place(7).unwrap();
+                    t.close(row, 60 * MS, None);
+                }
+                t.apply(&event(7, 2, [10, 60], What::Finished { finish, tokens: 1, cached: 40, kv_bytes: 1_000 }));
+                let r = row(&t, 7, 100);
+                assert_eq!((r.finish.as_deref(), r.cache_loss.is_some()), (Some(finish), lost), "closed before: {closed}");
+            }
+        }
     }
 
     #[test]

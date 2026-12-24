@@ -547,8 +547,8 @@ export function headFigures(n) {
 }
 
 /** The parts of a finding as those of a bar. `whole` is the time that they share, in ms. */
-export const partsOf = (finding, whole) => finding.parts.map(({ id, share }) => {
-  const [name, color] = LIMITS[id] ?? [id, 'c-grey'];
+export const partsOf = (finding, whole, names = LIMITS) => finding.parts.map(({ id, share }) => {
+  const [name, color] = names[id] ?? [id, 'c-grey'];
   return { name, color, value: share, text: ms(share * whole) };
 });
 
@@ -593,6 +593,16 @@ const LIMITS = {
   idle: ['No request', 'c-free'], host: ['Between programs', 'c-grey'], prompts: ['Reading prompts', 'c-orange'],
   memory: ['Steps, reading memory', 'c-blue'], compute: ['Steps, computing', 'c-p50'], steps: ['Steps', 'c-blue'],
   queue: ['In the queue', 'c-grey'], restore: ['Restoring', 'c-aqua'], prompt: ['Reading the prompt', 'c-orange'], others: ['First step, turns of others', 'c-violet'],
+};
+/** What the engine did while a stream stood still (`sparkplug_stream_pauses_total`). */
+const CAUSES = {
+  prompt: ['Prompts of others', 'c-orange'], slot: ['Giving out a slot', 'c-slots'], restore_ram: ['Restoring from RAM', 'c-ram'], restore_ssd: ['Restoring from the SSD', 'c-ssd'],
+  graph: ['Capturing a graph', 'c-violet'], slow_step: ['A slow step', 'c-red'], other_steps: ['Steps of others', 'c-blue'], client: ['The client did not read', 'c-aqua'], unknown: ['Not known', 'c-grey'],
+};
+/** Why tokens of a prompt were read and not restored (`sparkplug_prefix_cache_read_tokens_total`). */
+const LOSSES = {
+  no_checkpoint: 'cached, after the last point to resume from', evicted_slot: 'evicted from a slot', evicted_ram: 'evicted from RAM', evicted_ssd: 'evicted from the SSD',
+  differs: 'not what the cached text goes on with', unknown: 'may have been cached once', never_seen: 'new text',
 };
 const WORK = { queued: 'waiting', restoring: 'restoring', prefilling: 'reading', decoding: 'writing', finalizing: 'finishing', done: 'done' };
 const ENDED = { stop: 'answered', tool_calls: 'answered', length: 'length limit', cancelled: 'cancelled', rejected: 'refused', failed: 'failed' };
@@ -865,18 +875,22 @@ function limits(d) {
   if (off) return;
   if (!data || !records(d)) {
     put('o-throughput', nothing(absent(d, 'Asking the server …')));
-    return put('o-first');
+    put('o-first');
+    return put('o-pauses');
   }
-  const finding = (id, title, f, whole, note) => {
-    const parts = partsOf(f, whole);
+  const finding = (id, title, f, whole, note, names) => {
+    const parts = partsOf(f, whole, names);
     put(id, ['h4', null, title], f.limit === null ? nothing(f.text) : ['p', null, f.text],
       ...(parts.length ? [segments(parts, $(id).clientWidth),
         ['ul', { class: 'legend' }, ...parts.map(p => ['li', { key: p.name }, ['i', { class: `key ${p.color}` }], `${p.name} `, ['b', null, percent(p.value)]])]] : []),
       f.advice && ['p', null, f.advice], note && ['p', { class: 'note' }, note]);
   };
-  const { throughput, first_token: first } = data;
+  const { throughput, first_token: first, pauses } = data;
   finding('o-throughput', 'The time of the engine', throughput, throughput.window_s * 1_000);
   finding('o-first', 'The wait for the first token', first, first.mean_ms, whose(first));
+  // A server of an earlier version does not say.
+  $('o-pauses').hidden = !pauses;
+  if (pauses) finding('o-pauses', 'Where streams stood still', pauses, pauses.lost_ms, 'Over the last 60 s: gaps of 0.1 s or more between two tokens of a stream.', CAUSES);
 }
 
 /** One row for each slot, the bars side by side in time, and then who waits. */
@@ -981,11 +995,15 @@ function tiers(d) {
   ].filter(Boolean);
   const parts = SOURCE_OF_PROMPTS.map(([id, name, color]) => ({ name, color, value: ever[id] })).filter(p => p.value !== null);
   const sum = parts.reduce((n, p) => n + p.value, 0);
+  const read = Object.entries(LOSSES).map(([id, name]) => [name, ...['read_tokens', 'losses'].map(what => at(`prefix_cache_${what}_total{reason="${id}"}`))]).filter(([, tokens]) => tokens > 0);
+  const reads = read.reduce((n, [, tokens]) => n + tokens, 0);
   put('m-cache',
     ['h4', null, 'Where all prompt tokens came from'],
     ...(sum ? [segments(parts.map(p => ({ ...p, text: many(p.value, 'token') })), $('m-cache').clientWidth),
       ['ul', { class: 'legend' }, ...parts.map(p => ['li', { key: p.name }, ['i', { class: `key ${p.color}` }], `${p.name} `, ['b', null, percent(p.value / sum)]])]] : [nothing('No prompt has been read yet.')]),
     ['div', { class: 'scroll inner' }, table(['Where', 'Holds', 'May hold', 'Hits', 'Misses', 'Evicted', 'Restored, tok/s'], rows)],
+    ...(reads ? [['h4', null, 'Why the others were read'], ['div', { class: 'scroll inner' }, table(['Tokens that were', 'Tokens', 'Share', 'Requests, mostly for this'],
+      read.map(([name, tokens, requests]) => [name, { n: fixed(tokens) }, { n: percent(tokens / reads) }, { n: known(requests) ? fixed(requests) : '' }]))]] : []),
     ['p', { class: 'note' }, `“Restored” is over ${lastMinute(d)}, all else since the start.`, !ram || !ssd ? ` The cache ${!ram && !ssd ? 'in RAM and the one on the SSD are' : ram ? 'on the SSD is' : 'in RAM is'} not switched on.` : '']);
 }
 
@@ -1081,6 +1099,8 @@ function speed(d, fresh) {
       ['Tokens in each piece', known(decode.tokens_per_step) ? fixed(decode.tokens_per_step, 2) : UNKNOWN],
       ['Time for a token', us(l.tpot_us?.p50), l.tpot_us && 'median'],
     ]));
+  byStreams(d);
+  stability(d);
   shapes(d);
   drafts(d);
   masks(d);
@@ -1123,6 +1143,25 @@ function speed(d, fresh) {
   put('s-prompt-over', choice.range === '10' ? 'ten seconds' : 'a minute');
   prompt.columns.computed = prompt.columns.prefill_busy_ratio.map((busy, i) => (busy === null ? null : busy * (prompt.columns.prefill_tokens_per_s[i] ?? 0)));
   chart('s-prompt', LineChart, { series: [{ key: 'restored_tokens_per_s', name: 'Restored', color: 'c-aqua' }, { key: 'computed', name: 'Computed', color: 'c-orange' }], format: perSecond, height: 180 }).update(prompt);
+}
+
+/** A server of an earlier version does not say. */
+function byStreams(d) {
+  const rows = d.frame.latency.by_streams ?? [];
+  $('s-by-streams-card').hidden = !rows.length;
+  put('s-by-streams', rows.length > 0 && table(['Streams', 'Pauses', 'p50', 'p95', 'p99', 'Longest', 'Tokens in each piece', 'Slowest to median'], rows.map(s => [
+    { n: fixed(s.streams) }, { n: fixed(s.us.n) }, { n: us(s.us.p50) }, { n: us(s.us.p95) }, { n: us(s.us.p99) }, { n: us(s.us.max) },
+    { n: fixed(s.tokens_per_piece, 2) }, { n: s.streams > 1 ? percent(s.fairness) : 'alone' }])));
+}
+
+/** Nothing to compare in the first twenty minutes, and never on a server of an earlier version. */
+function stability(d) {
+  const rows = d.frame.latency.stability ?? [];
+  $('s-stability-card').hidden = !rows.length;
+  const change = v => (v > 0 ? '+' : '') + percent(v, 1);
+  const course = (c, format) => [{ n: format(c.first) }, { n: format(c.now) }, { n: change(c.change) }, { n: percent(c.spread, 1) }];
+  put('s-stability', rows.length > 0 && table(['Streams', 'Drafts', 'Periods', 'Tokens a second at first', 'now', 'Change', 'Spread', 'Pause p99 at first', 'now', 'Change', 'Spread'], rows.map(s => [
+    { n: fixed(s.streams) }, { n: fixed(s.k) }, { n: fixed(s.periods) }, ...course(s.tokens_per_s, rate), ...course(s.pause_p99_us, us)])));
 }
 
 function shapes(d) {
@@ -1213,6 +1252,15 @@ function finished(d) {
       { n: fixed(r.output_tokens) }, { n: ms(r.ttft_ms) }, { n: us(r.itl_p95_us) }, { n: rate(r.tokens_per_s) }, { n: ms(r.age_ms) }, phaseBar(r)] })), { class: 'wide' }) : nothing(d.finished.length ? 'None of the last requests ended like this.' : absent(d, 'No request has ended yet.')));
 }
 
+/** A long pause of a stream: how long it was, and what took how much of it, the most first. */
+export function pauseText(p) {
+  const parts = Object.entries(p.lost_ms).sort((a, b) => b[1] - a[1]).map(([id, lost]) => {
+    const name = (CAUSES[id]?.[0] ?? id.replaceAll('_', ' ')).replace(/^[A-Z](?=[a-z ])/, c => c.toLowerCase());
+    return `${name} ${ms(lost)}${id === 'prompt' ? ` (${many(p.rows, 'row')})` : ''}`;
+  });
+  return `${ms(p.ms)}: ${parts.join(', ')}`;
+}
+
 /** What the server writes down about a request that is no work on it. */
 const MARKS = new Set(['submitted', 'finished', 'trace_parent', 'batch_step']);
 
@@ -1225,17 +1273,20 @@ function requestCard(d) {
   $('r-one').hidden = !spans.length;
   put('r-one-title', `Request #${place.request}`);
   put('r-one-note', detail.data && !spans.length ? 'Its passes and steps are no longer kept: only those of about the last minute are.' : '');
+  if (!r) put('r-one-pauses');
   if (!r) return put('r-one-facts', nothing(detail.missing ?? 'Asking the server …'));
   const over = r.state === 'done';
   const time = phases(r);
   put('r-one-facts', facts([
     ['State', r.finish ? named(ENDED, r.finish) : WORK[r.state] ?? r.state, over && !r.finish && 'how it ended is not known'], ['Came at', when(r.submitted_unix_ms, d.frame.unix_ms)], [over ? 'Took' : 'Age', ms(r.age_ms)],
     ['Prompt', many(r.prompt_tokens, 'token'), r.cache && named(CACHE, r.cache)], ['From the cache', r.cache ? many(r.cached_tokens, 'token') : UNKNOWN],
+    ...(r.cache_loss ? [['Read all the same', many(r.cache_loss.tokens, 'token'), `${named(LOSSES, r.cache_loss.reason)}; the cache has the first ${fixed(r.cache_loss.at)}`]] : []),
     ['Written', many(r.output_tokens, 'token'), r.max_new_tokens > 0 && `at most ${fixed(r.max_new_tokens)}`], ['First token after', ms(r.ttft_ms)], ['Speed', perSecond(r.tokens_per_s)],
     ['Between tokens, p95', us(r.itl_p95_us)], ['Drafts', r.k ? `up to ${r.k} a step` : 'none', r.acceptance === null ? null : `${percent(r.acceptance)} accepted`], ['Memory', bytes(r.kv_bytes + r.ring_bytes)],
     ['Kind', kindOf(r)]]),
   ['ul', { class: 'legend' }, ...PHASES.filter(([key]) => time[key] > 0).map(([key, name, color]) => ['li', { key }, ['i', { class: `key ${color}` }], `${name} `, ['b', null, ms(time[key])],
     key === 'read' && turns(r) && `(${ms(r.prefill_ms)} without the turns of others)`])], phaseBar(r));
+  put('r-one-pauses', ...(r.pauses?.length ? [['h4', null, 'Longest pauses while it wrote'], ['ul', { class: 'past' }, ...r.pauses.map(p => ['li', { key: p.at_ms }, ['span', null, `after ${ms(p.at_ms)}`], ['span', null, pauseText(p)]])]] : []));
   if (!spans.length) return;
   const all = chart('r-one', SpanChart, {});
   if (all.shown === detail.data) return;
@@ -1565,7 +1616,7 @@ function start() {
   addEventListener('hashchange', go);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => charts['w-experts-card']?.draw());
   document.addEventListener('visibilitychange', () => (document.hidden ? link.close() : link.open()));
-  for (const id of ['o-tiles', 'o-throughput', 'o-first', 'o-streams', 'm-where', 'm-cache', 'r-now', 'r-finished', 'r-one-facts']) tipsFor($(id));
+  for (const id of ['o-tiles', 'o-throughput', 'o-first', 'o-pauses', 'o-streams', 'm-where', 'm-cache', 'r-now', 'r-finished', 'r-one-facts']) tipsFor($(id));
   setInterval(banner, 1_000);
   setInterval(askFindings, 2_000);
   setInterval(askExperts, 2_000);

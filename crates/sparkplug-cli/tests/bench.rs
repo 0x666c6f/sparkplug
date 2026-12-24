@@ -629,6 +629,62 @@ fn bench_over_http_records_the_k_a_sparkplug_server_drafted_at() {
     assert_eq!((silent("fixed"), silent("auto")), (2.into(), "auto".into()));
 }
 
+/// The real server on its reference backend: what the suite reads of `/metrics` is there under these names, and adds up.
+#[test]
+fn bench_smoothness_reads_what_a_sparkplug_server_says_of_its_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["r.json", "r.md"].map(|name| dir.path().join(name));
+    let mut serve = bin();
+    serve.args(["serve", s(&fixture().artifact), "--port", "0", "--max-context", "4096", "--checkpoint-budget", "64MiB", "--max-concurrency", "3"]);
+    let srv = Server::try_start(serve).unwrap_or_else(|(code, log)| panic!("serve exited with {code:?} before listening:\n{log}"));
+    let measure =
+        |more: &[&str]| bench_url(&srv.addr, "smoothness", &[&["--streams", "1,2", "--report", s(&files[0]), "--report-md", s(&files[1])], more].concat());
+    let o = measure(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let r = json(&files[0]);
+    assert_eq!((r["suite"].as_str(), r["config"]["streams"].to_string(), r["seed"].as_u64()), (Some("smoothness"), "[1,2]".into(), Some(42)));
+    for stage in r["stages"].as_array().unwrap() {
+        let requests = ["new", "turn", "edited"].map(|kind| stage["cache"][kind]["requests"].as_u64().unwrap());
+        assert_eq!(requests, [8, 6, 4]);
+        assert!(stage["cache"]["turn"]["cached_tokens"].as_u64().unwrap() > 0, "{}", stage["cache"]);
+        let (visitors, told) = (stage["visitors"].as_array().unwrap(), &stage["server"]);
+        assert!(told["written_s"].as_f64().unwrap() > 0.0 && told["tokens_per_piece"].as_f64().unwrap() >= 1.0, "{told}");
+        let causes: Vec<&String> = told["lost_s"].as_object().unwrap().keys().collect();
+        assert_eq!(causes, ["client", "graph", "other_steps", "prompt", "restore_ram", "restore_ssd", "slot", "slow_step", "unknown"]);
+        // Every token of a visitor is cached, read for some reason, or its last. A stream whose answer ended adds its own prompt.
+        let of = |key: &str| visitors.iter().map(|v| v[key].as_u64().unwrap()).sum::<u64>();
+        let read: f64 = told["read_tokens"].as_object().unwrap().values().map(|n| n.as_f64().unwrap()).sum();
+        assert_eq!(told["read_tokens"].as_object().unwrap().len(), 7);
+        assert!(read >= (of("prompt_tokens") - of("cached_tokens") - visitors.len() as u64) as f64, "{told}\n{visitors:?}");
+        // What was edited has the same beginning as the one before it, and then another text.
+        assert!(told["read_tokens"]["differs"].as_f64().unwrap() > 0.0, "{told}");
+    }
+    let markdown = std::fs::read_to_string(&files[1]).unwrap();
+    for table in [
+        "Pauses between two pieces of text",
+        "Time that the streams lost",
+        "Prompts that came meanwhile",
+        "Time to the first text",
+        "Prompt tokens that were read",
+    ] {
+        assert!(markdown.contains(table) && stdout(&o).contains(table), "{table}\n{markdown}");
+    }
+    // Held against itself, and there is no gate to pass.
+    let o = measure(&["--compare", s(&files[0]), "--seeds", "7", "--gate"]);
+    assert!(code(&o) == 8 && stderr(&o).contains("no gate applies"), "{}\n{}", stdout(&o), stderr(&o));
+    let compared = &json(&files[0])["compare"];
+    assert!(
+        compared["comparable"] == true
+            && compared["deltas"]["smoothness.c2.pause_p99_ms"].is_object()
+            && compared["deltas"]["smoothness.c2.lost_pct"].is_object()
+    );
+    // More streams than it decodes at once, and a target that is no server.
+    let o = bench_url(&srv.addr, "smoothness", &["--streams", "1,3"]);
+    assert!(code(&o) == 2 && stderr(&o).contains("--max-concurrency 4"), "{}", stderr(&o));
+    let o = bench(&fixture().artifact, "smoothness", &[]);
+    assert!(code(&o) == 2 && stderr(&o).contains("it needs --url"), "{}", stderr(&o));
+}
+
 /// A mistyped `--report` would else be found when the soak is over, and its results with it.
 #[test]
 fn bench_says_what_is_wrong_with_its_files_before_it_measures() {

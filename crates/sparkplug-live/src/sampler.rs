@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use sparkplug_core::backend::SPK_MAX_ENTRIES;
-use sparkplug_core::telemetry::DraftSource;
+use sparkplug_core::telemetry::{DraftSource, Fairness, Pause};
 
 use crate::anomaly::{Kind, Rules, Signs, Stall, Totals};
 use crate::dist::{Minute, Sample, Steps};
@@ -15,10 +15,12 @@ use crate::history::{History, Past, Resolution, Second};
 use crate::host::{Machine, Process};
 use crate::ledger::{Ledger, MemoryPlan, Readings};
 use crate::model::{Program, StepModel};
+use crate::pauses::{Lately, Together};
 use crate::prom::{label, Page};
 use crate::rates::{Decoding, Prompts, Run, Speed, SECOND};
 use crate::requests::{Sizes, Table};
 use crate::schema::*;
+use crate::stability::{Periods, Piece};
 use crate::watch::REPEATS;
 
 /// The spans of one program are written one after the other: this long after its end all of them are there.
@@ -36,6 +38,10 @@ pub(crate) struct Input {
     pub unix_ms: u64,
     pub state: EngineState,
     pub events: Vec<Event>,
+    /// The long ones among the pauses that the same spans tell of.
+    pub pauses: Vec<Pause>,
+    /// How the streams compare that wrote together, for each window that they say is over.
+    pub fairness: Vec<Fairness>,
     /// Spans that were overwritten before they were read.
     pub lost: u64,
     /// Whether this is the first tick of a second: what follows is of now.
@@ -52,7 +58,19 @@ impl Input {
     pub fn new() -> Input {
         let events = Vec::with_capacity(1024);
         let (sensed, room) = (Sensed::default(), String::new());
-        Input { unix_ms: 0, state: EngineState::Starting, events, lost: 0, second: false, sensed, page: None, room, mapped: None }
+        Input {
+            unix_ms: 0,
+            state: EngineState::Starting,
+            events,
+            pauses: vec![],
+            fairness: vec![],
+            lost: 0,
+            second: false,
+            sensed,
+            page: None,
+            room,
+            mapped: None,
+        }
     }
 }
 
@@ -103,6 +121,8 @@ struct Pending {
     tokens: u64,
     shape: Program,
     samples: Vec<Sample>,
+    /// It captured its graph.
+    graph: bool,
 }
 
 pub(crate) struct Sampler {
@@ -120,6 +140,9 @@ pub(crate) struct Sampler {
     decoding: Decoding,
     prompts: Prompts,
     steps: Steps,
+    paused: Lately,
+    together: Together,
+    periods: Periods,
     history: History,
     page: Page,
 
@@ -149,6 +172,8 @@ pub(crate) struct Sampler {
     sensed: Sensed,
     mapped: Mapped,
     minute: Minute,
+    pauses: Option<PauseSplit>,
+    stability: Vec<Stability>,
     first_tokens: BTreeMap<String, Dist>,
     per_token: Option<Dist>,
     /// The longest step of this second and of the one before, and the graphs at the end of the last two.
@@ -184,6 +209,9 @@ impl Sampler {
             decoding: Decoding::default(),
             prompts: Prompts::default(),
             steps: Steps::default(),
+            paused: Lately::default(),
+            together: Together::default(),
+            periods: Periods::default(),
             history: History::default(),
             page: Page::default(),
             seq: 0,
@@ -205,6 +233,8 @@ impl Sampler {
             sensed: Sensed::default(),
             mapped: Mapped::default(),
             minute: Minute::default(),
+            pauses: None,
+            stability: vec![],
             first_tokens: BTreeMap::new(),
             per_token: None,
             stalls: [None; 2],
@@ -221,6 +251,12 @@ impl Sampler {
         if input.lost > 0 {
             self.table.lost();
         }
+        // Before the events: the last of them closes the row that shows them.
+        for p in &input.pauses {
+            self.table.worst.take(p);
+            self.paused.take(p);
+        }
+        input.fairness.iter().for_each(|f| self.together.take(*f));
         input.events.iter().for_each(|e| self.take(&e.read_at(now)));
         if self.program.end + LATE < now {
             self.flush();
@@ -260,6 +296,7 @@ impl Sampler {
                 if s.source == DraftSource::Mtp {
                     self.program.shape.drafts = s.rows.saturating_sub(1);
                 }
+                self.program.graph |= s.graph;
                 let small = |v: u32| v.min(u8::MAX as u32) as u8;
                 let took = (e.end - e.start).min(u32::MAX as u64) as u32;
                 self.program.samples.push(Sample {
@@ -301,8 +338,12 @@ impl Sampler {
         self.step_bytes = self.model.bytes(&p.shape);
         self.decoding.track.push(Run { start: p.start, end: p.end, amount: p.tokens, bytes: self.step_bytes.unwrap_or(0) });
         let keys = self.model.context_us(&p.shape, p.end - p.start, self.facts.sustained_bytes_per_s);
+        let (parts, captured) = (p.samples.len() as f64, std::mem::take(&mut p.graph));
         for s in p.samples.drain(..) {
             let (streams, k) = (s.streams as u32, s.rows.saturating_sub(1) as u32);
+            if !captured {
+                self.periods.push(Piece { streams: s.streams, k: k as u8, tokens: s.emitted, time: s.took as f64 / parts, gap: s.gap });
+            }
             let usual = self.minute.shapes.iter().find(|x| x.streams == streams && x.k == k && x.source == DraftSource::ALL[s.source as usize].name());
             if let Some(usual) = usual.filter(|x| x.us.n >= USUAL * streams.min(SPK_MAX_ENTRIES)) {
                 // A longer context than those of the last minute takes its time as well.
@@ -367,6 +408,12 @@ impl Sampler {
         self.table.reconcile(now, [self.sensed.active, self.sensed.queued], std::mem::take(&mut self.unsure), ending);
         self.table.percentiles();
         self.minute = self.steps.minute(now);
+        self.pauses = self.paused.split(now, self.minute.written_us);
+        self.together.show(now, &mut self.minute.by_streams);
+        if self.periods.second(now) {
+            let started = self.build.started_unix_ms;
+            self.stability = self.periods.show(|at| started + at / 1000);
+        }
         self.first_tokens = self.table.first_tokens(now);
         self.per_token = self.table.tokens(now);
         self.add_up();
@@ -530,6 +577,9 @@ impl Sampler {
                 ttft_us: self.first_tokens.clone(),
                 itl_columns: self.minute.columns.clone(),
                 steps: self.minute.shapes.clone(),
+                pauses: self.pauses.clone(),
+                by_streams: self.minute.by_streams.clone(),
+                stability: self.stability.clone(),
             },
             memory: self.memory(),
             bandwidth: self.bandwidth(),

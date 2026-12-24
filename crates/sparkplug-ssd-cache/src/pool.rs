@@ -43,6 +43,7 @@ use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::state::{CachePolicy, CacheRetention, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use sparkplug_core::telemetry::RestoreSource;
 
 use crate::format::strip_start;
 use crate::key::{chain, child_key};
@@ -200,6 +201,7 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         ssd.taken(&lease, policy);
         if policy != CachePolicy::Bypass {
             ssd.restore(&mut self.inner, prompt, drafts, &mut lease, sink);
+            ssd.explain(prompt, &mut lease);
         }
         ssd.started(&lease, prompt.len() as Position);
         Ok(lease)
@@ -728,7 +730,7 @@ impl Ssd {
         }
         // The slot has it all. The inner pool learns of it as it does of a prefill that ended here.
         inner.commit(lease, &prompt[ram as usize..at as usize], at);
-        lease.restored_to = at;
+        (lease.restored_to, lease.from) = (at, RestoreSource::Ssd);
         lease.shared_prefix = lease.shared_prefix.max(at);
         lease.ring_base = entry;
         add(&self.counters.restores, 1);
@@ -737,6 +739,20 @@ impl Ssd {
             // The lease does not depend on this copy: it is for later requests.
             self.device_failed = true;
             tracing::warn!(position = at, %error, "SSD prefix cache: the device failed after a restore; nothing more is written");
+        }
+    }
+
+    /// Adds what the drive has of the prompt, or had, to what the lease says of the prefix cache. The drive is
+    /// asked if a whole strip or more of the prompt is not in RAM.
+    fn explain(&self, prompt: &[TokenId], lease: &mut SlotLease) {
+        let grid = self.geometry.checkpoint_grid as Position;
+        let limit = (prompt.len() as Position).saturating_sub(1);
+        let Some(known) = lease.known.as_mut().filter(|k| k.cached() / grid < limit / grid) else { return };
+        let restored = if lease.from == RestoreSource::Ssd { lease.restored_to } else { 0 };
+        let prompt = &prompt[..limit as usize];
+        for held in [self.cache.held(prompt), self.cache.held(&bare(prompt.to_vec()))] {
+            // A restore point between two grid positions is the end of a prompt that this one contains.
+            known.on_ssd(held.there.max(restored), held.goes_on && held.there >= restored, held.lost, held.sure);
         }
     }
 

@@ -26,7 +26,7 @@ test('every view can be drawn, whatever the server knows', async () => {
   };
   const engine = { ...snapshot().engine, moe: null, draft_row_ms: null, peak_bytes_per_s: null, sustained_bytes_per_s: null, mtp_k: 0 };
   const zeros = {
-    ...frame, latency: { itl_us: nothing, tpot_us: nothing, ttft_us: { all: nothing, miss: nothing }, itl_columns: { from_us: 0, width_us: 1, n: [0] }, steps: [] },
+    ...frame, latency: { itl_us: nothing, tpot_us: nothing, ttft_us: { all: nothing, miss: nothing }, itl_columns: { from_us: 0, width_us: 1, n: [0] }, steps: [], by_streams: [{ streams: 1, us: { ...nothing, max: 700_000, n: 3 }, tokens_per_piece: 1, fairness: null }, { streams: 4, us: nothing, tokens_per_piece: 2.5, fairness: 0.5 }], stability: [{ streams: 4, k: 2, periods: 3, first_unix_ms: START - 7.2e6, now_unix_ms: START, tokens_per_s: { first: 200, now: 160, change: -0.2, spread: 0.25 }, pause_p50_us: { first: 40_000, now: 50_000, change: 0.25, spread: 0 }, pause_p99_us: { first: 200_000, now: 300_000, change: 0.5, spread: 0.4 } }] },
     memory: { ...frame.memory, total_bytes: 0, available_bytes: 0, page_cache_bytes: 0, swap_free_bytes: 0 },
   };
   const discrete = { ...frame, memory: { ...frame.memory, vram: { total_bytes: 24e9, used_bytes: 20e9, free_bytes: 4e9 } } };
@@ -41,7 +41,7 @@ test('every view can be drawn, whatever the server knows', async () => {
   const known = { ...found, limit: 'idle', advice: 'Ask for something.', parts: [{ id: 'idle', share: 1 }, { id: 'some_day', share: 0 }] };
   const more = {
     past: { '1s': [1, null, 3], '1m': [null, 2] },
-    findings: { schema: 1, unix_ms: START, throughput: known, first_token: { ...found, requests: 0, waiting: 0, refused: 1, mean_ms: null } },
+    findings: { schema: 1, unix_ms: START, throughput: known, first_token: { ...found, requests: 0, waiting: 0, refused: 1, mean_ms: null }, pauses: { ...known, limit: 'prompt', advice: null, text: 'Streams lost 5 %.', parts: [{ id: 'prompt', share: 0.75 }, { id: 'moon', share: 0.25 }], pauses: 20, lost_ms: 6_000, of_writing: 0.05 } },
     // Two blocks of eight experts: in one of them two did all the work, and the other had none.
     experts: {
       schema: 1, phase: 'decode', window_s: 60, blocks: [1, 2], experts: 8, rows: [4, 0], launches: [2, 0], distinct: [4, 0],
@@ -58,6 +58,9 @@ test('every view can be drawn, whatever the server knows', async () => {
         const text = page.text(`#${view}`);
         assert.ok(text.length > 300 && !/NaN|Infinity|undefined|null|\[object/.test(text), `${name}, ${view}, ${range}: ${text}`);
         if (view === 'overview' && name !== 'without telemetry') assert.match(text, /Nobody can say\.100 %No request 100 %some_day 0 %Ask for something\./);
+        if (view === 'overview' && name !== 'without telemetry') assert.match(text, /Where streams stood stillStreams lost 5 %\..*Prompts of others 75 %moon 25 %/);
+        if (view === 'speed' && s.frame.latency.by_streams) assert.match(page.text('#s-by-streams'), /1.*700 ms1\.00alone4.*2\.5050 %/);
+        if (view === 'speed' && s.frame.latency.stability) assert.match(page.text('#s-stability'), /423200160[-−]20\.0 %25\.0 %200 ms300 ms\+50\.0 %40\.0 %/);
         if (view === 'weights' && s.engine.moe) assert.match(text, /4 positions seen, with 2 experts each\. A step uses 2\.00 different ones of the 8 in a block/);
       }
     }
@@ -68,8 +71,9 @@ test('every view can be drawn, whatever the server knows', async () => {
 test('a server that was started again has requests of its own', async () => {
   const step = { kind: 'decode_step', at_ms: 40, ms: 25, rows: 3, tokens: 2, streams: 1 };
   const detail = (at, more) => ({ request: ended(7, at, more), spans: [step] });
-  const page = await open({ details: { 7: detail(START - 5_000, { prompt_tokens: 1_111 }) } }, { hash: '#requests/7' });
-  assert.match(page.text('#r-one-facts'), /1,111 tokens/);
+  const page = await open({ details: { 7: detail(START - 5_000, { prompt_tokens: 1_111, cache_loss: { reason: 'evicted_slot', at: 500, tokens: 569 }, pauses: [{ at_ms: 1_000, ms: 320, cause: 'prompt', lost_ms: { prompt: 300 }, rows: 4_096, streams: 2 }] }) } }, { hash: '#requests/7' });
+  assert.match(page.text('#r-one-facts'), /1,111 tokens.*Read all the same569 tokensevicted from a slot; the cache has the first 500/);
+  assert.equal(page.text('#r-one-pauses'), 'Longest pauses while it wroteafter 1.00 s320 ms: prompts of others 300 ms (4,096 rows)');
   assert.match(page.text('#r-one'), /Writing/);
 
   await page.hide(60_000);
@@ -78,6 +82,8 @@ test('a server that was started again has requests of its own', async () => {
   page.server.details = { 7: detail(START + 60_000, { state: 'decoding', finish: null, prompt_tokens: 2_222 }) };
   await page.show();
   assert.match(page.text('#r-one-facts'), /2,222 tokens/);
+  assert.doesNotMatch(page.text('#r-one-facts'), /all the same/);
+  assert.equal(page.text('#r-one-pauses'), '');
   page.server.details = {};
   page.server.snapshot = restarted(START + 120_000, SHA);
   await page.hide();

@@ -367,7 +367,8 @@ fn rss_anon() -> Option<u64> {
     Some(kb * 1024)
 }
 
-fn words_text(seed: u64, n: usize) -> String {
+/// `n` words that only the seed decides.
+pub fn words_text(seed: u64, n: usize) -> String {
     let mut rng = Rng::new(seed);
     (0..n).map(|_| WORDS[rng.below(WORDS.len() as u64) as usize]).collect::<Vec<_>>().join(" ")
 }

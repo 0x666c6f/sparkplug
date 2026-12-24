@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Engine, Generation};
-use sparkplug_core::telemetry::{Span, SpanKind, StepShapeWord};
+use sparkplug_core::telemetry::{PauseCause, Pauses, Shares, Span, SpanKind, StepShapeWord};
 
 use super::*;
 use crate::events::Step;
@@ -447,6 +447,82 @@ fn an_engine_is_not_stuck_because_the_whole_process_stood_still() {
     assert_eq!(b.opened, ["engine_stuck"]);
 }
 
+/// 300 ms of a stream's second go to the prompt of somebody else. The frame says so for a minute, the row of the request as long
+/// as there is one, and nobody else's row.
+#[test]
+fn a_long_pause_is_on_the_row_of_its_request_and_in_the_frame() {
+    let mut b = Bench::new();
+    let (a, c) = (b.fake.begin(100, 5_000), b.fake.begin(100, 100_000));
+    b.run(2, 250_000, &mut |f| f.round(2, took));
+    let quiet = b.s.frame().latency.pauses.unwrap();
+    assert_eq!((quiet.n, quiet.lost_ms.len(), quiet.window_s), (0, 0, 60));
+    assert!(quiet.written_ms > 1_000.0, "two streams for most of a second: {quiet:?}");
+    let mut by = [0; PauseCause::COUNT];
+    by[PauseCause::Prompt as usize] = 300_000;
+    b.input.pauses = vec![Pause { request: a, end_us: b.now, gap_us: 320_000, by, rows: 4_096, streams: 2 }];
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    b.input.pauses.clear();
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    let f = b.s.frame();
+    let split = f.latency.pauses.clone().unwrap();
+    assert_eq!((split.n, split.lost_ms), (1, BTreeMap::from([("prompt".to_string(), 300.0)])));
+    let shown = &f.requests[0].pauses;
+    assert_eq!((shown.len(), shown[0].ms, shown[0].cause.as_str(), shown[0].rows), (1, 320.0, "prompt", 4_096));
+    assert_eq!((b.s.request(a).unwrap().pauses, b.s.request(c).unwrap().pauses.len()), (shown.clone(), 0));
+    b.fake.end(0, "stop");
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(b.s.requests().1[0].pauses, *shown, "also when it is over");
+    b.run(60, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(b.s.frame().latency.pauses.unwrap().n, 0, "a minute later");
+}
+
+#[test]
+fn how_unequal_the_streams_were_stands_beside_their_pauses() {
+    let mut b = Bench::new();
+    b.fake.begin(100, 100_000);
+    b.fake.begin(100, 100_000);
+    b.run(2, 250_000, &mut |f| f.round(2, took));
+    let rows = b.s.frame().latency.by_streams;
+    assert_eq!((rows.len(), rows[0].streams, rows[0].fairness), (1, 2, None), "nobody has written for ten seconds yet");
+    assert!(rows[0].us.n > 10 && rows[0].tokens_per_piece >= 1.0, "{rows:?}");
+    b.input.fairness = vec![Fairness { end_us: b.now, streams: 2, ratio: 0.75 }];
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    b.input.fairness.clear();
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(b.s.frame().latency.by_streams[0].fairness, Some(0.75));
+}
+
+/// One stream without drafts writes a token every 18.2 ms for ten minutes, and then every 36.4 ms for as long: half as fast as at
+/// first. A step that captured its graph for ten seconds is no part of it.
+#[test]
+fn an_engine_that_got_slower_is_held_against_its_own_beginning() {
+    let mut b = Bench::new();
+    b.fake.begin(100, 1_000_000);
+    b.run(300, SECOND, &mut |f| f.round(1, took));
+    let what = What::Step(Step { position: 100, streams: 1, rows: 1, emitted: 1, graph: true, ..Default::default() });
+    b.input.events = vec![Event { request: 9_999, slot: 9, mode: Default::default(), start: b.now, end: b.now + 10 * SECOND, what }];
+    b.input.second = false;
+    b.s.tick(b.now, &mut b.input, &|_| None);
+    b.run(300, SECOND, &mut |f| f.round(1, took));
+    assert_eq!(b.s.frame().latency.stability, [], "one period has nothing to be held against");
+    b.run(600, SECOND, &mut |f| f.round(1, |n, entries| 2 * took(n, entries)));
+    let of = b.s.frame().latency.stability;
+    let [one] = &of[..] else { panic!("{of:?}") };
+    let start = EPOCH / 1000;
+    assert_eq!((one.streams, one.k, one.periods, one.first_unix_ms, one.now_unix_ms), (1, 0, 2, start + 600_000, start + 1_200_000));
+    let near = |a: f64, b: f64| assert!((a / b - 1.0).abs() < 0.01, "{a}, not {b}: {one:?}");
+    let Course { first, now, change, spread } = one.tokens_per_s;
+    near(first, 1e6 / 18_200.0);
+    near(now, 1e6 / 36_400.0);
+    near(change, -0.5);
+    // 27.47 apart, around a median of 41.21.
+    near(spread, 2.0 / 3.0);
+    for pause in [one.pause_p50_us, one.pause_p99_us] {
+        near(pause.first, 18_260.0);
+        near(pause.now, 36_460.0);
+    }
+}
+
 /// Whoever asks for one request gets the row that the frame has.
 #[test]
 fn the_page_of_a_request_and_the_table_say_the_same() {
@@ -723,6 +799,8 @@ impl Watching {
             profile_mem: false,
             cursor: 0,
             spans: vec![],
+            pauses: Pauses::default(),
+            shares: Shares::default(),
             at: None,
         };
         Watching { s: Sampler::new(fixed), probe, input: Input::new() }

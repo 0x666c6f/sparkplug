@@ -4,7 +4,7 @@
 //! exit code of `--gate`.
 //!
 //! `decode`, `prefill` and `soak` run through the in-process engine or, with `--url`, over HTTP
-//! against any OpenAI-compatible server. `cold-start` spawns `sparkplug serve`. `exactness` (G-X1)
+//! against any OpenAI-compatible server. `smoothness` is always the second kind, and judges no gate. `cold-start` spawns `sparkplug serve`. `exactness` (G-X1)
 //! compares two runs of one in-process engine. `kernels`, `parity` and `residency` measure the
 //! device itself and exist in builds with the CUDA backend.
 //!
@@ -31,6 +31,7 @@ mod prefill;
 mod remote_tests;
 pub mod report;
 mod room;
+mod smoothness;
 mod soak;
 /// The stub server the `--url` tests run against, shared with `tests/`.
 #[cfg(test)]
@@ -125,6 +126,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
             "packed_scales": e.packed_scales, "cpu_affinity": e.cpu_affinity.to_string(),
         },
     });
+    config["streams"] = json!(a.streams);
     // Null where they are off, as in a report from before they were named. (One more key is too many for `json!`.)
     let dir = &e.ssd_cache.dir;
     config["engine"]["ram_tier"] = json!((e.ram_tier > 0).then_some(e.ram_tier));
@@ -290,6 +292,7 @@ fn suites(a: &mut BenchArgs, axis: &[K], room: &mut Room, results: &mut Results)
         Suite::Prefill => results.add(prefill::run(a, room)?),
         Suite::ColdStart => results.add(coldstart::run(a)?),
         Suite::Soak => results.add(soak::run(a, room)?),
+        Suite::Smoothness => results.add(smoothness::run(a)?),
         Suite::Exactness if a.url.is_some() => Err(Fail::usage("bench --suite exactness is local only: it compares K = 0 and K = 2 on one engine")),
         Suite::Exactness => results.add(exactness::run(a, room)?),
         _ => {
@@ -304,7 +307,7 @@ fn suites(a: &mut BenchArgs, axis: &[K], room: &mut Room, results: &mut Results)
             }
             results.add(soak::run(a, room).map_err(during("soak"))?)?;
             results.print(&format!(
-                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own{}\n",
+                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own, as is smoothness{}\n",
                 a.temperature,
                 if a.url.is_none() { "cold-start, exactness, " } else { "" },
                 if a.url.is_none() { "" } else { ", and cold-start and exactness need the artifact" }

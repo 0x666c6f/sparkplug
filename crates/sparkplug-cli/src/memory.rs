@@ -27,7 +27,8 @@ pub fn size(bytes: u64) -> String {
 }
 
 /// The memory `serve` takes before its first request, by the formulas of `HostStatePool::new` and of
-/// the engine's start. Left out: the draft head's screen (some 40 MiB) and what CUDA keeps for itself.
+/// the engine's start. Left out: the draft head's screen (some 40 MiB), what CUDA keeps for itself, and 4 MiB of host
+/// memory in the pool, for the fingerprints of lost prefixes (`LostPrefixes`).
 ///
 /// With `--on-demand-kv` it is two figures: what the start reserves ([`Plan::total`]) and what it takes
 /// ([`Plan::committed`]). The difference has addresses and no memory until requests reach it.
@@ -43,8 +44,9 @@ pub struct Plan {
     pub checkpoints: u64,
     /// The budget of `--ram-tier`. It is taken whole at start-up, less what makes no whole frame.
     pub ram_tier: u64,
-    /// The buffers of `--ssd-cache`, in host memory: what is written, what a restore reads, and the staging between
-    /// them and a slot. Its index is not in it, whose size is that of what is on the drive (ADR-008, "Memory").
+    /// The buffers of `--ssd-cache`, in host memory: what is written, what a restore reads, the staging between them and
+    /// a slot, and the fingerprints of what the drive gave up. Its index is not in it, whose size is that of what is on
+    /// the drive (ADR-008, "Memory").
     pub ssd_cache: u64,
     pub scratch: u64,
     /// The machine gives the memory when it is written to, and not at the start: so it is on the reference
