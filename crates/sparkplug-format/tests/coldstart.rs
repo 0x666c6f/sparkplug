@@ -10,7 +10,7 @@ use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorRole, Weigh
 use sparkplug_core::{RecipeId, Tokenizer};
 use sparkplug_format::checksum::{blake3, crc32c};
 use sparkplug_format::fixture::{self, Scale};
-use sparkplug_format::reader::{MlockPolicy, OpenOptions, Validation};
+use sparkplug_format::reader::{MlockPolicy, OpenOptions, Validation, ROOM_BESIDE};
 use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{verify, Artifact, FormatError, MemStore, MmapStore, ResidencyPolicy, Tekken};
 
@@ -410,8 +410,7 @@ fn with_holes(dir: &Path) -> std::path::PathBuf {
 }
 
 /// A file and its copy do not always fit into memory side by side. So the pages are read in only a little ahead of their
-/// copy, and a kernel never has more than 64 MiB to read: one that has to wait for the drive over a whole
-/// section was stopped by the driver, and the start with it.
+/// copy, 64 MiB in a launch, and not all at first: then they were gone again, and the copies waited for the drive.
 #[test]
 fn the_file_is_read_in_only_a_little_ahead_of_its_copy() {
     const MIB: u64 = 1 << 20;
@@ -449,8 +448,9 @@ fn the_file_is_read_in_only_a_little_ahead_of_its_copy() {
     }
 }
 
-/// What a launch reads stays in memory until it was copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids that. A GPU that
-/// waits for a page from the drive cannot turn to another program, and the driver ends a load that keeps it waiting for 4 s.
+/// Where memory is short, what a launch reads stays in it until it was copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids
+/// that. A GPU that waits for a page from the drive cannot turn to another program, and the driver ends a load that keeps it
+/// waiting for 4 s.
 #[test]
 fn what_is_about_to_be_copied_is_locked_until_it_is() {
     let dir = tempfile::tempdir().unwrap();
@@ -461,15 +461,45 @@ fn what_is_about_to_be_copied_is_locked_until_it_is() {
         assert_eq!(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l), 0);
         l.rlim_cur
     };
-    for (mlock, damaged) in [(MlockPolicy::Auto, 0), (MlockPolicy::Auto, 1), (MlockPolicy::Off, 0)] {
+    for (mlock, available, damaged) in [(MlockPolicy::Auto, 0, 0), (MlockPolicy::Auto, 0, 1), (MlockPolicy::Off, 0, 0), (MlockPolicy::Auto, u64::MAX, 0)] {
         let mut device = FlakyDevice { watch: Some((0, 0)), ..FlakyDevice::new(damaged) };
-        let opts = OpenOptions { residency: ResidencyPolicy::Device, mlock, populate_ahead: 0, ..OpenOptions::default() };
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, mlock, available: Some(available), populate_ahead: 0, ..OpenOptions::default() };
         let (store, _) = MmapStore::open_on(&path, opts, &mut device).unwrap();
         // One chunk is read in while the one before it is copied.
-        let allowed = mlock != MlockPolicy::Off && limit >= 256 << 20;
+        let allowed = mlock != MlockPolicy::Off && available == 0 && limit >= 256 << 20;
         let held = device.launches.iter().filter(|l| l.2).count();
-        assert_eq!(held, if allowed { device.launches.len() } else { 0 }, "{mlock:?}, limit {limit}, {damaged} damaged copies");
+        assert_eq!(held, if allowed { device.launches.len() } else { 0 }, "{mlock:?}, limit {limit}, {available} bytes available, {damaged} damaged copies");
         assert!(!locked(store.bytes().as_ptr() as u64, store.bytes().len() as u64), "{mlock:?}: something is still locked");
+    }
+}
+
+/// Where memory has no room for the file beside its copy, the loader gives back what it has copied, and no more than is
+/// missing. The kernel would take the pages that were used longest ago, and those are copied next.
+#[test]
+fn what_was_copied_makes_room_for_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_holes(dir.path());
+    let load = |available: u64, drop_page_cache: bool| {
+        let opts = OpenOptions { residency: ResidencyPolicy::Device, available: Some(available), drop_page_cache, ..OpenOptions::default() };
+        let (store, rep) = MmapStore::open_on(&path, opts, &mut FlakyDevice::new(0)).unwrap();
+        let base = store.bytes().as_ptr() as u64;
+        let sections = store.artifact().sections.iter().filter(|s| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta()));
+        let there: Vec<(u64, (usize, usize))> = sections.map(|s| (s.bytes, resident(base + s.offset, s.bytes))).collect();
+        (there, rep.device_bytes)
+    };
+    // The kernel gives a piece of 2 MiB back as a whole or not at all, so only the two sections of 70 MiB say something.
+    let large = |bytes: u64| bytes > 64 << 20;
+    let (all, bytes) = load(u64::MAX, false);
+    assert_eq!(all.iter().filter(|s| large(s.0)).count(), 2);
+    let small: u64 = all.iter().take_while(|s| !large(s.0)).map(|s| s.0).sum();
+    for (missing, drop_page_cache) in [(0, false), (small, false), (small + 1, false), (bytes, false), (0, true)] {
+        let (there, _) = load(2 * bytes + ROOM_BESIDE - missing, drop_page_cache);
+        let mut to_go = if drop_page_cache { bytes } else { missing };
+        for (k, &(bytes, (pages, of))) in there.iter().enumerate() {
+            let as_it_should = if to_go > 0 { pages < of / 10 } else { pages == of };
+            assert!(as_it_should || !large(bytes), "{missing} bytes are missing, {to_go} of them before section {k}: {pages} of its {of} pages are there");
+            to_go = to_go.saturating_sub(bytes);
+        }
     }
 }
 

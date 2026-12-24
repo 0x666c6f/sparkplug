@@ -1215,8 +1215,11 @@ cold-start win.
    was written (it does, §7.6) and is reported at start-up from `/proc/self/smaps` (`FilePmdMapped`).
 5. Populate page tables: `madvise(MADV_POPULATE_READ)` from at most 8 threads, which take the sections in chunks of
    64 MiB from one queue. Unlike `MAP_POPULATE` it reports errors and can run in parallel. What is copied into device
-   memory (tier C) is read in beside its copy, never more than 2 GiB ahead of it (`OpenOptions::populate_ahead`; §7.6),
-   and stays locked until it is copied (`mlock2`, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it).
+   memory (tier C) is read in beside its copy, never more than 2 GiB ahead of it (`OpenOptions::populate_ahead`; §7.6).
+   Where the machine has no room for the file, its copy and 16 GiB more (`MemAvailable`; `ROOM_BESIDE`), these pages are
+   locked until they are copied (`mlock2`, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it), and the sections copied
+   first are given back, as much as is missing. Otherwise the kernel takes the pages that were used longest ago: of a
+   file that an earlier start has read, those that are copied next.
 6. Register the payload, one range up to the end of the last section served:
    `spk_rt_register(rt, host_ptr, bytes, SPK_REG_MAPPED | SPK_REG_READ_ONLY, &dev_ptr)`. A device pointer that differs
    from the host pointer fails the load (exit 4). Tiers B and C allocate and copy instead (§7.3).
@@ -1292,7 +1295,9 @@ changes in this section:
   up after about 4.3 s: `CTX SWITCH TIMEOUT` (Xid 109), an MMU fault (Xid 31), and `an illegal memory access` for the
   program. A test program had this in 2 of 2 tries when its pages were taken away while it read them, with 1.6 GiB in
   one launch and with 64 MiB in each. With the drive as busy and nothing taken away it waited 11.6 s for one launch and
-  went on `[MEASURED]`. So it takes pages that stay: small launches do not prevent it.
+  went on `[MEASURED]`. So it takes pages that stay: small launches do not prevent it. They are locked only where memory
+  is short, because the lock has a price: for 4 GiB in small folios 0.12 s to lock and 0.15 s to unlock, for 2 MiB
+  folios 1 ms each `[MEASURED-CPU]`.
 - **Huge pages (§7.4 step 4)**: ext4 on this kernel does map the file with 2 MiB entries when it was
   read in through the `MADV_HUGEPAGE` mapping (31.70 GB of `FilePmdMapped`); a file read or written
   through `read()`/`write()` sits in small folios and loads several times slower until its cache is

@@ -652,8 +652,8 @@ All notable changes to this project are documented in this file. The format is b
   artifact no longer takes up to a minute. The whole file was read into memory beside the device's copy of it. A DGX Spark
   does not have room for both, so pages were gone again before they were copied, and the GPU waited for the drive. It
   cannot turn to another program meanwhile, such as the remote desktop, and the driver ends a load that keeps one waiting
-  for 4 s (Xid 109). The file is now read in at most 2 GiB ahead of its copy, and those pages are locked until they are
-  copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it.
+  for 4 s (Xid 109). The file is now read in at most 2 GiB ahead of its copy. Where memory is short those pages are locked
+  until they are copied, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it, and what was copied first makes room.
 
 ## [0.1.0] - 2026-12-22
 

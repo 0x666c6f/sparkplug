@@ -412,8 +412,11 @@ pub struct OpenOptions {
     pub prefault: bool,
     /// `posix_fadvise(DONTNEED)` the file ranges copied into device or pinned memory. Off by
     /// default: the page-cache copy is reclaimable, and keeping it makes the next start a copy
-    /// from memory instead of a 31.8 GB read from disk.
+    /// from memory instead of a 31.8 GB read from disk. Where memory has no room for both, the ranges
+    /// copied first are given back all the same ([`ROOM_BESIDE`]).
     pub drop_page_cache: bool,
+    /// The memory that the machine can still give, in bytes. `None`: what `/proc/meminfo` says.
+    pub available: Option<u64>,
     /// Threads of step 5, 1 to [`POPULATE_THREADS`].
     pub populate_threads: usize,
     /// How far step 5 may be ahead of the copies into device memory ([`POPULATE_AHEAD`]).
@@ -443,6 +446,7 @@ impl Default for OpenOptions {
             populate: true,
             prefault: true,
             drop_page_cache: false,
+            available: None,
             populate_threads: POPULATE_THREADS,
             populate_ahead: POPULATE_AHEAD,
             validation: Validation::Serving,
@@ -495,6 +499,14 @@ impl Mapping {
     fn advise(&self, off: u64, len: u64, advice: libc::c_int) -> bool {
         // SAFETY: the range lies inside our mapping; madvise does not change memory contents.
         unsafe { libc::madvise(self.base.add(off as usize) as *mut libc::c_void, len as usize, advice) == 0 }
+    }
+
+    /// Gives the pages of section `[off, off + len)` of `file`, whose mapping this is, back to the machine. The kernel
+    /// keeps what is still mapped, so that goes first, and a page of which only a part is named: no two sections share one.
+    fn give_back(&self, file: &File, off: u64, len: u64) {
+        let len = len.next_multiple_of(4096);
+        self.advise(off, len, libc::MADV_DONTNEED);
+        crate::pagecache::drop_range(file, off, len);
     }
 
     /// Makes `[off, off + len)` present in the page tables, reading it in if it is not cached
@@ -593,6 +605,12 @@ const POPULATE_CHUNK: u64 = 64 << 20;
 /// cannot turn to another program. If one wants it and the drive is busy, the driver gives up after 4 s: Xid 109,
 /// and "an illegal memory access" for the load.
 pub const POPULATE_AHEAD: u64 = 2 << 30;
+
+/// What a start needs beside the file and its copy: the slots and their caches, the kernels, other programs.
+/// If there is no room for all of it, the kernel takes the pages of the file back that were used longest ago. Of a
+/// file that an earlier start has read in, those are the ones that are copied next. So the loader gives back what
+/// it has copied, as much as is missing.
+pub const ROOM_BESIDE: u64 = 16 << 30;
 
 /// `sections` cut into `(offset, bytes)` chunks of at most `chunk` bytes, in the order given.
 fn populate_chunks(sections: &[(usize, SectionEntry)], chunk: u64) -> Vec<(u64, u64)> {
@@ -1184,7 +1202,13 @@ impl MmapStore {
         let kernel_copy = !pinned && pageable;
         let t = Instant::now();
         let store = &*self;
-        let lock = kernel_copy && opts.mlock != MlockPolicy::Off;
+        let sum = |of: &[(usize, SectionEntry)]| of.iter().map(|(_, s)| s.bytes).sum::<u64>();
+        let available = opts.available.or_else(|| sparkplug_core::telemetry::MemInfo::read().map(|m| m.available)).unwrap_or(u64::MAX);
+        // How many bytes memory is short of. As much of what was copied is given back, and what is about to be
+        // copied is locked: where there is room for all, nothing takes it away, and the lock costs up to 40 ms a GiB.
+        let missing = (2 * sum(&copied) + sum(&zero_copy) + ROOM_BESIDE).saturating_sub(available);
+        let lock = kernel_copy && missing > 0 && opts.mlock != MlockPolicy::Off;
+        let mut to_go = if opts.drop_page_cache { u64::MAX } else { missing };
         let ahead = ReadAhead::new(&store.map, if kernel_copy { &copied } else { &[] }, opts.populate_ahead, lock);
         let threads = opts.populate_threads.clamp(1, POPULATE_THREADS);
         let mut bufs = Vec::with_capacity(copied.len());
@@ -1222,8 +1246,9 @@ impl MmapStore {
                 if !pinned {
                     rep.check_s += store.check_copy(backend, buf.dev, section, kernel_copy, lock)?;
                 }
-                if opts.drop_page_cache {
-                    crate::pagecache::drop_range(&store.file, s.offset, s.bytes);
+                if to_go > 0 {
+                    store.map.give_back(&store.file, s.offset, s.bytes);
+                    to_go = to_go.saturating_sub(s.bytes);
                 }
                 Ok(())
             });
@@ -1238,7 +1263,7 @@ impl MmapStore {
         made?;
         // The two run beside each other.
         rep.populate_s = populated.transpose()?.unwrap_or(0.0).max(waited);
-        let total: u64 = copied.iter().map(|(_, s)| s.bytes).sum();
+        let total = sum(&copied);
         if pinned {
             rep.pinned_bytes = total;
         } else {
