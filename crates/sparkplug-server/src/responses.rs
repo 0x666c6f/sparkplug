@@ -15,7 +15,7 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
 use crate::prompt::Prompt;
-use crate::response_format::hold;
+use crate::response_format::{hold, is_held};
 use crate::schema::{article, conversation, Common, Fields, NATIVE_FIELDS};
 use crate::template::is_media;
 use crate::template::pyjson::Value;
@@ -832,7 +832,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     }
     let shape = Responses { echo, spaced, ids: vec![], seed: fresh_seed(), events: 0 };
     let Common { model, stream, stop, logit_bias, .. } = common;
-    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Texts) };
+    let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: logprobs.map(|_| Listing::Texts) };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })
 }
 

@@ -30,7 +30,7 @@ use crate::json::Json;
 use crate::panics::caught;
 use crate::parser::Piece;
 use crate::prompt::{Conversation, Prompt};
-use crate::response_format::hold;
+use crate::response_format::{hold, is_held};
 use crate::schema::{article, conversation, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::{self, Value};
 use crate::template::{is_media, Grammar};
@@ -1111,7 +1111,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, begun: 0, open: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
-    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: None };
+    let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })
 }
 

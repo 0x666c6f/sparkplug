@@ -492,6 +492,8 @@ All notable changes to this project are documented in this file. The format is b
   before it that has no result, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. Its prompt ended in the old
   call, so the answer could be a call that the model had not made; with `tools` it was a 500, or a 400 about
   `response_format`.
+- `finish_reason` is `tool_calls` for a call that the budget has cut also where `tool_choice` asks for a call and no tool is
+  strict, as API_AND_CLI.md §6.5 says. It was `length` where the answer is held to the names of the tools.
 
 ## [0.1.0] - 2026-12-22
 

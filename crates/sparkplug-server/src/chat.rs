@@ -32,7 +32,7 @@ use crate::panics::{bug, caught};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
 use crate::places::Further;
 use crate::prompt::{token_text, Conversation, Prompt, Start};
-use crate::response_format::{dead_end, hold, is_dead_end};
+use crate::response_format::{dead_end, hold, is_dead_end, is_held};
 use crate::schema::{ChatRequest, Common};
 use crate::stop::StopMatcher;
 use crate::{AppState, ReasoningField, StreamGranularity, CALLER};
@@ -125,6 +125,8 @@ pub(crate) struct Reading {
     pub start: Start,
     /// How many tool calls the answer may have.
     pub max_calls: usize,
+    /// The answer is held to a format, or to the parameters of its tools ([`response_format::is_held`]).
+    pub held: bool,
     pub stop: Arc<[String]>,
     /// What becomes of the log-probabilities of the tokens, if they are asked for.
     pub logprobs: Option<Listing>,
@@ -191,7 +193,7 @@ impl Turn {
             consumed: 0,
             cut: None,
             to_the_end,
-            held: prompt.constraint.is_some(),
+            held: reading.held,
             items: vec![],
             listing: reading.logprobs,
             logprobs: Default::default(),
@@ -1530,7 +1532,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
     let Common { model, stream, stop, logit_bias, .. } = req.common;
-    let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
+    let reading = Reading { markup, start, max_calls, held: is_held(&req.prompt), stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
     Ok(Asked { shape, model, stream, prompts, listed: vec![], logit_bias, n: req.n, prediction, reading })
 }
 
