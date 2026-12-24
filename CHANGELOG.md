@@ -592,6 +592,8 @@ All notable changes to this project are documented in this file. The format is b
 - A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
   stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
   program ran although requests were there.
+- The dashboard's warning about a memory leak does not count the rows of pictures that are kept
+  (`--vision-cache-budget`). With the default budget a cache that only filled was as large as the growth it warns of.
 
 ## [0.1.0] - 2026-12-22
 

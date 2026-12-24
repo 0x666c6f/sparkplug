@@ -220,7 +220,10 @@ impl Ledger {
             return;
         }
         (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
-        self.trend.push(r.process.anonymous as f64, self.unexplained(r).map(|b| b as f64), worked);
+        // The rows of pictures that are kept come with use, up to a budget: they are no growth either.
+        let pictures = r.page.get(PICTURE_CACHE).map_or(0, bytes);
+        let host = r.process.anonymous.saturating_sub(pictures);
+        self.trend.push(host as f64, self.unexplained(r).map(|b| b as f64), worked);
     }
 
     pub fn leak(&self) -> Leak {
@@ -279,6 +282,8 @@ impl Ledger {
 
 /// What each tier of the prefix cache may hold, and what it holds.
 const RAM_TIER: [&str; 2] = ["sparkplug_ram_tier_budget_bytes", "sparkplug_ram_tier_used_bytes"];
+/// What the rows of pictures that are kept take of the process's memory (`--vision-cache-budget`).
+const PICTURE_CACHE: &str = "sparkplug_picture_cache_bytes";
 const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkplug_ssd_prefix_cache_live_bytes"];
 
 /// The budget of the RAM tier. The pool takes all of it at the start, where it has its slots: on a device it is in no figure of the
@@ -649,6 +654,32 @@ pub(crate) mod tests {
             assert_eq!(l.trend.per_hour().unwrap_or(0.0), 0.0);
         }
         assert_eq!(l.leak(), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
+    }
+
+    /// The rows of pictures lie in the memory of the process, up to `--vision-cache-budget`.
+    #[test]
+    fn a_picture_cache_that_fills_is_no_leak() {
+        let mut l = ledger(nano_plan(8));
+        let explained = l.memory(readings(&Page::default())).unexplained_bytes.unwrap();
+        // It fills with 16 MiB a minute up to its 512 MiB. From the 40th minute on something else grows.
+        for minute in 0..75u64 {
+            let (kept, leaked) = ((minute * 16).min(512) << 20, (minute.saturating_sub(40) * 8) << 20);
+            let mut page = Page::default();
+            page.read(&format!("sparkplug_picture_cache_bytes {kept}\n"));
+            let taken = kept + leaked;
+            let now = || Readings {
+                machine: Machine { available: (70 << 30) - taken, ..readings(&page).machine },
+                process: Process { anonymous: (400 << 20) + taken, ..Default::default() },
+                ..readings(&page)
+            };
+            assert_eq!(l.memory(now()).unexplained_bytes, Some(explained), "the process has it");
+            l.second(minute * 60 * SECOND, &now(), true);
+            let leak = l.leak();
+            if minute <= 40 {
+                assert!(leak.half_hour.is_none_or(|(bytes, _)| bytes == 0.0) && leak.since_first == Some(0.0), "minute {minute}: {leak:?}");
+            }
+        }
+        assert_eq!(l.leak().since_first, Some(34.0 * 8.0 * MIB), "what is no picture still counts");
     }
 
     #[test]
