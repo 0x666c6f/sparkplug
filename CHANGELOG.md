@@ -650,18 +650,6 @@ All notable changes to this project are documented in this file. The format is b
   decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 - With `--vision`, a long conversation that was read anew had every picture encoded again once its pictures took more than
   `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
-- With `--kv-pool`, `--queue-timeout` also holds for a request that waits for room in the pool. The engine had taken it out
-  of the queue by then, so it was never told and waited for as long as its client did.
-- With `--kv-pool`, a request that waits for room in the pool counts as one in the queue: in `/healthz`, in `queue_depth` and
-  `queue_wait_seconds` of `/metrics`, and on the live page. It counted as active, its wait was taken for the time its
-  prompt took, and the live page never named the pool as the reason of a queue.
-- With `--kv-pool`, an answer goes on to the last row that the pool has for it, as one does at the end of the context. It ended
-  as soon as the pool had no room for a whole window of drafts behind it: up to six tokens early with two drafts a step.
-- With `--kv-pool`, the pages that several conversations of one `prompt_cache_key` have in common count once in the half of the
-  pool that the key may keep. They counted once for each, so agents with the same long instructions lost what they had asked
-  to keep while they held much less than half.
-- With `--kv-pool`, a server that shuts down ends a request that waits for room in the pool at once, like those in the queue. It
-  went on to wait, and could still begin during the drain, only to be cut off at the end of `--shutdown-grace`.
 
 ## [0.1.0] - 2026-12-22
 
