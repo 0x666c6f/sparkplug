@@ -181,8 +181,7 @@ __global__ void __launch_bounds__(kNormThreads) k_vis_norm(SpkVisNormArgs a) {
  * The softmax runs with the largest score so far: where a tile has a larger one, the sums made before are scaled down to
  * it. The total of a tile's exponentials is made in pairs, then added to the total so far.
  *
- * Shared memory as in the products: what a warp reads with one instruction lies side by side, and what one of its
- * copies writes goes to different banks (`column`). */
+ * As in the products, what a warp reads with one instruction lies side by side. */
 constexpr uint32_t kQ = 128, kC = 64, kH = 128, kD = 32, kR = 32, kAttendThreads = 256;
 constexpr uint32_t kScoreSteps = kH / kD, kSteps = kScoreSteps + kC / kR;
 constexpr uint32_t kQTiles = kQ / 8u, kCTiles = kC / 8u, kHTiles = kH / 8u;
@@ -197,9 +196,6 @@ struct AttendStage {
   float top[kQ], total[kQ], fade[kQ];
 };
 static_assert(sizeof(AttendStage) == 83456, "the shared memory of an attention block");
-
-/* Where the tile `tile` of `tiles` has its four dimensions of group `at`. */
-__device__ __forceinline__ uint32_t column(uint32_t tile, uint32_t at, uint32_t tiles) { return (tile + at) % tiles; }
 
 __global__ void __launch_bounds__(kAttendThreads, 1) k_vis_attend(SpkVisAttendArgs a) {
   spk_pdl_entry();
@@ -218,9 +214,9 @@ __global__ void __launch_bounds__(kAttendThreads, 1) k_vis_attend(SpkVisAttendAr
       for (uint32_t i = tid; i < (kQ + kC) * (kD / 4u); i += kAttendThreads) {
         const uint32_t r = i / (kD / 4u), c = i % (kD / 4u), k = r - kQ;
         if (r < kQ) {
-          copy(b.score.q[c][r % 8u][column(r / 8u, c, kQTiles)], a.q, q0 + r, step * kD + c * 4u);
+          copy(b.score.q[c][r % 8u][r / 8u], a.q, q0 + r, step * kD + c * 4u);
         } else {
-          copy(b.score.k[c][k % 8u][column(k / 8u, c, kCTiles)], a.k, k0 + k, step * kD + c * 4u);
+          copy(b.score.k[c][k % 8u][k / 8u], a.k, k0 + k, step * kD + c * 4u);
         }
       }
     } else {
@@ -260,12 +256,11 @@ __global__ void __launch_bounds__(kAttendThreads, 1) k_vis_attend(SpkVisAttendAr
         const AttendStage::Buffer& b = s.buffer[step & 1u];
 #pragma unroll 1
         for (uint32_t c = 0; c < kD / 4u; c++) {
-          const uint32_t at_q = column(score_q, c, kQTiles), at_k = column(score_k, c, kCTiles);
           float4 q[8], k[8];
 #pragma unroll
           for (uint32_t i = 0; i < 8u; i++) {
-            q[i] = *(const float4*)b.score.q[c][i][at_q];
-            k[i] = *(const float4*)b.score.k[c][i][at_k];
+            q[i] = *(const float4*)b.score.q[c][i][score_q];
+            k[i] = *(const float4*)b.score.k[c][i][score_k];
           }
 #pragma unroll
           for (uint32_t i = 0; i < 8u; i++)

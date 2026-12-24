@@ -181,8 +181,8 @@ fn attention<B: VisionBackend>(b: &mut B, [rows, heads, hd]: [usize; 3], size: f
 
 #[test]
 fn attention_of_a_picture() {
-    // Tiles of 32 queries and 28 keys: less than one, one, one and a bit, many.
-    for shape in [[1, 2, 16], [4, 1, 8], [28, 2, 128], [29, 3, 24], [32, 2, 128], [33, 1, 128], [748, 2, 128]] {
+    // Tiles of 128 queries and 64 keys, 32 keys at a time: less than one, one, one and a bit, many.
+    for shape in [[1, 2, 16], [4, 1, 8], [32, 2, 128], [33, 3, 24], [64, 2, 128], [65, 1, 128], [128, 1, 128], [129, 2, 40], [748, 2, 128]] {
         // Scores of a few units, and of some hundred, as block 30 has them: the largest takes nearly all there.
         for size in [1.0f32, 17.0] {
             let (mut gpu, mut cpu) = (CudaBackend::new().unwrap(), ReferenceBackend::new());
