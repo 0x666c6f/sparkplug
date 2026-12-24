@@ -13,7 +13,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `clippy` | clippy over the workspace and its tests, with warnings as errors |
 | `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
-| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc, which it looks for where `build.rs` does: `NVCC`, then `CUDA_HOME` or `CUDA_PATH`, then `/usr/local/cuda`. Without nvcc it says what it leaves out |
+| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc, which it looks for where `build.rs` does: `NVCC`, then `CUDA_HOME` or `CUDA_PATH`, then `/usr/local/cuda`. Without nvcc it says what it leaves out. Then [the expert kernels on the CPU](#kernels-on-the-cpu), for which it needs g++ and rustc |
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
 | `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models |
 | `tools` | [what Python alone can test in seconds](#the-tools-stage): the files in `deploy/` and the fixtures of the tokenizer, the Kernel Lab, the prototypes of P4 and P5, `step_sim`, the eval harness, the drafter trainer's suites without NumPy or PyTorch, the scripts in `tools/`, `ci.sh` itself; and every row of the [ledger](../prod_bench/ledger.py) |
@@ -46,9 +46,13 @@ NumPy (`test_taps.py`, `test_convert_taps.py`, `test_dataset.py`, `test_trunk.py
 `test_model.py`, `test_rollout.py`, `test_train.py`, `test_eagle3_hass.py`): CI installs neither. Run them where both are
 installed with `python3 -m unittest discover -s tools/eagle3_hass_train`.
 
-`tools/p4_p5_proto/proto.py test` is in no stage either: it transpiles the kernels, compiles and links several builds of them
-with g++, and runs them in the emulator, each process allowed up to 10 minutes of CPU. `test_proto.py`, in `tools`, tests the script itself. Run it by hand after a change to a
-kernel that the prototypes translate ([P4_P5_SPECS.md](../../docs/P4_P5_SPECS.md)).
+## Kernels on the CPU
+
+`tools/p4_p5_proto/proto.py test --quick` is the last part of `kernels`: it transpiles the expert kernels of the crate and
+the prototypes of P4 and P5, compiles several builds of them with g++, and runs them in an emulator, bit for bit against
+each other ([P4_P5_SPECS.md](../../docs/P4_P5_SPECS.md)). `CARGO_BUILD_JOBS` processes run at a time. Without `--quick` the
+same tests are larger: run that by hand after a change to a kernel that the prototypes translate, and `proto.py mutants`
+after a change to the tests. `test_proto.py`, in `tools`, tests the script itself.
 
 ## Skipping is a failure
 

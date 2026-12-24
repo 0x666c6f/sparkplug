@@ -454,7 +454,8 @@ prompt would resume from what the pool has besides its slots.
   spill.
 - **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, two 32 MiB read buffers,
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
-  ([Measured](#measured-on-spark-a)).
+  ([Measured](#measured-on-spark-a)). The memory plan of `serve` and `doctor` has the buffers, 168 MiB with these sizes
+  (`SsdCacheConfig::buffer_bytes`, `sparkplug_memory_plan_bytes{part="ssd_cache"}`), and not the index.
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
   passes through until an adapter needs it. (2026-12-23: the dense models have none. With them `--ssd-cache` is
   not used, and the log says so.)

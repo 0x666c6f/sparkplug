@@ -728,18 +728,18 @@ def steady(o, result, server, collector):
 def memory(o, result, server, samples, first):
     """G-S1: "no growth of committed memory beyond the start-up plan"."""
     of = lambda page, kind: value(page, f'process_memory_bytes{{kind="{kind}"}}')  # noqa: E731
-    plan = {part: value(first, f'memory_plan_bytes{{part="{part}"}}') for part in ("weights", "slots", "checkpoints", "ram_tier", "scratch")}
+    plan = {part: value(first, f'memory_plan_bytes{{part="{part}"}}') for part in ("weights", "slots", "checkpoints", "ram_tier", "ssd_cache", "scratch")}
     half = samples[len(samples) // 2][1]
     last = samples[-1][1]
     peak = {kind: max(of(page, kind) for _, page in samples) - of(first, kind) for kind in ("committed", "anonymous")}
     late = of(last, "anonymous") - of(half, "anonymous")
     available = value(half, 'unified_memory_bytes{kind="available"}') - value(last, 'unified_memory_bytes{kind="available"}')
     result.facts["memory"] = {"plan": plan, "growth": peak, "anonymous_second_half": late, "available_second_half": -available}
-    # Everything is allocated before the first request. On a device that is all there is to it; the reference
-    # backend's memory is allocated as well, and its pages come when they are first written to.
+    # Everything is allocated before the first request. The pages of host memory come when they are first written to: on
+    # a device those of the SSD prefix cache's buffers, and with the reference backend all but the weights.
     grown = f"{mib(peak['committed'])} since the first request, {mib(COMMITTED_SLACK)} at most"
     result.check("committed memory", peak["committed"] <= COMMITTED_SLACK, grown)
-    planned = sum(plan[part] for part in ("slots", "checkpoints", "ram_tier", "scratch")) if o.reference else 0
+    planned = sum(plan[part] for part in ("slots", "checkpoints", "ram_tier", "ssd_cache", "scratch") if o.reference or part == "ssd_cache")
     limit = planned + COMMITTED_SLACK
     result.check("anonymous memory", peak["anonymous"] <= limit, f"{mib(peak['anonymous'])} since the first request, {mib(limit)} at most")
     if o.minutes >= 4 or not o.reference:

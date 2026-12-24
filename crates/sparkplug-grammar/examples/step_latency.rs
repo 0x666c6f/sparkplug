@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 const K: usize = 2;
 /// Streams, and the milliseconds of a step for them with two drafts: what the engine took on the
 /// device at eb5799b (docs/M2_NOTES.md: 112.8, 256 and 329 tokens per second for 1, 4 and 8 streams,
-/// at 2.1 tokens per step). Sixteen streams are two programs of eight.
+/// at 2.1 tokens per step). Sixteen streams count as two programs of eight, as they were at that commit.
 const STEPS: [(usize, f64); 4] = [(1, 18.8), (4, 33.0), (8, 51.0), (16, 102.0)];
 const ROUNDS: usize = 24;
 

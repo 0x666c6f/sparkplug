@@ -533,7 +533,7 @@ class Judging(Case):
 
     def memory(self, reference=True, minutes=30, committed=0, anonymous=0, late=0, available=0, without=None):
         """The verdicts on a server whose memory grew by so many MiB: to the peak, since the middle, and the machine's."""
-        plan = {"weights": 1000, "slots": 100, "checkpoints": 50, "ram_tier": 30, "scratch": 20}
+        plan = {"weights": 1000, "slots": 100, "checkpoints": 50, "ram_tier": 20, "ssd_cache": 10, "scratch": 20}
 
         def page(now, committed, anonymous, available):
             lines = {f'memory_plan_bytes{{part="{part}"}}': n for part, n in plan.items()}
@@ -550,10 +550,12 @@ class Judging(Case):
     def test_memory(self):
         well = {"committed memory": "ok", "anonymous memory": "ok", "anonymous memory, second half": "ok", "the machine": "note"}
         self.assertEqual(self.memory(), well)
-        # The reference backend touches the 200 MiB of its plan when they are first used; a device has them from the start.
+        # The reference backend touches the 200 MiB of its plan when they are first used; a device has them from the start,
+        # but for the 10 MiB of the SSD prefix cache's buffers.
         self.assertEqual(self.memory(anonymous=400), well)
         self.assertEqual(self.memory(anonymous=460)["anonymous memory"], "FAIL")
-        self.assertEqual(self.memory(anonymous=260, reference=False)["anonymous memory"], "FAIL")
+        self.assertEqual(self.memory(anonymous=266, reference=False)["anonymous memory"], "ok")
+        self.assertEqual(self.memory(anonymous=267, reference=False)["anonymous memory"], "FAIL")
         self.assertEqual(self.memory(committed=257)["committed memory"], "FAIL")
         self.assertEqual(self.memory(anonymous=70, late=65)["anonymous memory, second half"], "FAIL")
         # In a short soak of the reference backend everything is used for the first time.

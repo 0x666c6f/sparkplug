@@ -507,7 +507,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
-        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}",
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}{}",
         gib(payload),
         gib(load.device_bytes),
         gib(load.pinned_bytes),
@@ -520,6 +520,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         gib(ps.ring_bytes),
         gib(p.checkpoint_budget),
         if e.ram_tier > 0 { format!(" · RAM tier {:.3} GiB", gib(e.ram_tier)) } else { String::new() },
+        if plan.ssd_cache > 0 { format!(" · buffers of the SSD cache {:.3} GiB", gib(plan.ssd_cache)) } else { String::new() },
         if plan.on_demand > 0 { format!(" · in all {}", plan.sizes()) } else { String::new() },
     );
     let artifact_kind = (art.arch().name(), art.recipe().name().to_string());
@@ -582,7 +583,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
             "expert scales packed"
         );
     }
-    // Binding and the engine's own start; the step graphs of M2 are captured in this stage.
+    // Binding and the engine's own start, with the step graphs of `--precapture`; the others are captured when their shape first runs.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
     let ready_s = origin.elapsed().as_secs_f64();
     let engine = Arc::new(engine);

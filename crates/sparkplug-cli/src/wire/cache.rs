@@ -103,9 +103,23 @@ pub fn least_ram_tier(geometry: &StateGeometry) -> u64 {
 
 /// The least that `--ssd-cache-budget` takes, by the rule of `SsdPrefixCache::open`: one restore point.
 pub fn least_ssd_budget(geometry: &StateGeometry) -> u64 {
-    let (stride, checkpoint_bytes) = (geometry.checkpoint_grid, geometry.recurrent_bytes);
-    let layout = Layout { stride, strip_bytes: kv_bytes(geometry, stride as u64), checkpoint_bytes };
+    let layout = ssd_layout(geometry);
     layout.stored_bytes(Kind::Kv) + layout.stored_bytes(Kind::Checkpoint)
+}
+
+/// The host memory of the buffers that `--ssd-cache` takes for slots of this `geometry`: 0 without the flag, and where
+/// [`open_ssd`] leaves the cache out.
+pub fn ssd_buffers(e: &EngineArgs, geometry: &StateGeometry) -> u64 {
+    match e.ssd_cache.config() {
+        Some((_, cfg)) if geometry.recurrent_bytes > 0 => cfg.buffer_bytes(&ssd_layout(geometry)),
+        _ => 0,
+    }
+}
+
+/// The records of the SSD prefix cache for slots of this `geometry`.
+fn ssd_layout(geometry: &StateGeometry) -> Layout {
+    let stride = geometry.checkpoint_grid;
+    Layout { stride, strip_bytes: kv_bytes(geometry, stride as u64), checkpoint_bytes: geometry.recurrent_bytes }
 }
 
 /// KV rows and indexer keys of `tokens` tokens in all layers.

@@ -14,7 +14,7 @@
 - **Full-step CUDA Graphs & custom `sm_121a` kernels** — minimal host overhead in Rust (`sparkplug-core`, `sparkplug-cuda`), keeping decode bound by GB10 memory bandwidth.
 - **Exact speculative decoding** — MTP (`--mtp-k 0..=7`), adaptive `--k-policy auto`, and optional `--drafter hybrid` (zero-KL: identical output tokens at `T = 0`).
 - **Continuous batching & prefix cache** — up to 16 concurrent slots (`--max-concurrency`), in-memory KV checkpoints, optional RAM tier (`--ram-tier`) and SSD prefix cache (`--ssd-cache-*`).
-- **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls, structured output), `/v1/completions`, `/v1/responses`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/metrics` (Prometheus), and `/openapi.json`.
+- **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls, structured output), `/v1/completions`, `/v1/responses`, Anthropic's `/v1/messages`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/metrics` (Prometheus), and `/openapi.json`.
 - **Built-in diagnostics & observability** — `sparkplug doctor` preflight checks, Prometheus metrics, OTLP traces (`--otlp-endpoint`), and production self-check guards (`--self-check`).
 - **Zero-dependency Python SDK** — stdlib-only `sparkplug-client` (Python ≥ 3.10) under `sdk/python`.
 
@@ -232,7 +232,7 @@ Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`).
 | `--served-model-name` | `SPARKPLUG_SERVED_MODEL_NAME` | `nemochonk-nano` | Model ID(s) advertised on `/v1/models` |
 | `--api-key` | `SPARKPLUG_API_KEY` | — | Require Bearer authentication |
 | `--backend` | `SPARKPLUG_BACKEND` | `auto` | Execution backend: `auto`, `cuda`, `reference`, or `shadow`, which runs both and compares them |
-| `--max-context` | `SPARKPLUG_MAX_CONTEXT` | `131072` | Context window of each slot in tokens (64 to 524,288, a multiple of 64) |
+| `--max-context` | `SPARKPLUG_MAX_CONTEXT` | `131072` | Context window of each slot in tokens, 64 or more; taken down to the model's (524,288 at most) and to a multiple of 64 |
 | `--max-concurrency` | `SPARKPLUG_MAX_CONCURRENCY` | `8` | Concurrent active requests (`1..=16`) |
 | `--mtp-k` | `SPARKPLUG_MTP_K` | `2` | MTP draft depth (`0..=7`; `0` disables speculative decoding) |
 | `--k-policy` | `SPARKPLUG_K_POLICY` | `auto` (`serve`) / `fixed` (`run`, `bench`) | Adaptive (`auto`) or fixed draft count per step |
@@ -261,6 +261,7 @@ An EAGLE-3 drafter learns from what the model computes in a prefill. For each li
 | `POST /v1/chat/completions` | OpenAI Chat Completions (SSE streaming, tools, reasoning) |
 | `POST /v1/completions` | OpenAI legacy text completions |
 | `POST /v1/responses` | OpenAI Responses API |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic Messages API, for Claude Code and the Anthropic SDKs |
 | `GET /v1/models`, `GET /v1/models/{id}` | List or inspect served models |
 | `POST /tokenize`, `POST /detokenize` | Tokenizer utilities |
 | `POST /selfcheck` | Run the self-check now (`404` where the server has no known answers) |

@@ -76,7 +76,8 @@ at `top_k` 20, `top_p` 0.8 and `min_p` 0.02 together `[MEASURED-CPU: tests/candi
 - **A stop token is a token like any other:** allowed where the text is complete, and else drawn again. So are
   the control tokens of a chat format, which divide an answer into reasoning, text and calls.
 - **`ignore_eos` excludes a grammar.** An answer under one is over when it is complete, and there would be nothing
-  left to allow. The engine refuses the two together, and so does the server, with 400.
+  left to allow. The engine refuses the two together, and so does the server, with 400. (2026-12-24: a prompt that the
+  engine says itself, for `echo` with `logprobs`, is no grammar: behind it anything may come, so `ignore_eos` goes with it.)
 - **No allowed token** at a position that is reached ends the request with an error. It never becomes a
   token, and never `stop`. It is the error of that request: the engine and the other requests go on. The server
   answers 400, since it is what the request asked for that the model cannot say.

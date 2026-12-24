@@ -65,7 +65,7 @@ pub enum BackendChoice {
     Reference,
     Cuda,
     /// Every launch on CUDA and on the reference backend over the same memory, each output held
-    /// to its tolerance (CUDA_KERNELS.md §6.1). Slow; needs `--residency registered`.
+    /// to its tolerance (CUDA_KERNELS.md §6.1). Slow; the residency is `registered`, whether that is said or `auto`.
     Shadow,
 }
 
@@ -104,7 +104,7 @@ pub struct EngineArgs {
     /// Runtime profile (ADR-011). Not the kernel profiler: that is `bench --suite kernels`.
     #[arg(long = "profile", env = "SPARKPLUG_PROFILE", default_value = "auto", value_name = "PROFILE")]
     pub runtime_profile: ProfileChoice,
-    /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
+    /// Tokens per slot, N ≥ 64; taken down to what the model has, 524,288 at most, and to a multiple of 64.
     #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072, value_parser = clap::value_parser!(u32).range(64..))]
     pub max_context: u32,
     /// Default K (draft tokens per step), the most of them where `--k-policy` is `auto`; 0 is exact

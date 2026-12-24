@@ -424,6 +424,7 @@ fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, chunk: u64) -
 /// the slots how much of each is KV that comes later.
 fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64) -> String {
     let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
+    let ssd_cache = if plan.ssd_cache > 0 { format!(", buffers of the SSD cache {}", size(plan.ssd_cache)) } else { String::new() };
     let (at_start, on_demand) = match plan.on_demand {
         0 => (String::new(), String::new()),
         late => (
@@ -432,7 +433,7 @@ fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64
         ),
     };
     format!(
-        "{} needed{at_start} (weights {}, {slots} slots of {max_context} tokens {}{on_demand}, checkpoints {}{ram_tier}, scratch {}) and {} to stay free, {} available",
+        "{} needed{at_start} (weights {}, {slots} slots of {max_context} tokens {}{on_demand}, checkpoints {}{ram_tier}{ssd_cache}, scratch {}) and {} to stay free, {} available",
         size(plan.committed()),
         size(plan.weights),
         size(plan.slots),
@@ -472,7 +473,7 @@ fn memory_in(machine: &Machine, a: &ServeArgs, m: Option<&Model>, chunk: u64) ->
     let data = json!({
         "needed_bytes": needed, "available_bytes": available, "total_bytes": info.total, "slots": slots, "max_context": m.max_context,
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
-        "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
+        "ram_tier_bytes": plan.ram_tier, "ssd_cache_bytes": plan.ssd_cache, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
         "reserved_bytes": reserved, "committed_bytes": needed, "on_demand_kv": plan.on_demand > 0,
         "kv_on_demand_bytes": plan.on_demand, "kv_committed_bytes": 0,
         "overcommit_bytes": plan.overcommit(info.total, available, spare).map_or(0, |over| over.beyond),
@@ -842,11 +843,31 @@ mod tests {
         }
     }
 
+    /// The buffers of the SSD prefix cache are the host's: no backend allocates them, so the test above says nothing of
+    /// them. `sparkplug-ssd-cache` holds their size against an open cache.
+    #[test]
+    fn the_plan_has_the_buffers_of_the_ssd_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let plan = |flags: &[&str]| {
+            let (a, m) = tiny(dir.path(), flags);
+            plan_in(&m, &a, 8, m.max_context, memory::DEMAND_CHUNK)
+        };
+        let (without, with) = (plan(&[]), plan(&["--ssd-cache", cache.to_str().unwrap()]));
+        assert_eq!((without.ssd_cache, Plan { ssd_cache: 0, ..with }), (0, without), "and nothing else of the plan changes");
+        // Three chunks to write and two buffers to read into, of 32 MiB each, and 8 MiB of staging.
+        assert_eq!((size(with.ssd_cache), with.total()), ("168.0 MiB".into(), without.total() + with.ssd_cache));
+        let said = needs(&with, 8, 4096, 0, GIB);
+        assert!(said.contains(", buffers of the SSD cache 168.0 MiB, scratch "), "{said}");
+        assert!(!needs(&without, 8, 4096, 0, GIB).contains("SSD"));
+    }
+
     /// With `--on-demand-kv` the check names what is reserved and what the start takes, and holds the start to the
     /// latter alone.
     #[test]
     fn memory_on_demand_is_named_as_reserved_and_as_taken() {
-        let whole = Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 0, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false };
+        let whole =
+            Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 0, checkpoints: 4 * GIB, ram_tier: 0, ssd_cache: 0, scratch: GIB, comes_with_use: false };
         assert_eq!(
             needs(&whole, 8, 131_072, 2 * GIB, 100 * GIB),
             "60.00 GiB needed (weights 30.00 GiB, 8 slots of 131072 tokens 25.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB to stay free, \

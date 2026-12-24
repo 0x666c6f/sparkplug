@@ -409,6 +409,7 @@ int main(int argc, char** argv) {
     if (!quick) parts.push_back([] { routes_outside(70); });
   } else if (quick) {
     for (uint32_t rows : {1u, 3u, kWide}) parts.push_back([=] { windows(0, rows, 6); });
+    parts.push_back([] { routes_outside(3); });
   } else {
     for (uint32_t kind = 0; kind < 3; kind++)
       for (uint32_t rows : {1u, 2u, 3u, 4u, 8u, kSteps, kWide, 24u}) parts.push_back([=] { windows(kind, rows, 10); });

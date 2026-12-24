@@ -1469,7 +1469,8 @@ impl Runner {
     /// fault. Asks nothing of the pool or the backend, either of which may be what broke.
     fn end_failed(&self, sh: &Shared, a: &Active, e: &EngineError, refused: bool) {
         a.state(sh, RequestState::Finalizing);
-        sh.tel.finish_request(self.record(sh, a, Ending::Failed));
+        let ending = if refused { Ending::Rejected } else { Ending::Failed };
+        sh.tel.finish_request(self.record(sh, a, ending));
         sh.stat(|s| {
             s.generated_tokens += a.emitted.len() as u64;
             s.failed += 1;

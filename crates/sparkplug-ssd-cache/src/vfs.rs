@@ -101,10 +101,15 @@ pub struct AlignedBuf {
 impl AlignedBuf {
     /// `len` zero bytes, block-aligned. Allocated once; the store never grows one.
     pub fn new(len: usize) -> AlignedBuf {
-        let raw = vec![0u8; len + BLOCK as usize];
+        let raw = vec![0u8; AlignedBuf::allocation(len as u64) as usize];
         let start = raw.as_ptr().align_offset(BLOCK as usize);
         assert!(start < BLOCK as usize, "a byte buffer can always be aligned to a block");
         AlignedBuf { raw, start, len }
+    }
+
+    /// What a buffer of `len` bytes takes.
+    pub(crate) fn allocation(len: u64) -> u64 {
+        len + BLOCK
     }
 
     pub fn len(&self) -> usize {

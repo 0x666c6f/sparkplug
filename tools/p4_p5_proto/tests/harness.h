@@ -92,7 +92,9 @@ struct Groups {
   Memory mem;
   Groups(std::vector<Route> r, uint32_t n_experts, uint32_t rows, uint32_t top_k);
   uint32_t slot_of(size_t entry) const { return routes[entry].token * top_k + routes[entry].slot; }
-  void too_many() const { *mem.as<int32_t>() = INT32_MAX; } /* it says so many groups; those past the last are garbage, with a count below zero */
+  /* The record says there are more groups than there are. Those past the last are garbage: the first of them names an
+   * expert there is, with a count below zero, and behind the last route is one that a kernel would take. */
+  void too_many() const;
 };
 
 /* Every row draws between `least` and `most` experts of the first `pool`, no more than top_k; they take its first

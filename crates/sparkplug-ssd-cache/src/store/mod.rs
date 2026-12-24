@@ -137,6 +137,23 @@ impl std::fmt::Debug for SsdCacheConfig {
     }
 }
 
+impl SsdCacheConfig {
+    /// Host memory of the buffers that a store of these sizes and the pool before it hold from the open on: the
+    /// chunks, the two read buffers of a restore and the staging of KV strips. The system gives their pages when they
+    /// are first written to. The index is not in it: that has the size of what is on the drive.
+    pub fn buffer_bytes(&self, layout: &Layout) -> u64 {
+        let (chunk, read_buffer) = Sizes::buffers(self, layout);
+        let (chunk, read_buffer) = (AlignedBuf::allocation(chunk), AlignedBuf::allocation(read_buffer));
+        let staging = staging_strips(self.staging_bytes, layout.strip_bytes).saturating_mul(layout.strip_bytes);
+        chunk.saturating_mul(self.chunks as u64).saturating_add(read_buffer.saturating_mul(2)).saturating_add(staging)
+    }
+}
+
+/// The KV strips of `strip_bytes` that a staging buffer of `bytes` has room for: one at least.
+pub(crate) fn staging_strips(bytes: u64, strip_bytes: u64) -> u64 {
+    (bytes / strip_bytes.max(1)).max(1)
+}
+
 /// The configuration with every size made to fit the namespace's records.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sizes {
@@ -150,8 +167,13 @@ pub(crate) struct Sizes {
 }
 
 impl Sizes {
+    /// The bytes of a chunk and of a read buffer: each holds at least the largest record.
+    fn buffers(cfg: &SsdCacheConfig, layout: &Layout) -> (u64, u64) {
+        let fit = |bytes: u64| align_up(bytes, BLOCK).max(layout.max_stored_bytes());
+        (fit(cfg.chunk_bytes), fit(cfg.read_buffer_bytes))
+    }
+
     fn resolve(cfg: &SsdCacheConfig, layout: &Layout) -> Result<Sizes, SsdCacheError> {
-        let record = layout.max_stored_bytes();
         if cfg.chunks == 0 || cfg.hash_threads == 0 {
             return Err(SsdCacheError::Config("at least one chunk and one hash thread are needed".into()));
         }
@@ -160,7 +182,7 @@ impl Sizes {
         if cfg.budget_bytes < floor {
             return Err(SsdCacheError::Config(format!("a budget of {} B cannot hold one restore point ({floor} B)", cfg.budget_bytes)));
         }
-        let chunk = align_up(cfg.chunk_bytes, BLOCK).max(record);
+        let (chunk, read_buffer) = Sizes::buffers(cfg, layout);
         // What the manifest has in hand at least when it is to record deletions. Without any it holds nothing for them.
         let in_hand = match cfg.manifest_slack_bytes / 4 {
             0 => usize::MAX,
@@ -171,7 +193,7 @@ impl Sizes {
             min_free: cfg.min_free_bytes,
             segment: align_up(cfg.segment_bytes, BLOCK).max(chunk),
             chunk,
-            read_buffer: align_up(cfg.read_buffer_bytes, BLOCK).max(record),
+            read_buffer,
             manifest_slack: cfg.manifest_slack_bytes,
             del_frame: cfg.deletions_per_frame.min(in_hand).max(1),
         })

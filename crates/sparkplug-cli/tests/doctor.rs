@@ -43,7 +43,7 @@ fn a_setup_that_works_passes_every_check() {
     assert_eq!((a["status"].as_str(), a["data"]["arch"].as_str()), (Some("ok"), Some("tiny_fixture")));
     assert_eq!(check(&v, "driver")["status"], "skipped", "the reference backend needs none");
     let m = &check(&v, "memory")["data"];
-    let parts = ["weights_bytes", "slots_bytes", "checkpoints_bytes", "ram_tier_bytes", "scratch_bytes"].map(|p| m[p].as_u64().unwrap());
+    let parts = ["weights_bytes", "slots_bytes", "checkpoints_bytes", "ram_tier_bytes", "ssd_cache_bytes", "scratch_bytes"].map(|p| m[p].as_u64().unwrap());
     assert_eq!(m["needed_bytes"].as_u64(), Some(parts.iter().sum()));
     // The same as text: a line per check, then the verdict.
     let o = run(&["doctor", artifact, "--port", "0"]);

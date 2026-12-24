@@ -128,7 +128,8 @@ pub enum Ending {
     Cancelled = 2,
     #[default]
     Failed = 3,
-    /// Not taken: the queue was full, or the engine had begun to stop.
+    /// Not taken: the queue was full, or the engine had begun to stop. Or given up without a fault: there was no
+    /// memory left for it, or its constraint allowed no token.
     Rejected = 4,
 }
 
@@ -223,7 +224,7 @@ pub struct RequestRecord {
     /// The runtime profile of the engine that served it (ADR-011).
     pub runtime_profile: ResolvedProfile,
     pub k_requested: u8,
-    /// The largest K any of its steps ran with (the MTP policy turns K off above B = 2).
+    /// The largest K any of its steps ran with (fewer than asked for where that pays, or where the program has no more rows).
     pub k_effective_max: u8,
     /// The largest batch any of its decode steps ran in.
     pub max_batch: u32,

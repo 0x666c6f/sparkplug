@@ -1140,7 +1140,8 @@ impl Plan {
     }
 
     /// Exchanges of a step that no reordering of a rank's own work can hide: the last one of
-    /// every block, the head merge, and three of the five of a draft step.
+    /// every block, the mixer's in a block with a dense FFN, the head merge, and three of the
+    /// five of a draft step.
     pub fn hard_exchanges(&self, shape: &StepShape) -> usize {
         self.exchange_points(shape).iter().filter(|p| !self.hideable(p)).count()
     }

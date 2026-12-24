@@ -67,7 +67,8 @@ fn serve_logs_its_start_stage_by_stage_and_exports_it() {
     // What the server's memory is to be held against, later on.
     let planned = |part: &str| metric(&metrics, &format!("sparkplug_memory_plan_bytes{{part=\"{part}\"}}")).unwrap_or_else(|| panic!("no {part}"));
     assert_eq!(planned("weights"), weights);
-    assert!(planned("slots") > 0.0 && planned("checkpoints") >= (64 << 20) as f64 && planned("scratch") > 0.0 && planned("ram_tier") == 0.0, "{metrics}");
+    assert!(planned("slots") > 0.0 && planned("checkpoints") >= (64 << 20) as f64 && planned("scratch") > 0.0, "{metrics}");
+    assert_eq!((planned("ram_tier"), planned("ssd_cache")), (0.0, 0.0), "{metrics}");
     for own in ["committed", "anonymous", "file"] {
         let series = format!("sparkplug_process_memory_bytes{{kind=\"{own}\"}}");
         assert!(metric(&metrics, &series).is_some_and(|bytes| bytes > 0.0), "no {series} in\n{metrics}");

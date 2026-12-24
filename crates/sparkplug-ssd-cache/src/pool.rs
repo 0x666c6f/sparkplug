@@ -46,7 +46,7 @@ use sparkplug_core::state::{CachePolicy, CacheRetention, CheckpointKind, Outcome
 
 use crate::format::strip_start;
 use crate::key::{chain, child_key};
-use crate::store::{add, set, WeakSsdPrefixCache};
+use crate::store::{add, set, staging_strips, WeakSsdPrefixCache};
 use crate::{
     Chunk, Key, Kind, Layout, Namespace, NamespaceBuilder, OpenReport, Receipt, Restore, RestoreError, RestoreSink, SpillTxn, SsdCacheConfig, SsdCacheError,
     SsdPrefixCache, Stats,
@@ -952,7 +952,7 @@ impl Staging {
     fn new(g: &StateGeometry, bytes: u64) -> Staging {
         let (stride, layers, row_bytes, key_bytes) = (g.checkpoint_grid as usize, g.kv_layers as usize, g.kv_row_bytes as usize, g.index_key_bytes as usize);
         let strip = layers * stride * (row_bytes + key_bytes);
-        let capacity = (bytes as usize / strip.max(1)).max(1);
+        let capacity = staging_strips(bytes, strip as u64) as usize;
         Staging { bytes: vec![0; capacity * strip], capacity, stride, layers, row_bytes, key_bytes }
     }
 

@@ -373,7 +373,7 @@ fn t10_the_live_totals_are_those_of_the_records() {
         let n = running.len();
         running.into_iter().for_each(|g| drop(g.collect_blocking()));
         let records: Vec<_> = (0..n).map(|_| records.recv_timeout(Duration::from_secs(20)).unwrap()).collect();
-        assert_eq!(records.iter().filter(|r| r.finish == "failed" && r.completion_tokens == 5).count(), 4, "{records:?}");
+        assert_eq!(records.iter().filter(|r| r.finish == "rejected" && r.completion_tokens == 5).count(), 4, "{records:?}");
         assert_eq!(records.iter().filter(|r| r.finish == "cancelled" && r.completion_tokens > 0).count(), 4);
         let of = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
         let tokens = records.iter().map(|r| r.completion_tokens as u64).sum::<u64>();

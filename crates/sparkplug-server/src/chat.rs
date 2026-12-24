@@ -152,7 +152,7 @@ pub(crate) struct Turn {
     pub cut: Option<Cut>,
     /// Every token of the budget comes and counts, though the answer be over (`ignore_eos`).
     to_the_end: bool,
-    /// The answer is held to a format, or to the parameters of its tools.
+    /// The answer is held to a format, or to the names or the parameters of its tools.
     held: bool,
     /// The answer so far, in the order it was generated.
     pub items: Vec<Item>,

@@ -2,8 +2,8 @@
 //!
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
 //! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
-//! each in its own slot. The engine works in rounds: one prefill pass for a prompt that is not read
-//! yet, or a few short ones, and then one step for every stream, up to `step_batch` of them to a
+//! each in its own slot. The engine works in rounds: at most one prefill pass, over one or more of the
+//! prompts that are not read yet, and then one step for every stream, up to `step_batch` of them to a
 //! step program — multi-slot continuous batching (ADR-003 revised). There is no lock around the
 //! model.
 mod admit;

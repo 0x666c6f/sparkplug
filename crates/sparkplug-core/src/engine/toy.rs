@@ -354,6 +354,13 @@ fn held(e: &Engine) -> (u64, u64) {
     (st.kv_on_demand_reserved_bytes, st.kv_on_demand_mapped_bytes)
 }
 
+/// How the requests ended, by their spans, in the order of the ends.
+fn endings(e: &Engine) -> Vec<Ending> {
+    let mut spans = vec![];
+    assert_eq!(e.telemetry().ring.read_from(&mut 0, &mut spans), 0, "the ring holds them all");
+    spans.iter().filter(|s| s.kind == SpanKind::Finished).map(|s| Ending::from_code(s.args[0])).collect()
+}
+
 /// Whether a request ended because its slot found no memory, and with a message that says so.
 fn starved(ev: &[Event]) -> bool {
     matches!(ev.last(), Some(Event::Failed(EngineError::OutOfMemory(why))) if why.contains("no memory left") && why.contains("retry later"))
@@ -397,6 +404,7 @@ fn a_prompt_that_finds_no_memory_fails_alone() {
     let (st, mem) = (e.stats(), memory.stats());
     assert_eq!((at_rest(&e), st.out_of_memory, st.numeric_faults), (Health::Ready, 1, 0));
     assert_eq!((st.failed, st.refused), (1, 1), "no fault ended it");
+    assert_eq!(endings(&e), [Ending::Rejected], "nor do its spans say so");
     assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 2 * CHUNK, "{mem:?}");
     // The four passes that found memory are a cache like any other, and the first to give it back.
     let ev = e.submit(GenerateRequest::greedy(vec![1], 12)).unwrap().collect_blocking();
@@ -441,4 +449,73 @@ fn a_request_that_outgrows_the_memory_leaves_its_neighbour_alone() {
     let ev = e.submit(GenerateRequest::greedy(vec![20], 5)).unwrap().collect_blocking();
     assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((21..26).collect(), Some(FinishReason::Length)));
     assert_eq!((at_rest(&e), e.stats().out_of_memory), (Health::Ready, 1));
+}
+
+/// Clients that come and leave at any moment, for two slots that have memory for little more than one of them. Whoever
+/// stays hears what the model says, or that there is no memory, and nobody else notices; every request is counted
+/// once, as what it was; and in the end one that needs a whole slot finds the memory for it.
+#[test]
+fn requests_that_leave_or_starve_change_nothing_for_the_others() {
+    const CLIENTS: u32 = 6;
+    const ROUNDS: u32 = 60;
+    let (_opens, gate, memory, e) = on_demand(9, 2, "K14");
+    gate.open();
+    let told = std::sync::Mutex::new([0u64; 3]);
+    std::thread::scope(|s| {
+        for client in 0..CLIENTS {
+            let (e, told) = (&e, &told);
+            s.spawn(move || {
+                for round in 0..ROUNDS {
+                    let dice = (client * ROUNDS + round).wrapping_mul(2_654_435_769);
+                    let (last, n) = (1 + dice % 40, 1 + (dice >> 8) % 20);
+                    let prompt = (0..(dice >> 16) % 220).map(|i| 1 + (i + client) % 50).chain([last]).collect();
+                    let whole: Vec<TokenId> = (last + 1..=last + n).collect();
+                    let mut g = e.submit(GenerateRequest::greedy(prompt, n)).unwrap();
+                    let mut ev = vec![];
+                    let leaves = match round % 5 {
+                        1 => {
+                            drop(g);
+                            continue;
+                        }
+                        2 => true,
+                        3 => {
+                            ev.extend(g.next_blocking());
+                            ev.extend(g.next_blocking());
+                            true
+                        }
+                        _ => false,
+                    };
+                    if leaves {
+                        g.cancel();
+                    }
+                    ev.extend(std::iter::from_fn(|| g.next_blocking()));
+                    let (said, what) = (emitted_tokens(&ev), format!("client {client}, round {round}"));
+                    let how = match finish_reason(&ev) {
+                        Some(FinishReason::Length) => 0,
+                        Some(FinishReason::Cancelled) if leaves => 1,
+                        None if starved(&ev) => 2,
+                        _ => panic!("{what}: {ev:?}"),
+                    };
+                    assert!(if how == 0 { said == whole } else { whole.starts_with(&said) }, "{what}: {said:?}");
+                    told.lock().unwrap()[how] += 1;
+                }
+            });
+        }
+    });
+    // Those that are dropped may still run.
+    let waited = Instant::now();
+    while (e.stats().active, e.stats().queued) != (0, 0) && waited.elapsed() < Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
+    let (st, [whole, left, starved_ones]) = (e.stats(), told.into_inner().unwrap());
+    assert!(whole > 10 && left > 10 && starved_ones > 10, "{whole} said it all, {left} left, {starved_ones} found no memory");
+    assert_eq!((st.submitted, st.completed + st.cancelled + st.failed), ((CLIENTS * ROUNDS) as u64, (CLIENTS * ROUNDS) as u64), "{st:?}");
+    assert!(st.completed >= whole && st.cancelled >= left && st.failed >= starved_ones, "{st:?}");
+    assert_eq!((st.failed, st.failed), (st.refused, st.out_of_memory), "no fault ended any");
+    let ended = endings(&e);
+    let of = |how: Ending| ended.iter().filter(|e| **e == how).count() as u64;
+    assert_eq!([Ending::Length, Ending::Cancelled, Ending::Rejected].map(of), [st.completed, st.cancelled, st.failed]);
+    assert_eq!((at_rest(&e), held(&e).1), (Health::Ready, memory.stats().committed_bytes));
+    let ev = e.submit(GenerateRequest::greedy(vec![1; 240], 10)).unwrap().collect_blocking();
+    assert_eq!(emitted_tokens(&ev), (2..12).collect::<Vec<_>>());
 }
