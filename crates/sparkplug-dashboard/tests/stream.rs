@@ -14,7 +14,7 @@ const URI: &str = "/v1/telemetry/stream";
 const ROOM: usize = 16 << 10;
 
 fn access(viewers: usize) -> Access {
-    Access { key: None, viewers }
+    Access { viewers, ..Access::default() }
 }
 
 #[tokio::test(start_paused = true)]

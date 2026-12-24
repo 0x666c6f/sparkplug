@@ -777,6 +777,35 @@ fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
     assert!(grown.abs() < 64 << 10, "{grown} B in 15 simulated minutes");
 }
 
+/// Somebody opens the page when the server has run for an hour: they get no more than whoever came after half of it, and nothing
+/// of that hour is missing in its totals and in its minutes.
+#[test]
+fn whoever_comes_after_an_hour_sees_the_hour_and_gets_no_more_than_others() {
+    let mut b = Bench::new();
+    let mut work = busy(16);
+    let pages = |b: &Bench| [serde_json::to_string(&b.s.snapshot()).unwrap(), b.s.past(Resolution::Second).json(), b.s.past(Resolution::Minute).json()];
+    b.run(1_800, SECOND, &mut work);
+    let early = pages(&b).map(|page| page.len());
+    b.run(1_800, SECOND, &mut work);
+    let late = pages(&b);
+    let sizes = late.each_ref().map(String::len);
+    println!("B of a snapshot, ten minutes by the second and the time by the minute: {early:?} after half an hour, {sizes:?} after an hour");
+    // The minutes are still filling up: a day has room.
+    assert!((0..2).all(|i| sizes[i] < early[i] * 11 / 10) && sizes[2] < 3 * early[2], "{early:?} {sizes:?}");
+    let read = |page: &str| serde_json::from_str::<serde_json::Value>(page).unwrap();
+    let [snapshot, seconds, minutes] = late.each_ref().map(|page| read(page));
+    assert_eq!(snapshot["recent"].as_array().unwrap().len(), 256);
+    let written = snapshot["frame"]["decode"]["tokens_total"].as_u64().unwrap();
+    // What the last step wrote may not be read yet.
+    assert!(written <= b.fake.written && written + 32 >= b.fake.written, "{written} of {}", b.fake.written);
+    let rates = |page: &serde_json::Value| page["columns"]["decode_tokens_per_s"].as_array().unwrap().iter().map(|v| v.as_f64()).collect::<Vec<_>>();
+    // Each of them is known. In a second in which only prompts were read the rate is 0.
+    for (rates, all) in [(rates(&seconds), 600), (rates(&minutes), 60)] {
+        let known: Vec<f64> = rates.into_iter().flatten().collect();
+        assert!(known.len() == all && known.iter().filter(|rate| **rate > 0.0).count() * 100 > 98 * all, "{known:?}");
+    }
+}
+
 /// The sampler of a running engine, without the thread: a tick when the test asks for one.
 struct Watching {
     s: Sampler,

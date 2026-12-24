@@ -117,6 +117,14 @@ pub struct ServeArgs {
     /// (OTLP over HTTP with JSON, port 4318). A collector that is slow or gone does not slow serving.
     #[arg(long, env = "SPARKPLUG_OTLP_ENDPOINT", value_name = "ADDR", conflicts_with = "no_telemetry")]
     pub otlp_endpoint: Option<sparkplug_otlp::Endpoint>,
+    /// Serve a live page at /dashboard with the speed of the server, its pauses and their causes, its requests and
+    /// its memory. It answers only to this machine; with --api-key its numbers need the key.
+    #[arg(long, env = "SPARKPLUG_DASHBOARD", value_parser = boolean())]
+    pub dashboard: bool,
+    /// Let other machines see the page of --dashboard, as far as --host lets them reach the server. The page then
+    /// goes over the network as it is, without encryption; use it with --api-key.
+    #[arg(long, env = "SPARKPLUG_DASHBOARD_ALLOW_OTHER_MACHINES", value_parser = boolean())]
+    pub dashboard_allow_other_machines: bool,
     #[command(flatten)]
     pub guard: guard::GuardArgs,
     #[command(flatten)]

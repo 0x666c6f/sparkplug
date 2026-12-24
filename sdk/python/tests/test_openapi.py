@@ -225,6 +225,12 @@ def variations(pointer: str) -> Iterator[Any]:
             yield from ({**whole, name: value} for value in variations(member))
 
 
+def ids_of(calls: Any) -> List[str]:
+    """The ids of the calls that need a result, each of them once."""
+    ids = [call.get("id") for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+    return list(dict.fromkeys(id for id in ids if isinstance(id, str) and id))
+
+
 def in_place(items: Dict[str, Any], value: Any) -> List[Any]:
     """A list with an item, and with what has to be around that one for the list to make sense."""
     kind = items.get("$ref", "").removeprefix("#/components/schemas/")
@@ -232,16 +238,25 @@ def in_place(items: Dict[str, Any], value: Any) -> List[Any]:
         if value.get("role") == "tool":
             return [USER, {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "x", "arguments": "{}"}}]}, value]
         if value.get("role") == "assistant":
-            return [USER, value] if value.get("prefix") is True else [USER, value, USER]
+            if value.get("prefix") is True:
+                return [USER, value]
+            results = [{"role": "tool", "tool_call_id": id, "content": "x"} for id in ids_of(value.get("tool_calls"))]
+            return [USER, value, *results, USER]
     if kind == "InputItem" and isinstance(value, dict):
+        if value.get("type") == "function_call_output" and value.get("call_id") is None:
+            return [USER, value]  # It names its function, and the call is not there.
         if value.get("type") == "function_call_output":
             return [USER, {"type": "function_call", "call_id": "x", "name": "x", "arguments": "{}"}, value]
+        if value.get("type") == "function_call":
+            return [USER, value, {"type": "function_call_output", "call_id": value.get("call_id"), "output": "x"}, USER]
         return [USER, value, USER]
     if kind == "MessagesMessage" and isinstance(value, dict):
         content = value.get("content")
         if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content):
             return [USER, {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "x", "input": {}}]}, value]
-        return [USER, value, USER]
+        calls = [block for block in content if isinstance(block, dict) and block.get("type") == "tool_use"] if isinstance(content, list) else []
+        results = [{"type": "tool_result", "tool_use_id": id, "content": "x"} for id in ids_of(calls)]
+        return [USER, value, {"role": "user", "content": results} if results else USER]
     return [value]
 
 
@@ -292,6 +307,7 @@ EFFORTS = {
 # Rules about several fields at once, which the file has in words only: what the server says to who breaks one.
 RULES = (
     "Duplicate tool call id",
+    "`tool_use` ids must be unique",
     "names the function .* which is not in `tools`",
     "continue_final_message=True requires final message to be an assistant",
     "`thinking.budget_tokens` must be less than `max_tokens`",
@@ -543,6 +559,8 @@ class Replies(unittest.TestCase):
         self.both_ways(tiny, COMPLETIONS, {"prompt": ["x", [1, 2]], **SHORT, "n": 2, "echo": True})
         self.both_ways(tiny, COMPLETIONS, {"prompt": "xyz", **LONG, "max_tokens": 0, "echo": True, "logprobs": 1})
         tiny.ask(CHAT, {"messages": [USER], **LONG, "max_tokens": 3, "stream": True})
+        # The context is over before the budget.
+        self.both_ways(tiny, MESSAGES, {"messages": [{"role": "user", "content": "x" * 4000}], **LONG, "max_tokens": 4096})
 
     def echoes(self) -> None:
         """A response repeats its request."""

@@ -1054,10 +1054,11 @@ async fn a_request_that_is_not_one_is_refused_in_the_words_of_the_api() {
             assert_eq!(invalid(&rig, COUNT, &body(with(&tools, fields.clone()))).await, says, "{fields}");
         }
     }
-    // A result for a call that was not made: the chat's rule.
-    let messages = after(json!([{"type": "tool_result", "tool_use_id": "zzzzzzzzz", "content": "x"}]));
+    // A result for a call that was not made: the chat's rule, in Anthropic's words.
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": "x"});
+    let messages = after(json!([result("a1B2c3D4e"), result("zzzzzzzzz")]));
     let says = invalid(&rig, PATH, &message(json!({"messages": messages, "tools": [weather()]}))).await;
-    assert_eq!(says, "Unexpected tool call id in tool results");
+    assert!(says.starts_with("unexpected `tool_use_id` found in `tool_result` blocks: "), "{says}");
     // A call without a result, and behind it a text to be gone on with. The template makes a turn of the two, whose
     // prompt ends in the call: the answer would be a call that the model never made, or an error of the server.
     let old = json!({"type": "tool_use", "id": "a1B2c3D4e", "name": "old", "input": {"x": 1}});

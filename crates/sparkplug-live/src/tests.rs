@@ -115,6 +115,22 @@ fn a_viewer_sees_the_requests_come_and_go_until_the_server_says_goodbye() {
     until("the goodbye again", || late.events.try_recv().ok().filter(|e| e.name == "bye"));
 }
 
+/// A server that stops does not wait for the time of the next frame, but has it made.
+#[test]
+fn a_frame_is_made_when_it_is_asked_for() {
+    let engine = Arc::new(engine());
+    // By the clock the next one is due with the next hour.
+    let hourly = LiveConfig { frame_every: Duration::from_secs(3600), idle_every: Duration::from_secs(3600), ..Default::default() };
+    let live = Live::with(hourly, sources(&engine), None, None).unwrap();
+    let mut viewer = live.subscribe();
+    assert_eq!(next_frame(&mut viewer).state, EngineState::Ready);
+    engine.drain(Duration::from_secs(5)).unwrap();
+    viewer.frames.mark_unchanged();
+    live.look_now();
+    assert_eq!(next_frame(&mut viewer).state, EngineState::Stopped);
+    until("the goodbye", || viewer.events.try_recv().ok().filter(|e| e.name == "bye"));
+}
+
 #[test]
 fn every_page_can_be_read_while_nobody_looks() {
     let engine = Arc::new(engine());

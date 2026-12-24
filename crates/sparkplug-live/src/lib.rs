@@ -275,6 +275,11 @@ impl Live {
         viewer
     }
 
+    /// Has the thread make its next frame now. After the engine has ended, viewers hear so with it, and not up to a quarter of a second later.
+    pub fn look_now(&self) {
+        self.shared.wake(|a| a.look = true);
+    }
+
     /// [`schema::Snapshot`].
     pub fn snapshot(&self) -> Arc<str> {
         let snapshot = self.shared.sampler().snapshot();
