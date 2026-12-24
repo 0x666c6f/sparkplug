@@ -327,7 +327,11 @@ fn chat(o: &Options, c: &Counters, s: &mut TcpStream, body: &str) {
     } else {
         std::thread::sleep(o.prompt_token_delay * p as u32);
         let again = o.prefix_cache && !c.seen.lock().unwrap().insert(messages.to_string());
-        if again { p / 64 * 64 } else { 0 }
+        if again {
+            p / 64 * 64
+        } else {
+            0
+        }
     };
     let tools = v["tools"].as_array().is_some_and(|t| !t.is_empty());
     let (mut pieces, mut finish) = (answer(messages, v["temperature"].as_f64().unwrap_or(1.0), v["seed"].as_u64().unwrap_or(0), max_tokens, salt), "length");

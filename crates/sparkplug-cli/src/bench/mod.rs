@@ -416,6 +416,8 @@ mod tests {
                 Suite::Residency => &["G-C0"],
                 Suite::Soak => &["G-S1"],
                 Suite::Exactness => &["G-X1"],
+                // It has figures only, and no gate.
+                Suite::Smoothness => continue,
                 Suite::All => &["G-D1", "G-D2", "G-P1", "G-P2", "G-C3", "G-X1", "G-S1"],
             };
             let name = name_of(suite);
