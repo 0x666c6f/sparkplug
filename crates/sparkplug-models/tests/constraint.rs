@@ -272,6 +272,7 @@ fn co5_nothing_to_say_ends_the_request_alone() {
         for ends_at in [0, 1, 7, 20] {
             let on = Arc::new(AtomicBool::new(true));
             let r = rig_with(RigOptions { slots: 2, default_k: k, head: screen(screened), pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+            let records = r.engine.telemetry().attach_exporter(8).unwrap();
             let stuck = GenerateRequest { logprobs, ..under(Rules { ends_at, ..Rules::new(MIXED) }, q.clone()) };
             let at = format!("K = {k}, screen {screened}, logprobs {logprobs:?}, nothing after {ends_at} tokens");
             let mut running = start_together(&r, &on, &[stuck, q.clone()]).into_iter();
@@ -282,6 +283,10 @@ fn co5_nothing_to_say_ends_the_request_alone() {
             assert_eq!(emitted_tokens(&r.run(under(Rules::new(MIXED), q.clone()))), ruled, "{at}: the next one");
             let s = r.engine.stats();
             assert_eq!((s.failed, s.completed, s.active), (1, 2, 0), "{at}");
+            // No fault ended it, and the records say so.
+            let mut ends: Vec<_> = records.try_iter().map(|r| r.finish).collect();
+            ends.sort();
+            assert_eq!(ends, ["length", "length", "rejected"], "{at}");
         }
     }
 }

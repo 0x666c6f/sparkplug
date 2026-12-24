@@ -354,6 +354,13 @@ fn held(e: &Engine) -> (u64, u64) {
     (st.kv_on_demand_reserved_bytes, st.kv_on_demand_mapped_bytes)
 }
 
+/// How the requests ended, by their spans, in the order of the ends.
+fn endings(e: &Engine) -> Vec<Ending> {
+    let mut spans = vec![];
+    assert_eq!(e.telemetry().ring.read_from(&mut 0, &mut spans), 0, "the ring holds them all");
+    spans.iter().filter(|s| s.kind == SpanKind::Finished).map(|s| Ending::from_code(s.args[0])).collect()
+}
+
 /// Whether a request ended because its slot found no memory, and with a message that says so.
 fn starved(ev: &[Event]) -> bool {
     matches!(ev.last(), Some(Event::Failed(EngineError::OutOfMemory(why))) if why.contains("no memory left") && why.contains("retry later"))
@@ -397,6 +404,7 @@ fn a_prompt_that_finds_no_memory_fails_alone() {
     let (st, mem) = (e.stats(), memory.stats());
     assert_eq!((at_rest(&e), st.out_of_memory, st.numeric_faults), (Health::Ready, 1, 0));
     assert_eq!((st.failed, st.refused), (1, 1), "no fault ended it");
+    assert_eq!(endings(&e), [Ending::Rejected], "nor do its spans say so");
     assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 2 * CHUNK, "{mem:?}");
     // The four passes that found memory are a cache like any other, and the first to give it back.
     let ev = e.submit(GenerateRequest::greedy(vec![1], 12)).unwrap().collect_blocking();

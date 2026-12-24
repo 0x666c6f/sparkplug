@@ -128,7 +128,8 @@ pub enum Ending {
     Cancelled = 2,
     #[default]
     Failed = 3,
-    /// Not taken: the queue was full, or the engine had begun to stop.
+    /// Not taken: the queue was full, or the engine had begun to stop. Or given up without a fault: there was no
+    /// memory left for it, or its constraint allowed no token.
     Rejected = 4,
 }
 

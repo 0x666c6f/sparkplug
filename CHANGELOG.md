@@ -451,6 +451,8 @@ All notable changes to this project are documented in this file. The format is b
   in other tools.
 - `train_hass.py --resume` says in one line that there is no state to resume, or that the file is not one of this run, and
   exits 2 before it opens a shard if there is none. It was a traceback.
+- A request that found no memory, or whose format allowed no further token, ends as `rejected` in the flight recorder, the
+  diagnostics bundle and the traces. It was `failed`, as if the engine had a fault.
 
 ## [0.1.0] - 2026-12-22
 

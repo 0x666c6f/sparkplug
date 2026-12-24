@@ -723,12 +723,13 @@ fn an_open_anomaly_has_the_place_and_the_advice_too() {
 fn requests_that_failed_and_open_anomalies() {
     let mut s = healthy();
     let recent = s.snapshot.as_mut().unwrap()["recent"].as_array_mut().unwrap();
-    recent.extend([json!({"id": 810, "finish": "failed"}), json!({"id": 809, "finish": "failed"})]);
+    recent.extend([json!({"id": 811, "finish": "rejected"}), json!({"id": 810, "finish": "failed"}), json!({"id": 809, "finish": "failed"})]);
     assert_eq!(s.finding("request_failed", Severity::Serious).text, "2 requests failed; the last: request 810, request 809");
     // The trace knows one of them too, and another one.
     s.went(808, 61 * SECOND, 63 * SECOND, "failed");
     s.went(809, 61 * SECOND, 64 * SECOND, "failed");
     s.went(807, 61 * SECOND, 65 * SECOND, "cancelled");
+    s.went(806, 61 * SECOND, 66 * SECOND, "rejected");
     assert_eq!(s.finding("request_failed", Severity::Serious).text, "3 requests failed; the last: request 810, request 809, request 808");
     s.snapshot = None;
     assert_eq!(s.finding("request_failed", Severity::Serious).text, "2 requests failed; the last: request 809, request 808");
