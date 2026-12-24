@@ -589,6 +589,9 @@ All notable changes to this project are documented in this file. The format is b
   also where its last records were lost. It was `failed` there.
 - `serve` says why its engine failed also where the device does not shut down within 10 seconds of the fault. The log had
   only that it did not.
+- A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
+  stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
+  program ran although requests were there.
 
 ## [0.1.0] - 2026-12-22
 

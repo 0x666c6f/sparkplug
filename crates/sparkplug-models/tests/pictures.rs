@@ -12,6 +12,7 @@ use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes};
 use sparkplug_core::picture::{Picture, PictureInput};
 use sparkplug_core::reference::vision::{encode_images, inject_image_embeddings, VisionEncoderWeights, VisionImageInput};
+use sparkplug_core::telemetry::{PauseCause, Pauses, SpanKind};
 use sparkplug_core::{EngineError, Rejected};
 use sparkplug_format::fixture::vision::{config, BREAK, END, IMG};
 use sparkplug_format::fixture::D;
@@ -171,6 +172,29 @@ fn the_encoder_takes_turns_with_the_steps_and_the_prompts_of_others() {
     // The prompt without a picture does not wait until all pictures are done.
     let last_turn = between.iter().rposition(|b| b.0 > 0).unwrap();
     assert!(between[..last_turn].iter().any(|b| b.1 > 0), "{between:?}");
+}
+
+/// A stream that stands still while the encoder has its turn is told why: the turn leaves the span of a pass over the
+/// prompt that has the picture, of no rows.
+#[test]
+fn a_turn_of_the_encoder_is_a_part_of_reading_its_prompt() {
+    let r = rig_with(RigOptions { slots: 2, ..options() });
+    let stream = r.engine.submit(fixed(&[1, 40, 41], 60)).unwrap();
+    let asks = r.engine.submit(ask(&[text(1, 30), text(2, 20)], &[picture(1, 8, 8)], 4)).unwrap();
+    let id = asks.id.0;
+    assert_eq!(answer(&asks.collect_blocking()).len(), 4);
+    assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+    let mut spans = vec![];
+    assert_eq!(r.engine.telemetry().ring.read_from(&mut 0, &mut spans), 0);
+    let read: Vec<_> = spans.iter().filter(|s| s.kind == SpanKind::PrefillChunk && s.request == id).collect();
+    let turns: Vec<_> = read.iter().filter(|s| s.args[1] == 0).collect();
+    assert_eq!(turns.len() as u64, r.engine.stats().picture_turns, "{read:?}");
+    assert!(turns.iter().all(|s| s.args[0] <= 30 && s.dur_us > 0), "the text before the picture is all that was read: {turns:?}");
+    assert_eq!(read.iter().map(|s| s.args[1]).sum::<u64>(), 1 + 30 + 72 + 20 - 1, "the rows of the prompt are counted once");
+    // The last turn does all of the work here. What the stream lost in it has a cause.
+    let (longest, mut pauses) = (turns.iter().map(|s| s.dur_us).max().unwrap(), Pauses::default());
+    let told: Vec<_> = spans.iter().filter_map(|s| pauses.apply(s)).filter(|p| p.by[PauseCause::Prompt as usize] >= longest).collect();
+    assert!(!told.is_empty(), "no gap says that a prompt was read for {longest} µs");
 }
 
 /// A request that goes while its picture is under way, or lies in the buffer, leaves both to the next.
