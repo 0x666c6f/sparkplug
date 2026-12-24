@@ -13,12 +13,13 @@ mod meminfo;
 mod pauses;
 mod ring;
 mod shape;
+mod smooth;
 mod trace;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use gaps::GapTracker;
@@ -33,6 +34,7 @@ pub use ring::{
 };
 use shape::ShapeTable;
 pub use shape::{DraftSource, ShapeSteps};
+pub use smooth::{Fairness, Shares, FAIR_WINDOW_US};
 pub use trace::{Field, TraceContext, TraceExport};
 
 use crate::profile::{ProfileResolution, ResolvedProfile};
@@ -425,7 +427,7 @@ pub struct Telemetry {
     records_dropped: AtomicU64,
     panics: [AtomicU64; 3],
     pub trace_export: TraceExport,
-    /// What the spans say about pauses, up to where the last page read them. No thread of the engine's comes here.
+    /// What the spans say about pauses and smoothness, up to where the last page read them. No thread of the engine's comes here.
     pauses: Mutex<pauses::Follower>,
     /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
     startup: Mutex<Vec<StartupGauge>>,
@@ -781,7 +783,11 @@ impl Telemetry {
     /// The long pauses of the streams so far, by cause. Reads what the ring has since the last call, so whoever wants
     /// them all asks before it has gone round once; [`PauseTotals::spans_lost`] says what was missed.
     pub fn pauses(&self) -> PauseTotals {
-        self.pauses.lock().unwrap_or_else(|e| e.into_inner()).follow(&self.ring)
+        self.follower().follow(&self.ring)
+    }
+
+    fn follower(&self) -> MutexGuard<'_, pauses::Follower> {
+        self.pauses.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Decode steps by streams, K and draft source, for the shapes that ran.
@@ -868,7 +874,11 @@ impl Telemetry {
         render_hist(out, "tpot_seconds", "", &self.tpot.snapshot(), true);
         histogram_header(out, "batch_size", "Decoding slots per engine tick.");
         render_hist(out, "batch_size", "", &self.batch_size.snapshot(), false);
-        self.pauses().render(out);
+        {
+            let mut follower = self.follower();
+            follower.follow(&self.ring).render(out);
+            follower.smoothness.render(self.now_us(), out);
+        }
         histogram_header(out, "sse_event_gap_seconds", "Gap between consecutive SSE events of a stream.");
         render_hist(out, "sse_event_gap_seconds", "", &self.sse_gap.snapshot(), true);
         counter(

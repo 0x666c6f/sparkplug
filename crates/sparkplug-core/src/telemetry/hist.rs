@@ -71,6 +71,12 @@ impl Histogram {
 }
 
 impl HistSnapshot {
+    /// For a reader that keeps a histogram of its own, on one thread.
+    pub(super) fn observe(&mut self, v: u64) {
+        self.counts[self.bounds.partition_point(|&b| b < v)] += 1;
+        (self.sum, self.count, self.max) = (self.sum.saturating_add(v), self.count + 1, self.max.max(v));
+    }
+
     /// Estimated quantile `q ∈ [0, 1]` by linear interpolation inside the bucket that holds it
     /// (the same estimate as PromQL's `histogram_quantile`); the `+Inf` bucket reports `max`.
     pub fn quantile(&self, q: f64) -> f64 {

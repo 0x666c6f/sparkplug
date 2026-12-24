@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::ring::{RestoreNote, RestoreSource, Span, SpanKind, SpanRing, StepNote, StepShapeWord};
+use super::smooth::Smoothness;
 use super::us_to_secs;
 use crate::backend::SPK_MAX_BATCH;
 
@@ -294,12 +295,13 @@ impl PauseTotals {
     }
 }
 
-/// [`Pauses`] with its place in the ring.
+/// What `/metrics` works out from the spans, with its place in the ring.
 #[derive(Debug, Default)]
 pub(super) struct Follower {
     cursor: u64,
     pauses: Pauses,
     totals: PauseTotals,
+    pub(super) smoothness: Smoothness,
 }
 
 impl Follower {
@@ -309,9 +311,12 @@ impl Follower {
         if lost > 0 {
             self.totals.spans_lost += lost;
             self.pauses.lost();
+            self.smoothness.lost();
         }
         for s in &spans {
-            if let Some(p) = self.pauses.apply(s).filter(Pause::is_long) {
+            let gap = self.pauses.apply(s);
+            self.smoothness.apply(s, gap.as_ref());
+            if let Some(p) = gap.filter(Pause::is_long) {
                 self.totals.add(&p);
             }
         }

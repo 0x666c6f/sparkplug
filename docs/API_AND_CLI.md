@@ -982,6 +982,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `stream_pauses_total` | counter | `cause` (`prompt`, `slot`, `restore_ram`, `restore_ssd`, `graph`, `slow_step`, `other_steps`, `client`, `unknown`) | long pauses between two tokens of a stream, by what took the most of each (below) |
 | `stream_pause_lost_seconds_total` | counter | `cause` | the time lost in them, every part under its own cause, summed over the streams |
 | `stream_pause_spans_missed_total` | counter | | spans that were overwritten before a scrape read them; pauses among them are in neither figure |
+| `stream_gap_seconds` | histogram | `streams` (`1`, `2`, `4`, `8`, `16`) | time between two pieces of text of a stream, by how many streams decoded with it, at most (below) |
+| `stream_piece_tokens_total` | counter | `streams` | tokens of the pieces that ended these gaps: ÷ `stream_gap_seconds_count` it is the tokens per piece |
+| `stream_gap_max_seconds` | gauge | `streams` | the longest of these gaps in the last five minutes |
+| `stream_fairness_ratio` | histogram | `streams` | tokens of the slowest stream ÷ those of the median one, once for every ten seconds that two streams or more wrote together (below) |
 | `tpot_seconds` | histogram | | per-request mean time per output token after the first |
 | `sse_event_gap_seconds` | histogram | | server-side gap between SSE events |
 | `request_seconds` | histogram | | admission to finish |
@@ -1024,6 +1028,22 @@ step takes ≈ 18 ms with one stream and ≈ 44 ms with eight, and one 10 % slow
 explicit bounds (the Spark A Track 1 repeat-TTFT figures). Exact bounds are in
 `sparkplug-core::telemetry::hist`; the quantiles that `bench` and `run` report are exact
 nearest-rank quantiles of the recorded samples, not bucket interpolations.
+
+**Smoothness.** A step gives a stream one *piece* of text: one token, or up to eight where drafts were accepted. The
+client sees pieces, so what is measured is the time between two pieces and the tokens in one, never a time per token
+that nobody waited for. The gap runs from the end of one step to the end of the next in which the stream took part. It
+stands under the number of streams that decoded in the round that ended it: 1, 2, 3 or 4, 5 to 8, 9 to 16. The time
+to the first token is not a gap. What the server holds back afterwards (an incomplete character, the beginning of a tool
+call) is only in `sse_event_gap_seconds`.
+
+`stream_fairness_ratio` compares streams that ran together. For every ten seconds of the engine's clock it takes the
+streams that had begun before, had not ended, got at least one token and never had to wait for their client. If they are
+two or more, it is the tokens of the slowest ÷ those of the median one, which for an even number is the mean of the two in
+the middle: 1 if all wrote alike, 0.5 if the slowest got half. Streams whose drafts are accepted more often write more
+tokens in as many steps, so with drafts the figure is below 1 also where the engine treats all alike.
+
+These series have five classes whatever the load, 226 lines of the page altogether, and are worked out from the spans like the
+pauses below, with the same limit: spans that nobody read in time are missing.
 
 **Pauses.** A *gap* is the time from the end of the step that made a stream's last token to the end of the step that
 makes its next one; a step that emits several tokens ends one gap. What a stream's own step usually takes (the median

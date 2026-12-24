@@ -91,7 +91,8 @@ fn a_pass_over_two_prompts_takes_its_time_once_and_its_rows_all() {
 #[test]
 fn streams_of_one_program_lose_the_same() {
     let mut e = Engine::new();
-    (e.first(1), e.first(2));
+    e.first(1);
+    e.first(2);
     e.step(&[1, 2], 30_000);
     e.pass(150_000, &[(3, 2_048)]);
     e.step(&[1, 2], 30_000);
@@ -143,7 +144,8 @@ fn a_shape_that_always_takes_long_does_not_pause() {
 #[test]
 fn a_client_that_does_not_read_is_waited_for_whatever_else_went_on() {
     let mut e = Engine::new();
-    (e.first(1), e.first(2));
+    e.first(1);
+    e.first(2);
     (0..10).for_each(|_| e.step(&[2], 20_000));
     e.pass(300_000, &[(3, 4_096)]);
     e.program(SpanKind::DecodeStep, &[1, 2], 2, 20_000, StepNote { waited: true, ..Default::default() });
@@ -167,7 +169,9 @@ fn time_that_no_span_covers_is_unknown() {
 #[test]
 fn nothing_is_counted_twice_or_left_out() {
     let mut e = Engine::new();
-    (e.first(1), e.first(2), e.first(3));
+    e.first(1);
+    e.first(2);
+    e.first(3);
     for i in 0..50 {
         if i % 7 == 0 {
             e.restore(4, 3_000 + i, RestoreSource::Ram);
@@ -184,7 +188,7 @@ fn nothing_is_counted_twice_or_left_out() {
     for stream in 1..=3 {
         let sum = |of: fn(&Pause) -> u64| all.iter().filter(|p| p.request == stream).map(of).sum::<u64>();
         let ends = |kind| e.spans.iter().filter(move |s| s.request == stream && s.kind == kind).map(|s| s.start_us + s.dur_us);
-        let (first, last) = (ends(SpanKind::FirstToken).next().unwrap(), ends(SpanKind::DecodeStep).last().unwrap());
+        let (first, last) = (ends(SpanKind::FirstToken).next().unwrap(), ends(SpanKind::DecodeStep).next_back().unwrap());
         assert_eq!(sum(|p| p.gap_us), last - first);
         assert!(all.iter().all(|p| p.lost_us() < p.gap_us));
     }
@@ -204,7 +208,8 @@ fn a_request_that_is_over_leaves_nothing_behind_and_a_loss_makes_no_gap() {
     p.apply(&e.spans[0]);
     p.lost();
     e.now += 5_000_000;
-    (e.step(&[2], 20_000), e.step(&[2], 20_000));
+    e.step(&[2], 20_000);
+    e.step(&[2], 20_000);
     assert_eq!(p.apply(&e.spans[1]), None);
     assert_eq!(p.apply(&e.spans[2]).map(|p| p.gap_us), Some(20_000));
 }
@@ -228,7 +233,8 @@ fn the_page_counts_each_long_pause_once() {
     e.first(1);
     e.restore(2, 100_000, RestoreSource::Ssd);
     e.pass(300_000, &[(2, 4_096)]);
-    (e.step(&[1], 20_000), e.step(&[1], 20_000));
+    e.step(&[1], 20_000);
+    e.step(&[1], 20_000);
     e.pass(110_500, &[(2, 1_000)]);
     e.step(&[1], 20_000);
     e.spans.iter().for_each(|s| t.ring.push(s));

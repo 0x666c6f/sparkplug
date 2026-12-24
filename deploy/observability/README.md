@@ -59,6 +59,9 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
   `restore_ssd`: a larger `--ram-tier`. `client`: not the server's to change. The counters are made at each scrape from the
   last 16,384 spans, so keep the interval at 15 s.
 
+- **Smooth for one, uneven for eight.** The panels by number of streams use the classes 1, 2, 4, 8 and 16 (at most so many).
+  With drafts, a slowest stream at 0.8 of the median one is no fault: its text was harder to guess.
+
 ## Alerts
 
 Critical: nobody is served. Warning: clients notice. Info: worth a look.

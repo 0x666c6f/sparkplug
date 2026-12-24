@@ -2128,6 +2128,235 @@
           "legendFormat": "{{cause}}"
         }
       ]
+    },
+    {
+      "id": 49,
+      "type": "timeseries",
+      "title": "Pause between two pieces of text, p99, by number of streams",
+      "description": "A step gives a stream one piece of text. The streams that decoded in the same tick, at most so many.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 95},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "histogram_quantile(0.99, sum by (streams, le) (rate(sparkplug_stream_gap_seconds_bucket{instance=\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "type": "timeseries",
+      "title": "Longest pause in five minutes, by number of streams",
+      "description": "The longest time between two pieces of text of one stream.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 103},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams) (sparkplug_stream_gap_max_seconds{instance=\"$instance\"})",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 51,
+      "type": "timeseries",
+      "title": "Tokens per piece, by number of streams",
+      "description": "1 without drafts; more where drafts are accepted.",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 103},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "1"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#84b9f3"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams) (rate(sparkplug_stream_piece_tokens_total{instance=\"$instance\"}[$__rate_interval])) / sum by (streams) (rate(sparkplug_stream_gap_seconds_count{instance=\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
+    },
+    {
+      "id": 52,
+      "type": "timeseries",
+      "title": "Slowest stream against the median one",
+      "description": "Tokens of the slowest stream divided by those of the median one, over ten seconds that they wrote together: 1 if all wrote alike. The mean, by number of streams.",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 103},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "2"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "4"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#1757ac"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "8"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "16"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (streams) (rate(sparkplug_stream_fairness_ratio_sum{instance=\"$instance\"}[5m])) / sum by (streams) (rate(sparkplug_stream_fairness_ratio_count{instance=\"$instance\"}[5m]))",
+          "legendFormat": "{{streams}}"
+        }
+      ]
     }
   ]
 }

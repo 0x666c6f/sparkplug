@@ -3,7 +3,7 @@
 **Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by
 streams, K and draft source, traces over OTLP/HTTP with JSON where this ADR said gRPC, and a dashboard
 and alert rules that a test holds to `/metrics`; 2026-12-24: what the engine did in each long pause of a
-stream)
+stream, and how evenly streams write by how many there are)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
@@ -100,6 +100,12 @@ speculative or lossy ones.
   - *Why not on the engine's thread,* where the same sums would cost an addition or two: the spans have it all, and
     work on that thread needs a reason. The price is that a server nobody scrapes for longer than the ring lasts
     misses pauses, which `stream_pause_spans_missed_total` counts.
+- **Smoothness by number of streams.** `itl_seconds` mixes one stream with sixteen, and a mean time per token hides
+  that drafts make text come in pieces. `Smoothness` (`telemetry/smooth.rs`) takes the same gaps as the pauses, by
+  the reader and not by the engine, and keeps by five classes of streams: a histogram of the time between two pieces,
+  the tokens in them, the longest gap of the last five minutes, and the tokens of the slowest stream ÷ those of the
+  median one over ten seconds. Classes, because sixteen labels × 30 buckets are 500 series; `sparkplug-live` has
+  exact percentiles for every number of streams over the last minute.
 - **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
   `/proc/meminfo` (total, available, page cache, dirty, anonymous, committed, swap used) and the HTTP connection

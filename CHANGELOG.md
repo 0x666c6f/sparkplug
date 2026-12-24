@@ -183,6 +183,9 @@ All notable changes to this project are documented in this file. The format is b
   request has its worst pauses with their causes, the bottleneck answer has a part `pauses`, and the spans `restore`,
   `first_token` and `decode_step` of the flight record have `from`, `graph_us` and `client_waited` where they apply
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.8).
+- `/metrics` says how evenly streams write, by how many write at once: `stream_gap_seconds`, `stream_gap_max_seconds`,
+  `stream_piece_tokens_total` and, for the slowest stream against the median one, `stream_fairness_ratio`. The Speed page of
+  the dashboard has the same as a table, with exact percentiles of the last minute.
 
 ### Changed
 
