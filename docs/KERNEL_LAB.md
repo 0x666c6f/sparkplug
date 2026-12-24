@@ -233,7 +233,8 @@ rows it took 36.0 µs a launch, against 29.6 for layout 3 `[MEASURED: 3a718e6]`.
 ### 3.2 K06 and K08: what an expert batch kernel has to keep (R4)
 
 `k_expert_line` reads an expert's W2 once per route and its W1 once per three routes. R4, `k06_batch.cu`, reads each
-once for up to eight, and `k08_batch.cu` does the same for W1 of K08. A stream's tokens must not depend on its company, so every row must keep its bits.
+once for up to eight, and `k08_batch.cu` does the same for W1 of K08. A stream's tokens must not depend on its company,
+so every row must keep its bits.
 
 The model finds R4's sums equal to the line kernel's for 1 to 32 rows in K06 and in K08, whoever shares
 an expert `[MEASURED: CPU model]`. The kernel keeps:
