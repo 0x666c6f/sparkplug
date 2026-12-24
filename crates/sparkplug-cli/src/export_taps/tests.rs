@@ -337,6 +337,7 @@ fn a_capture_leaves_memory_on_demand_to_the_backend_inside() {
     let store = MemStore::from_bytes(&trunk()).unwrap();
     let inner = DemandBackend::new(SharedBackend::new(), CHUNK, 64 << 20);
     let memory = inner.memory();
+    let committed = |dev| memory.committed(dev).iter().map(|r| (r.start, r.end)).collect::<Vec<_>>();
     let (mut tapped, _) = trunk::tap(Box::new(inner), &store, LAYERS, None).unwrap();
 
     let arch = model_with_window(&store, &RouterConfig::default(), WindowLimits::V1).unwrap();
@@ -347,14 +348,14 @@ fn a_capture_leaves_memory_on_demand_to_the_backend_inside() {
 
     let buf = tapped.alloc_demand(4 * CHUNK, MemClass::State).unwrap();
     tapped.commit_range(buf, 0, 2 * CHUNK).unwrap();
-    assert_eq!((tapped.demand_memory_stats().committed_bytes, memory.committed(buf.dev)), (2 * CHUNK, vec![0..2 * CHUNK]));
+    assert_eq!((tapped.demand_memory_stats().committed_bytes, committed(buf.dev)), (2 * CHUNK, vec![(0, 2 * CHUNK)]));
     tapped.write(buf.dev, &[7; 2 * CHUNK as usize]).unwrap();
     tapped.zero_range(buf, 1, CHUNK).unwrap();
     let mut held = [0; 2 * CHUNK as usize];
     tapped.read(buf.dev, &mut held).unwrap();
     assert!(held.iter().enumerate().all(|(i, &b)| b == if (1..=CHUNK as usize).contains(&i) { 0 } else { 7 }));
     tapped.release_range(buf, CHUNK, 3 * CHUNK).unwrap();
-    assert_eq!(memory.committed(buf.dev), [0..CHUNK]);
+    assert_eq!(committed(buf.dev), [(0, CHUNK)]);
 }
 
 /// `--streams-after`: the three streams behind a layer, a row for each token in the order of the input, whatever the
