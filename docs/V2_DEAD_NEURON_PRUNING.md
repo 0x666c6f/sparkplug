@@ -14,6 +14,9 @@ sparkplug crate; its tests hold it against `sparkplug-format` and `sparkplug-cor
 §11 is about the lever beside this one, L6: a row that reads fewer experts, instead of smaller ones. It
 is not lossless, and the crate finds the setting that loses least.
 
+§12 is about units that are zero for one input only, and why their weights cannot be left unread without
+changing answers.
+
 Tags as in [SPEC.md](SPEC.md), plus `[ROOFLINE]` and `[ESTIMATE]` for projections, defined in §6.1.
 Byte counts without a tag are exact arithmetic on the layouts of §3 and §5, pinned by tests.
 
@@ -1071,3 +1074,53 @@ the default and the setting have on it.
 sparkplug-prune calibrate routes.jsonl --pack model.sppr --json l6.json
 sparkplug-prune calibrate others.jsonl --setting 4:0.8123
 ```
+
+## 12. Units that are zero for one input: `up_proj` in bit planes
+
+Besides the dead units of §2, most units are zero for the input at hand: `relu²` makes 87.7% of an
+expert's activations zero in a decode step of one row. Their `up_proj` rows are read to find that out.
+The bit-plane layout of spark.cu v10 (MIT, `src/kernels_bitplane_w1_v10.cuh`) aims at these bytes: it
+reads the high bits of a row's codes, bounds what the low bits can add, and leaves them out where the sum
+cannot become positive. With the factor c = 1 on that bound the result is proven; with c < 1 it is a
+guess. I measured how far the proven form goes on the `MXFP4` experts. **It does not pay, and I wrote no
+kernel.**
+
+**How.** `[MEASURED-CPU]`: activations and routes recorded from the running engine, eight texts (code and
+prose), prefill and decode, 48,292 expert visits of one row (198 million units) in all 28 routed blocks,
+against the weights of the 4-bit artifact. Zero means that the FP16 activation is zero, which it is up to
+a sum of 3.45e-4. In all 3.8 million values that I compared, the recomputed activations agree with the
+device's on which units are zero, and none that the bound called zero was non-zero. The same holds for the
+sharper bounds below on 2.75 million units.
+
+One row of a decode step; the share of `up_proj` counts codes and scales, 408 bytes a row:
+
+| High plane | Units proven zero | `up_proj` not read, 32-byte sectors | 128-byte lines |
+|---|---:|---:|---:|
+| sign and two bits | 1.22% | 0.29% | 0.04% |
+| sign and one bit (spark.cu's split) | 1.12% | 0.53% | 0.37% |
+| sign | 1.06% | 0.75% | 0.53% |
+
+- **What is proven is already known.** 1.64% of the units visited are dead units of §2. Beside them the
+  planes prove 0.001% or less. A list of the dead units leaves out 1.55% of `up_proj` and needs no plane.
+- **More rows do not change it.** For steps of 2, 3, 4 and 8 rows the best split saves 0.73% to 0.86%. That
+  it can be more than at one row is the mix of blocks: rows share fewer experts in the first blocks, where
+  the dead units are.
+- **A sharper bound does not help.** With c = 1 the interval is the tightest bound that the high plane
+  allows. Norms or sums of the low plane, stored by row or by block of 32 columns, prove at most 1.33% of
+  the units, and none saves more than the plain interval once its own bytes count.
+- **No order of reading helps enough.** In a sample of 672 visits, a reader that knew beforehand the best
+  pieces of the planes, four bytes each, would still have to read 91.8% of `up_proj` to prove every zero,
+  with the dead units left out.
+- **The reason is the slack.** To leave 12% of `up_proj` unread, c would have to fall to 0.19 (sign and
+  two bits), 0.10 (sign and one bit) or 0.06 (sign), where nothing is proven any more.
+- **c = 0.45 is no way out here.** With the sign and two bits it drops 5.9% of the units, none of them
+  wrongly in 198 million, and saves 1.4% of `up_proj`. With the sign and one bit it drops 813 units of
+  the 198 million. I applied the rule to these weights and inputs; I did not run spark.cu.
+
+**Rounding.** The kernel sums in FP32. Its error and that of the bound together are at most 8.3e-6 of the
+sum of the largest possible terms, so c = 1.00005 covers both. That margin is not what makes the bound
+fail.
+
+**What it would be worth** `[ESTIMATE]`, c1, K = 2, at 206 GB/s and a step of 18.7 ms: 0.86% of the 864
+MB of `up_proj` is 0.04 ms, 0.2% of the step, before the cost of a second pass over the rows. The dead
+units' rows are 0.08 ms, 0.4%.
