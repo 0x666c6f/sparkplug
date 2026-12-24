@@ -239,7 +239,8 @@ def step_ms(streams, window, drafts, build=Build(), same_text=False):
 
 # ---- against what was timed ------------------------------------------------------------------------------------
 
-BEFORE = Build(k11="one, three or four rows a copy", k03="48 blocks")
+TIMED = Build(k08="by route")  # none of them read W1 of the drafter's experts once for the rows of a step
+BEFORE = replace(TIMED, k11="one, three or four rows a copy", k03="48 blocks")
 FIRST = replace(BEFORE, k09="three records", k06="by route", k03="24 warps", heads="spilling")
 BUILDS = {
     "e9a437f": FIRST,
@@ -249,8 +250,8 @@ BUILDS = {
     "5b6fe71": replace(BEFORE, heads="spilling"),
     "7a314ff": replace(BEFORE, heads="512 threads"),
     "816f28d": BEFORE,
-    "5fcf539": Build(k11="one, three or four rows a copy"),
-    "6562d82": Build(),
+    "5fcf539": replace(TIMED, k11="one, three or four rows a copy"),
+    "6562d82": TIMED,
 }
 # load: the host's 1-minute load. c1: what a c1 step at K = 2 took in the same session, for the busy hosts. Its ratio to
 # the quiet one says how much slower everything ran. within: the error allowed, more only for one that README.md explains.

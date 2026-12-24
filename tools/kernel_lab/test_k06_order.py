@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of k06_order.py.
 
-`Source` runs the real k_expert_line and k_expert_batch_w1, _w2 on the CPU: their text is cut out of the sources and
+`Source` runs the real k_expert_line, k_expert_batch_w1, _w2 and _mxfp4 on the CPU: their text is cut out of the sources and
 compiled with g++ behind RUNNER, stand-ins for the CUDA built-ins they use. `MachineCode` compiles the files with nvcc
 and looks for fused operations. Without g++ or nvcc the one or the other is skipped.
 """
@@ -27,7 +27,7 @@ from k06_order import BATCH, ROUNDINGS, STAGES, ZERO, Orders, Stage, Terms, batc
 from lab import CUDA_CRATE, kernel_name, wait_until_quiet_flag_clears  # noqa: E402
 from report import CannotMeasure, Toolchain  # noqa: E402
 
-SHARED, SOURCE, BATCH_SOURCE = (CUDA_CRATE / "kernels" / name for name in ("k06_experts.cuh", "k06_experts.cu", "k06_batch.cu"))
+SHARED, SOURCE, BATCH_SOURCE, K08_SOURCE = (CUDA_CRATE / "kernels" / name for name in ("k06_experts.cuh", "k06_experts.cu", "k06_batch.cu", "k08_batch.cu"))
 
 
 class Expressions(unittest.TestCase):
@@ -218,6 +218,7 @@ constexpr int kMostThreads = 256;
 int threads, running;
 struct { struct { operator uint32_t() const { return (uint32_t)running; } } x; } threadIdx;
 struct { uint32_t x; } blockIdx, gridDim;
+struct uint4 { uint32_t x, y, z, w; };
 uint32_t smem[1 << 18];
 jmp_buf thread[kMostThreads], scheduler;  // unlike swapcontext, a jump makes no system call
 bool finished[kMostThreads];
@@ -369,6 +370,10 @@ int main() {
       kernel = stage == 1 ? body<k_expert_batch_w1> : body<k_expert_batch_w2>;
       threads = stage == 1 ? 128 : kW2Threads;
     }
+    if (ep == 0 && fmt == 1) {  // W1 [4096, 768] alone
+      if (stage != 1 || n != kMid || k != kLat) return 6;
+      kernel = body<k08::k_expert_batch_mxfp4>;
+    }
     if (!kernel) return 4;
     uint32_t queue[2] = {0, 1};  // the stage's, and the other stage's, which block 0 sets back
     params.next = queue, params.other = queue + 1;
@@ -414,12 +419,16 @@ class Matrix:
 
 
 class RandomBytes:
-    """Whole experts for one W25 stage: any byte is four codes, and a scale is an FP16 number from 0.5 to 2."""
+    """Whole experts for one stage: any byte is four W25 codes or two of MXFP4, and a scale is an FP16 number from 0.5 to 2,
+    or a power of two from 1/8 to 16."""
 
     def __init__(self, s, experts, rng):
         self.s, self.mask, self.rows = s, rng.getrandbits(64), range(experts)
         made = []
         for _ in self.rows:
+            if s.fmt == "MXFP4":
+                made += [rng.randbytes(s.rows * s.columns // 2), bytes(124 + (v & 7) for v in rng.randbytes(s.rows * s.groups))]
+                continue
             scales = array.array("H", rng.randbytes(2 * s.rows * s.groups))
             made += [rng.randbytes(s.rows * s.columns // 4), array.array("H", [0x3800 | v & 0x07FF for v in scales]).tobytes()]
         self.record = b"".join(made)
@@ -440,6 +449,7 @@ class Source(unittest.TestCase):
                 (BATCH_SOURCE, "constexpr uint32_t kRoutes", "/* A grid of `per_sm` blocks"),
             )
         )
+        kernel += f"namespace k08 {{\nuint32_t smem[1 << 18];\n{between(K08_SOURCE, 'constexpr uint32_t kRoutes', '}  // namespace')}}}\n"  # with names of k06_batch.cu
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         source, cls.program = Path(tmp.name, "run.cpp"), Path(tmp.name, "run")
@@ -545,7 +555,7 @@ class Source(unittest.TestCase):
         rng = random.Random(12)
         groups = [[(row, 0) for row in range(9)], [(4, 2)], [(row, 1) for row in range(8)]]
         routes = [r for g in groups for r in g]
-        for s in STAGES[:2]:
+        for s in STAGES[:3]:
             m = RandomBytes(s, len(groups), rng)
             x = {i: struct.unpack(f"<{s.columns}e", struct.pack(f"<{s.columns}e", *(rng.gauss(0, 1) for _ in range(s.columns)))) for i in (range(9) if s.which == 1 else routes)}
             launch = m, groups, 9, 3, {r: f32(rng.uniform(0.05, 1)) for r in routes}, x, 3

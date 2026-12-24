@@ -114,6 +114,7 @@ sparkplug/
     │   │   ├── k06_experts.cu       k06_batch.cu        # K06, K07, K08
     │   │   ├── k07_ring.cu          k08_s2.cu           # --expert-ring; --packed-scales and format 22
     │   │   ├── k08_prefill.cu                           # K08 for the rows of a prefill pass
+    │   │   ├── k08_batch.cu                             # W1 of K08 for the rows of a step
     │   │   ├── k08_columns.cu                           # W2 of the trunk's MXFP4 experts by column
     │   │   ├── k09_decode.cu        k10_prefill.cu
     │   │   ├── k11_dsa.cu                               # K11, K12

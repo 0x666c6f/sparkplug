@@ -344,6 +344,10 @@ All notable changes to this project are documented in this file. The format is b
   memory, and a step does not read the columns that a zero multiplies. A cold prefill takes 1 to 2 % less time. The
   artifact does not change, and the 2.25-bit version is computed as before. `--no-w2-columns` turns it off
   ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md), K08).
+- The model with 4-bit experts decodes 1 % faster with one stream and 2 % faster with four and with eight, with the same bits,
+  medians of 4 pairs on the GB10 `[MEASURED]`: a step reads the first matrix of an expert once for up to eight of the rows that
+  chose it, and not for three. What a row computes does not depend on which rows share its step
+  ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md), K08).
 - With `--vision`, a request may have as many pictures as the context has room for. It was 8, those of earlier turns
   included, so an agent's session was refused from its ninth picture on. What is limited now are the pictures that the image
   encoder has to read for one request (`--vision-max-new-pictures`, 100) and the memory for the pictures of all requests

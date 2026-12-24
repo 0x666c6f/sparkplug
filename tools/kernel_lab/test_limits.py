@@ -692,6 +692,9 @@ class Constants(unittest.TestCase):
         (limits.SCAN_SHAPE[1], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileDim = (\d+)"),
         (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
         (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
+        (limits.K08_BATCH_ROWS, "sparkplug-cuda/kernels/k08_batch.cu", r" kBatchRows = (\d+)"),
+        (limits.K08_BATCH_BLOCKS, "sparkplug-cuda/kernels/k08_batch.cu", r" kBlocks = (\d+)"),
+        (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k08_batch.cu", r" kRoutes = (\d+)"),
         (limits.W2_MAX_ROWS, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxRows = (\d+)"),
         (limits.W2_MOST_ROUTES, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxTopK = (\d+)"),
         (limits.MOST_LATENT, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkReduceMaxLat = (\d+)"),
@@ -773,8 +776,8 @@ class Model(unittest.TestCase):
             self.skipTest(f"budget.json has no {', '.join(sorted(unknown))}: run report.py --write")
 
     def test_who_takes_the_experts_of_a_step(self):
-        """The line kernel up to four rows, then the batch kernel; for the drafter's experts and another shape always the
-        line kernel, and so for every row before bbb05c4."""
+        """The line kernel up to four rows, then the batch kernel; MXFP4 experts have one for W1 alone, from two rows on. For
+        another shape always the line kernel, and so for every row before bbb05c4."""
 
         def kernels(launches):
             return [x.kernel.partition("<")[0] for x in launches[:2]]
@@ -782,7 +785,11 @@ class Model(unittest.TestCase):
         line, batch = ["k_expert_line"] * 2, ["k_expert_batch_w1", "k_expert_batch_w2"]
         self.assertEqual([kernels(limits.k06(NANO, r)) for r in (1, 4, 5, 24, 32)], [line, line, batch, batch, batch])
         self.assertEqual(kernels(limits.k06(NANO, 24, batch=False)), line)
-        self.assertEqual(kernels(limits.k08(NANO, 8)), line)
+        for columns, w2 in ((0, "k_expert_line"), (1, "k_w2_columns")):
+            self.assertEqual(kernels(limits.k08(NANO, 1, columns=columns)), ["k_expert_line", w2])
+            self.assertEqual([kernels(limits.k08(NANO, r, columns=columns)) for r in (2, 32)], [["k_expert_batch_mxfp4", w2]] * 2)
+        self.assertEqual(kernels(limits.k08(NANO, 24, batch=False)), line)
+        self.assertEqual(kernels(limits.k08(replace(NANO, expert_latent=1024), 8)), line)
         self.assertEqual(kernels(limits.k06(replace(NANO, expert_latent=1024), 8)), line)
         self.assertEqual(kernels(limits.k07(NANO, 24)), ["k_expert_gemm"] * 2)
 
@@ -895,7 +902,7 @@ class Model(unittest.TestCase):
         self.assertIn("k12 attention", self.refused(16, 3))
 
     def test_wide_programs_keep_the_batch_kernels(self):
-        self.assertEqual({limits.k08(NANO, rows)[0].kernel.split("<")[0] for rows in (16, 17, 32)}, {"k_expert_line"})
+        self.assertEqual({limits.k08(NANO, rows)[0].kernel for rows in (16, 17, 32)}, {"k_expert_batch_mxfp4"})
         self.assertEqual(limits.linear(limits.matrices(NANO)["wqkv_gate"], 32, True)[0].kernel, "k_linear_u4_batch<16,8>")
         self.assertEqual([x.shared for x in limits.l1(NANO, 16, 1)[:2]], [99_328, 99_328])
         self.assertEqual([x.shared for x in limits.glue(16)], [8192, 8192])
@@ -918,7 +925,7 @@ class Model(unittest.TestCase):
         narrow = replace(NANO, expert_hidden=512, expert_latent=128)  # no line kernel; K08 has one order for every number of rows
         self.assertEqual([warned(narrow, *step) for step in [(1, 1), (1, 8), (8, 1), (16, 1)]], [{}, {}, {}, {"k06 W25 experts": "text"}])
         budget = json.loads((LAB / "budget.json").read_text())["kernels"]
-        kernels = {name.partition("<")[0] for source in ("k06_experts.cu", "k06_batch.cu", "k08_prefill.cu", "k08_s2.cu") for name in budget[source]}
+        kernels = {name.partition("<")[0] for source in ("k06_experts.cu", "k06_batch.cu", "k08_batch.cu", "k08_prefill.cu", "k08_s2.cu") for name in budget[source]}
         kernels |= {name for name in budget["k08_columns.cu"] if name.startswith("k_w2_")}  # its order is its first parameter
         self.assertEqual(kernels - {"k_expert_reduce", "k_s2_pack", "k_s2_check"}, limits.SUMS.keys())  # of one unknown it would say nothing
 

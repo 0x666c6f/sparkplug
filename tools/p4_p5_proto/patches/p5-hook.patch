@@ -3,7 +3,7 @@ index 6b196b2..93f9be2 100644
 --- a/crates/sparkplug-cuda/kernels/k06_experts.cu
 +++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
 @@ -47,6 +47,7 @@
-  * kernel. MXFP4 stays with the line kernel at any number of rows.
+  * every route the bits of the line kernel. W2 of MXFP4, by row, stays with the line kernel at any number of rows.
   */
  #include "k06_experts.cuh"
 +#include "sparkplug_s2.h"
