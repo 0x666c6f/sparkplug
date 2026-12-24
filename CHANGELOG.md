@@ -314,6 +314,11 @@ All notable changes to this project are documented in this file. The format is b
   `[MEASURED-CPU]`.
 - `/v1/messages` ends an answer with `stop_reason: "model_context_window_exceeded"` where the context was over before
   `max_tokens`, as Anthropic does. It said `max_tokens`.
+- Long prompts are read faster, with the same bits. The 4-bit experts have a prefill kernel of their own
+  (`k_expert_mxfp4_gemm`), and passes of 32 rows or more scan the index of the sparse attention in tiles
+  (`k_dsa_scan_rows`). On the GB10 a cold prompt of 8,192 tokens went from 4,209 to 1,930 ms with the 4-bit artifact and
+  from 1,845 to 1,807 ms with the 2.25-bit one, and one of 32,768 tokens from 17.77 to 8.15 s and from 8.33 to 7.67 s,
+  medians of 5 pairs `[MEASURED]`.
 
 ### Fixed
 

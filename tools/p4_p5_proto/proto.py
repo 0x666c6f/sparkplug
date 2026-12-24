@@ -52,7 +52,7 @@ CPU_SECONDS = 600  # of a process of a test. Blocks that wait for each other nev
 QUIET = Path("/tmp/sparkplug-quiet")
 LANE = threading.Lock()  # of the thread that looks at it
 
-K06 = ["k06_experts.cu", "k06_batch.cu"]
+K06 = ["k06_experts.cu", "k06_batch.cu", "k08_prefill.cu"]
 S2 = {"k08_s2.cu": "kernels", "k08_s2.cuh": "kernels", "sparkplug_s2.h": "include"}
 RING = {"k07_ring.cu": "kernels"}
 # The crate has these patches: they are taken out of the copy that a tree begins with.
@@ -137,7 +137,7 @@ MUTANTS = [
 # What a launcher file exports, renamed per tree: spk_k_mxfp4_moe is main_k_mxfp4_moe in the tree main.
 EXPORTS = """spk_k_w25_decode spk_k_w25_prefill spk_k_mxfp4_moe spk_expert_batch_takes spk_expert_batch
 spk_expert_reduce_launch spk_s2_takes spk_s2_experts spk_rt_s2_pack spk_expert_ring_slots
-spk_expert_ring_takes spk_expert_ring""".split()
+spk_expert_ring_takes spk_expert_ring spk_mxfp4_prefill_takes spk_mxfp4_prefill""".split()
 TUNE = "-mcpu=native" if platform.machine() == "aarch64" else "-march=native"
 # Not -Wmaybe-uninitialized: g++ does not see that a launcher leaves when expert_stages (k06_experts.cuh) has set nothing.
 WARNINGS = ["-Wall", "-Wno-unknown-pragmas", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-maybe-uninitialized"]

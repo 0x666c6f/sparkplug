@@ -1087,6 +1087,8 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
   } else if (FMT == X_W25 && xg_fits(p1, p2)) {
     SPK_TRY(launch_gemm<1>(rt, p1));
     SPK_TRY(launch_gemm<2>(rt, p2));
+  } else if (FMT == X_MXFP4 && a->rows > kDraftRows && spk_mxfp4_prefill_takes(a)) {
+    return spk_mxfp4_prefill(rt, a); /* a prefill pass: k08_prefill.cu */
   } else {
     SPK_TRY((launch_stage<FMT, 1, 4>(rt, p1, what)));
     SPK_TRY((launch_stage<FMT, 2, 4>(rt, p2, what)));

@@ -12,7 +12,7 @@ What the compiler does with every kernel in `crates/sparkplug-cuda/kernels/*.cu`
   has 36 loads and stores of spilled accumulators. One pragma removes all 36 and leaves 7% fewer instructions an MMA (§2). The
   patch is ready and has not been run.
 - **One launch asks for more blocks than an SM holds:** the MXFP4 experts in prefill, recipe `mxfp4` only (§4). There is a patch
-  for it as well.
+  for it as well. Since then such a pass runs `k_expert_mxfp4_gemm` (`k08_prefill.cu`), one block an SM.
 - The spills of K04 cost at most one load in 213 instructions. Those of the others lie outside the loops that do the work, or in
   kernels the model does not use.
 - No kernel has the 32-bit uniform `LEA` that `build.rs` refuses.

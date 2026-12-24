@@ -505,6 +505,145 @@ __global__ void __launch_bounds__(256, R < 4 ? 4 : 2) k_dsa_scan(DsaP p) {
   }
 }
 
+/* K11 top-k, scoring for the rows of a prefill pass: the scores of k_dsa_scan bit for bit, at three times
+ * the rate. There a thread reads the query of each of its rows from shared memory for every position it
+ * scores, 16 bytes for four multiply-adds, and those reads are what the scan waits for. Here a thread takes
+ * a tile of kTileRows rows by kTilePos positions: a value of a query goes into 8 multiply-adds, one of a key
+ * into 16, and each of the thread's 128 sums still takes its products in the order of the dimensions.
+ *
+ * An item is kScanRows rows by a span of positions: warp w has rows 4w … 4w + 3, lane l the positions
+ * l + 32j. The keys are decoded once, on their way into shared memory, to BF16, which holds every E4M3 value.
+ * For rows of one entry whose positions the host knows, with kTileHeads heads of kTileDim (the launcher
+ * checks this).
+ *
+ * Shared: keys[kTileDim / 8][span + 1][8], a cell being 8 dimensions of a position | q[rows · heads][kTileDim] |
+ * w'[rows][heads] | the keys' scales [span]. The cell that pads a line of cells puts the parts of a record in
+ * different banks. */
+constexpr uint32_t kScanRows = 32, kTileRows = 4, kTilePos = 8, kTileHeads = 4, kTileDim = 128, kTileSpan = 256;
+constexpr uint32_t kKeyPitch = (kTileSpan + 1u) * 4u; /* words of a cell row */
+constexpr uint32_t kScanRowsSmem = 4u * (kTileDim / 8u * kKeyPitch + kScanRows * kTileHeads * (kTileDim / 2u + 1u) + kTileSpan);
+
+/* Two E4M3 codes as a BF16 pair, exactly: the upper halves of their FP32 values. */
+__device__ __forceinline__ uint32_t e4m3x2_as_bf16x2(uint32_t codes) {
+  const uint32_t h = e4m3x2_to_f16x2(codes);
+  return __byte_perm(__float_as_uint(f16_lo(h)), __float_as_uint(f16_hi(h)), 0x7632);
+}
+
+__global__ void __launch_bounds__(256, 1) k_dsa_scan_rows(DsaP p) {
+  spk_pdl_entry();
+  extern __shared__ uint32_t keysm[];
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+  uint32_t* qs = keysm + kTileDim / 8u * kKeyPitch;
+  float* hw = (float*)(qs + kScanRows * kTileHeads * (kTileDim / 2u));
+  float* scale = hw + kScanRows * kTileHeads;
+  constexpr uint32_t ikb = kTileDim + 4u;
+  const uint32_t nq = (p.group + kScanRows - 1u) / kScanRows;
+  const uint64_t base = p.start_position + (uint64_t)p.first;
+  const uint64_t chunks = (base + p.group + kTileSpan - 1u) / kTileSpan;
+  const SpkSlotView* sv = p.slot;
+  /* A row that sees more positions than the slot or the scratch holds scores nothing, and no key past them is read. */
+  const uint64_t most = sv->capacity_tokens < p.stride ? sv->capacity_tokens : (uint64_t)p.stride;
+  uint32_t staged = 0xFFFFFFFFu;
+  for (uint64_t item = blockIdx.x; item < (uint64_t)nq * chunks; item += gridDim.x) {
+    const uint32_t g = (uint32_t)(item / chunks), in = g * kScanRows;
+    const uint64_t c0 = (item % chunks) * kTileSpan;
+    /* Positions the item's first row and the warp's first row see. A row scores when it sees more than topk. */
+    const uint64_t vis0 = base + (uint64_t)in + 1u, visw = vis0 + warp * kTileRows;
+    const uint32_t rows = min(kScanRows, p.group - in);
+    const uint64_t vlast = vis0 + rows - 1u, vmax = vlast < most ? vlast : most;
+    if (vis0 > most || vmax <= p.topk || c0 >= vmax) continue;
+    const uint32_t ra = p.first + in;
+    if (g != staged) {
+      const uint32_t words = rows * kTileHeads * (kTileDim / 2u);
+      const uint32_t* from = (const uint32_t*)(p.q_idx + (uint64_t)ra * (kTileHeads * kTileDim));
+      for (uint32_t i = tid; i < words; i += 256u * 8u) {
+        uint32_t w[8];
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) w[j] = i + 256u * j < words ? from[i + 256u * j] : 0u;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++)
+          if (i + 256u * j < words) qs[i + 256u * j] = w[j];
+      }
+      if (tid < rows * kTileHeads) hw[tid] = p.head_w[(uint64_t)ra * kTileHeads + tid];
+      staged = g;
+    }
+    const uint64_t k0 = spk_kv_row(sv, c0);
+    const bool mapped = k0 >> SPK_KV_PAGE_SHIFT != SPK_KV_PAGE_UNMAPPED;
+    const uint32_t n = vmax - c0 < kTileSpan ? (uint32_t)(vmax - c0) : kTileSpan, bytes = n * ikb;
+    if (mapped) {
+      const uintptr_t a = (uintptr_t)((const uint8_t*)sv->index_keys[p.kv_layer] + k0 * ikb), a0 = a & ~(uintptr_t)127u;
+      const uint32_t o = (uint32_t)(a - a0), nl = (o + bytes + 127u) >> 7;
+      for (uint32_t l0 = warp; l0 < nl; l0 += 8u * kScanLines) {
+        uint32_t w[kScanLines];
+#pragma unroll
+        for (uint32_t i = 0; i < kScanLines; i++) w[i] = l0 + 8u * i < nl ? ((const uint32_t*)a0)[(l0 + 8u * i) * 32u + lane] : 0u;
+#pragma unroll
+        for (uint32_t i = 0; i < kScanLines; i++) {
+          const int32_t at = (int32_t)((l0 + 8u * i) * 128u + lane * 4u) - (int32_t)o;
+          if (at < 0 || (uint32_t)at >= bytes) continue;
+          const uint32_t word = (uint32_t)at >> 2, r = word / 33u, d = word % 33u;
+          if (d == 32u) {
+            scale[r] = __uint_as_float(w[i]);
+          } else {
+            uint32_t* cell = keysm + (d >> 1) * kKeyPitch + r * 4u + (d & 1u) * 2u;
+            *(uint2*)cell = make_uint2(e4m3x2_as_bf16x2(w[i] & 0xFFFFu), e4m3x2_as_bf16x2(w[i] >> 16));
+          }
+        }
+      }
+    }
+    __syncthreads();
+    const uint32_t wr = warp * kTileRows;
+    if (wr < rows) {
+      float acc[kTileRows * kTileHeads][kTilePos];
+#pragma unroll
+      for (uint32_t v = 0; v < kTileRows * kTileHeads; v++)
+#pragma unroll
+        for (uint32_t j = 0; j < kTilePos; j++) acc[v][j] = 0.0f;
+      const uint32_t* qw = qs + wr * kTileHeads * (kTileDim / 2u);
+      if (mapped) {
+        for (uint32_t d = 0; d < kTileDim / 2u; d++) { /* two dimensions, a word of a query and of a key */
+          const uint32_t* kw = keysm + (d >> 2) * kKeyPitch + lane * 4u + (d & 3u);
+          float k[2][kTilePos], q[2][kTileRows * kTileHeads];
+#pragma unroll
+          for (uint32_t j = 0; j < kTilePos; j++) {
+            const uint32_t w = kw[j * 128u];
+            k[0][j] = __uint_as_float(w << 16);
+            k[1][j] = __uint_as_float(w & 0xFFFF0000u);
+          }
+#pragma unroll
+          for (uint32_t v = 0; v < kTileRows * kTileHeads; v++) {
+            const uint32_t w = qw[v * (kTileDim / 2u) + d];
+            q[0][v] = __uint_as_float(w << 16);
+            q[1][v] = __uint_as_float(w & 0xFFFF0000u);
+          }
+#pragma unroll
+          for (uint32_t t = 0; t < 2u; t++)
+#pragma unroll
+            for (uint32_t v = 0; v < kTileRows * kTileHeads; v++)
+#pragma unroll
+              for (uint32_t j = 0; j < kTilePos; j++) acc[v][j] = __fmaf_rn(q[t][v], k[t][j], acc[v][j]);
+        }
+      }
+#pragma unroll
+      for (uint32_t k = 0; k < kTileRows; k++) {
+        const uint64_t seen = visw + k;
+        if (wr + k >= rows || seen <= p.topk || seen > most) continue;
+        float* to = p.scores + (uint64_t)(in + wr + k) * p.stride + c0;
+#pragma unroll
+        for (uint32_t j = 0; j < kTilePos; j++) {
+          const uint32_t s = lane + 32u * j;
+          if (c0 + s >= seen) continue;
+          float score = 0.0f;
+#pragma unroll
+          for (uint32_t h = 0; h < kTileHeads; h++) score = __fadd_rn(score, __fmul_rn(hw[(wr + k) * kTileHeads + h], fmaxf(__fmul_rn(acc[k * kTileHeads + h][j], scale[s]), 0.0f)));
+          to[s] = mapped ? score : -INFINITY;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 /* A float as an unsigned key in the same order; −0 = +0; NaN lowest. */
 __device__ __forceinline__ uint32_t okey(float v) {
   const uint32_t b = __float_as_uint(v);
@@ -1304,6 +1443,14 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   if (a->ops & SPK_DSA_TOPK) {
     SPK_REQUIRE(rt, p.q_idx && p.head_w && p.sel && a->topk > 0, "K11: top-k: null buffer");
     SPK_REQUIRE(rt, p.scores && a->scores_stride > 0 && a->scores_rows > 0, "K11: the CUDA top-k needs the scores scratch (scores_rows × scores_stride floats)");
+    const bool scan_rows_fit = !batch && !commit && !a->from_ctl && a->idx_heads == kTileHeads && a->idx_dim == kTileDim && p.span == kTileSpan && ((uintptr_t)p.q_idx & 3u) == 0;
+    if (scan_rows_fit) {
+      static bool allowed = false;
+      if (!allowed) {
+        SPK_CUDA(rt, cudaFuncSetAttribute(k_dsa_scan_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanRowsSmem));
+        allowed = true;
+      }
+    }
     /* Prefill knows its positions: a group whose rows all see at most topk positions needs no scan. */
     for (uint32_t first = 0; first < blocks; first += a->scores_rows) {
       p.first = first;
@@ -1315,8 +1462,12 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
         const uint32_t own = batch ? a->entry_rows : p.group, grid = (uint32_t)rt->sm_count * 2u;
         uint32_t per = own >= 4u ? 4u : batch ? own : 1u;
         while (per > 1u && keys + per * row > 48u * 1024u) per--;
-        void (*const scan)(DsaP) = per == 4u ? k_dsa_scan<4> : per == 3u ? k_dsa_scan<3> : per == 2u ? k_dsa_scan<2> : k_dsa_scan<1>;
-        spk_launch(rt, scan, grid, 256, keys + per * row, p);
+        if (scan_rows_fit && p.group >= kScanRows) { /* the same scores, for the rows of a prefill */
+          spk_launch(rt, k_dsa_scan_rows, (uint32_t)rt->sm_count, 256, kScanRowsSmem, p);
+        } else {
+          void (*const scan)(DsaP) = per == 4u ? k_dsa_scan<4> : per == 3u ? k_dsa_scan<3> : per == 2u ? k_dsa_scan<2> : k_dsa_scan<1>;
+          spk_launch(rt, scan, grid, 256, keys + per * row, p);
+        }
         SPK_TRY(spk_launched(rt, "K11 dsa_index_topk scan"));
       }
       spk_launch(rt, k_dsa_select, p.group, kSelWarps * 32u, 0, p);

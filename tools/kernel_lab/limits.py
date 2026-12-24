@@ -476,6 +476,17 @@ def gemm_words(tiles_per_warp):
     return 24 * tiles_per_warp * 16 * steps + 24 * tiles_per_warp * 8 * scales + routes * 128, routes
 
 
+K08_GEMM_SHAPE, K08_GEMM_GROUPS, K08_GEMM_CTL = (4096, 768), 1024, 4  # k08_prefill.cu: its experts, the most groups it takes, the words for a block's next item
+
+
+def k08_gemm_words(stage):
+    """`Pf<STAGE>` of k08_prefill.cu: the words of a staged window or of the epilogue's sums, and the routes of an item."""
+    routes, columns = (96, 192) if stage == 1 else (48, 256)
+    rows, groups = 24 * 16, columns // 32
+    window = rows * groups * 4 + rows * (24 if stage == 1 else groups) // 4 + routes * columns // 2
+    return max(window, 48 * (rows + 4)) + routes, routes
+
+
 RING_PLACES, RING_ROUTES, RING_STAGE = 24, 96, 19200  # k07_ring.cu: places of routes; the words a block stages
 
 
@@ -544,6 +555,11 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
             smem = 4 * (share * (k // 2 + 2 * out_rows) + share + int(queue) + groups)
             held = g.sm_count * max(blocks_per_sm(compiled(kernel)["registers"], 128, smem), 1)
             out.append(launch(kernel, min(routes * (n // out_rows), held), 128, smem))
+    elif rows > LINE_ROWS["k08"] and fmt == MXFP4 and not packed and (n_mid, k_lat) == K08_GEMM_SHAPE and maxg <= K08_GEMM_GROUPS:
+        for stage, n in ((1, n_mid), (2, k_lat)):
+            words, item = k08_gemm_words(stage)
+            worst = (maxg + routes // item) * ceil_div(ceil_div(n, 16), 24)
+            out.append(launch(f"k_expert_mxfp4_gemm<{stage}>", min(worst, g.sm_count), 768, 4 * (words + K08_GEMM_CTL + groups), LINEAR_SMEM))
     elif (rows > 8 or not line_rows) and fmt == W25 and n_mid % 128 == 0 and k_lat % 128 == 0 and 4 * (max(gemm_words(1)[0], gemm_words(2)[0]) + groups) <= LINEAR_SMEM:
         for stage, n in ((1, n_mid), (2, k_lat)):
             words, item = gemm_words(stage)
@@ -708,9 +724,14 @@ def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
     return out
 
 
-def k11_topk(g, rows, start=None, entry_rows=0, pairs=True):
+SCAN_ROWS, SCAN_SHAPE = 32, (4, 128)  # k_dsa_scan_rows: the rows of an item, and the index it is for
+SCAN_ROWS_SMEM = 4 * (16 * 257 * 4 + SCAN_ROWS * 4 * 65 + 256)  # keys, queries and head weights, the keys' scales
+
+
+def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True):
     """`start`: the position of row 0 where the launcher knows it (prefill); None in a step. `pairs`: False for the
-    builds before 6562d82, whose scan had no copy for two rows, nor the head weights beside the queries."""
+    builds before 6562d82, whose scan had no copy for two rows, nor the head weights beside the queries. `tiles`: False
+    for the builds that had no k_dsa_scan_rows, the scan of 32 rows or more of a prefill pass."""
 
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
@@ -728,7 +749,10 @@ def k11_topk(g, rows, start=None, entry_rows=0, pairs=True):
                     share -= 1
             else:
                 share = 4 if own >= 4 and fits(4) else 3 if own >= 2 and entry_rows and fits(3) else 1
-            out.append(launch(f"k_dsa_scan<{share}>", g.sm_count * 2, 256, keys + share * q))
+            if tiles and start is not None and not entry_rows and group >= SCAN_ROWS and (g.idx_heads, g.idx_dim) == SCAN_SHAPE:
+                out.append(launch("k_dsa_scan_rows", g.sm_count, 256, SCAN_ROWS_SMEM, SCAN_ROWS_SMEM))
+            else:
+                out.append(launch(f"k_dsa_scan<{share}>", g.sm_count * 2, 256, keys + share * q))
         out.append(launch("k_dsa_select", group, 512))
         first += group
     return out
@@ -920,6 +944,7 @@ PASS = {
     "k05 router, prefill": lambda g, r: k05(g, r, steps=False),
     "k07 W25 experts, prefill": k07,
     "k07 through the ring": expert_ring,
+    "k08 experts, prefill": k08,
     "k10 gdp, prefill": k10,
     "k11 append, prefill": lambda g, r: k11_append(g, r, from_ctl=False),
     "k11 top-k, prefill": lambda g, r: k11_topk(g, r, start=0),
@@ -1058,11 +1083,11 @@ def k09_table(g, rows):
     return table(["part of a block, B", *map(str, rows)], lines) + "\nlayouts: " + ", ".join(f"{i}: {what}" for i, what in enumerate(K09_LAYOUTS, 1))
 
 
-# The kernels of the experts add up a row's output in one of three orders (k06_experts.cu, at the top; those of k06_batch.cu
-# and k08_s2.cu keep the order of the kernel that they stand for). Beyond the rows of one, a launcher takes the next.
+# The kernels of the experts add up a row's output in one of three orders (k06_experts.cu, at the top; those of k06_batch.cu,
+# k08_s2.cu and k08_prefill.cu keep the order of the kernel that they stand for). Beyond the rows of one, a launcher takes the next.
 SUMS = {
     **dict.fromkeys(("k_expert_line", "k_expert_batch_w1", "k_expert_batch_w2", "k_s2_line"), "line"),
-    **dict.fromkeys(("k_expert", "k_s2_wide"), "tile"),
+    **dict.fromkeys(("k_expert", "k_s2_wide", "k_expert_mxfp4_gemm"), "tile"),
     "k_expert_gemm": "gemm",
 }
 

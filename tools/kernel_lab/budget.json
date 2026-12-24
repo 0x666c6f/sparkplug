@@ -96,6 +96,10 @@
     "k07_ring.cu": {
       "k_expert_ring": {"registers": 80, "stack": 56, "spill_stores": 112, "spill_loads": 80, "static_smem": 0, "dynamic_smem": 80912}
     },
+    "k08_prefill.cu": {
+      "k_expert_mxfp4_gemm<1>": {"registers": 80, "stack": 56, "spill_stores": 68, "spill_loads": 52, "static_smem": 0, "dynamic_smem": 87448},
+      "k_expert_mxfp4_gemm<2>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 81112}
+    },
     "k08_s2.cu": {
       "k_s2_check": {"registers": 39, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_s2_line<1,1,1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2144},
@@ -131,6 +135,7 @@
       "k_dsa_scan<2>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 37920},
       "k_dsa_scan<3>": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 39984},
       "k_dsa_scan<4>": {"registers": 78, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 42048},
+      "k_dsa_scan_rows": {"registers": 201, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 100096},
       "k_dsa_select": {"registers": 62, "stack": 32, "spill_stores": 0, "spill_loads": 0, "static_smem": 1168, "dynamic_smem": 0},
       "k_smqa": {"registers": 128, "stack": 64, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_smqa_merge": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 576},

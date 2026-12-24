@@ -110,6 +110,7 @@ sparkplug/
     │   │   ├── k05_router.cu
     │   │   ├── k06_experts.cu       k06_batch.cu        # K06, K07, K08
     │   │   ├── k07_ring.cu          k08_s2.cu           # --expert-ring; --packed-scales and format 22
+    │   │   ├── k08_prefill.cu                           # K08 for the rows of a prefill pass
     │   │   ├── k09_decode.cu        k10_prefill.cu
     │   │   ├── k11_dsa.cu                               # K11, K12
     │   │   ├── k13_head.cu          k13_screen.cu

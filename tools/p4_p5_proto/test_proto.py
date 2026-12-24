@@ -565,8 +565,8 @@ class Report(Case):
         self.assertRegex(out, r"(?m)^main +k06_experts\.cu +k_a<1, 256> +80 +40 +76 +44$")
         self.assertRegex(out, r"(?m)^ring +k07_ring\.cu +k_b +8 +0 +0 +0$")
         self.assertRegex(out, r"(?m)^compact=0 +k06_batch\.cu +2 kernels with main's figures$")
-        self.assertIn("used as an address): 10 objects, none\n", out)
-        self.assertEqual(out.count("the machine code is main’s, instruction for instruction\n"), 2)
+        self.assertIn("used as an address): 15 objects, none\n", out)
+        self.assertEqual(out.count("the machine code is main’s, instruction for instruction\n"), 3)
         self.assertNotRegex(out, "|".join(proto.LIKE))
 
     def test_a_hazard_and_a_promise_that_does_not_hold_are_failures(self):
@@ -576,7 +576,7 @@ class Report(Case):
         self.assertRegex(out, r"used as an address\): /\*0010\*/ ULEA UR4;")
         self.disassembly('echo "$2"')
         status, out, _ = self.main("compile")
-        self.assertEqual((status, out.count("the machine code is NOT main’s\n")), (1, 2))
+        self.assertEqual((status, out.count("the machine code is NOT main’s\n")), (1, 3))
 
     def test_a_tool_that_fails_is_not_taken_for_good_news(self):
         for tool, script, says in [
