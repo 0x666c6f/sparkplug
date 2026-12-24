@@ -16,6 +16,7 @@ mod device;
 pub mod ffi;
 #[cfg(feature = "cuda")]
 pub mod shadow;
+pub mod vision;
 pub mod vmm;
 
 // M2 (additive): step graphs and the levers L1–L4. docs/M2_STEPGRAPH_NOTES.md.
