@@ -1,5 +1,6 @@
 //! A pool whose slots are memory on demand, over a backend that has little of it (`testing::DemandBackend`):
 //! what has memory when, what a later request can read of an earlier one, and who pays when there is none.
+use super::oracle::{mix, Rng};
 use super::*;
 use crate::reference::ReferenceBackend;
 use crate::testing::{DemandBackend, DemandMemory, UNCOMMITTED};
@@ -400,4 +401,95 @@ fn the_ram_tier_is_not_on_demand_and_fills_a_slot_that_is() {
     assert!(r.holds(lease.slot, 256, 0xAA) && r.committed(lease.slot) >= 256);
     r.nothing_left_from(lease.slot, 256);
     r.b.audit();
+}
+
+/// The byte of token `t` at position `at`, in every element of its rows. None is a zero, [`UNCOMMITTED`] or [`DRAFT`].
+fn byte_of(t: u32, at: usize) -> u8 {
+    1 + (mix((at as u64) << 32 | t as u64) % 200) as u8
+}
+/// What a pass leaves behind the tokens that are committed.
+const DRAFT: u8 = 0xEE;
+
+impl Rig {
+    /// One pass of a request: up to `rows` more of `tokens` committed, and `spare` positions of drafts behind them.
+    fn pass(&mut self, lease: &mut SlotLease, tokens: &[u32], rows: usize, spare: u64) -> Result<(), StateError> {
+        let from = self.p.history(lease.slot).len();
+        let upto = (from + rows).min(tokens.len());
+        self.p.ensure_kv(lease, upto as Position + spare, &mut self.b)?;
+        for (buf, w) in self.parts(lease.slot) {
+            let mut bytes: Vec<u8> = (from..upto).flat_map(|at| std::iter::repeat_n(byte_of(tokens[at], at), w as usize)).collect();
+            bytes.extend(std::iter::repeat_n(DRAFT, (spare * w) as usize));
+            self.b.write(buf.dev + from as u64 * w, &bytes).unwrap();
+        }
+        self.p.commit(lease, &tokens[from..upto], upto as Position);
+        for at in (from / 64 + 1..=upto / 64).map(|g| g as Position * 64) {
+            self.p.store_checkpoint(lease, at, CheckpointKind::Tail, 0, &mut self.b).unwrap();
+        }
+        self.b.audit();
+        Ok(())
+    }
+
+    /// The rows that a request has so far are those of its own tokens.
+    fn reads_its_own(&self, lease: &SlotLease, tokens: &[u32], what: &str) {
+        let has = self.p.history(lease.slot);
+        assert!(tokens.starts_with(&has), "{what}: the slot has {} tokens of somebody else", has.len());
+        for (buf, w) in self.parts(lease.slot) {
+            let bytes = self.read(buf.dev, has.len() as u64 * w);
+            let wrong = bytes.chunks(w as usize).enumerate().position(|(at, row)| row.iter().any(|&b| b != byte_of(tokens[at], at)));
+            assert_eq!(wrong, None, "{what}: a position of the {} it has in slot {}, in rows of {w} bytes", has.len(), lease.slot);
+        }
+    }
+}
+
+/// Requests that run side by side, begin like each other, leave in the middle and find no memory, in any order: each starts
+/// from rows of its own prompt, and has all of its rows until it ends, whoever else wants memory. Of what they
+/// leave nothing stands in the way of one that needs a whole slot.
+#[test]
+fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows() {
+    let (mut refused, mut resumed, mut left) = (0, 0, 0);
+    for seed in 0..60 {
+        let mut rng = Rng(mix(seed));
+        let slots = 2 + rng.below(3);
+        let mut r = Rig::new(slots as u32, SLOT + rng.below((slots - 1) * SLOT / 2));
+        let mut said: Vec<Vec<u32>> = vec![];
+        let mut running: Vec<(SlotLease, Vec<u32>)> = vec![];
+        for step in 0..80 {
+            let what = format!("history {seed}, step {step}");
+            if (running.len() as u64) < slots && rng.one_in(2) {
+                let mut tokens = if said.is_empty() || rng.one_in(3) { vec![] } else { said[rng.below(said.len() as u64) as usize].clone() };
+                tokens.truncate(rng.below(tokens.len() as u64 + 1) as usize);
+                tokens.extend(seq(step + 1, 1 + rng.below(CAPACITY) as usize));
+                tokens.truncate(CAPACITY as usize - 8);
+                match r.p.acquire(&tokens, CachePolicy::UseAndStore, &mut r.b) {
+                    Ok(lease) => {
+                        resumed += usize::from(!r.p.history(lease.slot).is_empty());
+                        running.push((lease, tokens));
+                    }
+                    Err(StateError::Backend(BackendError::OutOfMemory(_))) => refused += 1,
+                    Err(e) => panic!("{what}: {e}"),
+                }
+            } else if !running.is_empty() {
+                let i = rng.below(running.len() as u64) as usize;
+                let (lease, tokens) = &mut running[i];
+                let leaves = rng.one_in(24);
+                let starves = !leaves && r.pass(lease, tokens, 1 + rng.below(200) as usize, rng.below(8)).is_err();
+                r.reads_its_own(lease, tokens, &what);
+                if leaves || starves || r.p.history(lease.slot).len() == tokens.len() {
+                    (left, refused) = (left + usize::from(leaves), refused + usize::from(starves));
+                    let (lease, tokens) = running.swap_remove(i);
+                    r.p.release_with_backend(lease, if leaves || starves { Outcome::Cancelled } else { Outcome::Ok }, &mut r.b);
+                    said.push(tokens);
+                }
+            }
+            r.b.audit();
+            for (lease, tokens) in &running {
+                r.reads_its_own(lease, tokens, &what);
+            }
+        }
+        for (lease, _) in running {
+            r.p.release_with_backend(lease, Outcome::Cancelled, &mut r.b);
+        }
+        r.turn(&seq(1_000, CAPACITY as usize), CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA);
+    }
+    assert!(refused > 100 && resumed > 100 && left > 100, "{refused} refused, {resumed} resumed, {left} left");
 }
