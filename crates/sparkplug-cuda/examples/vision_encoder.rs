@@ -72,7 +72,7 @@ fn picture(dir: &Path, name: &str, cfg: &VisionEncoderConfig) -> Result<VisionIm
     let side = cfg.patch_size * cfg.spatial_merge_size;
     let (height, width) = (tokens.len() / (cols + 1) * side, cols * side);
     let chw: Vec<f32> = saved(dir, name, "pixels")?.ok_or(format!("{name} has no saved pixels"))?.into_iter().map(|v| v as f32).collect();
-    if !tokens.len().is_multiple_of(cols + 1) || chw.len() != cfg.num_channels * height * width {
+    if tokens.len() % (cols + 1) != 0 || chw.len() != cfg.num_channels * height * width {
         return Err(format!("{name}: {} values are not the pixels of {} tokens in rows of {cols}", chw.len(), tokens.len()).into());
     }
     Ok(VisionImageInput { height, width, chw })

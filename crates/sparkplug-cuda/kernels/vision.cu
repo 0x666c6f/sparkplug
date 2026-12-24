@@ -20,12 +20,16 @@ namespace {
 
 /* A block makes kRows rows by kLanes weight rows, 8 by 8 to a thread, and keeps the sums in registers for the whole of
  * k. Two buffers of kStep inputs take turns: one arrives while the other is used. 48 KiB together, so that two blocks
- * fit an SM. With GATE the lanes of a thread are four outputs of w, then the same four of w2. */
+ * fit an SM. With GATE the lanes of a thread are four outputs of w, then the same four of w2.
+ *
+ * What the threads of a warp read with one instruction lies side by side: the thread's tile is the third index, not the
+ * first. With whole rows one behind the other, 16 threads read addresses 512 bytes apart, all in one bank of the shared
+ * memory, and the product takes twice as long. */
 constexpr uint32_t kRows = 128, kLanes = 128, kStep = 32, kTile = 8;
 constexpr uint32_t kLinearThreads = (kRows / kTile) * (kLanes / kTile);
 struct LinearStage {
-  float x[kRows][kStep];
-  uint16_t w[kLanes][kStep];
+  float x[kStep / 4u][kTile][kRows / kTile][4];
+  uint16_t w[kStep / 8u][kTile][kLanes / kTile][8];
 };
 
 template <int EPI>
@@ -43,19 +47,19 @@ __global__ void __launch_bounds__(kLinearThreads, 2) k_vis_linear(SpkVisLinearAr
     for (uint32_t i = tid; i < kRows * (kStep / 4u); i += kLinearThreads) {
       const uint32_t r = i / (kStep / 4u), c = i % (kStep / 4u) * 4u;
       const bool in = r0 + r < a.rows && at + c < a.k;
-      cp_async16z(&s.x[r][c], in ? a.x + (uint64_t)(r0 + r) * a.k + at + c : a.x, in ? 16u : 0u);
+      cp_async16z(s.x[c / 4u][r % kTile][r / kTile], in ? a.x + (uint64_t)(r0 + r) * a.k + at + c : a.x, in ? 16u : 0u);
     }
     for (uint32_t i = tid; i < kLanes * (kStep / 8u); i += kLinearThreads) {
       const uint32_t l = i / (kStep / 8u), c = i % (kStep / 8u) * 8u;
       const uint32_t o = n0 + (kGate ? l / kTile * kOwn + l % kOwn : l);
       const uint16_t* const w = (const uint16_t*)(kGate && l % kTile >= kOwn ? a.w2 : a.w);
       const bool in = o < a.n && at + c < a.k;
-      cp_async16z(&s.w[l][c], in ? w + (uint64_t)o * a.k + at + c : w, in ? 16u : 0u);
+      cp_async16z(s.w[c / 8u][l % kTile][l / kTile], in ? w + (uint64_t)o * a.k + at + c : w, in ? 16u : 0u);
     }
     cp_commit();
   };
 
-  const uint32_t my_r = tid / (kLanes / kTile) * kTile, my_l = tid % (kLanes / kTile) * kTile;
+  const uint32_t tile_r = tid / (kLanes / kTile), tile_l = tid % (kLanes / kTile), my_r = tile_r * kTile, my_l = tile_l * kTile;
   float sum[kTile][kTile];
 #pragma unroll
   for (uint32_t r = 0; r < kTile; r++)
@@ -78,9 +82,9 @@ __global__ void __launch_bounds__(kLinearThreads, 2) k_vis_linear(SpkVisLinearAr
       float4 x[kTile];
       uint2 w[kTile];
 #pragma unroll
-      for (uint32_t r = 0; r < kTile; r++) x[r] = *(const float4*)&s.x[my_r + r][c];
+      for (uint32_t r = 0; r < kTile; r++) x[r] = *(const float4*)s.x[c / 4u][r][tile_r];
 #pragma unroll
-      for (uint32_t l = 0; l < kTile; l++) w[l] = *(const uint2*)&s.w[my_l + l][c];
+      for (uint32_t l = 0; l < kTile; l++) w[l] = *(const uint2*)&s.w[c / 8u][l][tile_l][c % 8u];
 #pragma unroll
       for (uint32_t j = 0; j < 4u; j++) {
         float wj[kTile];
@@ -169,35 +173,67 @@ __global__ void __launch_bounds__(kNormThreads) k_vis_norm(SpkVisNormArgs a) {
 
 /* ---- attention ------------------------------------------------------------------------------ */
 
-/* A block is kQ queries of one head over all keys, kC of them at a time: k arrives while v is used and v while k is.
+/* A block is kQ queries of one head over all keys, kC keys at a time, 256 threads. A tile of the scores takes the
+ * dimensions kD at a time, 8 queries by 8 keys to a thread of the first four warps, one for each quarter of the SM; the
+ * sums take the values of kR keys at a time, 8 queries by 8 dimensions to every thread, and stay in registers from the
+ * first key to the last. The six steps of a tile go through two buffers in turn: one arrives while the other is used.
+ *
  * The softmax runs with the largest score so far: where a tile has a larger one, the sums made before are scaled down to
- * it. 49,024 bytes, so that two blocks fit an SM. */
-constexpr uint32_t kQ = 32, kC = 28, kH = 128, kAttendThreads = 64;
+ * it. The total of a tile's exponentials is made in pairs, then added to the total so far.
+ *
+ * Shared memory as in the products: what a warp reads with one instruction lies side by side, and what one of its
+ * copies writes goes to different banks (`column`). */
+constexpr uint32_t kQ = 128, kC = 64, kH = 128, kD = 32, kR = 32, kAttendThreads = 256;
+constexpr uint32_t kScoreSteps = kH / kD, kSteps = kScoreSteps + kC / kR;
+constexpr uint32_t kQTiles = kQ / 8u, kCTiles = kC / 8u, kHTiles = kH / 8u;
 struct AttendStage {
-  float q[kQ][kH], k[kC][kH], v[kC][kH];
-  float p[kC][kQ];              /* scores, then exp(score - top) */
+  union Buffer {
+    struct {
+      float q[kD / 4u][8][kQTiles][4], k[kD / 4u][8][kCTiles][4];
+    } score;
+    float v[kR][2][kHTiles][4];
+  } buffer[2];
+  float p[kC][kQ];              /* exp(score - top) */
   float top[kQ], total[kQ], fade[kQ];
 };
-static_assert(sizeof(AttendStage) == 49024, "the shared memory of an attention block");
+static_assert(sizeof(AttendStage) == 83456, "the shared memory of an attention block");
 
-__global__ void __launch_bounds__(kAttendThreads, 2) k_vis_attend(SpkVisAttendArgs a) {
+/* Where the tile `tile` of `tiles` has its four dimensions of group `at`. */
+__device__ __forceinline__ uint32_t column(uint32_t tile, uint32_t at, uint32_t tiles) { return (tile + at) % tiles; }
+
+__global__ void __launch_bounds__(kAttendThreads, 1) k_vis_attend(SpkVisAttendArgs a) {
   spk_pdl_entry();
   extern __shared__ __align__(16) unsigned char smem[];
   AttendStage& s = *(AttendStage*)smem;
   const uint32_t tid = threadIdx.x, d = a.heads * a.head_dim, h0 = blockIdx.y * a.head_dim, q0 = blockIdx.x * kQ;
 
-  /* `count` rows of a head from row `at` on; rows behind the last and dimensions behind head_dim are zero. */
-  auto load = [&](float (*to)[kH], const float* from, uint32_t at, uint32_t count) {
-    for (uint32_t i = tid; i < count * (kH / 4u); i += kAttendThreads) {
-      const uint32_t r = i / (kH / 4u), c = i % (kH / 4u) * 4u;
-      const bool in = at + r < a.rows && c < a.head_dim;
-      cp_async16z(&to[r][c], in ? from + (uint64_t)(at + r) * d + h0 + c : from, in ? 16u : 0u);
+  /* Four dimensions of row `r` from `c` on; zeros for a row behind the last and for a dimension behind head_dim. */
+  auto copy = [&](float* to, const float* from, uint32_t r, uint32_t c) {
+    const bool in = r < a.rows && c < a.head_dim;
+    cp_async16z(to, in ? from + (uint64_t)r * d + h0 + c : from, in ? 16u : 0u);
+  };
+  auto load = [&](uint32_t step, uint32_t k0) {
+    AttendStage::Buffer& b = s.buffer[step & 1u];
+    if (step < kScoreSteps) {
+      for (uint32_t i = tid; i < (kQ + kC) * (kD / 4u); i += kAttendThreads) {
+        const uint32_t r = i / (kD / 4u), c = i % (kD / 4u), k = r - kQ;
+        if (r < kQ) {
+          copy(b.score.q[c][r % 8u][column(r / 8u, c, kQTiles)], a.q, q0 + r, step * kD + c * 4u);
+        } else {
+          copy(b.score.k[c][k % 8u][column(k / 8u, c, kCTiles)], a.k, k0 + k, step * kD + c * 4u);
+        }
+      }
+    } else {
+      for (uint32_t i = tid; i < kR * (kH / 4u); i += kAttendThreads) {
+        const uint32_t r = i / (kH / 4u), c = i % (kH / 4u);
+        copy(b.v[r][c % 2u][c / 2u], a.v, k0 + (step - kScoreSteps) * kR + r, c * 4u);
+      }
     }
+    cp_commit();
   };
 
-  /* Scores: 4 queries by 4 keys to a thread, 7 of 8 threads. Sums: 8 queries by 8 dimensions. */
-  const uint32_t sq = tid / 8u * 4u, sk = tid % 8u * 4u;
-  const uint32_t oq = tid / 16u * 8u, od = tid % 16u * 8u;
+  const uint32_t score_q = tid / kCTiles, score_k = tid % kCTiles; /* threads below kQTiles · kCTiles */
+  const uint32_t out_q = tid / kHTiles, out_h = tid % kHTiles;
   float out[8][8];
 #pragma unroll
   for (uint32_t i = 0; i < 8u; i++)
@@ -208,101 +244,126 @@ __global__ void __launch_bounds__(kAttendThreads, 2) k_vis_attend(SpkVisAttendAr
     s.total[tid] = 0.0f;
   }
 
-  load(s.q, a.q, q0, kQ);
-  load(s.k, a.k, 0, kC);
-  cp_commit();
+  load(0, 0);
   for (uint32_t k0 = 0; k0 < a.rows; k0 += kC) {
-    load(s.v, a.v, k0, kC);
-    cp_commit();
-    cp_wait<1>();
-    __syncthreads();
-
-    if (sk < kC) {
-      float dot[4][4];
+    float dot[8][8];
 #pragma unroll
-      for (uint32_t i = 0; i < 4u; i++)
+    for (uint32_t i = 0; i < 8u; i++)
 #pragma unroll
-        for (uint32_t j = 0; j < 4u; j++) dot[i][j] = 0.0f;
+      for (uint32_t j = 0; j < 8u; j++) dot[i][j] = 0.0f;
 #pragma unroll 1
-      for (uint32_t c = 0; c < a.head_dim; c += 4u) {
-        float4 q[4], k[4];
+    for (uint32_t step = 0; step < kScoreSteps; step++) {
+      load(step + 1u, k0);
+      cp_wait<1>();
+      __syncthreads();
+      if (tid < kQTiles * kCTiles) {
+        const AttendStage::Buffer& b = s.buffer[step & 1u];
+#pragma unroll 1
+        for (uint32_t c = 0; c < kD / 4u; c++) {
+          const uint32_t at_q = column(score_q, c, kQTiles), at_k = column(score_k, c, kCTiles);
+          float4 q[8], k[8];
 #pragma unroll
-        for (uint32_t i = 0; i < 4u; i++) {
-          q[i] = *(const float4*)&s.q[sq + i][c];
-          k[i] = *(const float4*)&s.k[sk + i][c];
+          for (uint32_t i = 0; i < 8u; i++) {
+            q[i] = *(const float4*)b.score.q[c][i][at_q];
+            k[i] = *(const float4*)b.score.k[c][i][at_k];
+          }
+#pragma unroll
+          for (uint32_t i = 0; i < 8u; i++)
+#pragma unroll
+            for (uint32_t j = 0; j < 8u; j++) {
+              float t = dot[i][j];
+              t = __fmaf_rn(q[i].x, k[j].x, t);
+              t = __fmaf_rn(q[i].y, k[j].y, t);
+              t = __fmaf_rn(q[i].z, k[j].z, t);
+              dot[i][j] = __fmaf_rn(q[i].w, k[j].w, t);
+            }
+        }
+      }
+      __syncthreads();
+    }
+
+    /* The eight threads that share eight queries are neighbours in a warp. */
+    if (tid < kQTiles * kCTiles) {
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; i++) {
+        const uint32_t row = score_q * 8u + i;
+        float top = -INFINITY;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) {
+          dot[i][j] = k0 + score_k * 8u + j < a.rows ? dot[i][j] * a.scale : -INFINITY;
+          top = fmaxf(top, dot[i][j]);
         }
 #pragma unroll
-        for (uint32_t i = 0; i < 4u; i++)
+        for (uint32_t x = 1; x < kCTiles; x *= 2u) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFu, top, x));
+        const float before = s.top[row];
+        top = fmaxf(top, before);
+        float sum = 0.0f;
 #pragma unroll
-          for (uint32_t j = 0; j < 4u; j++) {
-            float t = dot[i][j];
-            t = __fmaf_rn(q[i].x, k[j].x, t);
-            t = __fmaf_rn(q[i].y, k[j].y, t);
-            t = __fmaf_rn(q[i].z, k[j].z, t);
-            dot[i][j] = __fmaf_rn(q[i].w, k[j].w, t);
-          }
+        for (uint32_t j = 0; j < 8u; j++) {
+          dot[i][j] = expf(dot[i][j] - top);
+          sum += dot[i][j];
+        }
+#pragma unroll
+        for (uint32_t x = 1; x < kCTiles; x *= 2u) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, x);
+        if (score_k == 0u) {
+          const float fade = expf(before - top);
+          s.fade[row] = fade;
+          s.total[row] = s.total[row] * fade + sum;
+        } else if (score_k == 1u) {
+          s.top[row] = top;
+        }
       }
 #pragma unroll
-      for (uint32_t j = 0; j < 4u; j++) {
-        const bool in = k0 + sk + j < a.rows;
+      for (uint32_t j = 0; j < 8u; j++)
 #pragma unroll
-        for (uint32_t i = 0; i < 4u; i++) s.p[sk + j][sq + i] = in ? dot[i][j] * a.scale : -INFINITY;
-      }
+        for (uint32_t i = 0; i < 8u; i += 4u)
+          *(float4*)&s.p[score_k * 8u + j][score_q * 8u + i] = make_float4(dot[i][j], dot[i + 1u][j], dot[i + 2u][j], dot[i + 3u][j]);
     }
-    __syncthreads();
 
-    /* Nobody reads the keys any more. */
-    if (k0 + kC < a.rows) load(s.k, a.k, k0 + kC, kC);
-    cp_commit();
-    if (tid < kQ) {
-      const float before = s.top[tid];
-      float top = before;
-      for (uint32_t j = 0; j < kC; j++) top = fmaxf(top, s.p[j][tid]);
-      const float fade = expf(before - top);
-      float total = s.total[tid] * fade;
-      for (uint32_t j = 0; j < kC; j++) {
-        const float e = expf(s.p[j][tid] - top);
-        s.p[j][tid] = e;
-        total += e;
-      }
-      s.top[tid] = top;
-      s.fade[tid] = fade;
-      s.total[tid] = total;
-    }
-    cp_wait<1>();
-    __syncthreads();
-
-#pragma unroll
-    for (uint32_t i = 0; i < 8u; i++) {
-      const float fade = s.fade[oq + i];
-#pragma unroll
-      for (uint32_t j = 0; j < 8u; j++) out[i][j] *= fade;
-    }
 #pragma unroll 1
-    for (uint32_t r = 0; r < kC; r++) {
-      float4 p[2], v[2];
-#pragma unroll
-      for (uint32_t i = 0; i < 2u; i++) {
-        p[i] = *(const float4*)&s.p[r][oq + 4u * i];
-        v[i] = *(const float4*)&s.v[r][od + 4u * i];
+    for (uint32_t step = kScoreSteps; step < kSteps; step++) {
+      if (step + 1u < kSteps) {
+        load(step + 1u, k0);
+        cp_wait<1>();
+      } else if (k0 + kC < a.rows) {
+        load(0, k0 + kC);
+        cp_wait<1>();
+      } else {
+        cp_wait<0>();
       }
-      const float pr[8] = {p[0].x, p[0].y, p[0].z, p[0].w, p[1].x, p[1].y, p[1].z, p[1].w};
-      const float vr[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
+      __syncthreads();
+      if (step == kScoreSteps) {
 #pragma unroll
-      for (uint32_t i = 0; i < 8u; i++)
+        for (uint32_t i = 0; i < 8u; i++) {
+          const float fade = s.fade[out_q * 8u + i];
 #pragma unroll
-        for (uint32_t j = 0; j < 8u; j++) out[i][j] = __fmaf_rn(pr[i], vr[j], out[i][j]);
+          for (uint32_t j = 0; j < 8u; j++) out[i][j] *= fade;
+        }
+      }
+      const AttendStage::Buffer& b = s.buffer[step & 1u];
+      const uint32_t first = (step - kScoreSteps) * kR;
+#pragma unroll 1
+      for (uint32_t r = 0; r < kR; r++) {
+        const float4 pa = *(const float4*)&s.p[first + r][out_q * 8u], pb = *(const float4*)&s.p[first + r][out_q * 8u + 4u];
+        const float4 va = *(const float4*)b.v[r][0][out_h], vb = *(const float4*)b.v[r][1][out_h];
+        const float pr[8] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w};
+        const float vr[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++)
+#pragma unroll
+          for (uint32_t j = 0; j < 8u; j++) out[i][j] = __fmaf_rn(pr[i], vr[j], out[i][j]);
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
-  if (od >= a.head_dim) return;
+  if (out_h * 8u >= a.head_dim) return;
 #pragma unroll
   for (uint32_t i = 0; i < 8u; i++) {
-    const uint32_t row = q0 + oq + i;
+    const uint32_t row = q0 + out_q * 8u + i;
     if (row >= a.rows) break;
-    const float total = s.total[oq + i];
-    float* const y = a.out + (uint64_t)row * d + h0 + od;
+    const float total = s.total[out_q * 8u + i];
+    float* const y = a.out + (uint64_t)row * d + h0 + out_h * 8u;
 #pragma unroll
     for (uint32_t j = 0; j < 8u; j++) y[j] = out[i][j] / total;
   }
@@ -372,6 +433,7 @@ extern "C" SpkStatus spk_v_attend(SpkRt* rt, const SpkVisAttendArgs* a) {
   SPK_REQUIRE(rt, a->head_dim && a->head_dim % 8 == 0 && a->head_dim <= kH, "vision attention: heads of %u", a->head_dim);
   SPK_REQUIRE(rt, aligned16(a->q) && aligned16(a->k) && aligned16(a->v), "vision attention: rows off a 16-byte boundary");
   SPK_REQUIRE(rt, a->out != a->q && a->out != a->k && a->out != a->v, "vision attention: its result takes the place of an input");
+  SPK_CUDA(rt, cudaFuncSetAttribute(k_vis_attend, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(AttendStage)));
   /* The blocks of one head follow each other: they read the same keys and values, which L2 then has. */
   spk_launch(rt, k_vis_attend, dim3((a->rows - 1) / kQ + 1, a->heads), kAttendThreads, sizeof(AttendStage), *a);
   return spk_launched(rt, "vision attention");

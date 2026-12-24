@@ -265,6 +265,12 @@ impl VisionRows {
     }
 }
 
+/// Returns a tensor of the checkpoint by its name and shape, as its BF16 bytes.
+pub type ReadTensor<'a> = dyn FnMut(&str, &[usize]) -> Result<Vec<u8>, BackendError> + 'a;
+
+/// Is shown the rows of a stage.
+pub type SeeStage<'a> = dyn FnMut(VisionStage, &[f32]) + 'a;
+
 /// One step of a pass: a launch, and the stage whose rows it completes.
 type Step = (VisionCall, Option<(VisionStage, VisionRows)>);
 
@@ -287,15 +293,9 @@ pub struct VisionEncoder {
 }
 
 impl VisionEncoder {
-    /// Allocates an encoder for pictures of up to `max_patches` patches and fills it. `read` returns a tensor of the
-    /// checkpoint by its name and shape ([`VisionEncoderConfig::tensor_inventory`]), as its BF16 bytes. On an error
-    /// nothing stays allocated.
-    pub fn open<B: VisionBackend>(
-        b: &mut B,
-        cfg: &VisionEncoderConfig,
-        max_patches: usize,
-        read: &mut dyn FnMut(&str, &[usize]) -> Result<Vec<u8>, BackendError>,
-    ) -> Result<VisionEncoder, BackendError> {
+    /// Allocates an encoder for pictures of up to `max_patches` patches and fills it. `read` is asked for
+    /// every tensor of [`VisionEncoderConfig::tensor_inventory`]. On an error nothing stays allocated.
+    pub fn open<B: VisionBackend>(b: &mut B, cfg: &VisionEncoderConfig, max_patches: usize, read: &mut ReadTensor<'_>) -> Result<VisionEncoder, BackendError> {
         cfg.validate().map_err(BackendError::Invalid)?;
         let (hd, merge) = (cfg.head_dim(), cfg.spatial_merge_size * cfg.spatial_merge_size);
         if hd % 8 != 0 || hd > 128 || cfg.intermediate_size % 8 != 0 || cfg.text_hidden_size % 8 != 0 {
@@ -317,7 +317,7 @@ impl VisionEncoder {
         b: &mut B,
         cfg: &VisionEncoderConfig,
         max_patches: usize,
-        read: &mut dyn FnMut(&str, &[usize]) -> Result<Vec<u8>, BackendError>,
+        read: &mut ReadTensor<'_>,
         held: &mut Vec<Buf>,
     ) -> Result<VisionEncoder, BackendError> {
         let memory = VisionMemory::of(cfg, max_patches);
@@ -398,21 +398,11 @@ impl VisionEncoder {
 
     /// [`VisionEncoder::encode`] that reads the rows of every stage back and shows them, as
     /// `sparkplug_core::reference::vision::encode_images_traced` does.
-    pub fn encode_traced<B: VisionBackend>(
-        &self,
-        b: &mut B,
-        image: &VisionImageInput,
-        see: &mut dyn FnMut(VisionStage, &[f32]),
-    ) -> Result<VisionRows, BackendError> {
+    pub fn encode_traced<B: VisionBackend>(&self, b: &mut B, image: &VisionImageInput, see: &mut SeeStage<'_>) -> Result<VisionRows, BackendError> {
         self.run(b, image, Some(see))
     }
 
-    fn run<B: VisionBackend>(
-        &self,
-        b: &mut B,
-        image: &VisionImageInput,
-        mut see: Option<&mut dyn FnMut(VisionStage, &[f32])>,
-    ) -> Result<VisionRows, BackendError> {
+    fn run<B: VisionBackend>(&self, b: &mut B, image: &VisionImageInput, mut see: Option<&mut SeeStage<'_>>) -> Result<VisionRows, BackendError> {
         let grid = patch_grid(&self.cfg, image).map_err(BackendError::Invalid)?;
         if grid.0 * grid.1 > self.max_patches {
             return Err(BackendError::Invalid(format!("a picture of {} patches for an encoder of {}", grid.0 * grid.1, self.max_patches)));

@@ -186,7 +186,7 @@
       "k_stream_read": {"registers": 23, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 16, "dynamic_smem": null}
     },
     "vision.cu": {
-      "k_vis_attend": {"registers": 167, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
+      "k_vis_attend": {"registers": 254, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_vis_linear<0>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_vis_linear<1>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_vis_linear<2>": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
