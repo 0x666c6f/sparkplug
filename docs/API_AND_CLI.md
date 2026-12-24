@@ -1521,6 +1521,10 @@ second later.
 `/metrics` has more series with the page: `sparkplug_memory_bytes`, `sparkplug_weights_component_bytes`, `sparkplug_anomaly_active`,
 `sparkplug_anomalies_total`, what the GPU reports (`sparkplug_gpu_…`), and the `process_…` series that Prometheus defines.
 
+With `--kv-pool` the page counts the pool once and not a share for each slot. It says how much of the pool is in use, how much of that
+several conversations have in common and how much is kept for next turns, and since the start how many conversations were given up, how
+many requests waited and how many answers ended for want of room. A queue that waits for the pool is named as one.
+
 The limits of the warnings are estimates, and none has been held against a GPU under load. The rules for a text that repeats itself
 (`output_…`) never fire: nothing gives them the tokens.
 

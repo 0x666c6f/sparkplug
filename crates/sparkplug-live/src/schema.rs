@@ -47,6 +47,7 @@ pub struct EngineFacts {
     pub max_context: u32,
     pub mtp_k: u32,
     pub kv_bytes_per_token: u64,
+    /// Of a conversation as long as the context. With `--kv-pool` no slot has memory of its own, and this is the most that one takes of the pool.
     pub kv_bytes_per_slot: u64,
     pub ring_bytes_per_slot: u64,
     pub checkpoint_bytes: u64,
