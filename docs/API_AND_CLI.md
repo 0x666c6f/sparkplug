@@ -1094,7 +1094,7 @@ sampling, cache and usage are those of §6.1 and §6.4.
 | `input` | required: a string, which is a user message, or an array of items |
 | `instructions` | the first system message |
 | `max_output_tokens` | the budget, reasoning included |
-| `tools`, `tool_choice` | functions, in this endpoint's flat form: `{"type":"function","name":…,"parameters":…,"strict":…}`. Without `strict` a tool is not held to its parameters, unlike at OpenAI |
+| `tools`, `tool_choice` | functions, in this endpoint's flat form: `{"type":"function","name":…,"parameters":…,"strict":…}`. Without `strict` a tool is not held to its parameters, unlike at OpenAI. A `{"type":"namespace","name":…,"description":…,"tools":[…]}` holds functions too, see below |
 | `text.format` | as `response_format` in §6.1, in this endpoint's flat form: `{"type":"json_schema","name":…,"schema":…,"strict":…}` |
 | `parallel_tool_calls` | as in §6.1 |
 | `reasoning.effort` | as `reasoning_effort` in §6.1. `reasoning.summary` is accepted; there are no summaries |
@@ -1109,9 +1109,13 @@ message of the assistant.
 **Items out**: `reasoning` with its text in the open (`reasoning_text`), `message`, `function_call`, in
 the order they were generated. What a client gets it can send back as it is.
 
+**Namespaces.** The model knows a function `f` of the namespace `ns` as `ns__f`, always, whatever the other tools are
+called. The description of the namespace comes before that of its first function. A call has `"name": "f"` and
+`"namespace": "ns"`, in the answer and in `input`. `tool_choice` names the function `ns__f`.
+
 **Refused by name** (400 `unsupported_parameter`): `previous_response_id`, `conversation`, `prompt`,
 `background: true` and items of type `item_reference`, since the server keeps nothing between requests;
-tools other than functions, which it would have to run itself; `truncation: "auto"`.
+tools other than functions and namespaces of them, which it would have to run itself (`web_search`, …); `truncation: "auto"`.
 
 `status` is `completed`, or `incomplete` with `incomplete_details.reason` `max_output_tokens` when the
 budget or the context ended the answer; its last item is then `incomplete` too. An unfinished text or

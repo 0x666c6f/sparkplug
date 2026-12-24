@@ -168,6 +168,9 @@ All notable changes to this project are documented in this file. The format is b
 - `/v1/messages` takes tools with `defer_loading: true` and the `tool_reference` blocks that name them in a `tool_result`.
   The model reads the definition of such a tool where it was found, so the prompt before it stays as the cache has it. Claude
   Code finds its tools that way; it needs no `ENABLE_TOOL_SEARCH=false` any more ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
+- `/v1/responses` takes `namespace` tools, in which Codex CLI has the functions of its features and of MCP servers. The model
+  knows the function `f` of the namespace `ns` as `ns__f`, and the client gets `name` and `namespace` apart. Every request of
+  Codex CLI 0.178.0 was refused without them ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.11).
 - `cargo run -p sparkplug-server --example scripted`: a server whose answers come from a file, for trying a client without a
   model. No program that is built for use has any of it.
 

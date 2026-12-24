@@ -150,3 +150,130 @@ async fn claude_code_finds_a_tool_and_the_prompt_goes_on_from_where_it_was() {
     let all = claude_code(json!([{"role": "user", "content": "q"}]), json!([placeholder]));
     assert_eq!(refused(&rig, MESSAGES, &all).await, "at least one tool must have defer_loading=false: all tools cannot be deferred");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Codex CLI.
+// ---------------------------------------------------------------------------------------------
+
+fn codex_tool(name: &str) -> Value {
+    json!({"type": "function", "name": name, "description": format!("Is {name}."), "strict": false,
+           "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": false}})
+}
+
+fn codex_tools() -> Value {
+    json!([
+        codex_tool("exec_command"),
+        {"type": "namespace", "name": "message_user", "description": "Ask the user.", "tools": [codex_tool("request_user_input")]},
+        codex_tool("view_image"),
+        {"type": "namespace", "name": "goals", "description": "Tools in the goals namespace.", "tools": [codex_tool("create_goal"), codex_tool("get_goal")]},
+    ])
+}
+
+fn codex(input: Value, tools: Value) -> Value {
+    json!({
+        "model": "spark", "stream": true, "input": input, "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true,
+        "reasoning": {"summary": "auto"}, "store": false, "include": ["reasoning.encrypted_content"], "prompt_cache_key": "s",
+        "client_metadata": {"session_id": "s", "thread_id": "s", "turn_id": "t"},
+    })
+}
+
+/// The items that Codex begins with.
+fn beginning() -> Vec<Value> {
+    let item = |role: &str, texts: &[&str]| {
+        let content: Vec<Value> = texts.iter().map(|text| json!({"type": "input_text", "text": text})).collect();
+        json!({"type": "message", "id": "msg_1", "role": role, "content": content})
+    };
+    vec![
+        item("developer", &["You are an agent."]),
+        item("developer", &["<skills_instructions>\n</skills_instructions>", "<permissions instructions>\n</permissions instructions>"]),
+        item("user", &["<environment_context>\n</environment_context>"]),
+        item("user", &["Make a goal."]),
+    ]
+}
+
+/// Codex has the functions of its features and of MCP servers in namespaces. The model knows them by both names, and
+/// Codex gets the two back apart. What it was answered it sends back, and that is the same prompt again.
+#[tokio::test]
+async fn codex_calls_a_function_in_a_namespace_and_sends_the_call_back() {
+    let rig = rig();
+    let call = "[THINK]Hm.[/THINK][TOOL_CALLS]goals__create_goal[ARGS]{\"query\": \"Say hello.\"}</s>";
+    rig.say(&[&["[THINK]", "Hm.", "[/THINK]", "[TOOL_CALLS]", "goals__create"], &["_goal", "[ARGS]", "{\"query\":"], &[" \"Say hello.\"}", "</s>"]]);
+    let (status, stream) = send(&rig, RESPONSES, &codex(json!(beginning()), codex_tools())).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let before = rig.show(&rig.source.last().prompt);
+    for (name, description) in [
+        ("exec_command", "Is exec_command."),
+        ("message_user__request_user_input", "Ask the user.\\n\\nIs request_user_input."),
+        ("view_image", "Is view_image."),
+        ("goals__create_goal", "Tools in the goals namespace.\\n\\nIs create_goal."),
+        ("goals__get_goal", "Is get_goal."),
+    ] {
+        assert!(before.contains(&format!("{{\"name\": \"{name}\", \"description\": \"{description}\", \"parameters\"")), "{name}: {before}");
+    }
+
+    let events = response_events(&stream);
+    let items = assembled_items(&events);
+    let response = &events.last().unwrap()["response"];
+    assert_eq!((&response["output"], &response["tools"]), (&json!(items), &codex_tools()));
+    let [thought, called] = &items[..] else { panic!("{items:?}") };
+    assert_eq!((&called["type"], &called["name"], &called["namespace"]), (&json!("function_call"), &json!("create_goal"), &json!("goals")));
+    let done = events.iter().find(|e| e["type"] == "response.function_call_arguments.done").unwrap();
+    assert_eq!(done["name"], "create_goal");
+
+    // In the form in which Codex keeps them.
+    let mut input = beginning();
+    input.push(json!({"type": "reasoning", "id": thought["id"], "summary": [], "content": thought["content"], "encrypted_content": null}));
+    input.push(json!({"type": "function_call", "status": "completed", "id": called["id"], "name": "create_goal", "namespace": "goals",
+                      "arguments": called["arguments"], "call_id": called["call_id"]}));
+    input.push(json!({"type": "function_call_output", "id": "fco_1", "call_id": called["call_id"], "output": "{\"goal\":{}}"}));
+    let result = format!("{before}{call}[TOOL_RESULTS]{{\"goal\":{{}}}}[/TOOL_RESULTS]");
+    assert_eq!(prompt_of(&rig, RESPONSES, &codex(json!(input), codex_tools())).await, result);
+
+    // Not in a stream it is the same.
+    rig.say(&[&["[TOOL_CALLS]", "goals__get_goal", "[ARGS]", "{}", "[TOOL_CALLS]", "exec_command", "[ARGS]", "{}", "</s>"]]);
+    let mut whole = codex(json!(beginning()), codex_tools());
+    whole["stream"] = json!(false);
+    let answer = rig.answer(RESPONSES, &whole.to_string()).await;
+    let names = answer["output"].as_array().unwrap().iter().map(|item| (item["name"].clone(), item.get("namespace").cloned())).collect::<Vec<_>>();
+    assert_eq!(names, [(json!("get_goal"), Some(json!("goals"))), (json!("exec_command"), None)]);
+}
+
+#[tokio::test]
+async fn a_namespace_that_is_wrong_says_where() {
+    let rig = rig();
+    let space = |more: Value| {
+        let mut space = json!({"type": "namespace", "name": "goals", "description": "x", "tools": [codex_tool("f")]});
+        space.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!([codex_tool("f"), space])
+    };
+    for (tools, says) in [
+        (space(json!({"name": ""})), "`tools[1].name` must be a string that is not empty"),
+        (space(json!({"description": 7})), "`tools[1].description` must be a string"),
+        (space(json!({"tools": null})), "`tools[1].tools` must be an array of functions"),
+        (space(json!({"tools": [codex_tool("f"), {"type": "function"}]})), "`tools[1].tools[1].name` must be a string that is not empty"),
+        (
+            space(json!({"tools": [{"type": "custom", "name": "f"}]})),
+            "`tools[1].tools[0]` is of type \"custom\": the server runs no tools itself, and the client's are of type \"function\"",
+        ),
+        // Codex has this one unless its configuration says `web_search = "disabled"`.
+        (
+            json!([codex_tool("f"), {"type": "web_search", "external_web_access": false}]),
+            "`tools[1]` is of type \"web_search\": the server runs no tools itself, and the client's are of type \"function\"",
+        ),
+    ] {
+        assert_eq!(refused(&rig, RESPONSES, &codex(json!([{"role": "user", "content": "q"}]), tools)).await, says);
+    }
+    // One without functions, and one that says nothing of them.
+    let prompt = prompt_of(&rig, RESPONSES, &codex(json!("q"), space(json!({"tools": []})))).await;
+    assert!(!prompt.contains("goals"), "{prompt}");
+    let prompt = prompt_of(&rig, RESPONSES, &codex(json!("q"), space(json!({"description": null})))).await;
+    assert!(prompt.contains("{\"name\": \"goals__f\", \"description\": \"Is f.\""), "{prompt}");
+    // The response repeats of one what the server knows, as it does of a function.
+    let function = json!({"type": "function", "name": "f", "unknown": 1});
+    let mut request = codex(json!("q"), space(json!({"unknown": 1, "tools": [function]})));
+    request["stream"] = json!(false);
+    rig.say(&[&["Hi.", "</s>"]]);
+    let function = json!({"type": "function", "name": "f", "description": null, "parameters": null, "strict": null});
+    let repeated = json!({"type": "namespace", "name": "goals", "description": "x", "tools": [function]});
+    assert_eq!(rig.answer(RESPONSES, &request.to_string()).await["tools"], json!([codex_tool("f"), repeated]));
+}

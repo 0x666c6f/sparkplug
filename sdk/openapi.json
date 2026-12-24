@@ -3412,6 +3412,13 @@
             "type": "string",
             "minLength": 1
           },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That of the function, if it is in one."
+          },
           "arguments": {
             "type": "string"
           },
@@ -3515,6 +3522,39 @@
           }
         },
         "description": "A function the model may call. Tools that the server would have to run are refused."
+      },
+      "ResponseNamespace": {
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "tools"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "namespace"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The model reads it before the name of each function: `NAMESPACE__NAME`, which has 128 characters at most."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model reads it before the description of the first function."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseTool"
+            }
+          }
+        },
+        "description": "Functions that belong together, such as those of an MCP server. A call has the `namespace` beside the `name`."
       },
       "ResponseTextFormat": {
         "anyOf": [
@@ -3639,7 +3679,14 @@
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "#/components/schemas/ResponseTool"
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/ResponseTool"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ResponseNamespace"
+                        }
+                      ]
                     }
                   },
                   {
@@ -4080,6 +4127,10 @@
           "name": {
             "type": "string"
           },
+          "namespace": {
+            "type": "string",
+            "description": "Only if the function is in one."
+          },
           "arguments": {
             "type": "string",
             "description": "JSON as the model wrote it: it may be wrong, and is cut short if the budget was."
@@ -4418,42 +4469,49 @@
           "tools": {
             "type": "array",
             "items": {
-              "type": "object",
-              "required": [
-                "type",
-                "name",
-                "description",
-                "parameters",
-                "strict"
-              ],
-              "properties": {
-                "type": {
-                  "type": "string",
-                  "const": "function"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "description": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "parameters": {
-                  "type": [
-                    "object",
-                    "null"
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "name",
+                    "description",
+                    "parameters",
+                    "strict"
                   ],
-                  "additionalProperties": true
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "const": "function"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "parameters": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "strict": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  }
                 },
-                "strict": {
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                {
+                  "$ref": "#/components/schemas/ResponseNamespace"
                 }
-              }
+              ]
             }
           },
           "tool_choice": {
