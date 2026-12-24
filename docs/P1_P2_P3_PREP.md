@@ -334,8 +334,9 @@ only be a mode of its own, off by default.
    and no weight error, at a rate between the two loops of §2.7. Not written, not measured.
 5. Gates: G-P1 and G-P2 with the switch off must not move; with it on they are new figures, not comparable with
    today's. Parity tests for the mode need a bound of their own.
-6. P1 for the recipe `mxfp4`: nothing to do unless that recipe is to be served. Then K08's prefill path deserves
-   K07's treatment first, and P1 is to be measured against that.
+6. P1 for the recipe `mxfp4`: K08's prefill path has had K07's treatment since (`k_expert_mxfp4_gemm`,
+   [CUDA_KERNELS.md](CUDA_KERNELS.md) K08): 17.8 ms for a layer of 5,960 rows of real records `[MEASURED]`, without
+   rounding an activation. P1 is to be measured against that, not against the K08 of §2.8.
 
 ### 2.11 Stage 2: INT4 tiles as stored, and the switch `--prefill-fp8`
 

@@ -18,7 +18,8 @@ that share operand decode share a file and templates), plus the residency probe'
 full account is [M1_NOTES.md](M1_NOTES.md).
 
 **As built (M2).** Families have grown files of their own since: K03 and K06 for the rows of several slots
-(`k03_batch.cu`, `k06_batch.cu`), K07 for its ring (`k07_ring.cu`), K08 for packed scales (`k08_s2.cu`), K09 for
+(`k03_batch.cu`, `k06_batch.cu`), K07 for its ring (`k07_ring.cu`), K08 for a prefill pass (`k08_prefill.cu`) and
+for packed scales (`k08_s2.cu`), K09 for
 the decode step (`k09_decode.cu`, apart from the prefill kernels in `k10_prefill.cu`) and K13 for the Q2 screen
 (`k13_screen.cu`). The draft head's screen is `l1_draft_screen.cu`. `stream.cu` also
 holds the kernel that computes the CRC32C of device memory (`spk_rt_crc32c`), with which the loader checks
@@ -194,10 +195,10 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K05 | `spk_k_router_topk` | `k05_router.cu` | `k_router_gate`, `k_router_gate_rows`, `k_router_select`, `k_router_fill` |
 | K06 | `spk_k_w25_decode` | `k06_experts.cu`, `k06_batch.cu` | `k_expert_line`, `k_expert`, `k_expert_reduce`; from 5 rows `k_expert_batch_w1`, `k_expert_batch_w2` |
 | K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring` |
-| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
+| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_prefill.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; from 17 rows `k_expert_mxfp4_gemm`; packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
-| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select` |
+| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; from 32 rows of one entry `k_dsa_scan_rows` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
 | K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
 | K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, `k_pick_draw`, and the rescore kernels |
@@ -457,6 +458,15 @@ around its MMAs, so it now does less of that for each row:
 Every output has the bits it had. With 9 to 145 rows the mixers' in-projection takes about 0.05 ms longer a launch, since
 its 72 blocks are two rounds on 48 SMs where 48 were one. The times of the three prefill kernels are in §5.
 
+**Tried and dropped (other ways to stage).** K04 is 44 % of a cold prefill, so I looked for what it waits for. Without
+the staging of activations after the first window it would be 13 % faster, and with the weights in cache no faster at all
+`[MEASURED: a kernel with that part removed, whose output is wrong]`: it is bound by its instructions, not by memory. Four
+shapes that keep every bit were no faster over the calls of the trunk `[MEASURED: by turns with K04]`: a persistent grid
+that copies the next window with `cp.async.bulk` while it computes this one (0.55 to 0.8 times the speed: its
+accumulators do not fit the registers beside the pipe), the same with 16 batches of rows and no spill (0.71 to 0.77), two
+windows with `cp.async` (the same time), and two tiles a warp (0.76 to 0.95). Asking for the next weights in L2 made it
+slower.
+
 **The FP8 path (`k04_fp8.cu`, `fp8.cuh`; `--prefill-fp8`, off).** A W8A8 mode of K04 on
 `mma…kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32…e4m3.e4m3…ue8m0`: one MMA for 32 columns where `k_linear_gemm`
 needs two. **It is lossy, and it is another result than K04's**, not a faster way to the same one.
@@ -707,6 +717,20 @@ banks. A lane then has eight neighbouring values, three of the rotation's six st
 written by 16 bytes. Both have to be aligned for that, as the engine's are; other buffers take `k_expert`. W2 spills 52 B
 a thread instead of 188. The bits are the same.
 
+**Tried and dropped (W1 and W2 of the 2.25-bit records).** Each keeps the bits of `k_expert_gemm`. Memory does not bound
+this kernel: with the weights and `h` in L2 a layer takes 2 % less time. Speeds are of a layer alone, random records and
+evenly spread routes `[MEASURED: by turns with K07]`.
+
+- Items from a queue, as the kernel for a step has them, and not every 48th to a block: 1.15 times the speed at 5,960 rows,
+  the same time at 24 to 1,024. In the engine the experts of an 8,191-token pass took 420 ms instead of 444 (one traced
+  pass each), a little over 1 % of the pass: too little for another change to this kernel.
+- Both stages through a ring that stays in L2: 0.94 and 0.97 times the speed in two shapes written for this, 0.89 times
+  with `k07_ring.cu` (8,191 rows, as the next two).
+- Items of another shape (16 warps over 144 routes, 24 over 96 one tile high, windows of 128 columns in two buffers):
+  0.94 to 1.02 times.
+- A cheaper output stage (the routes' rows from shared memory, no exponential where no value of a warp needs it, 16
+  values a lane and so a third fewer shuffles): 0.98 to 1.03 times.
+
 **Through a ring (`k07_ring.cu`; `--expert-ring`, off).** `k_expert_gemm` keeps the hidden activations of
 every route, 8 KB each, between its two launches: 564 MB a layer for a prompt of 8,139 tokens, which go to
 memory and come back, in 640 MiB of scratch. When `h` has slots for fewer rows than the pass has
@@ -755,6 +779,23 @@ on a scale line (`lines_fit<FMT>`). Otherwise it runs the general `k_expert`.
   held to the reference (`tests/experts.rs`).
 - One token, ten routes: 185.6 µs (180.1 GB/s) against 306.5 µs (109.0 GB/s) on `k_expert`
   ([M2_NOTES.md](M2_NOTES.md) §9).
+
+**As built (a prefill pass, `k08_prefill.cu`).** With the 4-bit artifact a pass of more than 16 rows used to run
+`k_expert`, which was made for a few rows: two thirds of a cold prefill went there. `k_expert_mxfp4_gemm` has the
+shape of K07's kernel instead, one block of 24 warps an SM:
+
+- A block takes its next item from the stage's queue, as the kernel for a step does: experts have very different numbers of
+  routes, so blocks with a fixed share would end at different times.
+- An item of W1 is up to 96 routes of an expert by 384 of its rows, in windows of 192 columns; one of W2 is up to 48
+  routes by 384 rows, in windows of 256. A route's inputs are read once an item, and the codes once for all its routes.
+- The order of every sum is `k_expert`'s: two chained MMAs from zero for each 32 columns, then the scale in FP32. W2's
+  four ranges of 1,024 columns are summed apart and added at the end, so `h`, `y` and `out` have the same bits
+  (`tests/experts.rs`).
+- A layer of 5,960 rows, with a layer's real records, takes 17.8 ms against 91.0 `[MEASURED: the two kernels alone, by
+  turns]`; from 17 rows on it is at least 1.59 times as fast. A decode step has more than 16 rows with many streams, and
+  then runs it too.
+- Records of another geometry, buffers that are not aligned to 16 bytes and more than 1,024 experts stay with
+  `k_expert`; packed scales stay with their own kernels.
 
 **Packed scales (MXFP4-S2, `--packed-scales`, off; not run on the device yet).** Where the exponents
 of a row lie within 3 of the least one, a base and two bits a group say the same: 58,112 B of scales an
@@ -1002,6 +1043,14 @@ A copy of the keys serves as many rows as an entry has, up to four, and takes tw
 of five. At c8 (16 rows, nsys) the scan takes 68 µs instead of 115 with nothing beside it, and 93 instead of
 153 beside the experts. At c1 it is not on the critical path. `dsa.rs` compares every score with the
 reference's sum.
+
+**As built (the scan of a prefill pass).** `k_dsa_scan` gives a warp one to four rows, which is right for a step. In a
+prefill pass thousands of rows look at the same keys, and at 32K the scan was a tenth of the pass and more. From 32 rows
+of one entry on, `k_dsa_scan_rows` takes 32 rows by 256 positions as an item: it decodes the keys once into shared memory
+as BF16 and computes tiles of four rows by eight positions from registers. The sums run from left to right as above,
+so every score has the same bits (`tests/dsa.rs`). The kernel alone is 2.8 to 3.0 times as fast at 8K to 100K positions,
+and 1.98 times at 32 rows `[MEASURED: by turns with the kernel for a step]`. It needs 100,096 B of shared memory, one
+block an SM. Rows of several entries, the append's commit and other geometries stay with `k_dsa_scan`.
 
 **As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
@@ -1397,6 +1446,21 @@ are now (see there) leave a margin of about 20 %. What the device spends in a pa
 
 Before is 42eaa2d3e4, after #121. The rows add up to 60 to 70 ms more than the last one: in the trace a kernel starts
 a little before the one ahead of it has ended.
+
+**As built (the 4-bit artifact, and long contexts).** That table is of the 2.25-bit artifact. With the 4-bit one K08 alone
+took 68 % of a pass of 8,191 rows `[MEASURED: nsys]`, because it had no kernel for prefill. With the one it has now, and
+K11's scan in tiles, the time to the first token of a cold prompt is, before and after by turns, medians of 5 pairs
+`[MEASURED: bench --suite prefill]`:
+
+| Tokens | 2.25-bit, before | after | 4-bit, before | after |
+|---|---:|---:|---:|---:|
+| 4,096 | 927 ms | 921 ms | 2,079 ms | 991 ms |
+| 6,144 | 1,377 ms | 1,357 ms | 3,115 ms | 1,458 ms |
+| 8,192 | 1,845 ms | 1,807 ms | 4,209 ms | 1,930 ms |
+| 32,768 | 8,330 ms | 7,672 ms | 17,766 ms | 8,148 ms |
+
+The 2.25-bit artifact gains from the scan alone, so it gains mostly at 32K. In the first seconds after the 4-bit artifact
+is loaded, prompts are slower with either build; these runs send three prompts of 8,191 tokens first.
 
 ---
 

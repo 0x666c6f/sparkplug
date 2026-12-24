@@ -673,6 +673,13 @@ class Constants(unittest.TestCase):
         (limits.LINE_ROWS["k07"], "sparkplug-cuda/kernels/k06_experts.cu", r" kLineRows = (\d+)"),
         (limits.MOST_ROUTES, "sparkplug-cuda/kernels/k06_experts.cuh", r"a->top_k <= (\d+)u"),
         (limits.MOST_LATENT, "sparkplug-cuda/kernels/k06_experts.cuh", r"kl <= (\d+)u"),
+        (limits.K08_GEMM_SHAPE[0], "sparkplug-cuda/kernels/k08_prefill.cu", r" kPfMid = (\d+)"),
+        (limits.K08_GEMM_SHAPE[1], "sparkplug-cuda/kernels/k08_prefill.cu", r" kPfLat = (\d+)"),
+        (limits.K08_GEMM_GROUPS, "sparkplug-cuda/kernels/k08_prefill.cu", r"maxg <= (\d+)u"),
+        (limits.K08_GEMM_CTL, "sparkplug-cuda/kernels/k08_prefill.cu", r"pre = ctl \+ (\d+)u"),
+        (limits.SCAN_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kScanRows = (\d+)"),
+        (limits.SCAN_SHAPE[0], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileHeads = (\d+)"),
+        (limits.SCAN_SHAPE[1], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileDim = (\d+)"),
         (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
         (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
         (limits.W2_MAX_ROWS, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxRows = (\d+)"),
@@ -900,7 +907,7 @@ class Model(unittest.TestCase):
         narrow = replace(NANO, expert_hidden=512, expert_latent=128)  # no line kernel; K08 has one order for every number of rows
         self.assertEqual([warned(narrow, *step) for step in [(1, 1), (1, 8), (8, 1), (16, 1)]], [{}, {}, {}, {"k06 W25 experts": "text"}])
         budget = json.loads((LAB / "budget.json").read_text())["kernels"]
-        kernels = {name.partition("<")[0] for source in ("k06_experts.cu", "k06_batch.cu", "k08_s2.cu") for name in budget[source]}
+        kernels = {name.partition("<")[0] for source in ("k06_experts.cu", "k06_batch.cu", "k08_prefill.cu", "k08_s2.cu") for name in budget[source]}
         self.assertEqual(kernels - {"k_expert_reduce", "k_s2_pack", "k_s2_check"}, limits.SUMS.keys())  # of one unknown it would say nothing
 
     def test_a_kernel_newer_than_the_budget(self):

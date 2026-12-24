@@ -281,6 +281,82 @@ fn the_scores_of_the_scan_are_the_references_sums() {
     }
 }
 
+/// The scan of a prefill pass (`k_dsa_scan_rows`: tiles of rows and positions, for whole groups of rows whose
+/// positions the host knows) writes the scores the scan of a step writes, bit for bit: one call over the rows of a
+/// pass against the same rows as an entry whose position the control block holds, with keys of every code, NaN
+/// among them. The pass begins below the top-k, so that its first rows score nothing, and ends past the slot's
+/// capacity, so that its last rows score nothing either and no key behind the slot is read.
+#[test]
+fn the_scan_of_a_prefill_pass_writes_the_scores_of_a_steps_scan() {
+    const TOPK: usize = 512;
+    const CAPACITY: usize = 900;
+    const STRIDE: usize = 1024;
+    let h = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
+    let noise = |i: usize| (h(i) % 2001) as f32 / 1000.0 - 1.0;
+    let (idim, ih, ikb) = (128usize, 4usize, index_key_bytes(128) as usize);
+    let mut b = CudaBackend::new().expect("backend");
+    let mut keys: Vec<u8> = (0..CAPACITY * ikb).map(|i| h(i) as u8).collect();
+    for (r, rec) in keys.chunks_exact_mut(ikb).enumerate() {
+        if r % 50 != 0 {
+            rec[..idim].iter_mut().filter(|c| **c & 0x7F == 0x7F).for_each(|c| *c ^= 1);
+        }
+        rec[idim..].copy_from_slice(&2f32.powi(-((h(r + 5) % 13) as i32)).to_le_bytes());
+    }
+    let mut sv = SpkSlotView { capacity_tokens: CAPACITY as u64, kv_layers: 1, ..Default::default() };
+    sv.index_keys[0] = put(&mut b, &keys, MemClass::State);
+    let slot = put(&mut b, &sv.to_bytes(), MemClass::Control);
+    // Groups of 32 rows, one that ends inside a tile, and more than one group a call.
+    for (start, rows, group) in [(500usize, 32usize, 32usize), (505, 61, 64), (480, 200, 64), (860, 64, 64), (0, 100, 64)] {
+        let q: Vec<f32> = (0..rows * ih * idim).map(|i| noise(i + 11) * 2f32.powi((h(i + 3) % 9) as i32 - 4)).collect();
+        let w: Vec<u8> = (0..rows * ih).flat_map(|i| (0.05 * noise(i + 29)).to_le_bytes()).collect();
+        let unset = 0x7FC0_1234u32.to_le_bytes();
+        let args = SpkDsaIndexArgs {
+            q_idx: put(&mut b, &f32_to_bf16_bytes(&q), MemClass::Scratch),
+            head_w: put(&mut b, &w, MemClass::Scratch),
+            sel: put(&mut b, &vec![0u8; rows * TOPK * 4], MemClass::Scratch),
+            scores: put(&mut b, &unset.repeat(group * STRIDE), MemClass::Scratch),
+            scores_stride: STRIDE as u32,
+            scores_rows: group as u32,
+            ctl: put(&mut b, &SpkStepCtl { position: start as u64, ..Default::default() }.to_bytes(), MemClass::Control),
+            slot,
+            start_position: start as u64,
+            ops: SPK_DSA_TOPK,
+            rows: rows as u32,
+            topk: TOPK as u32,
+            row_sel: SPK_ROWS_ALL,
+            q_heads: QH,
+            head_dim: HD,
+            idx_heads: ih as u32,
+            idx_dim: idim as u32,
+            ..Default::default()
+        };
+        let mut both = [true, false].map(|pass| {
+            b.write(args.scores, &unset.repeat(group * STRIDE)).unwrap();
+            // A step's position comes from the control block, and the rows are counted from there.
+            let a = if pass { args } else { SpkDsaIndexArgs { from_ctl: 1, start_position: 0, ..args } };
+            b.launch(&KernelCall::DsaIndex(&a)).unwrap();
+            (read(&mut b, args.scores, (group * STRIDE * 4) as u64), read(&mut b, args.sel, (rows * TOPK * 4) as u64))
+        });
+        let (scores, sel) = std::mem::take(&mut both[0]);
+        assert!(sel == both[1].1, "{rows} rows from {start}: the selections differ");
+        let differ: Vec<usize> = scores.chunks_exact(4).zip(both[1].0.chunks_exact(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+        assert!(
+            differ.is_empty(),
+            "{rows} rows from {start}: {} scores differ, the first of row {} for position {}",
+            differ.len(),
+            differ[0] / STRIDE,
+            differ[0] % STRIDE
+        );
+        // The scratch holds the last group of rows; which of them score is the contract's.
+        let last = (rows - 1) / group * group;
+        for r in last..rows {
+            let visible = start + r + 1;
+            let scored = scores[(r - last) * STRIDE * 4..][..STRIDE * 4].chunks_exact(4).filter(|v| **v != unset).count();
+            assert_eq!(scored, if visible > TOPK && visible <= CAPACITY { visible } else { 0 }, "{rows} rows from {start}: scores of row {r}");
+        }
+    }
+}
+
 /// K12 on selections the top-k never produces but the contract allows — holes, any order, a
 /// last chunk that is not full, a row with a single position — at head dimensions that leave the
 /// kernel's slices and scale groups partly empty and put KV rows at every offset of a line. The

@@ -122,6 +122,11 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
 
 }  // namespace
 
+/* K08 over the rows of a prefill pass (k08_prefill.cu), for MXFP4 experts of [4096, 768]: whether it takes a call,
+ * whatever its rows, and the call. The bits are those of `k_expert<X_MXFP4, ·, 4>`. */
+bool spk_mxfp4_prefill_takes(const SpkExpertArgs* a);
+SpkStatus spk_mxfp4_prefill(SpkRt* rt, const SpkExpertArgs* a);
+
 /* K06 over the rows of several slots (k06_batch.cu): whether it takes a call whose records are
  * line-aligned, and its two stages. */
 bool spk_expert_batch_takes(const SpkExpertArgs* a);

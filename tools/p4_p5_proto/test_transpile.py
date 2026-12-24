@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE / "emu"))
 import transpile  # noqa: E402
 
 CRATE = HERE.parents[1] / "crates/sparkplug-cuda/kernels"
-KERNELS = ["common.cuh", "spk_l2hint.cuh", "k06_experts.cuh", "k06_experts.cu", "k06_batch.cu", "k07_ring.cu", "k08_s2.cuh", "k08_s2.cu"]
+KERNELS = ["common.cuh", "spk_l2hint.cuh", "k06_experts.cuh", "k06_experts.cu", "k06_batch.cu", "k07_ring.cu", "k08_prefill.cu", "k08_s2.cuh", "k08_s2.cu"]
 WAIT = 'asm volatile("cp.async.wait_group %0;" : : "n"(N));'
 
 # Every rule once, in a kernel that counts what does not come out as it should.
@@ -96,12 +96,13 @@ __global__ void __launch_bounds__(32, 1) k_every_rule(const uint32_t* words, uin
   asm volatile("cp.async.commit_group;\n" ::: "memory");
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" : : "r"(at + 48u), "l"(mine + 1) : "memory");
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" : : "r"(at + 52u), "l"(mine + 1), "r"(none) : "memory");
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" : : "r"(at + 56u), "l"(mine + 2) : "memory");
   asm volatile("cp.async.commit_group;\n" ::: "memory");
   asm volatile("cp.async.wait_group %0;\n" ::"n"(1) : "memory");
   for (uint32_t i = 0; i < 12u; i++) expect(bad, to[i] == (i == 6u || i == 7u ? 0u : mine[i % 4u]));
   expect(bad, to[12] != mine[1]);
   asm volatile("cp.async.wait_group %0;\n" ::"n"(0) : "memory");
-  expect(bad, to[12] == mine[1] && to[13] == 0u);
+  expect(bad, to[12] == mine[1] && to[13] == 0u && to[14] == mine[2] && to[15] == mine[3]);
 
   /* 16 products of one, on top of what was there. */
   const uint32_t ones = 0x3C003C00u;

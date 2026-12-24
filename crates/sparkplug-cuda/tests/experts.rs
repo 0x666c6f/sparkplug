@@ -8,7 +8,8 @@
 //! The rows of a step program take the line kernel up to four, the batch kernel (`k06_batch.cu`: one
 //! read of an expert for eight routes) from five on: bit for bit the same row either way.
 //! A window of many tokens (K07) takes the blocked GEMM (`k_expert_gemm`) and is held to the
-//! reference the same way, with experts of 1 to more than 96 routes and pruned slots.
+//! reference the same way, with experts of 1 to more than 96 routes and pruned slots; K08's
+//! (`k_expert_mxfp4_gemm`, k08_prefill.cu) is held to the bits of the general kernel as well.
 //! Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
@@ -387,6 +388,54 @@ fn a_window_whose_rows_share_experts_meets_the_reference() {
             }
         }
     }
+}
+
+/// Routes of a prefill pass over `rows` tokens: expert 3 takes every token (more than one item from 97 rows of
+/// W1 and 49 of W2 on), expert 11 every ninth, expert 7 seventeen, expert 0 one; the other slots stay pruned.
+fn pass_routes(rows: u32) -> Vec<(u32, u32, u32, f32)> {
+    let mut routes: Vec<(u32, u32, u32, f32)> = (0..rows).map(|t| (t, 3, t % 3, 0.2 + (t % 5) as f32 * 0.03)).collect();
+    routes.push((rows / 2, 0, 9, 0.4));
+    routes.extend((0..rows).step_by(9).map(|t| (t, 11, 4 + t % 2, 0.15)));
+    routes.extend((0..17).map(|t| (t, 7, 6 + t % 3, 0.05 + t as f32 * 0.01)));
+    routes
+}
+
+/// K08 over the rows of a prefill pass (`k_expert_mxfp4_gemm`, from a row more than a step can have) gives
+/// every value the bits of the general kernel (`k_expert`), which takes the same records when they lie
+/// 8 bytes off a multiple of 16: `h`, `y` and `out`, for activations whose sizes show the order of a sum, a
+/// clamp that is no power of two as well, and passes one after the other, which hand their queues on.
+#[test]
+fn a_prefill_pass_of_k08_has_the_bits_of_the_general_kernel() {
+    let most = 120;
+    let mut b = CudaBackend::new().expect("backend");
+    let (pass, n) = setup_rows(Fmt::Fp4, &mut b, most);
+    let general = SpkExpertArgs { experts: setup_as(Fmt::Fp4, &mut b, 8, 1, 7).0.experts, ..pass };
+    for rows in [17, 48, 49, 96, 97, most] {
+        for (wide, clamp) in [(false, 16.0), (true, 16.0), (true, 11.0)] {
+            let (x, routes) = (activations(rows, wide), pass_routes(rows));
+            let args = |a: &SpkExpertArgs| SpkExpertArgs { clamp, ..*a };
+            let got = step_bits(Fmt::Fp4, &mut b, &args(&pass), n, &x, &routes);
+            let want = step_bits(Fmt::Fp4, &mut b, &args(&general), n, &x, &routes);
+            assert!(want[2].iter().any(|&v| v != 0), "the output is degenerate");
+            for (name, (got, want)) in ["h", "y", "out"].iter().zip(got.iter().zip(&want)) {
+                let differ = got.chunks_exact(2).zip(want.chunks_exact(2)).filter(|(g, w)| g != w).count();
+                assert_eq!(differ, 0, "{rows} rows, wide {wide}, clamp {clamp}: half-words of {name} that differ");
+            }
+        }
+    }
+}
+
+/// The same passes against the reference, through the shadow backend.
+#[test]
+fn a_prefill_pass_of_k08_meets_the_reference() {
+    let (mut b, parity) = ShadowBackend::new().expect("backend");
+    let (args, n) = setup_rows(Fmt::Fp4, &mut b, 100);
+    for rows in [17, 100] {
+        step_bits(Fmt::Fp4, &mut b, &args, n, &activations(rows, true), &pass_routes(rows));
+    }
+    let rep = parity.snapshot();
+    assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+    assert!(rep.reference_only().is_empty() && rep.families.get("K08").is_some_and(|f| f.launches == 2));
 }
 
 /// Timing aid, not a check: one decode call (W1, W2, reduction) with eight routes, queued back to

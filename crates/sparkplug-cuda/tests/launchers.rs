@@ -297,6 +297,12 @@ fn mixer_pass(rows: u32) -> SpkGdpPrefillArgs {
     }
 }
 
+/// The selection for a prefill pass of `rows` rows, from position 4,096 on, 256 rows a group. The host knows the
+/// positions: there is no control block to read.
+fn index_pass(rows: u32) -> SpkDsaIndexArgs {
+    SpkDsaIndexArgs { rows, start_position: 4096, from_ctl: 0, ctl: 0, scores_rows: rows.min(256), ..index(SPK_DSA_TOPK) }
+}
+
 /// The indexer: the buffers of the append, or those of the top-k.
 fn index(ops: u32) -> SpkDsaIndexArgs {
     let only = |op: u32| if ops & op != 0 { mem() } else { 0 };
@@ -420,7 +426,7 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_w25_decode", words(&experts(W25Q2, 12)), vec!["k_expert_batch_w1", "k_expert_batch_w2", "k_expert_reduce"]),
         ("spk_k_w25_prefill", words(&experts(W25Q2, 256)), vec!["k_expert_gemm", "k_expert_gemm", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
-        ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 256)), vec!["k_expert", "k_expert", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 256)), vec!["k_expert_mxfp4_gemm", "k_expert_mxfp4_gemm", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4S2, 3)), vec!["k_s2_line", "k_s2_line", "k_expert_reduce"]),
         ("spk_m2_mxfp4_w2_sparse", words(&sparse_w2()), vec!["k_w2_sparse", "k_expert_reduce"]),
         ("spk_k_gdp_decode", words(&mixer()), vec!["k_gdp_step"]),
@@ -428,6 +434,7 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_gdp_prefill", words(&mixer_pass(256)), vec!["k_gdp_gates", "k_gdp_prep_scan", "k_gdp_norm"]),
         ("spk_k_dsa_index", words(&index(SPK_DSA_APPEND)), vec!["k_dsa_dots", "k_dsa_append"]),
         ("spk_k_dsa_index", words(&index(SPK_DSA_TOPK)), vec!["k_dsa_scan", "k_dsa_select"]),
+        ("spk_k_dsa_index", words(&index_pass(256)), vec!["k_dsa_scan_rows", "k_dsa_select"]),
         ("spk_k_smqa_attend", words(&attend()), vec!["k_smqa_tc", "k_smqa_merge"]),
         ("spk_k_head_screen", words(&screen(262_144)), vec!["k_head_screen", "k_head_collect", "k_head_order", "k_rescore_u4"]),
         ("spk_k_head_screen", words(&draft_screen()), vec!["k_q2_screen", "k_q2_select", "k_rescore_u4", "k_pick"]),
@@ -596,6 +603,46 @@ fn expert_buffers_off_a_16_byte_boundary_take_the_plain_kernel() {
     for other in [SpkExpertArgs { h: e.h + 8, ..e }, SpkExpertArgs { y: e.y + 8, ..e }] {
         launches("spk_k_w25_prefill", &other, &["k_expert", "k_expert", "k_expert_reduce"]);
     }
+}
+
+/// K08's GEMM of a prefill pass is for whole records of the model's geometry that move by 16 bytes, from a row more
+/// than a step can have on: any other call has `k_expert`, which gives the same bits.
+#[test]
+fn a_k08_pass_that_the_gemm_does_not_take_has_the_plain_kernel() {
+    let e = experts(Mxfp4, 256);
+    let half = ExpertGeom { n_mid: 2048, k_lat: 768 }.mxfp4_sub_offsets().1;
+    let small = SpkWeight { n: 2048, stride_bytes: half, bytes: 512 * half, ..e.experts };
+    for other in [
+        SpkExpertArgs { experts: moved(e.experts, 8), ..e },
+        SpkExpertArgs { h: e.h + 8, ..e },
+        SpkExpertArgs { y: e.y + 8, ..e },
+        SpkExpertArgs { experts: small, ..e },
+    ] {
+        launches("spk_k_mxfp4_moe", &other, &["k_expert", "k_expert", "k_expert_reduce"]);
+    }
+    let most = SPK_MAX_ENTRIES;
+    launches("spk_k_mxfp4_moe", &experts(Mxfp4, most), &["k_expert_line", "k_expert_line", "k_expert_reduce"]);
+    launches("spk_k_mxfp4_moe", &experts(Mxfp4, most + 1), &["k_expert_mxfp4_gemm", "k_expert_mxfp4_gemm", "k_expert_reduce"]);
+}
+
+/// K11's scan by tiles is for 32 rows or more of one entry whose positions the host knows, at the model's index
+/// geometry; the rows left over at the end of a pass, a step's rows and a batch's have the scan by rows.
+#[test]
+fn a_scan_that_the_tiles_do_not_take_goes_by_rows() {
+    let a = index_pass(256);
+    launches("spk_k_dsa_index", &a, &["k_dsa_scan_rows", "k_dsa_select"]);
+    launches("spk_k_dsa_index", &SpkDsaIndexArgs { rows: 256 + 31, ..a }, &["k_dsa_scan_rows", "k_dsa_select", "k_dsa_scan", "k_dsa_select"]);
+    for other in [
+        SpkDsaIndexArgs { from_ctl: 1, ctl: mem(), ..a },
+        SpkDsaIndexArgs { rows: 64, entry_rows: 32, from_ctl: 1, ctl: mem(), ..a },
+        SpkDsaIndexArgs { idx_heads: 2, ..a },
+        SpkDsaIndexArgs { idx_dim: 64, ..a },
+        SpkDsaIndexArgs { q_idx: a.q_idx + 2, ..a },
+    ] {
+        launches("spk_k_dsa_index", &other, &["k_dsa_scan", "k_dsa_select"]);
+    }
+    // Rows that see at most topk positions need no scan.
+    launches("spk_k_dsa_index", &SpkDsaIndexArgs { start_position: 0, ..a }, &["k_dsa_select"]);
 }
 
 /// K10's prep and scan in one kernel are for the geometry of the model: another one has its vectors in the records, between two kernels.
