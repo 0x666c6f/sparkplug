@@ -622,6 +622,10 @@ that holds, and the judge of the values is one of its own. The masks are asked f
 memory grow faster than the length. One cost does by design: a name that no property declares is held against all those
 that the object already has. `GRAMMAR_FUZZ` and `GRAMMAR_SEED` are for these too.
 
+A long run with 23 seeds and 100 times as many cases compiled 4,173,739 schemas and refused 1,576,261. Of the texts,
+33,316,596 were accepted and 28,514,475 were not, and the judge agreed on each. 6,625,359 masks had the tokens that can
+follow and no others `[MEASURED-CPU]`.
+
 **Through the server.** `response_format_fuzz.rs` asks over HTTP, with the real engine and scheduler on the reference
 backend, for answers held to random schemas: as `response_format`, or as the arguments of strict tools. The samplers are
 random too, and one request in six is free. The model has random weights: more than a third of its tokens were refused and
