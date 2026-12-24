@@ -351,6 +351,49 @@ fn the_drive_tells_pictures_apart_after_a_restart() {
     }
 }
 
+/// The rows that the encoder has made are kept by picture, in front of every tier. The prompts have nothing in common but
+/// their pictures, so all that can be wrong here is whose rows a picture is given: those of another in the same size, of
+/// another size with the same values, or its own. And each picture is encoded once.
+#[test]
+fn the_rows_that_are_kept_are_those_of_the_picture() {
+    let a = picture(1, 6, 8);
+    let turned = Arc::new(PictureInput::new(a.chw().to_vec(), a.height(), a.width()).unwrap());
+    let pictures = [a, picture(2, 6, 8), turned, picture(3, 6, 8)];
+    for mode in MODES {
+        let life = Life::start(Tiers { slots: 1, ..Default::default() });
+        for round in 0..3 {
+            for (n, p) in pictures.iter().enumerate() {
+                let question = [text(20 + 4 * round + n as u32, 40), Pic(p.clone()), text(50 + 4 * round + n as u32, 25)];
+                let cached = same_as_fresh(&life, &mode.ask(&question), &format!("{mode:?}, picture {n}, round {round}"));
+                assert!(cached <= 1, "{mode:?}: the prompts have {cached} tokens in common");
+            }
+        }
+        let s = life.engine.stats();
+        assert_eq!((s.pictures_encoded, s.picture_cache_misses, s.picture_cache_hits), (4, 4, 8), "{mode:?}");
+        let bytes = 4 * 48 * 2 * sparkplug_format::fixture::D as u64;
+        assert_eq!(s.picture_cache_bytes, bytes, "{mode:?}");
+    }
+}
+
+/// A question right behind a picture that is in a slot: the prefix begins again inside the picture, and its last rows come
+/// from those that are kept.
+#[test]
+fn another_question_right_behind_a_picture_does_not_encode_it_again() {
+    let (a, b) = (picture(1, 6, 8), picture(2, 6, 8));
+    for mode in MODES {
+        let life = Life::start(Tiers { slots: 2, ..Default::default() });
+        for round in 0..3 {
+            for (p, name) in [(&a, "A"), (&b, "B")] {
+                let question = [text(1, 90), Pic(p.clone()), text(50 + round, 25)];
+                let cached = same_as_fresh(&life, &mode.ask(&question), &format!("{mode:?}, {name}, question {round}"));
+                assert!(round == 0 || (BEGINS..ENDS).contains(&cached), "{mode:?}: {name} resumed at {cached}, not inside of its picture");
+            }
+        }
+        let s = life.engine.stats();
+        assert_eq!((s.pictures_encoded, s.picture_cache_hits), (2, 4), "{mode:?}");
+    }
+}
+
 /// A request that may not leave or use anything does neither.
 #[test]
 fn a_request_past_the_cache_leaves_nothing_of_its_picture() {

@@ -34,7 +34,7 @@ pub enum Chunk {
         thinking: String,
         closed: bool,
     },
-    /// Only in a message of the user.
+    /// Only in a message of the user and in the result of a tool.
     Picture(PicturePart),
 }
 
@@ -174,7 +174,7 @@ impl ChatRequest {
     }
 
     /// As [`ChatRequest::from_value`], for a model that is served with its image encoder: `pictures` reads those that
-    /// the messages of the user have.
+    /// the messages of the user and the results of tools have.
     pub(crate) fn with_pictures(request: &Value, pictures: Option<&Pictures>) -> Result<Self> {
         if request.as_object().is_none() {
             return fail(ErrorKind::Malformed, "the request must be an object");
@@ -260,7 +260,7 @@ fn message(m: &Value, pictures: Option<&Pictures>) -> Result<Message> {
         Some("tool") => {
             let Some(id) = m.get("tool_call_id") else { return fail(ErrorKind::InvalidRequest, "tool_call_id must be provided for tool messages.") };
             let Some(raw) = m.get("content") else { return fail(ErrorKind::InvalidRequest, "content must be provided for tool messages.") };
-            let content = required_content(raw, "tool", None)?;
+            let content = required_content(raw, "tool", pictures)?;
             no_think(&content, "tool")?;
             let tool_call_id = optional_string(id, "tool_call_id")?;
             let name = optional_string(m.get("name").unwrap_or(&Value::Null), "name")?;

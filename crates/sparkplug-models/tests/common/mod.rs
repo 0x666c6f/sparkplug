@@ -138,6 +138,8 @@ pub struct RigOptions {
     pub draft_rule: DraftRule,
     /// The backend opens this image encoder, with these weights and for pictures of so many patches.
     pub pictures: Option<(VisionEncoderConfig, VisionEncoderWeights, usize)>,
+    /// `EngineConfig::picture_cache`.
+    pub picture_cache: u64,
 }
 
 impl Default for RigOptions {
@@ -185,6 +187,7 @@ impl Default for RigOptions {
             engine_cpus: None,
             draft_rule: DraftRule::Greedy,
             pictures: None,
+            picture_cache: EngineConfig::default().picture_cache,
         }
     }
 }
@@ -288,6 +291,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         dual_stream: o.dual_stream,
         engine_cpus: o.engine_cpus,
         draft_rule: o.draft_rule,
+        picture_cache: o.picture_cache,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

@@ -53,7 +53,7 @@ pub fn artifact_with_vision() -> &'static [u8] {
 }
 
 /// Opens the image encoder of [`artifact_with_vision`] for pictures of up to `max_patches` patches.
-fn open_pictures(store: &MemStore, reference: &mut ReferenceBackend, max_patches: usize) {
+pub fn open_pictures(store: &MemStore, reference: &mut ReferenceBackend, max_patches: usize) {
     let tensors = roles(&vision::config()).into_iter().map(|(role, layer)| {
         let layer = (layer != LAYER_GLOBAL).then_some(layer);
         bf16_slice_to_f32(store.tensor(role, layer).unwrap().host)

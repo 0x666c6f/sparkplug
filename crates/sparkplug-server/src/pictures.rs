@@ -520,7 +520,7 @@ mod tests {
             }
         }
         let lines = String::from_utf8(golden("pictures.jsonl")).unwrap();
-        assert_eq!(lines.lines().count(), 24);
+        assert_eq!(lines.lines().count(), 34);
         for line in lines.lines() {
             let mut case: serde_json::Value = serde_json::from_str(line).unwrap();
             sent(&mut case["messages"]);

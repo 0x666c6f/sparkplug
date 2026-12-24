@@ -220,16 +220,17 @@ fn a_picture_without_numbers_ends_its_own_request_only() {
     assert_eq!(r.engine.stats().numeric_faults, 1);
 }
 
-/// Requests with one picture have it encoded once if their prompts go on alike for a while behind it: the later ones
-/// wait for the prefix of the first, as they do for a text, if it saves them a pass. A prefix begins again on the grid of
-/// the checkpoints. Where prompts part right behind the picture, that is inside it, and each has it encoded for the rows
-/// from there.
+/// Requests with one new picture at the same time have it encoded once. Without the rows that are kept, that is so only if
+/// their prompts go on alike for a while behind it: the later ones wait for the prefix of the first, as they do for a
+/// text, if it saves them a pass. A prefix begins again on the grid of the checkpoints. Where prompts part right behind the
+/// picture, that is inside it, and each has it encoded for the rows from there.
 #[test]
 fn a_picture_that_several_ask_about_is_encoded_once() {
     let image = picture(1, 8, 8);
-    for (alike, encoded) in [(250, 1), (0, 3)] {
+    let kept = RigOptions::default().picture_cache;
+    for (alike, picture_cache, encoded) in [(250, kept, 1), (0, kept, 1), (250, 0, 1), (0, 0, 3)] {
         let on = Arc::new(AtomicBool::new(true));
-        let r = rig_with(RigOptions { slots: 3, pause_on: Some(armed(&on, prefill_start())), ..options() });
+        let r = rig_with(RigOptions { slots: 3, picture_cache, pause_on: Some(armed(&on, prefill_start())), ..options() });
         let about = |n: u32| ask(&[text(1, 200), [text(5, alike), text(2 + n, 20)].concat()], std::slice::from_ref(&image), 6);
         let want: Vec<_> = (0..3u32).map(|n| answer(&rig_with(options()).run(about(n)))).collect();
         let first = r.engine.submit(about(0)).unwrap();
@@ -244,7 +245,191 @@ fn a_picture_that_several_ask_about_is_encoded_once() {
         assert_eq!(answer(&r.run(about(1))), want[1], "{alike} tokens alike");
         let stats = r.engine.stats();
         assert_eq!((stats.pictures_encoded, stats.picture_turns), (encoded, 2 * encoded), "{alike} tokens alike");
+        let looked_up = if picture_cache == 0 { (0, 0, 0) } else { (if alike == 0 { 2 } else { 0 }, 1, rows_bytes(&image)) };
+        assert_eq!((stats.picture_cache_hits, stats.picture_cache_misses, stats.picture_cache_bytes), looked_up, "{alike} tokens alike");
     }
+}
+
+/// The bytes of the rows of a picture.
+fn rows_bytes(image: &PictureInput) -> u64 {
+    (image.width() / 8 * (image.height() / 8)) as u64 * 2 * D as u64
+}
+
+/// The encodings, and what the rows that are kept came to: hits, misses and bytes.
+fn counted(r: &Rig) -> [u64; 4] {
+    let s = r.engine.stats();
+    [s.pictures_encoded, s.picture_cache_hits, s.picture_cache_misses, s.picture_cache_bytes]
+}
+
+/// Rows that were kept go where those of the encoder go: the answer, the trunk's KV rows and the drafter's are those of
+/// the rows put in by hand, whatever stood in front of the pictures when they were encoded.
+#[test]
+fn rows_that_were_kept_are_those_the_encoder_makes() {
+    let images = [picture(1, 6, 8), picture(2, 6, 8), picture(3, 3, 5)];
+    let request = ask(&[text(1, 90), text(2, 7), text(3, 0), text(4, 40)], &images, 12);
+    // Every picture once, in another order and behind another text, so that no prefix is of use.
+    let others = images.iter().rev().cloned().collect::<Vec<_>>();
+    let before = ask(&[text(7, 33), text(8, 3), text(9, 20), text(5, 9)], &others, 2);
+    for k in [0, 2] {
+        let request = GenerateRequest { k: Some(k), ..request.clone() };
+        let script = DraftScript::default();
+        let hand = by_hand(&images, options(), &script);
+        let want = answer(&hand.run(GenerateRequest { pictures: vec![], ..request.clone() }));
+        let end = request.prompt.len() as u64 - 1;
+        for max_prefill_rows in [8_192, 64, 7] {
+            let own = DraftScript::default();
+            let r = rig_with(RigOptions { max_prefill_rows, after: Some(own.hook()), ..options() });
+            r.run(GenerateRequest { k: Some(k), ..before.clone() });
+            let bytes = images.iter().map(|i| rows_bytes(i)).sum();
+            assert_eq!(counted(&r), [3, 0, 3, bytes]);
+            let what = format!("K = {k}, passes of {max_prefill_rows}");
+            assert_eq!(answer(&r.run(request.clone())), want, "{what}");
+            assert_eq!(counted(&r), [3, 3, 3, bytes], "{what}");
+            for layer in 0..=(k > 0) as usize {
+                let kv = |r: &Rig, s: &DraftScript| r.kv(&r.slot_view(s), layer, end);
+                assert!(kv(&r, &own) == kv(&hand, &script), "{what}: other KV rows, layer {layer}");
+            }
+        }
+    }
+}
+
+/// While one prompt reads the rows of its picture, pass by pass, those of another push them out of what is kept. Nothing of
+/// that reaches the one that reads.
+#[test]
+fn a_picture_that_is_pushed_out_is_read_to_its_end() {
+    let (a, b) = (picture(1, 6, 8), picture(2, 6, 8));
+    let about = |image: &Arc<PictureInput>, n: u32| ask(&[text(n, 20), text(n + 1, 30)], std::slice::from_ref(image), 8);
+    let requests = [about(&a, 3), about(&b, 5), about(&a, 7), about(&b, 9)];
+    let want = requests.each_ref().map(|q| answer(&rig_with(options()).run(q.clone())));
+    let on = Arc::new(AtomicBool::new(false));
+    // Passes of 7 rows, and room for one picture.
+    let one = rows_bytes(&a);
+    let r = rig_with(RigOptions { slots: 4, max_prefill_rows: 7, picture_cache: one, pause_on: Some(armed(&on, prefill_start())), ..options() });
+    r.run(about(&a, 11));
+    assert_eq!(counted(&r), [1, 0, 1, one]);
+    on.store(true, Ordering::SeqCst);
+    let first = r.engine.submit(requests[0].clone()).unwrap();
+    r.gate.wait_paused();
+    let rest = [1, 2, 3].map(|n: usize| r.engine.submit(requests[n].clone()).unwrap());
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    for (n, g) in [first].into_iter().chain(rest).enumerate() {
+        assert_eq!(answer(&g.collect_blocking()), want[n], "request {n}");
+        assert!(r.engine.stats().picture_cache_bytes <= one);
+    }
+    let [encoded, hits, misses, held] = counted(&r);
+    assert!(encoded >= 2 && encoded == misses && hits + misses == 5 && held == one, "{encoded} encoded, {hits} hits, {misses} misses, {held} bytes");
+}
+
+/// A picture that is kept does not wait for the encoder, which is at that of another request.
+#[test]
+fn a_picture_that_is_kept_does_not_wait_for_the_encoder() {
+    let (known, new) = (picture(1, 6, 8), picture(2, 8, 8));
+    let on = Arc::new(AtomicBool::new(false));
+    // A turn is worth 64 rows of text, which is a part of the encoder's work: the new picture takes several.
+    let r = rig_with(RigOptions { slots: 3, interleaved_prefill_rows: Some(64), pause_on: Some(armed(&on, decode_start())), ..options() });
+    r.run(ask(&[text(1, 9), text(2, 20)], std::slice::from_ref(&known), 2));
+    let requests = [ask(&[text(3, 9), text(4, 30)], std::slice::from_ref(&new), 4), ask(&[text(5, 9), text(6, 30)], std::slice::from_ref(&known), 4)];
+    let want = requests.each_ref().map(|q| answer(&rig_with(options()).run(q.clone())));
+    on.store(true, Ordering::SeqCst);
+    let stream = r.engine.submit(fixed(&[1, 40, 41], 60)).unwrap();
+    r.gate.wait_paused();
+    let newer = r.engine.submit(requests[0].clone()).unwrap();
+    // Until the new picture has had its first turn.
+    let turns = r.engine.stats().picture_turns;
+    while r.engine.stats().picture_turns == turns {
+        r.gate.release();
+        r.gate.wait_paused();
+    }
+    let older = r.engine.submit(requests[1].clone()).unwrap();
+    r.gate.release();
+    r.gate.wait_paused();
+    assert_eq!(
+        (r.engine.stats().pictures_encoded, r.engine.stats().picture_cache_hits),
+        (1, 1),
+        "the encoder is at the new picture, and the known one is there"
+    );
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    for (n, g) in [newer, older].into_iter().enumerate() {
+        assert_eq!(answer(&g.collect_blocking()), want[n], "request {n}");
+    }
+    assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+    assert_eq!(counted(&r)[..3], [2, 1, 2]);
+}
+
+/// Nor does the encoder wait until nobody asks about a picture that is kept.
+#[test]
+fn a_new_picture_is_not_passed_by_all_that_are_kept() {
+    let (known, new) = ([picture(1, 6, 8), picture(3, 8, 6)], picture(2, 8, 8));
+    let on = Arc::new(AtomicBool::new(false));
+    let r = rig_with(RigOptions { slots: 3, interleaved_prefill_rows: Some(64), pause_on: Some(armed(&on, decode_start())), ..options() });
+    r.run(ask(&[text(1, 9), text(2, 9), text(3, 9)], &known, 2));
+    // Three questions about both in one prompt: six times rows that are kept.
+    let texts: Vec<_> = (0..7).map(|n| text(10 + n, 9)).collect();
+    let requests = [ask(&texts, &known.iter().cycle().take(6).cloned().collect::<Vec<_>>(), 4), ask(&[text(5, 9), text(6, 30)], std::slice::from_ref(&new), 4)];
+    let want = requests.each_ref().map(|q| answer(&rig_with(options()).run(q.clone())));
+    on.store(true, Ordering::SeqCst);
+    let stream = r.engine.submit(fixed(&[1, 40, 41], 60)).unwrap();
+    r.gate.wait_paused();
+    let running = requests.each_ref().map(|q| r.engine.submit(q.clone()).unwrap());
+    let turns = r.engine.stats().picture_turns;
+    while r.engine.stats().picture_turns == turns {
+        r.gate.release();
+        r.gate.wait_paused();
+    }
+    let hits = r.engine.stats().picture_cache_hits;
+    assert!((1..3).contains(&hits), "the encoder has begun after {hits} of 6");
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    for (n, g) in running.into_iter().enumerate() {
+        assert_eq!(answer(&g.collect_blocking()), want[n], "request {n}");
+    }
+    assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+    assert_eq!(counted(&r)[..3], [3, 6, 3]);
+}
+
+/// What a request says about the prefix cache holds for the rows of its pictures: one that starts cold has them made for
+/// itself and leaves nothing, and one that only uses leaves nothing.
+#[test]
+fn the_cache_policy_of_a_request_holds_for_its_pictures() {
+    use sparkplug_core::CachePolicy;
+    let image = picture(1, 6, 8);
+    let bytes = rows_bytes(&image);
+    let r = rig_with(options());
+    for (n, (cache, want)) in [
+        (CachePolicy::Bypass, [1, 0, 0, 0]),
+        (CachePolicy::UseOnly, [2, 0, 1, 0]),
+        (CachePolicy::UseAndStore, [3, 0, 2, bytes]),
+        (CachePolicy::Bypass, [4, 0, 2, bytes]),
+        (CachePolicy::UseOnly, [4, 1, 2, bytes]),
+        (CachePolicy::UseAndStore, [4, 2, 2, bytes]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let q = GenerateRequest { cache, ..ask(&[text(20 + n as u32, 9), text(2, 20)], std::slice::from_ref(&image), 4) };
+        assert_eq!(answer(&r.run(q.clone())), answer(&rig_with(options()).run(q)), "request {n}");
+        assert_eq!(counted(&r), want, "request {n}, {cache:?}");
+    }
+}
+
+/// Rows of which one is no number are never kept, and a request that ends in a numeric fault takes with it what it may
+/// have read: what is wrong there would come back with every question about the picture.
+#[test]
+fn a_numeric_fault_leaves_no_rows_behind() {
+    let good = picture(2, 5, 6);
+    let r = rig_with(options());
+    let about = |image: &Arc<PictureInput>, n: u32| ask(&[text(n, 9), text(4, 30)], std::slice::from_ref(image), 4);
+    r.run(about(&good, 1));
+    assert_eq!(counted(&r), [1, 0, 1, rows_bytes(&good)]);
+    let mut chw = good.chw().to_vec();
+    chw[77] = f32::NAN;
+    let bad = Arc::new(PictureInput::new(chw, 48, 40).unwrap());
+    assert!(matches!(r.run(about(&bad, 2)).last(), Some(Event::Failed(EngineError::Numeric(_)))));
+    assert_eq!(counted(&r), [2, 0, 2, 0]);
+    assert_eq!(answer(&r.run(about(&good, 3))), answer(&rig_with(options()).run(about(&good, 3))));
+    assert_eq!(counted(&r), [3, 0, 3, rows_bytes(&good)]);
 }
 
 /// What a host drafter is given has the ids of the vocabulary: it may index a table by them.

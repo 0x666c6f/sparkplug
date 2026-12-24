@@ -2,7 +2,7 @@
 //! with nothing behind them. It is for trying a real client, such as a coding agent, without a model.
 //!
 //! ```text
-//! cargo run -p sparkplug-server --example scripted -- PLAY.json [--port 18001] [--key KEY] [--context 131072] [--log FILE]
+//! cargo run -p sparkplug-server --example scripted -- PLAY.json [--port 18001] [--key KEY] [--context 131072] [--log FILE] [--vision]
 //! ```
 //!
 //! `PLAY.json` is a list of answers. A request gets the first whose texts are all in its prompt, so the last turn of a
@@ -17,6 +17,7 @@
 //! short, as if the context had ended. `SPARKPLUG_TEKKEN_JSON` names the tokenizer; without it the tiny one of the tests
 //! counts some five times as many tokens. `--log` gets a line for each prompt: how long it is, how much of it an
 //! earlier one had already, and where the two part. That is what a prefix cache without limits could have read.
+//! `--vision`: pictures are taken as with `sparkplug serve --vision`, but no side is longer than 64 pixels. The log has the size of each.
 //!
 //! It is an example and shares the rig of the tests: no program that is built for use has any of it.
 #[path = "../tests/common/mod.rs"]
@@ -70,14 +71,25 @@ impl WeightStore for Longer {
     }
 }
 
+fn artifact(vision: bool) -> &'static [u8] {
+    if vision {
+        common::artifact_with_vision()
+    } else {
+        common::artifact()
+    }
+}
+
 /// An engine that is never asked for a token: the server reports its health and its limits.
-fn engine(context: u32) -> Engine {
-    let store = Arc::new(MemStore::from_bytes(common::artifact()).unwrap());
+fn engine(context: u32, vision: bool) -> Engine {
+    let store = Arc::new(MemStore::from_bytes(artifact(vision)).unwrap());
+    let mut backend = ReferenceBackend::new();
+    if vision {
+        common::open_pictures(&store, &mut backend, 256);
+    }
     let mut params: Value = serde_json::from_slice(store.metadata(MetaKind::Params).unwrap()).unwrap();
     params["max_position_embeddings"] = json!(context);
     let store = Arc::new(Longer(store, params.to_string().into_bytes()));
     let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
-    let mut backend = ReferenceBackend::new();
     let pool = PoolConfig { slots: 1, capacity_tokens: context as u64, checkpoint_budget: 8 << 20, turn_keep: 4 };
     let pool = HostStatePool::new(arch.state_geometry(), pool, &mut backend).unwrap();
     let cfg = EngineConfig { max_context: context, max_concurrency: 1, head: HeadConfig { screen: false, ..Default::default() }, ..Default::default() };
@@ -129,7 +141,8 @@ impl TokenSource for Play {
             let around = |ids: &[TokenId]| text_of(self.tok.as_ref(), &ids[cached.saturating_sub(12).min(ids.len())..(cached + 24).min(ids.len())]);
             let line = json!({"request": heard.len(), "answer": at, "prompt_tokens": req.prompt.len(), "shared": cached, "with": like,
                 "had": heard.get(like).map(|ids| around(ids)), "has": around(&req.prompt), "max_new_tokens": req.max_new_tokens,
-                "retention": format!("{:?}", req.retention), "prompt": prompt});
+                "retention": format!("{:?}", req.retention), "prompt": prompt,
+                "pictures": req.pictures.iter().map(|p| json!({"at": p.at, "width": p.image.width(), "height": p.image.height()})).collect::<Vec<_>>()});
             writeln!(log.lock().unwrap(), "{line}").expect("the log can be written");
         }
         // Under the lock, so that nobody else takes the script. One token of a prompt is always computed.
@@ -142,7 +155,7 @@ impl TokenSource for Play {
 #[tokio::main]
 async fn main() {
     // The context is that of `sparkplug serve` without `--max-context`.
-    let (mut play, mut port, mut key, mut context, mut log) = (None, 18_001u16, None, 131_072, None);
+    let (mut play, mut port, mut key, mut context, mut log, mut vision) = (None, 18_001u16, None, 131_072, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| panic!("{arg} needs a value"));
@@ -151,24 +164,25 @@ async fn main() {
             "--key" => key = Some(value()),
             "--context" => context = value().parse().expect("a number of tokens"),
             "--log" => log = Some(Mutex::new(std::fs::File::create(value()).expect("the log can be created"))),
+            "--vision" => vision = true,
             _ => play = Some(arg),
         }
     }
-    let play =
-        std::fs::read_to_string(play.expect("usage: scripted PLAY.json [--port N] [--key KEY] [--context N] [--log FILE]")).expect("the play can be read");
+    let play = std::fs::read_to_string(play.expect("usage: scripted PLAY.json [--port N] [--key KEY] [--context N] [--log FILE] [--vision]"))
+        .expect("the play can be read");
     let play: Value = serde_json::from_str(&play).expect("the play is JSON");
     let answers = play.as_array().expect("a list of answers").iter();
     let answers = answers.map(|a| Answer { when: texts(&a["when"]), say: a["say"].as_array().expect("`say`").iter().map(texts).collect() }).collect();
 
     let tok = Arc::new(match std::env::var("SPARKPLUG_TEKKEN_JSON") {
         Ok(path) => Tekken::from_toktab(TokTab::from_tekken_json(&std::fs::read(path).expect("tekken.json")).expect("a tekken.json")).expect("a tokenizer"),
-        Err(_) => Tekken::from_store(&MemStore::from_bytes(common::artifact()).unwrap()).unwrap(),
+        Err(_) => Tekken::from_store(&MemStore::from_bytes(artifact(vision)).unwrap()).unwrap(),
     });
     let source = common::Scripted::new(tok.special("</s>").expect("an end token"), tok.vocab_size());
     let source = Arc::new(Play { answers, tok: tok.clone(), source, heard: Mutex::default(), log });
     let cfg = ServerConfig { served_model_names: vec!["nemochonk-nano".into()], api_key: key, ..Default::default() };
     cfg.validate().unwrap();
-    let state = AppState::with_source(Arc::new(engine(context)), source, tok, cfg);
+    let state = AppState::with_source(Arc::new(engine(context, vision)), source, tok, cfg);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("the port is free");
     println!("scripted answers on http://{}", listener.local_addr().unwrap());
     sparkplug_server::serve(listener, state, std::future::pending()).await.unwrap();

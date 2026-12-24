@@ -32,6 +32,11 @@ pub struct EngineStats {
     /// Pictures whose pass through the image encoder has ended, and the turns of the engine these passes took.
     pub pictures_encoded: u64,
     pub picture_turns: u64,
+    /// Pictures whose rows a prompt needed and that were kept from an earlier one, those that were not and went to the
+    /// encoder, and the bytes of the rows that are kept now ([`EngineConfig::picture_cache`](super::EngineConfig::picture_cache)).
+    pub picture_cache_hits: u64,
+    pub picture_cache_misses: u64,
+    pub picture_cache_bytes: u64,
     pub steps: u64,
     /// Steps of a request whose tokens the host drew: of one that needs its sampler, of one that shared a
     /// program with such a request, and of one that K14 could not serve in that step.

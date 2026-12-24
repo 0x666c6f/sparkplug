@@ -168,9 +168,13 @@ vocabulary, since only the places matter `[MEASURED-CPU]`:
   [spec §4.3](P6_PIXTRAL_VISION_SPEC.md#43-tokens), which ends with `[IMG_END]`.
 - The rule holds for each message of the conversation, not only for the last.
 - Before that, neighbouring messages of the user are merged, and neighbouring texts, with a separator between them.
+- **The result of a tool may have pictures as well.** Version 15 takes them there (`_validate_tool_content_chunks`
+  lets every kind of part through), and `encode_tool_message` lays the parts of each result out as those of a user's
+  message, between `[TOOL_RESULTS]` and `[/TOOL_RESULTS]`, with the same exception. Results are put in the order of
+  the calls, and each takes its pictures with it.
 
-`tests/golden/ttok/pictures.jsonl` has 24 conversations with the token ids of the same tokenizer, pictures of many sizes
-among them, and the server's template has to give the same ones.
+`tests/golden/ttok/pictures.jsonl` has 34 conversations with the token ids of the same tokenizer, pictures of many
+sizes and ten with results of tools among them, and the server's template has to give the same ones.
 
 `Rendered` has a segment for a picture, with its token counts, which expands to its run. The length is known from the
 picture's size, so the context limit counts it before the encoder has run.
@@ -216,7 +220,7 @@ and the answer would be wrong without a sign of it.
 differ in one picture only, one after the other in one slot, over the prefix tree, from the RAM tier, at the same time,
 and from the drive after a restart in which the pictures come in another order. Every answer has to have the tokens and the
 bits of the log-probabilities of an engine that has served nothing else.
-The tests see what they are for `[MEASURED-CPU]`: with one mark for all pictures six of the eight fail, over the slots, the
+The tests see what they are for `[MEASURED-CPU]`: with one mark for all pictures six of the first eight fail, over the slots, the
 tree, the RAM tier and the drive, and with the digests left out of the keys of the drive only the one after a restart does.
 
 ### 6.4 The weights in the artifact
@@ -228,7 +232,8 @@ tree, the RAM tier and the drive, and with the digests left out of the keys of t
   the last section served, so a text server's range does not grow.
 - An older server serves such a file as a text model: by the version rules a reader ignores sections it does not know.
 - `serve --vision` opens the encoder from the artifact, each tensor against its checksum. The plan of memory counts
-  `VisionMemory::of(cfg, max_patches)` and the buffer of 6.2 as its part `vision` before the KV pool is sized.
+  `VisionMemory::of(cfg, max_patches)`, the buffer of 6.2 and the budget of 6.5 as its part `vision` before the KV pool is
+  sized.
   `--vision-max-pixels` caps `max_patches`, and with it the scratch and the time of the largest picture.
 - `open` copies the tensors to the device. Reading them in place from the registered file would save 3.34 GB; whether it
   costs time has not been measured.
@@ -237,15 +242,43 @@ tree, the RAM tier and the drive, and with the digests left out of the keys of t
 
 A conversation sends its pictures again with every turn. If the restored prefix ends behind the picture, neither its rows
 nor the encoder are needed: the lookup comes first, and only pictures beyond the restore point are encoded, at least in
-part. That is the usual case of a next turn. Any other picture is encoded again.
+part. That is the usual case of a next turn.
 
 A prefix begins again on the grid of the checkpoints, every 64 positions, or at the end of a prompt that was read. So a
-new question about a picture finds its rows if at least 64 tokens behind the picture are the same as before. A question
-right behind it begins inside the picture's last rows, and the picture is encoded once more for those.
+new question about a picture finds its state if at least 64 tokens behind the picture are the same as before. A question
+right behind it begins inside the picture's last rows, and a prompt that begins otherwise needs all of them. For these the
+encoder's rows are kept (`engine/picture_cache.rs`).
 
-Not built: rows that are kept by the picture's digest in host memory, for a new prompt with a picture already encoded or a
-prefix that was evicted. 18.6 MB for the largest picture, so 1 GiB would hold 57 of them. They would have to be bit-equal
-to fresh ones, and are, because the encoder gives the same bits every time.
+- **The key** is all that decides the rows: the digest of 6.3, over the pixels after scaling and their size, the size
+  once more by itself, and a digest of the encoder: the description of the model and the checksum of each of the
+  encoder's tensors. How a picture is scaled needs no place in it, since the pixels are those the encoder reads.
+- **Host memory, not device memory.** On this machine both are the same DRAM, so neither is a shorter way to the GPU.
+  The prefill pass reads the rows from the one buffer of 6.2, and a hit copies them there, 8.4 MB for a picture of the
+  default size. Device memory would save that copy, but it would have to be allocated at the start, or in the middle
+  of a request where it can fail, and a row could only be dropped once no pass in flight reads it. A vector in the
+  host's memory comes with its picture and goes when it is pushed out.
+- **Nothing that is being read is freed.** No kernel reads what is kept. The buffer of 6.2 is filled again only when
+  the prompt it is for has read all of it, or is gone. An entry that is pushed out while it is copied lives until the
+  copy is made.
+- **The budget** is `--vision-cache-budget`, 256 MiB unless said otherwise. A picture of the default size has 1,369
+  rows of 6,144 bytes, 8,411,136 in all, so that is 31 pictures: nearly four requests with the 8 pictures a request
+  may have. Of the largest pictures, 18,585,600 bytes each, it is 14. The least recently used goes first, and a
+  picture that is larger than the whole budget is not kept.
+- **Two requests with the same new picture** encode it once: the second waits, and then the rows are there. A picture
+  that is kept passes one that the encoder is at, since it needs no encoder. A new picture is not passed for ever: the
+  encoder begins with it beside the first picture that was kept.
+- A numeric fault of any request empties this cache. Nobody knows where such a value came from, and the rows of a
+  picture that the request has read may be the place.
+- `CachePolicy` holds for the rows too. `Bypass` neither looks up nor keeps, so a cold start is one for its pictures
+  as well; `UseOnly` looks up and keeps nothing.
+
+The rows are those the encoder makes, bit for bit, because it gives the same bits every time.
+`crates/sparkplug-models/tests/pictures.rs` and `crates/sparkplug-ssd-cache/tests/pictures.rs` compare every answer with
+that of an engine that has served nothing else, tokens and bits of the log-probabilities.
+They see what they are for `[MEASURED-CPU]`: with the pixels left out of the key 7 of the 10 tests over the tiers fail, with
+other tokens, and 4 of the 13 over the engine. The buffer filled again while a prompt reads it fails two, and a fault that
+does not empty the cache, `Bypass` that looks up, and a new picture that waits for all that are kept one each. The same
+build with nothing taken out passes all 23.
 
 ### 6.6 Beside text that is being decoded
 
@@ -289,6 +322,20 @@ pictures in front of the same 500 words, a RAM tier and an SSD cache: all but th
 their 737 tokens from the RAM tier, and after a restart, without that tier, one picture came from the drive and the other,
 which had not been saved, was read again. Every answer was again that of a request without a cache.
 
+**A picture whose rows were kept** (6.5) `[MEASURED]`: 21 requests, three questions about each of five pictures and
+about two of these together in both orders, with answers of up to 100 tokens. Each had the tokens and every
+log-probability of the same request without a cache, those of the five most likely tokens at each place included. For
+16 of the 21 the encoder did not run at all: they had 1,483 of the 1,980 tokens compared. Two requests at once with
+one new picture had it encoded once. Ten of the later questions were then asked of another process, a program from before
+rows were kept, each from nothing: the same 895 tokens and log-probabilities.
+
+**Without `--vision`** `[MEASURED]`: 20 text prompts with answers of up to 256 tokens, from this program and from the one
+before rows were kept: the same 4,930 tokens and log-probabilities.
+
+**A picture in the result of a tool** `[MEASURED]`: six questions about a file that a tool has read, each over
+`/v1/messages` and over `/v1/responses`, with a pattern for the right answer written down before the first run. All 12
+answers matched it.
+
 **The longest wait between two parts of a stream's text** `[MEASURED]`, three runs each, while another request arrives:
 
 | Beside the stream | Longest wait, ms | The next ones, ms |
@@ -310,8 +357,21 @@ cache `[MEASURED]`. The file is decoded, scaled and encoded in this time, and th
 | A chart in a PNG, 600 × 400 pixels | 345 | 643 to 649 |
 | A photograph as JPEG, 3,000 × 3,002 pixels, scaled down to the default size | 1,406 | 2,884 to 2,933 |
 
+**Another question about the same picture**, 20 for each after a first one, with other words right behind the picture
+every time and nothing else on the GPU `[MEASURED]`. Milliseconds to the first token, the median and the range. The prefix
+cache had all but the last tokens of the picture either way, which is why it alone does not help:
+
+| | Image tokens | `--vision-cache-budget 0`: encoded again | The default: rows kept |
+|---|---:|---:|---:|
+| The word | 80 | 215 (213 to 218) | 86 (85 to 88) |
+| The chart | 345 | 527 (516 to 615) | 95 (93 to 99) |
+| The photograph | 1,406 | 2,384 (2,339 to 2,641) | 139 (137 to 171) |
+
+A short question without a picture took 65 to 71 ms in the same runs. What the rest goes to has not been
+measured apart: the file is decoded and scaled again for its digest, the rows are copied, and the prompt is longer.
+
 ## 7. What is not known, and not built
 
 - There is no published figure for how well this model answers questions about pictures, and none is claimed here.
-- Rows that are kept (6.5), pictures in the results of tools, `/v1/responses`, more file formats.
+- More file formats, and several pictures in the encoder at once.
 - The orientation that a camera writes into a JPEG file is not applied: such a picture is seen as it is stored.
