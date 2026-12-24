@@ -76,6 +76,7 @@ sparkplug/
     │       ├── sampler.rs           # Sampler, SamplingParams, HostSampler, GraphSampler
     │       ├── constraint.rs        # Constraint: what structured output may say (ADR-015)
     │       ├── picture.rs           # pictures in a prompt, and what the prefix cache knows them by
+    │       ├── panics.rs            # a library that panics over a client's file
     │       ├── speculation.rs       # windows of drafts                           tree.rs  # draft trees
     │       ├── backend.rs           # Backend, KernelCall, Spk*Args (#[repr(C)]), SpkStepCtl
     │       ├── backend/lanes.rs     # whether the lanes of a fork may overlap     backend_v3/  # Qwen4 MoE, Muse-Glimmer
