@@ -1,11 +1,12 @@
 # ADR-017: One pool of KV pages for all slots — pages of 256 positions, a page table per slot, prefixes shared and copied on write
 
-**Status:** accepted for stage 2 (2026-12-23; proposed earlier that day, and Stage 1 has met its gates since, §13).
-It would supersede two sentences: "Arenas, not pages" of
+**Status:** accepted. Stage 1 (2026-12-23, §13) and Stage 2 (2026-12-24, §14) are built: `serve --kv-pool POSITIONS`, off by
+default. Stage 3 is open.
+With the flag it supersedes two sentences: "Arenas, not pages" of
 [ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md), and rule 2 of
-[ARCHITECTURE.md](../ARCHITECTURE.md) §6. Both stand until the gates of §11 are met.
+[ARCHITECTURE.md](../ARCHITECTURE.md) §6. Both say what the engine does without it.
 
-**Nothing of this runs in the engine.** What exists is the half that needs no GPU: the allocator
+**When this was proposed, nothing of it ran in the engine.** What existed was the half that needs no GPU: the allocator
 (`crates/sparkplug-core/src/state/paged.rs`) and K11 and K12 for the CPU that read through a page table
 (`crates/sparkplug-core/src/reference/paged.rs`), with their tests. No kernel was changed, no step was timed, and
 today's path is what it was. Tags as in [SPEC.md](../SPEC.md), plus:
@@ -17,7 +18,8 @@ today's path is what it was. Tags as in [SPEC.md](../SPEC.md), plus:
 
 *(Since Stage 1, 2026-12-23: K11 and K12 on the device read through a page table, and every gate of Stage 1 is
 met; §13 has what was built and measured. The engine still gives every slot an arena and no table: a table
-comes from tests only, and there is no pool in the engine.)*
+comes from tests only, and there is no pool in the engine.)* *(Since Stage 2, 2026-12-24: with `--kv-pool` the engine
+has the pool in place of the arenas; §14.)*
 
 The idea is not mine. Another engine for the same model, `nemochonk-engine` (Apache-2.0), keeps its KV rows in
 pages of 256 positions that requests share, with a context of 524,288 by default and up to 1,048,576. I read
@@ -614,8 +616,8 @@ of 256 or 128 positions that begins at a multiple of the span, so it lies inside
   guard, and the SSD tier's strips belong to a pool and are Stage 2's.
 - **Who gives a table.** `testing::PageTabledPool` puts itself around a pool and adds one table, in order or
   shuffled, to every slot record. Nothing else does. For the timing of §13.5 the command line can put that pool
-  around a loaded model's: `SPARKPLUG_TEST_KV_PAGE_TABLE=in-order`, or `in-order@FILE` for the requests that
-  are admitted while FILE exists. It is an environment variable and no option, it says so in the log when it
+  around a loaded model's (it could: Stage 2 has taken the variable out): `SPARKPLUG_TEST_KV_PAGE_TABLE=in-order`,
+  or `in-order@FILE` for the requests that are admitted while FILE exists. It is an environment variable and no option, it says so in the log when it
   is set, and it knows no other order: a shuffled table over arenas would move rows away from where the tier
   and a fork copy them by position.
 
@@ -760,7 +762,7 @@ switch is on.
   and the draft trees of the reference. They are right for arenas and for a table in order, and wrong for any
   other table. They are the work of §10.4.
 - **`SPARKPLUG_TEST_KV_PAGE_TABLE` is a measuring aid.** Stage 2 has `--kv-pool` and should take the variable
-  out with the last measurement that needs it.
+  out with the last measurement that needs it. *(It has.)*
 - **The step-time gate needs one engine.** Two engines differ by 3 to 8% from run to run on a shared machine;
   the same engine with and without a table by turns resolves a few tenths of a percent.
 
@@ -772,6 +774,280 @@ streams that decode). The six solo texts and the two deviating ones have the sam
 `[MEASURED]`. It is G-I1 that this touches. It was there before this change, a table has no part in it, and I
 have not found its cause; it wants a change of its own.
 
+## 14. Stage 2, built and measured
+
+`serve --kv-pool POSITIONS`, off by default. The answers are the same to the last digit of their log-probabilities, the memory is what §2 computed, and
+the medians of a step and of a prefill are within a tenth of a percent of those with arenas. The gates are met, with two remarks. At c8 the 95% interval of the
+step time ends at +0.84%, above the limit of 0.5%, so there the gate is met by the median and not by the interval.
+The soak of thirty minutes ran on the CPU; on the device it was two minutes.
+
+| Gate of §11 | Result | |
+|---|---|---|
+| Every test of `state.rs` and its oracle passes with the pool on | every test that opens a pool runs a second time over pages, the oracle has a round of its own over shared pools (§14.2) `[MEASURED-CPU]` | met |
+| G-X1 passes with it | every isolation case again with one pool for all slots, 1 to 16 slots (§14.2) `[MEASURED-CPU]` | met |
+| The guard sees no write into a page with a count above 1, with drafts on | none in those cases, which run with the guard and with drafts; a planted launch with another slot's record is found (§14.2) `[MEASURED-CPU]` | met |
+| A fork of `n` positions copies at most one page, counted | the oracle asserts it at every admission: 1,173 pages for 10,899 requests `[MEASURED-CPU]`; 16 pages for 16 requests that go on from another's prefix, on the device (§14.3) `[MEASURED]` | met |
+| Eight slots at a limit of 524,288 start in 11.6 GiB of KV with a pool of 2,097,152 | 12,457,082,880 B, 11.60 GiB, on the device with the served model (§14.5) `[MEASURED]` | met |
+| A soak of 30 minutes ends with free + used = total and no page that no table names | 1,800 s of load, 122 free + 70 used = 192, all 70 named by a conversation (§14.2) `[MEASURED-CPU]`; two minutes with the served model, 172 + 84 = 256, all 84 named (§14.3) `[MEASURED]` | met on the CPU; on the GPU for two minutes, not for 30 |
+| The step time is that of Stage 1; the pool at most 0.5% slower a step at c1 and c8, and at most 1% slower in prefill | step +0.06% (−0.16% to +0.35%) at c1 and +0.05% (−1.09% to +0.84%) at c8; prefill −0.03% (−0.20% to +0.33%) and +0.08% (−0.22% to +0.28%); medians of 32 rounds in one engine with their 95% intervals (§14.4) `[MEASURED]` | met by the medians; the intervals at c1 and in prefill lie within the limits, the one at c8 ends above its limit, below 1% |
+| *(not in §11)* Without the flag nothing changes | 4 pairs against the build before: step +0.16% at c1, +0.28% at c8, prefill −0.04% and +0.08%; the same texts, the same memory, the same kernels (§14.4) `[MEASURED]` | met |
+| *(not in §11)* Greedy answers of the served model equal with and without the pool, in text and log-probabilities | alone, 8 and 16 at once, from common prefixes and after conversations were given up: 49 of 49 in a large pool and in a small one; 32 of 32 through four slots; 26 of 26 about pictures; random groups, 140 of 140, and 40 of 40 with experts at 4 bits (§14.3) `[MEASURED]` | met |
+
+### 14.1 What was built, against §5 to §8
+
+- **The pool** (`state/shared.rs`, inside `HostStatePool`). All KV rows and indexer keys are one allocation for each of
+  the eighteen arrays, a slot is a table, and `PagedPool` of Stage 0 says who has which page. Without the flag a slot
+  has its arena and the code takes the path it took.
+- **The copy is made at admission**, in `acquire`, not at the first write: the end page of a shared prefix is copied
+  before the request's first launch, with `Backend::copy` in eighteen runs. §10.4 has a kernel for it; I did not write
+  one, because a copy is once a request and the runs are what a fork does today. No kernel was changed.
+- **A conversation that loses its slot is published** with its checkpoints: the pages stay, named by a table that no slot
+  has, and the records of its GDP states stay where they are. Nothing is copied. A request finds it as it finds what the
+  RAM tier has, and resumes from it by naming its pages. What it has behind its last checkpoint goes with the slot. There can
+  be as many such conversations as `--checkpoint-budget` has checkpoints, and no more than the pool has pages. A lookup goes
+  through the checkpoints once for all of them.
+- **Who goes first.** §6 has the worth of the RAM tier for published prefixes and the last use for idle slots. I use one
+  order for both: what a request said about keeping its state (`prompt_cache_retention`, `x_cache_priority`), and
+  otherwise the last use. A published conversation and an idle slot are the same thing to a client, and two orders
+  would let a conversation that asked to stay go before one that did not. A conversation whose pages others name
+  frees nothing, and is passed by.
+- **The reservation** is §6's: the prompt and one position, less what is shared, one page for the copy, and a quantum of
+  16 pages, no more than the context allows. It is made after everything else that can fail.
+- **Waiting.** The request whose turn it is keeps it, and nobody behind it starts. If nobody runs and there are still too
+  few pages, which a prompt that the pool can hold does not come to, the request ends with 429 `memory_full` and
+  does not wait for ever.
+- **The context limit is never longer than the pool.** With `--kv-pool` below `--max-context` the pool's size is the limit,
+  so a prompt that could never fit gets the 400 of a prompt that is too long.
+- **The guard** knows a page's owner from the tables: a launch that writes into a page that its slot's table does not
+  name, or that another table names too, is refused (`reference/guard.rs`).
+- **Pictures** (`--vision`) need nothing of their own. A picture's place in the prompt is a run of marks that the prefix tree
+  compares like tokens, its rows are KV rows like others, and a prefix with a picture in it is shared, published and resumed
+  from by its pages. The encoder and what it has made stay outside the pool, and the memory plan counts both.
+- **What is seen of it.** `/metrics` has the pages (`kv_pool_*`), and so has the live page of `serve --dashboard`: its memory list has the
+  pool once, with the pages in use, and it names a wait for pages as the reason of a queue.
+- **What does not go with it** is refused at the start with exit code 2, by `serve` and by `doctor`: `--on-demand-kv`, which
+  gives each slot memory of its own; `--ssd-cache`, whose strips are read by position until Stage 3; and models whose
+  kernels read no page table. The RAM tier works, and copies rows through the table as §8 says.
+
+### 14.2 On the CPU
+
+All of this ran on the CPU `[MEASURED-CPU]`.
+
+- **The tests of the state pool, over pages.** Every test of `state.rs` that opens a pool runs a second time with one
+  shared pool in place of the arenas, and so does its oracle. In the default 300 random histories the oracle sees 10,899
+  requests, of which 4,424 wait for pages; 4,019 conversations given up; 565 requests that resume from a conversation
+  without a slot; 1,173 copies of a page; and 10 answers that end because the pool does. Every restore is the longest
+  prefix there is and byte for byte a cold run, and after every step each page is free or is named as often as its count
+  says. A thousand further histories with other seeds passed too.
+- **What was lost, and why.** The counts of tokens that a request found lost (`state/loss.rs`) are the same over pages, and a
+  conversation counts as lost when its pages are given up, not when its slot goes.
+- **Who starts and who goes, against a model.** `who_starts_and_who_goes_is_what_the_model_says` holds the pool to a
+  small model that has no pages, only lengths and counts: 5,238 requests waited, 1,155 ended for want of a page, 10,256
+  conversations were given up and 3,264 taken up again, each as the model said.
+- **Tenants (G-X1).** Every case of `sparkplug-models/tests/isolation.rs` also runs with one pool for all slots, with drafts and
+  with the guard on. Seven sets of cases with 1, 4, 8 and 16 slots give up 18 to 62 conversations each, let up to 57
+  requests wait and copy up to 16 pages for up to 31 forks, never more pages than forks. No write went into a page that
+  another table names, and a launch with another slot's record is found with a pool as it is without.
+- **The engine.** Six tests on the toy model: a request without pages waits and keeps its turn; one that is cancelled while it
+  waits lets the next begin; a prompt longer than the pool is refused with a 400; an answer ends with `length` where the pool
+  does; a program that reads no table gets no pool; and whoever asks a small pool for much gets an answer.
+- **Pictures.** All cases of `sparkplug-models/tests/pictures.rs` also run with one pool for all slots. Four more ask what only a
+  pool can get wrong: three questions at once about one picture that lies across the end of a page have its pages once
+  between them, and every slot reads the rows that it would have written alone; a conversation with a picture goes on from its
+  pages and its last checkpoint after another one with a picture of the same size at the same place had its slot, and begins
+  again where the pool has no room for both; nine requests with two pictures each wait for pages in four slots, with passes
+  that end inside a picture, and answer as they do alone; and a hint keeps the pages of a picture when the pages run out.
+- **What a client sees.** `serve --vision` with a pool encodes two pictures where an arena encodes four, and says the same.
+  `doctor` and the server count the pool and the encoder to the same byte. The live page has the pool's pages, and says so
+  when a queue waits for them.
+- **Do the tests see a wrong pool?** Twenty builds with one fault each. Thirteen are wrong in the pool: a copy not made, a table not written, a
+  promise of pages never taken back, the retention hint ignored, checkpoints left with their old owner, and so on. Seven are wrong in what is said of
+  it, in the memory plan, in `/metrics` and on the live page. Every one fails a test. The first version of the tests missed one,
+  a conversation given up although all its pages belong to running requests as well, so I wrote
+  `a_conversation_whose_pages_a_running_request_has_is_not_given_up_for_them`.
+- **Thirty minutes of `bench --suite soak`** against a server with 8 slots, a context of 16,384 and a pool of 192 pages, on the
+  small test model and the reference backend: 23,207 requests, 2,844 of them cancelled by their client, none failed; 10,285
+  conversations given up, 10,154 pages copied, at most 79 pages in use and 63 conversations without a slot. In 930 samples of
+  `/metrics` free and used always add up to 192. At the end 70 pages are in use, and conversations without a request
+  name all 70. The suite held 17,946 answers against an earlier one to the same request, and none differs.
+
+### 14.3 The answers, on the device
+
+**How the comparison works.** NemoChonk-Nano, greedy, one engine a run. An answer is equal if its text is equal and with it the
+log-probability of every token and of the five likeliest tokens beside it, to the last digit that the server writes. Requests that are asked at once
+are taken together: a throwaway build holds the queue until the whole group is there. A second run with arenas is the control.
+
+**Conversations.** 16 slots and a context of 32,768, first with an arena for each slot, then with a pool of 524,288 positions, which is as
+much memory, then with one of 65,536, an eighth of it. The same 49 answers of 96 tokens each time, one draft a step `[MEASURED]`:
+
+| Scenario | Answers | Pool of 524,288 | Pool of 65,536 |
+|---|---:|---|---|
+| eight prompts of 2,282 to 4,632 tokens, one after the other, cold | 8 | equal | equal |
+| the same eight at once, from the cache | 8 | equal | equal |
+| the next turn of each, four alone and four at once | 8 | equal | equal |
+| one question about a document, alone, from a prefix of 4,416 tokens | 1 | equal | equal |
+| sixteen questions about it at once, from the same prefix | 16 | equal | equal |
+| the eight prompts again after eight other long ones | 8 | equal | equal |
+| conversations given up for their pages | | 0 | 28 |
+| requests that waited for pages | | 0 | 1 |
+| pages copied, for 16 requests that go on from another conversation's prefix | | 16 | 16 |
+
+The prefix is 17 pages and a quarter: the sixteen conversations name the 17 together, and each has a copy of the page the
+prefix ends in. After the run with the large pool `/metrics` counts 17 shared pages. The second run with arenas gives the same 49 once more, and
+the eight prompts give the same alone as at once.
+
+**Conversations that lost their slot.** The eight prompts through four slots: one after the other, again one after the
+other, then all at once, and then the next turn of each. With arenas no request finds anything in the cache, because a
+slot has gone to four others before its conversation comes back. With a pool of 262,144 every request after the first round
+resumes at the end of its prompt, at 2,281 to 4,631 tokens, and the pool never has more than 117 of its 1,024 pages in use,
+less than a quarter of what the four arenas of 32,768 take. The 32 answers are equal, and equal to those with 16 slots `[MEASURED]`.
+
+What limits this is not only pages. When the budget of the GDP checkpoints is full, the conversation that goes first gives up
+its older checkpoints before others lose any, and keeps the one at its end: its next turn still resumes, the same prompt
+asked again does not. In the table above the last eight prompts are cold for that reason even in the large pool, which had
+1,617 of its 2,048 pages free (budget 2 GiB). An earlier build found all eight in the cache with a budget of 8 GiB `[MEASURED]`.
+
+**Pictures.** The artifact with the image encoder, 8 slots, a context of 32,768: a conversation about two pictures over four turns, eight questions
+about six pictures at once and once more, ten long prompts that take slots and pages, then the conversation again and a question
+about two pictures; 26 answers of 160 tokens `[MEASURED]`.
+
+| | Equal to arenas | Conversations given up | Pages copied | Pictures encoded | Tokens found in the cache |
+|---|---:|---:|---:|---:|---:|
+| arenas | | – | – | 9 | 7,005 |
+| pool of 262,144 | 26 of 26 | 0 | 4 | 9 | 7,143 |
+| pool of 65,536 | 26 of 26 | 12 | 3 | 9 | 7,005 |
+| arenas once more | 26 of 26 | – | – | 9 | 7,005 |
+
+**Groups of requests at once, in one engine.** The throwaway build has arenas and a pool side by side. Each group runs with arenas, with the
+pool and with arenas once more, in a drawn order: questions about one document from its prefix, different cold prompts, and next turns, 2 to 16 at
+once, with 0, 1 or 2 drafts a step `[MEASURED]`:
+
+| Artifact | Pool | Answers | Conversations given up | Other answer with the pool | Other answer with arenas once more |
+|---|---:|---:|---:|---:|---:|
+| experts at 2.25 bits, the default | 524,288 | 61 | 0 | 0 | 0 |
+| the same | 98,304 | 79 | 37 | 0 | 0 |
+| experts at 4 bits | 98,304 | 40 | 0 | 0 | 0 |
+
+With the experts at 4 bits a text could depend on which requests shared its prefill pass, with arenas too (§13.6 has a case). The rows of a pass have become
+independent of each other since. I have not measured that again; here both sides have the same requests in the same groups.
+
+**The device tests.** The suite of `sparkplug-cuda`, 33 programs: 257 passed, none failed, 21 ignored `[MEASURED]`. In `tests/paged.rs`,
+`an_engine_over_one_pool_emits_the_tokens_of_one_with_arenas` runs the small model for both expert formats, with and without drafts, over a pool of 64
+pages and over one of nine, in which requests wait and conversations are given up. The test of the page tables themselves now has a pass of
+64 rows too, because K11 scores groups of 32 rows and more with another kernel.
+
+**Two minutes of `bench --suite soak`** against the served model with 8 slots and a pool of 65,536: 1,965 requests, 278 of them
+cancelled, none failed; 162 pages copied; in 62 samples free and used always add up to 256, and at the end conversations name all 84 pages in use. 1,762 answers were
+held against an earlier one to the same request, and none differs `[MEASURED]`.
+
+### 14.4 The cost
+
+**The pool against arenas, in one engine,** with the default artifact. Two engines differ by more than the gate allows (§13.5). So a throwaway build, which is
+not in the tree, had both: twelve slots with an arena of 131,072 each, and a pool of 1,310,720 positions. A file says where the next
+request goes while nobody has a slot. A round is, on each side, the bench prompt at c1, eight different prompts at c8, 256 tokens each and
+all from the cache, and two cold prompts; which side comes first is drawn, and a round begins after a random pause. Four rounds a hold of the
+GPU, 8 holds, 32 rounds, all of them below `[MEASURED]`. Positive is slower with the pool. The interval is the pair of order statistics that
+holds the median of the ratios with at least 95%.
+
+| | Arenas, median | Pool, median | Median of the 32 ratios | 95% interval of that median | Quartiles of the ratios |
+|---|---:|---:|---:|---|---|
+| step time, c1 | 18.141 ms | 18.144 ms | +0.06% | −0.16% to +0.35% | −0.18% to +0.46% |
+| step time, c8 | 38.849 ms | 38.839 ms | +0.05% | −1.09% to +0.84% | −1.14% to +1.22% |
+| time a token, c1 | 7.976 ms | 7.976 ms | +0.08% | −0.17% to +0.37% | −0.19% to +0.50% |
+| time a token of all eight, c8 | 2.577 ms | 2.567 ms | +0.13% | −0.96% to +0.84% | −1.07% to +1.07% |
+| cold prefill, about 4,740 tokens | 1,094.378 ms | 1,094.861 ms | −0.03% | −0.20% to +0.33% | −0.36% to +0.51% |
+| cold prefill, about 6,450 tokens | 1,460.617 ms | 1,461.608 ms | +0.08% | −0.22% to +0.28% | −0.25% to +0.32% |
+
+The texts are the same on both sides in every round. I had planned sixteen rounds. At c8 they gave +0.43% with an interval from
+−0.62% to +1.29%, too wide to say anything about one percent, so I added sixteen more; the table has all of them. The load average at the start of a hold was
+between 1.6 and 10.7. The prefill times are those a client sees, so what admission takes is in them.
+
+Four of these 64 passes are more than 10% slower than the median in a part, one with the pool and three with arenas, in three stretches of 3 to 5 seconds. In each of the three
+the machine's kernel moved 0.3 to 1.0 million pages of memory, which is what slowed the longer series too (see below).
+
+**A longer series before it.** The build before this one, without the faster prefill that `main` has now, was timed the same way over 108
+rounds `[MEASURED]`: step +0.07% (−0.02% to +0.20%) at c1 and −0.11% (−0.66% to +0.53%) at c8, cold prefill +0.06% (−0.05% to +0.17%) and
++0.17% (+0.05% to +0.27%). What the pool does in a step has not changed since. That series is also where the slow stretches below come from.
+
+**Slow stretches.** Thirteen of the 216 passes of that series are more than 10% slower than the median in a part or in all of it,
+by up to 195%, in eleven stretches of a second to twenty: eleven passes with the pool, two with arenas. The first nine
+stretches were all on the pool's side, which looked like a cost that a median hides, so I looked for their cause, with
+a sampler of the kernel's counters and the GPU's clock beside the last 66 of the 108 rounds. In all six stretches it
+saw, the machine's kernel was moving memory to make free memory contiguous (its compaction thread, `kcompactd`), up to
+1.8 million pages in one of them:
+
+- *No slow part without moved pages.* In those rounds a part of a pass in which the kernel moves fewer than 1,000
+  pages a second is at most 7% slower than the median with arenas and 6% with the pool. The cold prompts during which
+  it moved more than 20,000 pages lost 3.5 s a million pages with arenas and 4.3 s with the pool (seven and seventeen
+  prompts, those of the third point below among them; single ones from 0.6 to 29 s, so the two do not differ in this)
+  `[MEASURED]`.
+- *The kernel starts by its own clock.* It begins every 33 seconds, counted from about when the engine has loaded, and
+  mostly ends within a second. My first 78 rounds had a fixed rhythm too, so the same passes met it in every hold. In
+  the last 30 rounds a hold begins with a random pause and the order of the sides is drawn: two slow passes with
+  arenas, one with the pool.
+- *Arenas slow down as well when I make the kernel move pages,* with a program that asks for large pages beside the
+  engine, six rounds: cold prefill +25% and +47% with arenas, +30% and +45% with the pool `[MEASURED]`. The sides do
+  not get the same share of the moves, so this says that both are hit, not which one more.
+- *Other load slows both alike.* With twelve processes that only copy memory, eight rounds, a step takes 56% longer at
+  c1 and 45% at c8 with arenas, 56% and 47% with the pool `[MEASURED]`.
+
+The build before this change, which has no pool, had such a pass too, 14% slower a step at c1 and 29% at c8, in a pair
+of runs like those of the next table. What the kernel did in the five stretches before the sampler nobody recorded, and why moved pages
+slow the GPU I have not looked into. Without the thirteen rounds that have a slow pass the medians are +0.07% at c1
+(−0.03% to +0.19%), −0.21% at c8 (−0.86% to +0.42%), and +0.05% (−0.08% to +0.15%) and +0.13% (+0.04% to +0.25%) for
+the two prompts.
+
+Why twelve slots and not eight: a trial with eight had the pool 25% faster a token at c8. Nine conversations do not fit into eight arenas, so
+that side read prompts in the middle of the pass, and the pool did not. That is what a pool is for, but it is not what a page table costs.
+The rounds above count only if both sides find the same in the cache, which the client checks.
+
+**Without the flag.** One engine a run with twelve slots, the build before this change and this one by turns, 4 pairs, 8 rounds
+`[MEASURED]`:
+
+| | Before, median | This build, median | Median of the 8 ratios | Lowest and highest pair |
+|---|---:|---:|---:|---|
+| step time, c1 | 18.187 ms | 18.219 ms | +0.16% | −0.12% to +0.36% |
+| step time, c8 | 39.577 ms | 39.500 ms | +0.28% | −0.68% to +1.46% |
+| time a token, c1 | 7.990 ms | 8.008 ms | +0.20% | −0.07% to +0.42% |
+| time a token of all eight, c8 | 2.596 ms | 2.588 ms | +0.03% | −0.76% to +1.63% |
+| cold prefill, about 4,740 tokens | 1,098.016 ms | 1,099.919 ms | −0.04% | −0.52% to +0.48% |
+| cold prefill, about 6,450 tokens | 1,463.583 ms | 1,465.947 ms | +0.08% | −0.39% to +0.49% |
+
+The texts are the same in every round, both builds reserve the same bytes for KV, and no kernel source is different.
+
+**On the host.** With the pool a slot gets an entry in its page table once in 256 tokens, and the few bytes for that are allocated in the step that needs
+them. Without the flag a step allocates what it did.
+
+### 14.5 Memory
+
+Four starts of the served model with eight slots, a checkpoint budget of 2 GiB, `kv_reserved` of `/metrics` and the size of
+the process on the GPU `[MEASURED]`. The last column is what §2 computed.
+
+| Slots | KV memory | Process on the GPU | §2 |
+|---|---:|---:|---:|
+| 8 with an arena each, context 131,072 | 6,228,541,440 B | 42,355 MiB | 5.80 GiB |
+| 8 in one pool of 1,048,576, context 131,072 | 6,228,541,440 B | 42,355 MiB | 5.80 GiB |
+| 8 in one pool of 2,097,152, context 524,288 | 12,457,082,880 B | 48,679 MiB | 11.60 GiB |
+| 8 in one pool of 4,194,304, context 524,288 | 24,914,165,760 B | 60,559 MiB | 23.20 GiB |
+
+A pool takes what the same positions take as arenas, and eight slots of 524,288 with an arena each would take what the last row
+does. The page tables come on top: 16,384 B for eight slots at 131,072 and 65,536 B at 524,288, both in the memory plan. From
+the second row to the third the process grows by 384 MiB more than its KV memory: that is the scratch of a longer context,
+which the memory plan has too and which arenas need as well.
+
+### 14.6 What Stage 3 has to know
+
+- **The SSD tier reads and writes strips by position**, and is refused beside a pool. The RAM tier shows the way: it moves
+  its frames through the slot's table, in runs that end at a page boundary (`state/arena.rs`, `Rows::runs`).
+- **The RAM tier still copies.** With a pool, a conversation that lost its slot already is what §8 wants a published prefix
+  to be, so what is left for the tier is the prefix whose pages were given up. Its rows can go once that order is
+  settled.
+- **The limit of a context is still 524,288** (`MAX_CONTEXT_CAP`). The pool does not know a limit; the table of a slot has
+  one entry for each page of `--max-context`, 16,384 B at 1,048,576.
+- **The quantum of 16 pages is a guess that no measurement has touched.** It decides how many requests start in a small
+  pool, and how many answers end early in it.
+- **Draft trees refuse a table** (`reference/tree.rs`); the engine starts none.
+
 ## Considered options
 
 | Option | Why not |
@@ -782,7 +1058,7 @@ have not found its cause; it wants a change of its own.
 | Pages of 64 positions | §3: four pieces a scan item |
 | Pages for GDP states too | §8: nothing to share |
 | Copy the whole shared prefix on the first write | Today's fork, later |
-| **One pool, pages of 256 positions for all layers, a table a slot, copy on write of the last page** | Proposed |
+| **One pool, pages of 256 positions for all layers, a table a slot, copy on write of the last page** | Accepted; `--kv-pool` (§14) |
 
 ## Consequences
 
@@ -798,4 +1074,5 @@ have not found its cause; it wants a change of its own.
   change. Other models keep flat slots.
 - **Open:** whether the tier's worth is the right order for giving published prefixes back when the cost of
   keeping one is pages and no longer copies; the size of the decode quantum; whether a default pool should be
-  sized from the machine's memory. None of them blocks Stage 1.
+  sized from the machine's memory. None of them blocks Stage 1. *(Stage 2 gives idle slots and published conversations back
+  in one order, by what requests asked for and then by last use, §14.1. The other two are still open.)*
