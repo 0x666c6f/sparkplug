@@ -96,6 +96,9 @@
     "k07_ring.cu": {
       "k_expert_ring": {"registers": 80, "stack": 56, "spill_stores": 112, "spill_loads": 80, "static_smem": 0, "dynamic_smem": 80912}
     },
+    "k08_batch.cu": {
+      "k_expert_batch_mxfp4": {"registers": 96, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 16976}
+    },
     "k08_columns.cu": {
       "k_columns_codes": {"registers": 27, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 32768, "dynamic_smem": null},
       "k_columns_scales<0>": {"registers": 23, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": null},

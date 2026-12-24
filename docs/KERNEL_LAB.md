@@ -154,7 +154,7 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
   starts none. It compares each launch with `limits.py` on this model's geometry, the test fixture's and random
   ones, for up to 16 streams and 32 rows, and holds the constants the tools repeat against the source. It needs
   nvcc.
-- `test_k06_order.py` compiles the text of `k_expert_line`, `k_expert_batch_w1` and `_w2` with g++ against stand-ins
+- `test_k06_order.py` compiles the text of `k_expert_line`, `k_expert_batch_w1`, `_w2` and `_mxfp4` with g++ against stand-ins
   for the CUDA built-ins and runs it on the CPU. It compares every sum of the line kernel with the model, and
   every value of the batch kernels with the line kernel's. It also looks for fused operations in the machine code,
   with nvcc and cuobjdump.
@@ -233,7 +233,7 @@ rows it took 36.0 µs a launch, against 29.6 for layout 3 `[MEASURED: 3a718e6]`.
 ### 3.2 K06 and K08: what an expert batch kernel has to keep (R4)
 
 `k_expert_line` reads an expert's W2 once per route and its W1 once per three routes. R4, `k06_batch.cu`, reads each
-once for up to eight. A stream's tokens must not depend on its company, so every row must keep its bits.
+once for up to eight, and `k08_batch.cu` does the same for W1 of K08. A stream's tokens must not depend on its company, so every row must keep its bits.
 
 The model finds R4's sums equal to the line kernel's for 1 to 32 rows in K06 and in K08, whoever shares
 an expert `[MEASURED: CPU model]`. The kernel keeps:

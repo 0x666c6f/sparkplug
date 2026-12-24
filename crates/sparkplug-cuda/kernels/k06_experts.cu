@@ -43,8 +43,8 @@
  * template's, so an MXFP4 row is not the template's bit for bit.
  *
  * A step program of more rows (the windows of several slots) takes the kernels of k06_batch.cu for
- * W25: they stream an expert once for up to eight routes and give every route the bits of the line
- * kernel. MXFP4 stays with the line kernel at any number of rows.
+ * W25, and k08_batch.cu's for W1 of MXFP4: they stream an expert once for up to eight routes and give
+ * every route the bits of the line kernel. W2 of MXFP4, by row, stays with the line kernel at any number of rows.
  */
 #include "k06_experts.cuh"
 #include "sparkplug_s2.h"
@@ -1075,7 +1075,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
       SPK_TRY((spk_by_column(a->experts) ? spk_columns_w2(rt, a, false, false) : launch_stage<FMT, 2, 4>(rt, p2, what)));
       return spk_expert_reduce_launch(rt, a, p1.k);
     }
-    SpkStatus s = batch ? spk_expert_batch(rt, a) : launch_line<FMT, 1>(rt, p1);
+    SpkStatus s = batch ? spk_expert_batch(rt, a) : spk_mxfp4_batch_takes(a) ? spk_mxfp4_batch_w1(rt, a) : launch_line<FMT, 1>(rt, p1);
     if (!batch && s == SPK_OK) s = spk_by_column(a->experts) ? spk_columns_w2(rt, a, true, true) : launch_line<FMT, 2>(rt, p2);
     if (s != SPK_OK) { /* W1's queue is W2's to set back; a capture that failed never runs */
       if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));

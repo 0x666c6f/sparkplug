@@ -129,6 +129,11 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
 bool spk_mxfp4_prefill_takes(const SpkExpertArgs* a);
 SpkStatus spk_mxfp4_prefill(SpkRt* rt, const SpkExpertArgs* a);
 
+/* W1 of K08 over the rows of a step (k08_batch.cu): whether it takes a call whose records are line-aligned, and
+ * the stage. The bits are those of `k_expert_line<X_MXFP4, 1, ·, 1>`. */
+bool spk_mxfp4_batch_takes(const SpkExpertArgs* a);
+SpkStatus spk_mxfp4_batch_w1(SpkRt* rt, const SpkExpertArgs* a);
+
 /* K06 over the rows of several slots (k06_batch.cu): whether it takes a call whose records are
  * line-aligned, and its two stages. */
 bool spk_expert_batch_takes(const SpkExpertArgs* a);

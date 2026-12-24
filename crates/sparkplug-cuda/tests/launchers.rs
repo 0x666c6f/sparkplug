@@ -431,9 +431,10 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_w25_decode", words(&experts(W25Q2, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
         ("spk_k_w25_decode", words(&experts(W25Q2, 12)), vec!["k_expert_batch_w1", "k_expert_batch_w2", "k_expert_reduce"]),
         ("spk_k_w25_prefill", words(&experts(W25Q2, 256)), vec!["k_expert_gemm", "k_expert_gemm", "k_expert_reduce"]),
-        ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 3)), vec!["k_expert_line", "k_expert_line", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 3)), vec!["k_expert_batch_mxfp4", "k_expert_line", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4, 256)), vec!["k_expert_mxfp4_gemm", "k_expert_mxfp4_gemm", "k_expert_reduce"]),
-        ("spk_k_mxfp4_moe", words(&by_column(3)), vec!["k_expert_line", "k_w2_columns", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&by_column(1)), vec!["k_expert_line", "k_w2_columns", "k_expert_reduce"]),
+        ("spk_k_mxfp4_moe", words(&by_column(3)), vec!["k_expert_batch_mxfp4", "k_w2_columns", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&by_column(256)), vec!["k_expert_mxfp4_gemm", "k_w2_columns", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&by_column(1024)), vec!["k_expert_mxfp4_gemm", "k_w2_columns_gemm", "k_expert_reduce"]),
         ("spk_k_mxfp4_moe", words(&experts(Mxfp4S2, 3)), vec!["k_s2_line", "k_s2_line", "k_expert_reduce"]),
@@ -634,8 +635,25 @@ fn a_k08_pass_that_the_gemm_does_not_take_has_the_plain_kernel() {
         launches("spk_k_mxfp4_moe", &SpkExpertArgs { y: e.y + 8, ..e }, &["k_expert", "k_w2_columns", "k_expert_reduce"]);
     }
     let most = SPK_STEP_ROWS;
-    launches("spk_k_mxfp4_moe", &experts(Mxfp4, most), &["k_expert_line", "k_expert_line", "k_expert_reduce"]);
+    launches("spk_k_mxfp4_moe", &experts(Mxfp4, most), &["k_expert_batch_mxfp4", "k_expert_line", "k_expert_reduce"]);
     launches("spk_k_mxfp4_moe", &experts(Mxfp4, most + 1), &["k_expert_mxfp4_gemm", "k_expert_mxfp4_gemm", "k_expert_reduce"]);
+}
+
+/// W1 of a step's MXFP4 experts is read once for eight routes from two rows on, in the model's geometry. A few rows of
+/// a prefill, records off a line and other geometries have the kernels they had.
+#[test]
+fn k08_reads_w1_once_for_the_rows_of_a_step() {
+    for rows in 1..=SPK_STEP_ROWS {
+        let w1 = if rows < 2 { "k_expert_line" } else { "k_expert_batch_mxfp4" };
+        launches("spk_k_mxfp4_moe", &experts(Mxfp4, rows), &[w1, "k_expert_line", "k_expert_reduce"]);
+        launches("spk_k_mxfp4_moe", &by_column(rows), &[w1, "k_w2_columns", "k_expert_reduce"]);
+    }
+    let e = experts(Mxfp4, 24);
+    launches("spk_k_mxfp4_moe", &SpkExpertArgs { flags: SPK_EXPERT_PREFILL, ..e }, &["k_expert", "k_expert", "k_expert_reduce"]);
+    launches("spk_k_mxfp4_moe", &SpkExpertArgs { experts: moved(e.experts, 64), ..e }, &["k_expert", "k_expert", "k_expert_reduce"]);
+    let half = ExpertGeom { n_mid: 2048, k_lat: 768 }.mxfp4_sub_offsets().1;
+    let small = SpkWeight { n: 2048, stride_bytes: half, bytes: 512 * half, ..e.experts };
+    launches("spk_k_mxfp4_moe", &SpkExpertArgs { experts: small, ..e }, &["k_expert_line", "k_expert_line", "k_expert_reduce"]);
 }
 
 /// K11's scan by tiles is for 32 rows or more of one entry whose positions the host knows, at the model's index
