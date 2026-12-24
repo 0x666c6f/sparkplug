@@ -149,6 +149,37 @@ fn the_plan_the_page_and_the_refusals_go_by_the_flags() {
     assert!(!page.contains("image_encoder") && !page.contains("picture"), "{page}");
 }
 
+/// `--kv-pool` (ADR-017) with `--vision`: a conversation about a picture that has lost its slot comes back out of its
+/// pages, and the encoder has nothing to do for it. The plan has room for the pool and the encoder, as `doctor` says.
+#[test]
+fn a_picture_comes_back_from_the_pool_that_the_slots_share() {
+    let m = made();
+    let flags = ["--vision", "--vision-cache-budget", "0", "--slots", "1", "--max-concurrency", "1"];
+    let pooled = [&flags[..], &["--kv-pool", "2048"]].concat();
+    let serve = |flags: &[&str]| Server::try_start_on(&m.added, flags).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+    let (own, shared) = (serve(&flags), serve(&pooled));
+    let turns = [0, 1, 0, 1, 1];
+    let answers = [&own, &shared].map(|srv| turns.map(|picture| choice(srv, picture)));
+    assert_eq!(answers[0], answers[1]);
+    let pages = [&own, &shared].map(|srv| srv.get("/metrics").1);
+    let of = |name: &str| pages.each_ref().map(|page| metric(page, &format!("sparkplug_{name}")).unwrap_or_else(|| panic!("no {name}: {page}")));
+    assert_eq!(of("pictures_encoded_total"), [4.0, 2.0], "one slot holds the last of them, and the pool both");
+    assert_eq!((of("kv_pool_pages"), of("kv_pool_published"), of("kv_pool_evictions_total")), ([0.0, 8.0], [0.0, 1.0], [0.0, 0.0]));
+
+    let o = run(&[&["doctor", "--json", s(&m.added), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB"], &pooled[..]].concat());
+    let report: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&o)));
+    let plan = &report["checks"].as_array().unwrap().iter().find(|c| c["check"] == "memory").unwrap()["data"];
+    let parts = ["weights", "slots", "checkpoints", "ram_tier", "ssd_cache", "scratch", "vision"];
+    let planned = parts.map(|part| (plan[format!("{part}_bytes")].as_f64().unwrap(), of(&format!("memory_plan_bytes{{part=\"{part}\"}}"))));
+    assert!(planned.iter().all(|(doctor, server)| *doctor == server[1]), "{planned:?}");
+    assert_eq!(plan["needed_bytes"].as_f64(), Some(planned.iter().map(|p| p.0).sum()));
+    let [slots, vision] = [planned[1].1, planned[6].1];
+    assert!(
+        vision[0] > 0.0 && vision[0] == vision[1] && slots[0] < slots[1],
+        "the pool has room for two slots: {slots:?}, and the encoder is the same: {vision:?}"
+    );
+}
+
 #[test]
 fn a_server_without_the_flag_does_not_know_that_there_is_an_encoder() {
     let m = made();
