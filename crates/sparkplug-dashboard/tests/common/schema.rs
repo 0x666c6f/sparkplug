@@ -156,6 +156,15 @@ pub struct Latency {
     pub steps: Vec<ShapeDist>,           // the last 60 s; a step counts once per stream, as on /metrics
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pauses: Option<PauseSplit>, // the long pauses of the last 60 s; None where no stream wrote
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_streams: Vec<StreamsDist>, // the last 60 s
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamsDist {
+    pub streams: u32,
+    pub us: Dist, // between two pieces of text of a stream
+    pub tokens_per_piece: f64,
+    pub fairness: Option<f64>, // the slowest stream / the median one
 }
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PauseSplit {

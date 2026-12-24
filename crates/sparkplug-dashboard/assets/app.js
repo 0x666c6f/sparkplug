@@ -1090,6 +1090,7 @@ function speed(d, fresh) {
       ['Tokens in each piece', known(decode.tokens_per_step) ? fixed(decode.tokens_per_step, 2) : UNKNOWN],
       ['Time for a token', us(l.tpot_us?.p50), l.tpot_us && 'median'],
     ]));
+  byStreams(d);
   shapes(d);
   drafts(d);
   masks(d);
@@ -1132,6 +1133,15 @@ function speed(d, fresh) {
   put('s-prompt-over', choice.range === '10' ? 'ten seconds' : 'a minute');
   prompt.columns.computed = prompt.columns.prefill_busy_ratio.map((busy, i) => (busy === null ? null : busy * (prompt.columns.prefill_tokens_per_s[i] ?? 0)));
   chart('s-prompt', LineChart, { series: [{ key: 'restored_tokens_per_s', name: 'Restored', color: 'c-aqua' }, { key: 'computed', name: 'Computed', color: 'c-orange' }], format: perSecond, height: 180 }).update(prompt);
+}
+
+/** A server of an earlier version does not say. */
+function byStreams(d) {
+  const rows = d.frame.latency.by_streams ?? [];
+  $('s-by-streams-card').hidden = !rows.length;
+  put('s-by-streams', rows.length > 0 && table(['Streams', 'Pauses', 'p50', 'p95', 'p99', 'Longest', 'Tokens in each piece', 'Slowest to median'], rows.map(s => [
+    { n: fixed(s.streams) }, { n: fixed(s.us.n) }, { n: us(s.us.p50) }, { n: us(s.us.p95) }, { n: us(s.us.p99) }, { n: us(s.us.max) },
+    { n: fixed(s.tokens_per_piece, 2) }, { n: s.streams > 1 ? percent(s.fairness) : 'alone' }])));
 }
 
 function shapes(d) {

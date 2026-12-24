@@ -26,7 +26,7 @@ test('every view can be drawn, whatever the server knows', async () => {
   };
   const engine = { ...snapshot().engine, moe: null, draft_row_ms: null, peak_bytes_per_s: null, sustained_bytes_per_s: null, mtp_k: 0 };
   const zeros = {
-    ...frame, latency: { itl_us: nothing, tpot_us: nothing, ttft_us: { all: nothing, miss: nothing }, itl_columns: { from_us: 0, width_us: 1, n: [0] }, steps: [] },
+    ...frame, latency: { itl_us: nothing, tpot_us: nothing, ttft_us: { all: nothing, miss: nothing }, itl_columns: { from_us: 0, width_us: 1, n: [0] }, steps: [], by_streams: [{ streams: 1, us: { ...nothing, max: 700_000, n: 3 }, tokens_per_piece: 1, fairness: null }, { streams: 4, us: nothing, tokens_per_piece: 2.5, fairness: 0.5 }] },
     memory: { ...frame.memory, total_bytes: 0, available_bytes: 0, page_cache_bytes: 0, swap_free_bytes: 0 },
   };
   const discrete = { ...frame, memory: { ...frame.memory, vram: { total_bytes: 24e9, used_bytes: 20e9, free_bytes: 4e9 } } };
@@ -59,6 +59,7 @@ test('every view can be drawn, whatever the server knows', async () => {
         assert.ok(text.length > 300 && !/NaN|Infinity|undefined|null|\[object/.test(text), `${name}, ${view}, ${range}: ${text}`);
         if (view === 'overview' && name !== 'without telemetry') assert.match(text, /Nobody can say\.100 %No request 100 %some_day 0 %Ask for something\./);
         if (view === 'overview' && name !== 'without telemetry') assert.match(text, /Where streams stood stillStreams lost 5 %\..*Prompts of others 75 %moon 25 %/);
+        if (view === 'speed' && s.frame.latency.by_streams) assert.match(page.text('#s-by-streams'), /1.*700 ms1\.00alone4.*2\.5050 %/);
         if (view === 'weights' && s.engine.moe) assert.match(text, /4 positions seen, with 2 experts each\. A step uses 2\.00 different ones of the 8 in a block/);
       }
     }

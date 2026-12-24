@@ -188,6 +188,22 @@ pub struct Latency {
     /// The long pauses of the last 60 s; `None` where no stream wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pauses: Option<PauseSplit>,
+    /// The time between two pieces of text of a stream, by the streams that decoded with it: the last 60 s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_streams: Vec<StreamsDist>,
+}
+
+/// How evenly streams write when so many write at once. A step gives a stream one piece: a token, or several where drafts were
+/// accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamsDist {
+    pub streams: u32,
+    /// The time between two pieces.
+    pub us: Dist,
+    pub tokens_per_piece: f64,
+    /// Tokens of the slowest stream ÷ those of the median one, of so many streams that wrote together for ten seconds: the
+    /// lowest of the last minute. `None` where there was no such time.
+    pub fairness: Option<f64>,
 }
 
 /// What streams lost in their long pauses: gaps between two tokens of 0.1 s or more, of which at least half was not the

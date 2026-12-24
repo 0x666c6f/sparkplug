@@ -40,7 +40,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sparkplug_core::engine::{DoneReason, Engine, Health, RequestState};
 use sparkplug_core::ids::RequestId;
-use sparkplug_core::telemetry::{PanicSite, Pause, Pauses, Span};
+use sparkplug_core::telemetry::{PanicSite, Pause, Pauses, Shares, Span};
 use tokio::sync::{broadcast, watch as latest};
 
 use anomaly::Kind;
@@ -251,6 +251,7 @@ impl Live {
             profile_mem: cfg.profile_mem,
             spans: Vec::with_capacity(1024),
             pauses: Pauses::default(),
+            shares: Shares::default(),
             at: None,
         };
         let theirs = shared.clone();
@@ -478,6 +479,7 @@ struct Probe {
     spans: Vec<Span>,
     /// The streams at their last tokens.
     pauses: Pauses,
+    shares: Shares,
     /// The second of the last tick.
     at: Option<u64>,
 }
@@ -494,9 +496,12 @@ impl Probe {
         input.events.extend(self.spans.iter().filter_map(events::event));
         if input.lost > 0 {
             self.pauses.lost();
+            self.shares.lost();
         }
         input.pauses.clear();
         input.pauses.extend(self.spans.iter().filter_map(|s| self.pauses.apply(s)).filter(Pause::is_long));
+        input.fairness.clear();
+        input.fairness.extend(self.spans.iter().filter_map(|s| self.shares.apply(s)));
 
         let second = input.unix_ms / 1000;
         let every = |n: u64| self.at.is_none_or(|at| at / n != second / n);

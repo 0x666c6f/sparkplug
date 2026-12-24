@@ -913,6 +913,14 @@ impl World {
                 itl_columns: (steps >= 1.0).then(|| columns(&itl)),
                 steps: shapes.iter().map(shape).collect(),
                 // Every stream but the one whose prompt it is waits for a pass.
+                by_streams: (shapes.iter().filter(|(_, n)| *n >= 1.0))
+                    .map(|&(n, steps)| StreamsDist {
+                        streams: n as u32,
+                        us: dist(&times(&[(n, steps)]), 60),
+                        tokens_per_piece: step(self.play, n).2,
+                        fairness: (n > 1).then_some(0.93),
+                    })
+                    .collect(),
                 pauses: mean_streams.map(|n| {
                     let lost = (n - 1.0).max(0.0) * all.reading_ms;
                     let lost_ms = BTreeMap::from([("prompt".into(), lost), ("restore_ram".into(), 0.03 * lost), ("unknown".into(), 0.01 * lost)]);
@@ -1333,7 +1341,7 @@ fn unrecorded(f: Frame) -> Frame {
             ..f.decode
         },
         prefill: Prefill { tokens_per_s: never(), busy_ratio: 0.0, ..f.prefill },
-        latency: Latency { itl_us: None, tpot_us: None, ttft_us: BTreeMap::new(), itl_columns: None, steps: vec![], pauses: None },
+        latency: Latency { itl_us: None, tpot_us: None, ttft_us: BTreeMap::new(), itl_columns: None, steps: vec![], pauses: None, by_streams: vec![] },
         memory: Memory { rows, slots, ..f.memory },
         bandwidth: None,
         requests: vec![],

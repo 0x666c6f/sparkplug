@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Engine, Generation};
-use sparkplug_core::telemetry::{PauseCause, Pauses, Span, SpanKind, StepShapeWord};
+use sparkplug_core::telemetry::{PauseCause, Pauses, Shares, Span, SpanKind, StepShapeWord};
 
 use super::*;
 use crate::events::Step;
@@ -476,6 +476,22 @@ fn a_long_pause_is_on_the_row_of_its_request_and_in_the_frame() {
     assert_eq!(b.s.frame().latency.pauses.unwrap().n, 0, "a minute later");
 }
 
+#[test]
+fn how_unequal_the_streams_were_stands_beside_their_pauses() {
+    let mut b = Bench::new();
+    b.fake.begin(100, 100_000);
+    b.fake.begin(100, 100_000);
+    b.run(2, 250_000, &mut |f| f.round(2, took));
+    let rows = b.s.frame().latency.by_streams;
+    assert_eq!((rows.len(), rows[0].streams, rows[0].fairness), (1, 2, None), "nobody has written for ten seconds yet");
+    assert!(rows[0].us.n > 10 && rows[0].tokens_per_piece >= 1.0, "{rows:?}");
+    b.input.fairness = vec![Fairness { end_us: b.now, streams: 2, ratio: 0.75 }];
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    b.input.fairness.clear();
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(b.s.frame().latency.by_streams[0].fairness, Some(0.75));
+}
+
 /// Whoever asks for one request gets the row that the frame has.
 #[test]
 fn the_page_of_a_request_and_the_table_say_the_same() {
@@ -753,6 +769,7 @@ impl Watching {
             cursor: 0,
             spans: vec![],
             pauses: Pauses::default(),
+            shares: Shares::default(),
             at: None,
         };
         Watching { s: Sampler::new(fixed), probe, input: Input::new() }

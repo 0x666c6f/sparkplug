@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use sparkplug_core::backend::SPK_MAX_ENTRIES;
-use sparkplug_core::telemetry::{DraftSource, Pause};
+use sparkplug_core::telemetry::{DraftSource, Fairness, Pause};
 
 use crate::anomaly::{Kind, Rules, Signs, Stall, Totals};
 use crate::dist::{Minute, Sample, Steps};
@@ -15,7 +15,7 @@ use crate::history::{History, Past, Resolution, Second};
 use crate::host::{Machine, Process};
 use crate::ledger::{Ledger, MemoryPlan, Readings};
 use crate::model::{Program, StepModel};
-use crate::pauses::Lately;
+use crate::pauses::{Lately, Together};
 use crate::prom::{label, Page};
 use crate::rates::{Decoding, Prompts, Run, Speed, SECOND};
 use crate::requests::{Sizes, Table};
@@ -39,6 +39,8 @@ pub(crate) struct Input {
     pub events: Vec<Event>,
     /// The long ones among the pauses that the same spans tell of.
     pub pauses: Vec<Pause>,
+    /// How the streams compare that wrote together, for each window that they say is over.
+    pub fairness: Vec<Fairness>,
     /// Spans that were overwritten before they were read.
     pub lost: u64,
     /// Whether this is the first tick of a second: what follows is of now.
@@ -55,7 +57,19 @@ impl Input {
     pub fn new() -> Input {
         let events = Vec::with_capacity(1024);
         let (sensed, room) = (Sensed::default(), String::new());
-        Input { unix_ms: 0, state: EngineState::Starting, events, pauses: vec![], lost: 0, second: false, sensed, page: None, room, mapped: None }
+        Input {
+            unix_ms: 0,
+            state: EngineState::Starting,
+            events,
+            pauses: vec![],
+            fairness: vec![],
+            lost: 0,
+            second: false,
+            sensed,
+            page: None,
+            room,
+            mapped: None,
+        }
     }
 }
 
@@ -124,6 +138,7 @@ pub(crate) struct Sampler {
     prompts: Prompts,
     steps: Steps,
     paused: Lately,
+    together: Together,
     history: History,
     page: Page,
 
@@ -190,6 +205,7 @@ impl Sampler {
             prompts: Prompts::default(),
             steps: Steps::default(),
             paused: Lately::default(),
+            together: Together::default(),
             history: History::default(),
             page: Page::default(),
             seq: 0,
@@ -233,6 +249,7 @@ impl Sampler {
             self.table.worst.take(p);
             self.paused.take(p);
         }
+        input.fairness.iter().for_each(|f| self.together.take(*f));
         input.events.iter().for_each(|e| self.take(&e.read_at(now)));
         if self.program.end + LATE < now {
             self.flush();
@@ -380,6 +397,7 @@ impl Sampler {
         self.table.percentiles();
         self.minute = self.steps.minute(now);
         self.pauses = self.paused.split(now, self.minute.written_us);
+        self.together.show(now, &mut self.minute.by_streams);
         self.first_tokens = self.table.first_tokens(now);
         self.per_token = self.table.tokens(now);
         self.add_up();
@@ -544,6 +562,7 @@ impl Sampler {
                 itl_columns: self.minute.columns.clone(),
                 steps: self.minute.shapes.clone(),
                 pauses: self.pauses.clone(),
+                by_streams: self.minute.by_streams.clone(),
             },
             memory: self.memory(),
             bandwidth: self.bandwidth(),

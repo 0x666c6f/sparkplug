@@ -3,7 +3,7 @@ use sparkplug_core::backend::{SPK_MAX_BATCH, SPK_MAX_ENTRIES};
 use sparkplug_core::telemetry::{DraftSource, MTP_POSITIONS};
 
 use crate::rates::SECOND;
-use crate::schema::{Columns, Dist, Drafts, ShapeDist};
+use crate::schema::{Columns, Dist, Drafts, ShapeDist, StreamsDist};
 
 /// Steps of single streams that are kept: a minute of sixteen streams is 19,200. Beyond that the window gets shorter, and says so.
 const CAPACITY: usize = 1 << 15;
@@ -110,6 +110,8 @@ pub(crate) struct Minute {
     pub written_us: u64,
     pub itl: Option<Dist>,
     pub columns: Option<Columns>,
+    /// By number of streams, without their fairness.
+    pub by_streams: Vec<StreamsDist>,
     pub shapes: Vec<ShapeDist>,
     pub tokens_per_step: Option<f64>,
     pub streams_per_step: Option<f64>,
@@ -189,6 +191,7 @@ impl Steps {
         let mut out =
             Minute { written_us: scratch.iter().map(|g| *g as u64).sum(), columns: columns(&scratch, itl.map_or(0, |d| d.p99)), itl, ..Default::default() };
 
+        out.by_streams = self.by_streams(&mut scratch, window_s);
         let (rounds, emitted) = self.by_shape(&mut scratch, self.tail, |s| s.took);
         for (i, c) in self.cells.iter().enumerate().filter(|(_, c)| c.n > 0) {
             let source = DraftSource::ALL[i % SOURCES];
@@ -216,6 +219,20 @@ impl Steps {
         out.acceptance = (drafted > 0).then(|| accepted as f64 / drafted as f64);
         out.shapes.sort_by_key(|s| std::cmp::Reverse(s.us.n));
         out.shapes.truncate(SHOWN);
+        out
+    }
+
+    fn by_streams(&self, scratch: &mut Vec<u32>, window_s: u32) -> Vec<StreamsDist> {
+        let minute = || (self.tail..self.written).map(|i| self.at(i));
+        let mut tokens = [0u64; u8::MAX as usize + 1];
+        minute().for_each(|s| tokens[s.streams as usize] += s.emitted as u64);
+        let mut out = vec![];
+        for (streams, &tokens) in tokens.iter().enumerate().filter(|(_, tokens)| **tokens > 0) {
+            scratch.clear();
+            scratch.extend(minute().filter(|s| s.streams as usize == streams).map(|s| s.gap));
+            let tokens_per_piece = tokens as f64 / scratch.len() as f64;
+            out.extend(dist(scratch, window_s).map(|us| StreamsDist { streams: streams as u32, us, tokens_per_piece, fairness: None }));
+        }
         out
     }
 
@@ -367,6 +384,22 @@ mod tests {
         assert!(s.paces().is_empty());
         s.push(sample(1901 * SECOND, 30_000, 2, DraftSource::Mtp));
         assert_eq!(s.minute(1901 * SECOND).shapes[0].best_p50_us, Some(25_003));
+    }
+
+    /// One stream with a piece of one token every 20 ms, then four with pieces of three every 50 ms, one of them once after 700 ms.
+    #[test]
+    fn pauses_are_told_apart_by_the_streams_that_wrote_together() {
+        let mut s = Steps::default();
+        let of = |streams: u8, end: u64, gap: u32, emitted: u8| Sample { gap, emitted, ..sample(end, gap, streams, DraftSource::None) };
+        (1..=100).for_each(|i| s.push(of(1, i * 20_000, 20_000, 1)));
+        for i in 1..=50 {
+            (0..4).for_each(|r| s.push(of(4, 2 * SECOND + i * 50_000, if (i, r) == (50, 3) { 700_000 } else { 50_000 }, 3)));
+        }
+        let us = |p50, p95, p99, max, n| Dist { p50, p95, p99, max, n, window_s: 60 };
+        let row = |streams, us, tokens_per_piece| StreamsDist { streams, us, tokens_per_piece, fairness: None };
+        let want = [row(1, us(20_000, 20_000, 20_000, 20_000, 100), 1.0), row(4, us(50_000, 50_000, 50_000, 700_000, 200), 3.0)];
+        assert_eq!(s.minute(5 * SECOND).by_streams, want);
+        assert_eq!(s.minute(62 * SECOND + 1).by_streams, want[1..], "the first two seconds are over");
     }
 
     /// The best median is one of ten seconds, and has no time in it that a long context explains.

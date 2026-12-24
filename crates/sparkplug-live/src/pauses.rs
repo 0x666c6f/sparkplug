@@ -1,11 +1,11 @@
 //! The long pauses of the streams, as [`sparkplug_core::telemetry::Pauses`] finds them in the spans: the worst of each request, and
-//! what all of them lost in the last minute.
+//! what all of them lost in the last minute; and how unequal the streams were.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use sparkplug_core::telemetry::{Pause, PauseCause};
+use sparkplug_core::telemetry::{Fairness, Pause, PauseCause};
 
 use crate::rates::SECOND;
-use crate::schema::{PauseSplit, StreamPause};
+use crate::schema::{PauseSplit, StreamPause, StreamsDist};
 
 /// Pauses that a request shows.
 const WORST: usize = 5;
@@ -78,6 +78,26 @@ impl Lately {
     }
 }
 
+/// How the streams that wrote together compare, over the windows that ended in the last minute.
+#[derive(Default)]
+pub(crate) struct Together(VecDeque<Fairness>);
+
+impl Together {
+    pub fn take(&mut self, f: Fairness) {
+        self.0.push_back(f);
+    }
+
+    /// Adds the lowest ratio of each number of streams to `rows`.
+    pub fn show(&mut self, now: u64, rows: &mut [StreamsDist]) {
+        while self.0.front().is_some_and(|f| f.end_us + WINDOW_S * SECOND <= now) {
+            self.0.pop_front();
+        }
+        for row in rows {
+            row.fairness = self.0.iter().filter(|f| f.streams as u32 == row.streams).map(|f| f.ratio).reduce(f64::min);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +124,23 @@ mod tests {
         assert_eq!((w.show(9, 0).len(), w.show(8, 0).len()), (0, 1));
         w.forget(8);
         assert!(w.0.is_empty());
+    }
+
+    #[test]
+    fn the_lowest_ratio_of_the_minute_stands_at_its_number_of_streams() {
+        let mut t = Together::default();
+        for (s, streams, ratio) in [(10, 4, 0.2), (30, 4, 0.7), (40, 2, 0.9), (50, 4, 0.8)] {
+            t.take(Fairness { end_us: s * SECOND, streams, ratio });
+        }
+        let row = |streams| StreamsDist { streams, us: Default::default(), tokens_per_piece: 1.0, fairness: None };
+        let mut rows = [row(1), row(2), row(4)];
+        let mut at = |s: u64| {
+            t.show(s * SECOND, &mut rows);
+            rows.each_ref().map(|r| r.fairness)
+        };
+        assert_eq!(at(69), [None, Some(0.9), Some(0.2)]);
+        assert_eq!(at(70), [None, Some(0.9), Some(0.7)]);
+        assert_eq!(at(110), [None, None, None]);
     }
 
     #[test]

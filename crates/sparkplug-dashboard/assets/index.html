@@ -189,6 +189,10 @@
       <div class="card-head"><div><h3>First token, next turn</h3><p><span class="in-chart">A dot</span><span class="in-table">A row</span> is one of the last 256 requests</p></div></div>
       <div class="plot"></div>
     </section>
+    <section id="s-by-streams-card" class="card w12" hidden>
+      <div class="card-head"><div><h3>Pauses by number of streams</h3><p>Between two pieces of text of a stream, in the last 60 s, by how many streams wrote at once. The last column compares the slowest of them with the median one over ten seconds: 100 % if all wrote alike.</p></div></div>
+      <div id="s-by-streams" class="scroll"></div>
+    </section>
     <section class="card w12">
       <div class="card-head"><div><h3>Steps by shape</h3><p>Of the last 60 s. A step writes for several streams at once, and tries up to so many drafts for each.</p></div></div>
       <div id="s-shapes" class="scroll tall"></div>
