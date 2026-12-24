@@ -1083,7 +1083,9 @@ The sum is the prompt without its restored part and without its last token, whic
 cache off is not counted. What is or was cached and shares less than 64 tokens after the last multiple of 64 with the prompt
 does not show, unless it ended there; what is only on the SSD shows in whole strips of 64 tokens, so that *N* may be up to 63
 too small. A conversation with a changed beginning and a new one behind the same system prompt look alike: both are `differs`,
-at the *N* that says where.
+at the *N* that says where. If *N* is below 64, the few tokens in common are the chat template's, and the prompt counts as
+new text; unless the cached text has the same tokens from 64 to 127, as after a change that keeps the length. So a date of
+another length in the first 64 tokens passes for new text.
 
 The record of a request (`--trace-out`) has it as `cache_loss`, `null` if nothing but the last token was read:
 `{"reason": "differs", "at": 500, "tokens": {"no_checkpoint": 52, "differs": 569}}`. `reason` is the one with the most tokens,

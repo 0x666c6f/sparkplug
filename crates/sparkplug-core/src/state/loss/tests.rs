@@ -72,6 +72,26 @@ fn a_prompt_is_split_at_its_restore_point_and_where_it_leaves_what_is_cached() {
     assert_eq!(known(0, false, &p[..1]).loss(0, 1), None);
 }
 
+/// Every prompt begins with the same few tokens of the chat template.
+#[test]
+fn less_than_a_strip_in_common_is_another_text() {
+    let lost = LostPrefixes::default();
+    let p = text(0, 1_200);
+    let known = |cached: Position, prompt: &[TokenId]| Known::new(cached, true, lost.follow(lost.root(), prompt));
+    assert_eq!(parts(known(30, &p).loss(0, 1_200)), (30, vec![(NeverSeen, 1_199)]));
+    assert_eq!(parts(known(63, &p).loss(63, 1_200)), (63, vec![(NeverSeen, 1_136)]), "a slot without checkpoints resumes anywhere");
+    // The cached text goes on like the prompt after its first strip.
+    let changed = Known { alike: true, ..known(30, &p) };
+    assert_eq!(parts(changed.loss(0, 1_200)), (30, vec![(NoCheckpoint, 30), (Differs, 1_169)]));
+    // A short prompt once more, for which the slot has an answer.
+    assert_eq!(parts(known(40, &p[..40]).loss(0, 40)), (40, vec![(NoCheckpoint, 39)]));
+    // What was lost of the prompt is known in full, whatever is in the slot now.
+    let mut gone = LostPrefixes::default();
+    lose(&mut gone, &p[..300], Place::Ram);
+    let k = Known::new(30, true, gone.follow(gone.root(), &p));
+    assert_eq!(parts(k.loss(0, 1_200)), (30, vec![(EvictedRam, 300), (NeverSeen, 899)]));
+}
+
 #[test]
 fn what_the_ssd_has_or_had_moves_the_borders() {
     let lost = LostPrefixes::default();
@@ -195,6 +215,23 @@ fn a_slot_says_what_it_had_and_what_it_has() {
     // Another text, and the conversation once more: all of its 1,070 tokens were in the slot.
     assert_eq!(r.turn(&text(8_000, 300), &[]), (0, (0, vec![(NeverSeen, 299)])));
     assert_eq!(r.turn(&next, &[]), (0, (0, vec![(EvictedSlot, 1_069)])));
+}
+
+/// 20 tokens of a chat template, and what comes after them.
+#[test]
+fn a_change_near_the_beginning_is_told_from_another_text() {
+    let mut r = Rig::new(0);
+    let template = text(100, 20);
+    let [a, b] = [1_000, 2_000].map(|from| [template.clone(), text(from, 300)].concat());
+    assert_eq!(r.turn(&a, &[]), (0, (0, vec![(NeverSeen, 319)])));
+    assert_eq!(r.turn(&b, &[]), (0, (20, vec![(NeverSeen, 319)])));
+    // Its 31st token is another one, as in a date.
+    let mut dated = b.clone();
+    dated[30] = 9;
+    assert_eq!(r.turn(&dated, &[]), (0, (30, vec![(NoCheckpoint, 30), (Differs, 289)])));
+    // One token more, and all that follows is somewhere else: nothing says that it is the same text.
+    let longer = [&dated[..30], &[9], &dated[30..]].concat();
+    assert_eq!(r.turn(&longer, &[]), (0, (31, vec![(NeverSeen, 320)])));
 }
 
 /// The tier has room for one conversation of eight strips and its two restore points, not for two.

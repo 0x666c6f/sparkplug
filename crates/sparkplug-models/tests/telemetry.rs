@@ -512,27 +512,26 @@ fn t14_what_was_read_of_a_prompt_says_why() {
     let lines = || text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
     let records: Vec<Value> = lines().filter(|v| v["type"] == "request").collect();
     let of = |i: usize| (records[i]["cached_tokens"].as_u64().unwrap(), &records[i]["cache_loss"]);
-    // The prompts all begin with the same token, which is no text to speak of; but it is where they part.
+    // The prompts all begin with the same token, which is no text to speak of.
     let shared = common(&edited, &other);
     assert!(shared < 64, "{shared}");
     assert_eq!(of(0), (0, &serde_json::json!({"reason": "never_seen", "at": 0, "tokens": {"never_seen": 299}})));
     // A prompt of 300 tokens leaves checkpoints at 192 and 256: of the 200 that are the same, 8 are read again.
     assert_eq!(of(1), (192, &serde_json::json!({"reason": "differs", "at": 200, "tokens": {"no_checkpoint": 8, "differs": 99}})));
-    let (last, rest) = (299 - shared, 149 - shared);
-    assert_eq!(of(2), (0, &serde_json::json!({"reason": "differs", "at": shared, "tokens": {"no_checkpoint": shared, "differs": rest}})));
-    assert_eq!(of(3), (0, &serde_json::json!({"reason": "evicted_slot", "at": shared, "tokens": {"no_checkpoint": shared, "evicted_slot": last}})));
+    assert_eq!(of(2), (0, &serde_json::json!({"reason": "never_seen", "at": shared, "tokens": {"never_seen": 149}})));
+    assert_eq!(of(3), (0, &serde_json::json!({"reason": "evicted_slot", "at": shared, "tokens": {"evicted_slot": 299}})));
     let restores: Vec<Value> = lines().filter(|v| v["kind"] == "restore").collect();
-    assert_eq!((&restores[0]["loss"], &restores[3]["loss"], &restores[3]["loss_tokens"]), (&Value::Null, &"evicted_slot".into(), &last.into()));
+    assert_eq!((&restores[0]["loss"], &restores[3]["loss"], &restores[3]["loss_tokens"]), (&Value::Null, &"evicted_slot".into(), &299.into()));
 
     let read = |r: LossReason| t.read_tokens(r) as usize;
-    let want = [8 + 2 * shared, last, 0, 0, 99 + rest, 0, 299];
+    let want = [8, 299, 0, 0, 99, 0, 299 + 149];
     assert_eq!(LossReason::ALL.map(read), want);
     assert_eq!(want.iter().sum::<usize>(), 299 + 107 + 149 + 299, "every token but the last of each and those of the restore");
-    assert_eq!(LossReason::LOST.map(|r| t.losses(r)), [0, 1, 0, 0, 2, 0]);
+    assert_eq!(LossReason::LOST.map(|r| t.losses(r)), [0, 1, 0, 0, 1, 0]);
     let mut page = String::new();
     t.render_prometheus(&mut page);
-    let line = format!("sparkplug_prefix_cache_read_tokens_total{{reason=\"evicted_slot\"}} {last}\n");
-    assert!(page.contains(&line) && page.contains("sparkplug_prefix_cache_losses_total{reason=\"differs\"} 2\n"), "{page}");
+    let line = "sparkplug_prefix_cache_read_tokens_total{reason=\"evicted_slot\"} 299\n";
+    assert!(page.contains(line) && page.contains("sparkplug_prefix_cache_losses_total{reason=\"differs\"} 1\n"), "{page}");
     assert!(!page.contains("losses_total{reason=\"never_seen\"}"), "new text is no loss");
 }
 

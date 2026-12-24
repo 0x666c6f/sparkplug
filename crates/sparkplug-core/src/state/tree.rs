@@ -186,6 +186,12 @@ impl Tree {
         self.lost.follow(self[path.last().copied().unwrap_or(ROOT)].mark, &prompt[path.len() * STRIP..])
     }
 
+    /// Whether a text goes on with the second strip of a prompt after another first one.
+    pub fn alike_after_first(&self, prompt: &[TokenId]) -> bool {
+        let second = prompt.get(STRIP..2 * STRIP);
+        second.is_some_and(|strip| self[ROOT].children.iter().any(|&c| self.child(c, strip).is_some()))
+    }
+
     /// The nodes of a slot's history.
     pub fn path(&self, slot: SlotId) -> &[NodeId] {
         &self.paths[slot as usize]

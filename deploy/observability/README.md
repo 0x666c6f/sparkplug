@@ -65,7 +65,8 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
 - **Prompts are read again.** The row "Lost prompt tokens" divides what was read by why. `evicted_slot`: more slots, or a
   `--ram-tier`. `evicted_ram`: a larger one, or `--ssd-cache`. `evicted_ssd`: a larger `--ssd-cache-budget`. `differs`: the
   clients change the beginning of their prompts, a date or a list of tools perhaps; the records of the requests say at which
-  token. `no_checkpoint` of a few dozen tokens for each request is normal.
+  token. A new conversation behind a system prompt that others have too is `differs` as well: nothing is wrong with that.
+  `no_checkpoint` of a few dozen tokens for each request is normal.
 
 - **Slower than yesterday.** The row "Against the day before" holds an hour against the same hour a day earlier, at the same
   number of streams and drafts, so a busier day does not look like a slower server. It goes back as far as Prometheus keeps

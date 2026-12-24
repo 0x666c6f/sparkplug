@@ -173,6 +173,8 @@ pub struct Known {
     cached: Position,
     /// The cached text goes on, with other tokens than the prompt.
     parts: bool,
+    /// It goes on like the prompt again after its first strip: something has changed within that.
+    pub(super) alike: bool,
     /// Leading tokens that are cached, or were in a slot or the RAM tier; not less than `cached`.
     lost: Position,
     from: Place,
@@ -185,7 +187,7 @@ impl Known {
     /// `trail` starts at the last strip boundary at or before `cached`.
     pub(super) fn new(cached: Position, parts: bool, trail: Trail) -> Known {
         let lost = (cached / STRIP as Position * STRIP as Position + trail.tokens).max(cached);
-        Known { cached, parts, lost, from: trail.from, rest: trail.rest, ssd: 0 }
+        Known { cached, parts, alike: false, lost, from: trail.from, rest: trail.rest, ssd: 0 }
     }
 
     /// Leading tokens that are cached.
@@ -223,15 +225,20 @@ impl Known {
         let mut part = |reason: LossReason, from: Position, to: Position| {
             tokens[reason as usize] += to.min(last).saturating_sub(from.max(restored)).min(u32::MAX as Position) as u32;
         };
+        // The chat template lets every prompt begin alike. Less than a strip in common makes no two texts the same one,
+        // unless they go on alike after it.
+        let other = self.parts && self.cached < (STRIP as Position).min(last) && !self.alike;
+        let cached = if other { 0 } else { self.cached };
+        let had = if self.lost > self.cached { self.lost } else { cached };
         // What a slot loses with an SSD behind it was on the SSD as a rule, and there for longer.
-        let ssd = self.ssd.max(self.cached);
-        let lost = self.lost.max(ssd);
-        part(LossReason::NoCheckpoint, 0, self.cached);
-        part(LossReason::EvictedSsd, self.cached, ssd);
+        let ssd = self.ssd.max(cached);
+        let lost = had.max(ssd);
+        part(LossReason::NoCheckpoint, 0, cached);
+        part(LossReason::EvictedSsd, cached, ssd);
         part(self.from.reason(), ssd, lost);
-        let rest = if lost == self.cached && self.parts && self.cached > 0 {
+        let rest = if lost == cached && self.parts && !other {
             LossReason::Differs
-        } else if self.rest == Rest::New && self.lost == lost {
+        } else if self.rest == Rest::New && had == lost {
             LossReason::NeverSeen
         } else {
             LossReason::Unknown

@@ -118,6 +118,9 @@ speculative or lossy ones.
   - *What it cannot know.* The table forgets: an entry that another fingerprint has overwritten answers "perhaps", and
     the tokens are `unknown`. So is what follows a lost strip, because the strip that came next is not noted with it. After a
     restart nothing is known of what was lost before.
+  - *Less than a strip in common is no shared text.* Behind a chat template every prompt begins with the same few tokens,
+    and each new conversation would count as one that had left a cached text there. So it is new text, unless a cached text
+    has the second strip of the prompt too: then something of the same length has changed near the beginning, a date perhaps.
   - *Why no text.* The tokens of evicted prompts would answer better and be a second store of what users wrote. The
     fingerprints are salted per process, cannot be read back and never leave it.
 - **Stability over hours.** A rate over a day says more about the traffic than about the server, so a period is compared

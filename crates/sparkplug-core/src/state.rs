@@ -925,7 +925,9 @@ impl HostStatePool {
         let goes_on = |(s, &shared): (&Slot, &Position)| shared == found.longest && (s.leased || s.history.len() as Position > shared);
         found.parts = self.slots.iter().zip(&found.shared).any(goes_on) || in_tier == (found.longest, true);
         let whole = &path[..found.longest as usize / STRIP];
-        found.known = Some(Known::new(found.longest, found.parts, self.tree.lost_after(whole, prompt)));
+        let mut known = Known::new(found.longest, found.parts, self.tree.lost_after(whole, prompt));
+        known.alike = whole.is_empty() && self.tree.alike_after_first(prompt);
+        found.known = Some(known);
         found
     }
 
