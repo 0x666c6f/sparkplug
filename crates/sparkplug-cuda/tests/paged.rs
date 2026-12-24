@@ -64,6 +64,8 @@ struct Geo {
     d: usize,
     /// Pages of a slot.
     pages: usize,
+    /// Rows the scores scratch holds, and so the most that a launch scores together.
+    score_rows: u32,
 }
 
 impl Geo {
@@ -85,12 +87,14 @@ impl Geo {
 }
 
 /// NemoChonk-Nano's: K12 on the tensor core, a scan span of 256 positions, a top-k of 2,048.
-const NANO: Geo = Geo { name: "nano", qh: 16, hd: 256, ih: 4, idim: 128, topk: 2048, d: 3072, pages: 12 };
+const NANO: Geo = Geo { name: "nano", qh: 16, hd: 256, ih: 4, idim: 128, topk: 2048, d: 3072, pages: 12, score_rows: SCORE_ROWS };
+/// The same with room for the groups of a prefill pass: from 32 rows on, K11 scores them with another kernel, one page an item.
+const PASS: Geo = Geo { name: "nano, a prefill pass", score_rows: 64, ..NANO };
 /// A head dimension of two scale groups, the second of 32: K12 without the tensor core. A top-k of more than a
 /// page, so that rows which see everything read across a page boundary too.
-const SHORT: Geo = Geo { name: "short groups", qh: 3, hd: 160, ih: 2, idim: 16, topk: 300, d: 64, pages: 6 };
+const SHORT: Geo = Geo { name: "short groups", qh: 3, hd: 160, ih: 2, idim: 16, topk: 300, d: 64, pages: 6, score_rows: SCORE_ROWS };
 /// Keys of 164 bytes: the scan takes 128 positions at a time, two items a page.
-const WIDE: Geo = Geo { name: "wide keys", qh: 2, hd: 64, ih: 2, idim: 160, topk: 200, d: 128, pages: 4 };
+const WIDE: Geo = Geo { name: "wide keys", qh: 2, hd: 64, ih: 2, idim: 160, topk: 200, d: 128, pages: 4, score_rows: SCORE_ROWS };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -255,7 +259,7 @@ impl<'a, B: Backend> Rig<'a, B> {
             head_w: put(b, &vec![0u8; all * g.ih as usize * 4], MemClass::Scratch),
             x_ln: put(b, &vec![0u8; all * d * 2], MemClass::Scratch),
             sel: put(b, &vec![0u8; all * topk * 4], MemClass::Scratch),
-            scores: put(b, &vec![0u8; SCORE_ROWS as usize * g.capacity() * 4], MemClass::Scratch),
+            scores: put(b, &vec![0u8; g.score_rows as usize * g.capacity() * 4], MemClass::Scratch),
             attn: put(b, &vec![0u8; all * g.attn_row()], MemClass::Scratch),
             attn_split: put(b, &vec![0u8; all * g.attn_row()], MemClass::Scratch),
             parts: put(b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch),
@@ -315,7 +319,7 @@ impl<'a, B: Backend> Rig<'a, B> {
             idx_dim: g.idim,
             scores: self.scores,
             scores_stride: g.capacity() as u32,
-            scores_rows: SCORE_ROWS,
+            scores_rows: g.score_rows,
             ..Default::default()
         }
     }
@@ -545,7 +549,7 @@ fn one_slot<B: Backend>(b: &mut B, g: Geo, layout: Layout) -> (Outcome, bool) {
 
 #[test]
 fn a_slot_through_a_table_stores_selects_and_attends_as_without_one() {
-    for g in [NANO, SHORT, WIDE] {
+    for g in [NANO, PASS, SHORT, WIDE] {
         let mut b = CudaBackend::new().expect("backend");
         let (flat, _) = one_slot(&mut b, g, Layout::Flat);
         let (n, rows) = (prefill_end(&g), one_slot_rows(&g));
