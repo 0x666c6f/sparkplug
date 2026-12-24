@@ -327,6 +327,11 @@ All notable changes to this project are documented in this file. The format is b
   (`k_dsa_scan_rows`). On the GB10 a cold prompt of 8,192 tokens went from 4,209 to 1,930 ms with the 4-bit artifact and
   from 1,845 to 1,807 ms with the 2.25-bit one, and one of 32,768 tokens from 17.77 to 8.15 s and from 8.33 to 7.67 s,
   medians of 5 pairs `[MEASURED]`.
+- The model with 4-bit experts decodes 14 to 15 % faster with one stream, 27 % with four and 30 % with eight, with the
+  same bits, medians of 4 pairs on the GB10 `[MEASURED]`: the experts' second matrix is stored by column in device
+  memory, and a step does not read the columns that a zero multiplies. A cold prefill takes 1 to 2 % less time. The
+  artifact does not change, and the 2.25-bit version is computed as before. `--no-w2-columns` turns it off
+  ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md), K08).
 
 ### Fixed
 
