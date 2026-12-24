@@ -12,11 +12,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use common::bits::*;
 use common::Draft::{Right, Wrong};
 use common::*;
 use sparkplug_core::backend::{Backend, Dev, KernelCall};
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, RouterConfig};
-use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::engine::RouterConfig;
+use sparkplug_core::ids::RecipeId;
 use sparkplug_core::telemetry::Mode;
 use sparkplug_core::StatePool;
 use sparkplug_format::fixture::{params_json, wide};
@@ -41,28 +42,6 @@ fn model() -> Vec<u8> {
 
 fn router(min_k: u32, cum_mass: f32, unpruned_blocks: &[u16]) -> RouterConfig {
     RouterConfig { min_k, cum_mass, unpruned_blocks: unpruned_blocks.to_vec(), pruning: true }
-}
-
-fn prompt(id: u32, n: usize) -> Vec<TokenId> {
-    (0..n as u32).map(|i| 16 + (id * 479 + i * 31 + (i * i) % 97 * 13) % 496).collect()
-}
-
-fn ask(prompt: &[TokenId], n: u32) -> GenerateRequest {
-    GenerateRequest { logprobs: Some(5), ..fixed(prompt, n) }
-}
-
-/// The tokens of an answer, and for each the bits of its log-probability and of the likeliest five.
-type Answer = (Vec<TokenId>, Vec<Vec<u32>>);
-
-fn answer(ev: &[Event]) -> Answer {
-    let mut scores = vec![];
-    for e in ev {
-        if let Event::Tokens { logprobs: Some(l), .. } = e {
-            scores.extend(l.iter().map(|t| std::iter::once(t.logprob).chain(t.top.iter().map(|&(_, p)| p)).map(f32::to_bits).collect::<Vec<_>>()));
-        }
-    }
-    assert!(matches!(ev.last(), Some(Event::Finished { .. })), "{ev:?}");
-    (emitted_tokens(ev), scores)
 }
 
 /// The routes that every row kept: by the gate of the router, which is a block's, those of a prefill and of steps.
@@ -92,7 +71,7 @@ fn open(router: &RouterConfig, o: RigOptions) -> (Rig, DraftScript, Arc<Mutex<Ke
 /// The answer to a prompt with these flags, how its run is tagged, and the routes kept in each block with experts.
 fn run(router: &RouterConfig) -> (Answer, Mode, [Vec<usize>; 2]) {
     let (r, _, kept) = open(router, RigOptions::default());
-    let ev = r.run(ask(&prompt(1, 40), 12));
+    let ev = r.run(scored(&stream(1, 40), 12));
     let kept = kept.lock().unwrap();
     // The gates lie in the order of the blocks. Nothing drafts here, so the drafter's is not among them.
     let blocks: Vec<Vec<usize>> = kept.values().map(|[prefill, steps]| [&prefill[..], steps].concat()).collect();
@@ -119,14 +98,14 @@ fn a_row_keeps_the_routes_that_the_flags_give_it() {
         assert!(block.iter().all(|n| (6..=ROUTES).contains(n)) && block.iter().any(|&n| n < ROUTES), "{block:?}");
     }
     assert_eq!(mode, Mode::LosslessK0);
-    assert_ne!(released.1, all.1, "no route went that counted");
+    assert_ne!(released.scores, all.scores, "no route went that counted");
 
     // No row reaches a hundredth of its weight before its first route: `min_k` alone decides.
     for min_k in [1, 3, 8] {
         let (got, mode, routes) = run(&router(min_k, 0.01, &[]));
         assert!(routes.iter().flatten().all(|&n| n == min_k as usize), "{min_k}: {routes:?}");
         assert_eq!(mode, Mode::Lossy);
-        assert!(got.1 != all.1 && got.1 != released.1, "{min_k}");
+        assert!(got.scores != all.scores && got.scores != released.scores, "{min_k}");
     }
     // And here the mass does, with more routes for more of it.
     let mean = |mass: f32| run(&router(1, mass, &[])).2.concat().iter().sum::<usize>();
@@ -146,7 +125,7 @@ fn a_row_keeps_the_routes_that_the_flags_give_it() {
 #[test]
 fn within_the_flags_an_answer_depends_on_nothing_else() {
     for flags in [RouterConfig::default(), router(1, 0.4, &[]), router(2, 0.3, &[2])] {
-        let asks = [ask(&prompt(2, 70), 20), ask(&prompt(3, 31), 14), ask(&prompt(4, 9), 25)];
+        let asks = [scored(&stream(2, 70), 20), scored(&stream(3, 31), 14), scored(&stream(4, 9), 25)];
         let alone: Vec<Answer> = asks.iter().map(|q| answer(&open(&flags, RigOptions::default()).0.run(q.clone()))).collect();
         let states: Vec<Vec<u8>> = {
             let r = open(&flags, RigOptions::default()).0;
@@ -157,7 +136,7 @@ fn within_the_flags_an_answer_depends_on_nothing_else() {
 
         // In passes of 13 rows, with two drafts a step of which one is right.
         let (r, script, kept) = open(&flags, RigOptions { max_prefill_rows: 13, default_k: 2, ..Default::default() });
-        script.set(70, &alone[0].0, &[[Right, Wrong], [Right, Right], [Wrong, Right]]);
+        script.set(70, &alone[0].tokens, &[[Right, Wrong], [Right, Right], [Wrong, Right]]);
         assert_eq!(answer(&r.run(asks[0].clone())), alone[0], "{flags:?}, in passes and windows");
         assert!(script.rewritten().0 > 0 && r.engine.stats().prefill_passes == 6);
         for (i, &(at, _, dev)) in r.pool.checkpoints(0).iter().filter(|c| c.0 <= 69).enumerate() {
