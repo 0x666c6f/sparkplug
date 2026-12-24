@@ -1876,7 +1876,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "`prompt_cache_retention` in seconds. It wins over that field.",
+            "description": "`prompt_cache_retention` in seconds. It wins over that field. 0 asks for nothing, whatever the priority.",
             "x-sparkplug-extension": true
           }
         },
