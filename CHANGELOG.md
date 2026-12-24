@@ -663,6 +663,8 @@ All notable changes to this project are documented in this file. The format is b
   prefix cache had of a prompt can decide between those (invariant I8), and with the 4-bit artifact three of the suite's
   own prompts have such a place: 47 of 6,337 answers were called violations. A difference is now looked up without the
   cache, and counted as `answers_undecided` if the model does not decide it. Any other is a violation as before.
+- The kernels that read an expert's W2 by column no longer set their limit of shared memory by the size of each call. With
+  two engines in one process, one could lower it just before the other's launch, which was then refused. A server has one.
 - The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
   `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
 

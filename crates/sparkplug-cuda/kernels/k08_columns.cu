@@ -35,6 +35,10 @@
 
 namespace {
 
+/* What a block may ask for. The limit belongs to the kernel and not to a launch: one that followed the size of each call
+ * would let a second thread lower it between this one's limit and its launch. */
+constexpr uint32_t kColSmemLimit = 98304u;
+
 constexpr uint32_t kMid = 4096u, kLat = 768u, kGroups = kMid / 32u; /* the geometry: W2 is [kLat, kMid] */
 constexpr uint32_t kColBytes = kLat / 2u;                          /* a column's codes */
 constexpr uint32_t kCodes = kMid * kColBytes, kScales = kLat * kGroups, kW2 = kCodes + kScales, kRecord = 2u * kW2;
@@ -404,7 +408,7 @@ SpkStatus launch_columns(SpkRt* rt, const ExpP& p, bool dependent) {
   constexpr uint32_t STEPS = ORD == O_LINE ? 16u : 32u, HALVES = 2u * STEPS, R = ORD == O_LINE ? 1u : 2u, THREADS = kWarps * 32u;
   constexpr auto kernel = k_w2_columns<ORD, AH, CROWDED>;
   const uint32_t smem = 4u * (HALVES * 8u * kPack + HALVES * 8u + kWarps * 8u * kOut + p.maxg + 2u) + R * kDeltas + THREADS * STEPS * 2u + HALVES;
-  SPK_CUDA(rt, cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+  SPK_CUDA(rt, cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kColSmemLimit));
   int per_sm = 0;
   SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, (int)THREADS, smem));
   const uint64_t worst = ((uint64_t)p.rows * p.top_k + R - 1u) / R * (kLat / kTile), cap = (uint64_t)rt->sm_count * (uint32_t)(per_sm > 0 ? per_sm : 1);
@@ -656,7 +660,7 @@ __global__ void __launch_bounds__(Pass::W * 32u, 1) k_w2_columns_gemm(ExpP p) {
 SpkStatus launch_columns_gemm(SpkRt* rt, const ExpP& p) {
   using M = Pass;
   const uint32_t smem = M::smem(p.maxg);
-  SPK_CUDA(rt, cudaFuncSetAttribute(k_w2_columns_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+  SPK_CUDA(rt, cudaFuncSetAttribute(k_w2_columns_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kColSmemLimit));
   /* One block an SM; fewer when the pass has fewer items: at most a chunk a group and one per Routes routes. */
   const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / M::Routes) * M::Subs;
   spk_launch(rt, k_w2_columns_gemm, (uint32_t)(worst < (uint64_t)rt->sm_count ? worst : (uint64_t)rt->sm_count), M::W * 32u, smem, p);
