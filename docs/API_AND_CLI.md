@@ -1116,7 +1116,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `device_errors_total` | counter | | requests ended by a device or numeric fault. One that is refused after it has begun, with 400 or 429, is not among them |
 | `numeric_faults_total` | counter | | of these, the ones that got 500 `numeric_fault` |
 | `kv_out_of_memory_total` | counter | | requests that got 429 `memory_full` because the device had no memory for their KV rows (`--on-demand-kv`). The engine and the other requests go on |
-| `panics_total` | counter | `where` (`engine`, `http`, `background`) | |
+| `panics_total` | counter | `where` (`engine`, `http`, `background`) | bugs of the server: 0 as long as there are none. A picture whose decoder panics is a damaged file, refused with 400 (§6.16), and not among them |
 
 Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
 `sse_event_gap`): 0.00005 s, then 100 µs apart to 0.001 s, 500 µs to 0.015 s, 1 ms to 0.04 s, 2 ms to 0.1 s,

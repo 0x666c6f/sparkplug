@@ -516,6 +516,9 @@ All notable changes to this project are documented in this file. The format is b
 - A device that runs out of memory while the weights are placed on it exits 5, and one that fails there exits 9. Both
   exited 6, as if the file could not be read.
 - `serve` counts the panics of its HTTP and background threads in `panics_total`; they stayed 0.
+- With `serve --vision`, a damaged PNG or JPEG file that stops its decoder no longer counts in `panics_total`, and no
+  longer prints a panic in the log. It is refused with 400, as before. Any client could raise that counter, which should
+  stay at 0. A panic anywhere else still counts.
 - `serve --backend shadow` warns in the log when more comparisons are out of tolerance, and prints the table when it
   stops. Nothing read the record before.
 - The help of `convert --verify` names exit code 6 for a file that cannot be read.
