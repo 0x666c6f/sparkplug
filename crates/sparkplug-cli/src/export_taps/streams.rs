@@ -16,8 +16,32 @@ use sparkplug_core::weights::{TensorRole, WeightStore};
 use crate::cli::ExportTapsArgs;
 use crate::fail::{Fail, Result, INVALID_ARTIFACT, IO};
 
+/// What an export has made before it has a row to write. Dropped, it is gone again, or else the same command would find
+/// it there the next time and refuse it.
+struct Unused {
+    files: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+impl Unused {
+    /// There are rows now, and they stay whatever comes of the export.
+    fn keep(&mut self) {
+        self.files.clear();
+        self.dir = None;
+    }
+}
+
+impl Drop for Unused {
+    fn drop(&mut self) {
+        self.files.iter().for_each(|file| drop(fs::remove_file(file)));
+        // Only if nothing else is in it.
+        self.dir.iter().for_each(|dir| drop(fs::remove_dir(dir)));
+    }
+}
+
 /// The files of an export, made before the weights are loaded. None of them replaces a file that is there.
 pub struct Files {
+    unused: Unused,
     dir: PathBuf,
     layers: Vec<(u16, BufWriter<File>)>,
 }
@@ -30,15 +54,18 @@ pub fn place(args: &ExportTapsArgs, last: u16) -> Result<Option<Files>> {
         return Err(Fail::usage(format!("--streams-after takes strictly increasing trunk layers up to the final one ({last})")));
     }
     let unusable = |path: &Path, e: std::io::Error| Fail::new(IO, format!("--streams-out {}: {e}", path.display()));
+    let mut unused = Unused { files: vec![], dir: (!dir.exists()).then(|| dir.clone()) };
     fs::create_dir_all(dir).map_err(|e| unusable(dir, e))?;
-    let new = |name: String| {
+    let mut new = |name: String| -> Result<File> {
         let path = dir.join(name);
-        OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| unusable(&path, e))
+        let file = OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| unusable(&path, e))?;
+        unused.files.push(path);
+        Ok(file)
     };
     // First, so that a directory that holds an export already is refused before it gains a file.
     drop(new("streams.json".into())?);
     let layers = layers.iter().map(|&l| Ok((l, BufWriter::new(new(format!("streams_after_{l:02}.bf16"))?)))).collect::<Result<_>>()?;
-    Ok(Some(Files { dir: dir.clone(), layers }))
+    Ok(Some(Files { unused, dir: dir.clone(), layers }))
 }
 
 /// The capture: the K02 launches that leave the streams of the layers, by the norm weights that each reads with.
@@ -84,6 +111,7 @@ impl Dump {
             }
         }
         let Some(i) = self.norms.iter().position(|&norm| norm == a.weight_a) else { return Ok(Ok(())) };
+        self.files.unused.keep();
         let mut bytes = vec![0; a.rows as usize * 3 * self.d_model * 2];
         inner.read(a.streams, &mut bytes)?;
         let (layer, file) = &mut self.files.layers[i];

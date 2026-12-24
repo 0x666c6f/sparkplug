@@ -504,6 +504,8 @@ All notable changes to this project are documented in this file. The format is b
 - The answers of `--self-check` belong to the `--prefill-fp8` they were recorded with. `auto` leaves out a file of another
   setting with a warning, and a named one exits 2. Prefill with that flag may choose other tokens, so a sound server could
   end with exit code 9.
+- `export-taps --streams-out` that fails before the first row leaves no file behind. The same command then exited 6, since
+  its own empty files were there.
 
 ## [0.1.0] - 2026-12-22
 
