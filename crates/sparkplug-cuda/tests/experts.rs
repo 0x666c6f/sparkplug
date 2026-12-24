@@ -410,7 +410,7 @@ fn a_prefill_pass_of_k08_has_the_bits_of_the_general_kernel() {
     let mut b = CudaBackend::new().expect("backend");
     let (pass, n) = setup_rows(Fmt::Fp4, &mut b, most);
     let general = SpkExpertArgs { experts: setup_as(Fmt::Fp4, &mut b, 8, 1, 7).0.experts, ..pass };
-    for rows in [17, 48, 49, 96, 97, most] {
+    for rows in [33, 48, 49, 96, 97, most] {
         for (wide, clamp) in [(false, 16.0), (true, 16.0), (true, 11.0)] {
             let (x, routes) = (activations(rows, wide), pass_routes(rows));
             let args = |a: &SpkExpertArgs| SpkExpertArgs { clamp, ..*a };
@@ -430,7 +430,7 @@ fn a_prefill_pass_of_k08_has_the_bits_of_the_general_kernel() {
 fn a_prefill_pass_of_k08_meets_the_reference() {
     let (mut b, parity) = ShadowBackend::new().expect("backend");
     let (args, n) = setup_rows(Fmt::Fp4, &mut b, 100);
-    for rows in [17, 100] {
+    for rows in [33, 100] {
         step_bits(Fmt::Fp4, &mut b, &args, n, &activations(rows, true), &pass_routes(rows));
     }
     let rep = parity.snapshot();
