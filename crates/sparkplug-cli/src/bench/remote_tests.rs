@@ -382,9 +382,9 @@ fn smoothness_says_what_it_cannot_measure() {
 #[test]
 fn a_soak_says_when_its_tokens_were_not_counted_by_the_server() {
     let says = |s: &Section| s.notes.iter().any(|n| n.contains(" streams came without usage: "));
-    let (_, s) = soak_of(Options { fault: Fault::NoUsage, ..Options::default() }, "1");
+    let (_, s) = soak_of(Options { fault: Fault::NoUsage, ..Options::default() }, 1, |_, s| says(s));
     assert!(says(&s) && count(&s, "invariant_violations") == 0, "{:#?}", s.notes);
-    let (_, s) = soak_of(Options::default(), "1");
+    let (_, s) = soak_of(Options::default(), 1, |_, s| count(s, "requests") > 0);
     assert!(!says(&s), "{:#?}", s.notes);
 }
 
