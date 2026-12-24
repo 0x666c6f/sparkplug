@@ -170,8 +170,9 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--expert-ring` | off | a prefill pass keeps the hidden activations of a few chunks of the experts' routes at a time instead of all of them ([CUDA_KERNELS.md](CUDA_KERNELS.md) K07): 622 MiB less scratch memory, the same tokens; W25 experts on the CUDA backend |
 | `--on-demand-kv` | off | the KV rows and indexer keys of a slot get their addresses at start-up and their memory when a request reaches them, in chunks of 2 MiB (CUDA virtual memory); a slot gives back what it does not keep for the prefix cache. The start then takes none of that memory: `doctor` and the memory plan in the log name what is reserved and what is taken, and a start may reserve more than the machine has. A request that finds no memory for its state gets 429 `memory_full` and ends alone, after idle slots have given up their cached prefixes. `/metrics` has what is reserved, what has memory now and the requests that found none (`kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes`, `kv_out_of_memory_total`). The tokens are the same either way; without effect unless the state is in device memory, and where the device has no such memory the state is allocated whole |
 | `--prefill-fp8 CLASSES` | `off` | **Lossy.** A prefill pass multiplies the named classes of matrices on the FP8 tensor core, with its activations rounded to E4M3 ([CUDA_KERNELS.md](CUDA_KERNELS.md) K04, "The FP8 path"). That is faster and it is another result: a prompt's state is no longer the one the default path computes, so the tokens may differ from a run without the flag, and a row prefilled is not the row a decode step would compute ([ARCHITECTURE.md](ARCHITECTURE.md) §7.2). `all`, `copy-free` (the three classes stored as MXFP8) or a list with commas of `gdp.wqkv_gate`, `gdp.o_proj`, `mlp.w1`, `mlp.w2`, `dsa.qkv_proj`, `dsa.o_proj`, `moe.latent_up`, `moe.shared.w1`, `moe.shared.w2`. Decode steps and every other matrix keep their code. Measured with `all` on the production artifact: a cold prefill 12.9 % shorter at 5,960 and at 8,139 tokens, the likelihood of text unchanged within 0.001 nat a token, 18 of 22 greedy answers with other tokens ([P1_P2_P3_PREP.md](P1_P2_P3_PREP.md) §2.11); the answers have not been judged by the evaluation harness. No copy of any weight; scratch of K + 16 bytes a row of the longest pass, 101 MB for `all` at 8,192 rows. `SPARKPLUG_PREFILL_FP8` sets the same. CUDA backend; the reference backend computes the same rounding |
-| `--vision` | off | take pictures in the messages of a request (§6.16): opens the image encoder of the artifact beside the model. An artifact without one is refused with exit code 3; `sparkplug convert` writes one that has it with `--vision` or `--vision-from` (§5). The memory plan counts the encoder as `vision`: 3.1 GiB of weights and, for pictures of the default size, 0.2 GiB of scratch memory. Without the flag nothing of the encoder is loaded, and a request with a picture is refused |
+| `--vision` | off | take pictures in the messages of a request (§6.16): opens the image encoder of the artifact beside the model. An artifact without one is refused with exit code 3; `sparkplug convert` writes one that has it with `--vision` or `--vision-from` (§5). The memory plan counts the encoder as `vision`: 3.1 GiB of weights, 0.2 GiB of scratch memory for pictures of the default size, and what `--vision-cache-budget` may take. Without the flag nothing of the encoder is loaded, and a request with a picture is refused |
 | `--vision-max-pixels N` | `1073296` | with `--vision`: the most pixels of a picture that the encoder is given, 1,036 x 1,036 unless said otherwise, which are 1,369 image tokens. A larger picture is scaled down, its proportions kept. `2371600`, 1,540 x 1,540, is all the encoder can take. The scratch memory and the time of the largest picture grow with it |
+| `--vision-cache-budget SIZE` | `256MiB` | with `--vision`: host memory for what the encoder has made of recent pictures, so that another question about one of them does not encode it again (§6.16). A picture takes 6,144 bytes for each of its image tokens, 8.0 MiB at the default size: the default holds 31 of these, or 14 of the largest that the encoder can take. The least recently used goes first. The memory plan counts all of it in `vision`; it is taken as pictures come. `0` keeps nothing |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
@@ -276,7 +277,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--json` | off | print one JSON object: `text`, `token_ids`, `finish_reason`, `usage`, `timings` (`ttft_s`, `total_s`, `mode`, `mean_a`, `runtime_profile`, `cache`, `itl_us`), and `reasoning` and `tool_calls`, which are always `null` and empty: `text` has all that was generated |
 | `--stats` | off | print the runtime profile, the mode tag, TTFT, decode tok/s, `mean_a`, ITL p50/p99, prompt, cached and generated tokens and the finish reason to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--vision`, `--vision-max-pixels` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -333,7 +334,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -644,7 +645,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` the
 | Field | Type | Support | Notes |
 |---|---|---|---|
 | `model` | string | required | must be a served model name, else 404 `model_not_found` |
-| `messages` | array | required | roles `system`, `user`, `assistant`, `tool`, and `developer`, which counts as `system`; `content` is a string or an array of `{"type":"text","text":…}` parts (concatenated). With `serve --vision` a message of the user also has pictures (§6.16). Audio and file parts, and pictures without that flag → 400 `unsupported_content` |
+| `messages` | array | required | roles `system`, `user`, `assistant`, `tool`, and `developer`, which counts as `system`; `content` is a string or an array of `{"type":"text","text":…}` parts (concatenated). With `serve --vision` a message of the user and the result of a tool also have pictures (§6.16). Audio and file parts, and pictures without that flag → 400 `unsupported_content` |
 | `max_tokens`, `max_completion_tokens` | integer | yes | default: remaining context |
 | `temperature` | number 0–2 | yes | default `--default-temperature` |
 | `top_p` | number (0, 1] | yes | |
@@ -844,7 +845,7 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every
 role, tools, tool results, reasoning, settings present and absent, prefix messages and Unicode edge
-cases: `tests/golden/ttok`, 485 chat requests, of which 85 are refused, and 24 with pictures (§6.16), of which 2 are. `MistralV15` of
+cases: `tests/golden/ttok`, 485 chat requests, of which 85 are refused, and 34 with pictures (§6.16), of which 2 are. `MistralV15` of
 `sparkplug_server::template`, which lays out the prompts of `serve`, `run` and `bench`, must reproduce every
 pair exactly (test T-TOK, [SPEC.md](SPEC.md) §9). Where the server does otherwise on purpose is in
 [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.3. Two points are decided by that corpus rather than by this text: the
@@ -1064,7 +1065,9 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `prompt_tokens_cached_total` | counter | | |
 | `generation_tokens_total` | counter | | emitted tokens of finished requests |
 | `decode_tokens_total`, `prefill_rows_total` | counter | | emitted tokens and rows of the prefill passes, counted step by step: they move while a request runs. `generation_tokens_total` moves when it ends, the two of the prompt when it gets its slot |
-| `pictures_encoded_total`, `picture_turns_total` | counter | | only with `--vision`: pictures that the image encoder has read, and the turns between decode steps that this took. A picture that the prefix cache has is not read again |
+| `pictures_encoded_total`, `picture_turns_total` | counter | | only with `--vision`: pictures that the image encoder has read, and the turns between decode steps that this took. A picture that the prefix cache has, or whose rows were kept, is not read again |
+| `picture_cache_hits_total`, `picture_cache_misses_total` | counter | | only with `--vision`: pictures that a prompt waited for and whose rows were kept (`--vision-cache-budget`), and those that had to be encoded. A picture that the prefix cache has is neither, nor is one of a request with `x_cache: "bypass"` |
+| `picture_cache_bytes` | gauge | | only with `--vision`: the rows that are kept now |
 | `ttft_seconds` | histogram | `cache` (`miss`, `repeat`, `continuation`) | repeat vs continuation TTFT |
 | `itl_seconds` | histogram | | engine-side ITL |
 | `stream_pauses_total` | counter | `cause` (`prompt`, `slot`, `restore_ram`, `restore_ssd`, `graph`, `slow_step`, `other_steps`, `client`, `unknown`) | long pauses between two tokens of a stream, by what took the most of each (below) |
@@ -1362,7 +1365,7 @@ headers are ignored.
 | `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
 | `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks, and so it cannot stand between a `tool_use` and its `tool_result` there |
 | `system` | a string, or `text` blocks |
-| blocks of the user | `text`; `image` with `serve --vision` (§6.16): `"source": {"type": "base64", "media_type": …, "data": …}`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, `is_error`), which come before the texts of their message and answer calls of the message before, all of them (Mistral's format only). An error result reaches the model as text that begins with `Error` |
+| blocks of the user | `text`; `image` with `serve --vision` (§6.16): `"source": {"type": "base64", "media_type": …, "data": …}`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, with `serve --vision` also `image`; `is_error`), which come before the texts of their message and answer calls of the message before, all of them (Mistral's format only). An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
 | `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), `defer_loading` (see below), with or without `"type": "custom"` |
 | `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
@@ -1466,8 +1469,6 @@ conversation.
 
 A path below `/v1/messages` that the server does not have (`/v1/messages/batches`) is a 404 of §6.9.
 
-**Claude Code**: [CODING_AGENTS.md](CODING_AGENTS.md) has its variables, and what of it has been tried.
-
 ### 6.15 The live page: `serve --dashboard`
 
 Off by default: without the flag every path here is a 404 `not_found`, and the server has no thread and no series for it. All
@@ -1510,19 +1511,22 @@ second later.
 The limits of the warnings are estimates, and none has been held against a GPU under load. The rules for a text that repeats itself
 (`output_…`) never fire: nothing gives them the tokens.
 
+**Claude Code**: [CODING_AGENTS.md](CODING_AGENTS.md) has its variables, and what of it has been tried.
+
 ### 6.16 Pictures
 
 With `serve --vision`, for NemoChonk-Nano and an artifact that has its image encoder (§5). A picture comes with the
 request. **The server never fetches one**: a URL that is not a `data:` URL is refused with 400 `unsupported_content`, and
 nothing is read from the network or a file.
 
-| Endpoint | A picture in the content of a user's message |
+| Endpoint | A picture in a message of the user, and in the result of a tool |
 |---|---|
 | `/v1/chat/completions`, `/tokenize` | `{"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}`; `image_url` may be the string itself, and `detail` has no effect. Or Mistral's `{"type": "image", "image": "…"}` with the base64 alone |
-| `/v1/messages`, `/v1/messages/count_tokens` | `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "…"}}` |
+| `/v1/messages`, `/v1/messages/count_tokens` | `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "…"}}`, also in the `content` of a `tool_result` |
+| `/v1/responses` | `{"type": "input_image", "image_url": "data:image/png;base64,…"}`, also in the `output` of a `function_call_output`; `detail` has no effect. One with a `file_id` is refused: the server keeps no files |
 
-Messages of other roles, results of tools, `/v1/completions` and `/v1/responses` have texts only. What the file is decides
-how it is read, not the media type that is given: PNG and JPEG files, other kinds are refused with `unsupported_content`.
+Messages of the system and of the assistant, and `/v1/completions`, have texts only. What the file is decides how it is
+read, not the media type that is given: PNG and JPEG files, other kinds are refused with `unsupported_content`.
 A PNG file with an alpha channel is laid on white. The orientation that a camera writes into a JPEG file is not applied.
 
 **Limits**, each checked before the work that it limits:
@@ -1543,9 +1547,23 @@ prompt: 1,406 for one of 1,036 x 1,036 pixels. They count against the context be
 has them in `prompt_tokens_details.image_tokens`, a field that is there only for a prompt with a picture. Parts keep their
 order, with the one exception of the reference tokenizer: a picture behind nothing but texts comes first in its message.
 
+**In the result of a tool.** An agent's tool for looking at a file gives the picture back as its result: Claude Code
+does so when it reads a picture file, and Codex with `view_image`. The reference tokenizer lays such a result out as
+it does a message of the user, texts and pictures between `[TOOL_RESULTS]` and `[/TOOL_RESULTS]`, with the same
+exception for a picture behind nothing but texts. A result that says `is_error` has `Error` as a text in front of its
+first part. The limit of 8 pictures is for a whole request, so it counts those of all earlier turns.
+
 **With other requests.** The encoder works between the decode steps of other requests, in turns that are no longer than
 the prefill pass whose place they take. The prefix cache tells pictures apart by a digest of their pixels: the
 next turn of a conversation finds its pictures in the cache and does not encode them again.
+
+**Another question about the same picture.** What the encoder makes of a picture is kept in host memory, 6,144 bytes
+for each image token, up to `--vision-cache-budget`. It is known by a digest of the pixels after scaling, their size
+and the weights of the encoder, so the name of the file, its format and the request it came with do not matter. A
+prompt that needs a picture that was kept has it copied instead of encoded, with the same tokens and
+log-probabilities, and does not wait for the encoder if that is at another picture. If several requests bring the same
+new picture at once, it is encoded once. A request with `x_cache: "bypass"` has its pictures encoded and leaves
+nothing behind, and one with `"use_only"` takes what is there and leaves nothing.
 
 ---
 

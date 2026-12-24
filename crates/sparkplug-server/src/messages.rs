@@ -449,26 +449,27 @@ impl History {
             Value::Str(text) if text.is_empty() => return Ok(()),
             text @ Value::Str(_) => text,
             Value::Array(blocks) if blocks.is_empty() => return Ok(()),
-            Value::Array(blocks) => Value::Array(self.texts("system", blocks, "the system prompt is text")?),
+            Value::Array(blocks) => Value::Array(self.parts("system", blocks, false, "the system prompt is text")?),
             other => return Err(ApiError::invalid_value("system", format!("`system` must be a string or an array of text blocks, not {}", article(&other)))),
         };
         self.push("system", content);
         Ok(())
     }
 
-    /// Blocks that all have to be texts: those of `system`, and of what a tool gave back.
-    fn texts(&mut self, at: &str, blocks: Vec<Value>, only: &str) -> Result<Vec<Value>, ApiError> {
-        let mut texts = Vec::with_capacity(blocks.len());
+    /// Blocks that all have to be texts, or `pictures`: those of `system`, and of what a tool gave back.
+    fn parts(&mut self, at: &str, blocks: Vec<Value>, pictures: bool, only: &str) -> Result<Vec<Value>, ApiError> {
+        let mut parts = Vec::with_capacity(blocks.len());
         for (j, block) in blocks.into_iter().enumerate() {
             let mut part = Part::of(format!("{at}[{j}]"), block)?;
             self.cache.note(&part)?;
             match part.kind()?.as_str() {
-                "text" => texts.push(text_part(part.text_block()?)),
+                "text" => parts.push(text_part(part.text_block()?)),
+                "image" if pictures => parts.push(picture_part(&mut part)?),
                 kind if is_media(kind) || kind == "document" => return Err(part.unserved(kind, "")),
                 kind => return Err(ApiError::invalid_value(field_of(at), format!("`{}` is of type {kind:?}: {only}", part.at))),
             }
         }
-        Ok(texts)
+        Ok(parts)
     }
 
     /// The blocks of a result with the definition of a tool in the place of each `tool_reference` to it. That is how a
@@ -492,24 +493,27 @@ impl History {
         Ok(blocks)
     }
 
-    /// What a tool gave back, as one text. A result that is an error says so: a chat has no other place for that.
-    fn result(&mut self, part: &mut Part) -> Result<String, ApiError> {
+    /// What a tool gave back: one text, or texts and pictures in their order. A result that is an error says so: a chat
+    /// has no other place for that.
+    fn result(&mut self, part: &mut Part) -> Result<Value, ApiError> {
         let failed = part.boolean("is_error")?.unwrap_or(false);
-        let mut text = match part.fields.take("content") {
-            None => String::new(),
-            Some(Value::Str(text)) => text,
+        let mut parts = match part.fields.take("content") {
+            None => vec![],
+            Some(Value::Str(text)) => vec![text_part(text)],
             Some(Value::Array(blocks)) => {
                 let at = format!("{}.content", part.at);
                 let blocks = self.looked_up(&at, blocks)?;
-                let texts = self.texts(&at, blocks, "the result of a tool is text")?;
-                texts.iter().filter_map(|part| part.get("text")?.as_str()).collect()
+                self.parts(&at, blocks, self.pictures, "the result of a tool is text")?
             }
             Some(other) => return Err(part.wrong("content", format!("must be a string or an array of text blocks, not {}", article(&other)))),
         };
+        let mut text: String = parts.iter().filter_map(|part| part.get("text")?.as_str()).collect();
         if failed && !text.trim_start().starts_with("Error") {
-            text = if text.is_empty() { "Error".to_owned() } else { format!("Error: {text}") };
+            let says = if text.is_empty() { "Error" } else { "Error: " };
+            text.insert_str(0, says);
+            parts.insert(0, text_part(says.to_owned()));
         }
-        Ok(text)
+        Ok(if parts.iter().any(|part| part.get("text").is_none()) { Value::Array(parts) } else { Value::Str(text) })
     }
 
     /// A message of the user: the results of the tools that the assistant called, and what the user says.
@@ -539,8 +543,8 @@ impl History {
                 }
                 "tool_result" => {
                     let id = part.text("tool_use_id")?;
-                    let text = self.result(&mut part)?;
-                    self.done.push(object([("role", string("tool")), ("tool_call_id", Value::Str(id)), ("content", Value::Str(text))]));
+                    let content = self.result(&mut part)?;
+                    self.done.push(object([("role", string("tool")), ("tool_call_id", Value::Str(id)), ("content", content)]));
                 }
                 kind => return Err(part.unserved(kind, "the user")),
             }
@@ -559,7 +563,7 @@ impl History {
         let text = match content {
             Value::Str(text) => text,
             Value::Array(blocks) => {
-                let texts = self.texts(at, blocks, "an instruction is text")?;
+                let texts = self.parts(at, blocks, false, "an instruction is text")?;
                 texts.iter().filter_map(|part| part.get("text")?.as_str()).collect()
             }
             other => return Err(ApiError::invalid_value("messages", format!("`{at}` must be a string or an array of text blocks, not {}", article(&other)))),

@@ -2203,7 +2203,7 @@
             "description": "The `id` of the call."
           },
           "content": {
-            "$ref": "#/components/schemas/Content"
+            "$ref": "#/components/schemas/UserContent"
           },
           "name": {
             "type": [
@@ -3391,6 +3391,27 @@
           }
         ]
       },
+      "InputPicture": {
+        "type": "object",
+        "required": [
+          "type",
+          "image_url"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "input_image"
+          },
+          "image_url": {
+            "type": "string",
+            "description": "`data:image/png;base64,…`"
+          },
+          "detail": {
+            "description": "No effect."
+          }
+        },
+        "description": "A PNG or JPEG file in base64, for a server that runs with `--vision`: 10 MiB at most, and 8 pictures in a request. The server fetches nothing and keeps no files, so any other URL and a `file_id` are refused with `unsupported_content`."
+      },
       "InputContent": {
         "anyOf": [
           {
@@ -3399,10 +3420,18 @@
           {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/InputPart"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/InputPart"
+                },
+                {
+                  "$ref": "#/components/schemas/InputPicture"
+                }
+              ]
             }
           }
-        ]
+        ],
+        "description": "A text, or a list of texts and pictures. A picture has its place in a message of the user and in the output of a function; anywhere else, and without `--vision`, it is refused with `unsupported_content`."
       },
       "InputMessage": {
         "type": "object",
@@ -5985,6 +6014,9 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesImage"
                     },
                     {
                       "$ref": "#/components/schemas/MessagesToolReference"
