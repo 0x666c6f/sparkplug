@@ -655,6 +655,8 @@ All notable changes to this project are documented in this file. The format is b
 - With `--kv-pool`, a request that waits for room in the pool counts as one in the queue: in `/healthz`, in `queue_depth` and
   `queue_wait_seconds` of `/metrics`, and on the live page. It counted as active, its wait was taken for the time its
   prompt took, and the live page never named the pool as the reason of a queue.
+- With `--kv-pool`, an answer goes on to the last row that the pool has for it, as one does at the end of the context. It ended
+  as soon as the pool had no room for a whole window of drafts behind it: up to six tokens early with two drafts a step.
 
 ## [0.1.0] - 2026-12-22
 

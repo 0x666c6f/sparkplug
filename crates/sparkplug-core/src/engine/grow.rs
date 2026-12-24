@@ -38,13 +38,19 @@ impl Runner {
     pub(super) fn grow_slots(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
         let mut i = 0;
         while i < active.len() {
-            let a = &active[i];
+            let a = &mut active[i];
             let (Phase::Decode, Some(lease)) = (a.phase, a.lease.as_ref()) else {
                 i += 1;
                 continue;
             };
             let upto = self.reach(a.ctl.position);
-            match self.pool.ensure_kv(lease, upto, self.backend.as_mut()) {
+            let mut grown = self.pool.ensure_kv(lease, upto, self.backend.as_mut());
+            a.cramped = matches!(grown, Err(StateError::NoPages { .. }));
+            if a.cramped {
+                // It may have a page for its next row, and goes on without drafts to the last one, as at the end of the context.
+                grown = self.pool.ensure_kv(lease, a.ctl.position + 1, self.backend.as_mut());
+            }
+            match grown {
                 Ok(()) => i += 1,
                 // The pool is as long as it is, and the answer gets no longer: as at the end of the context.
                 Err(StateError::NoPages { .. }) => {

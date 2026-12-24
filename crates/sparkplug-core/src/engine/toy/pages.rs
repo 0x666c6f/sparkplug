@@ -166,6 +166,24 @@ fn an_answer_ends_where_the_pool_does() {
     settled(&e);
 }
 
+/// Each of two answers has the pages for all it may say, and says it, though there is none for a window behind its last rows.
+#[test]
+fn an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
+    let (_opens, gate, e) = paged(4, 2);
+    let prompts = [text(1, 10), text(2, 10)];
+    // The last token has no row.
+    let all = 2 * PAGE - 10 + 1;
+    let first = e.submit(ask(prompts[0].clone(), all)).unwrap();
+    gate.wait_paused();
+    let second = e.submit(ask(prompts[1].clone(), all)).unwrap();
+    gate.open();
+    for (g, prompt) in [first, second].into_iter().zip(&prompts) {
+        assert_eq!(emitted_tokens(&g.collect_blocking()), counted(prompt, all as usize));
+    }
+    assert_eq!(e.stats().ended_for_pages, 0);
+    settled(&e);
+}
+
 /// What the pool could not hold if it were empty is refused at once, as what is longer than the context is.
 #[test]
 fn a_prompt_longer_than_the_pool_is_refused() {

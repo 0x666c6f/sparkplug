@@ -371,6 +371,8 @@ pub(super) struct Active {
     pub(super) usage: Usage,
     pub(super) timings: Timings,
     pub(super) t_admit: Instant,
+    /// The shared pool has pages for its next row and for no window behind it: a step without drafts (`grow`).
+    pub(super) cramped: bool,
     pub(super) k_requested: u8,
     /// Every program runs at `k_requested`; otherwise that is the most, and the engine picks.
     pub(super) fixed_k: bool,
@@ -1038,7 +1040,7 @@ impl Runner {
     /// once in every step.
     fn step_entry(&self, a: &mut Active) -> StepEntry {
         let host = a.sampler.site() == SamplerSite::Host;
-        let room = self.room_to_speculate(a.ctl.position);
+        let room = !a.cramped && self.room_to_speculate(a.ctl.position);
         let first = a.emitted.is_empty() && a.q.req.prediction.is_empty();
         let confidence = (!a.fixed_k && a.ctl.draft_records == 0).then_some(&a.ctl.draft_confidence);
         let (windows, next) = a.drafting.look_with_confidence(Self::tokens_left(a), room, first, confidence);
@@ -1145,7 +1147,7 @@ impl Runner {
                 return Need::none(a.fixed_k);
             }
             let left = Self::tokens_left(a).saturating_sub(e.ctl.n_emit);
-            let (windows, right) = a.drafting.behind(left, self.room_to_speculate(e.ctl.position));
+            let (windows, right) = a.drafting.behind(left, !a.cramped && self.room_to_speculate(e.ctl.position));
             Need::behind(&windows, right, a.fixed_k)
         };
         let needs: SmallVec<[Need; MAX_STEP_BATCH as usize]> = run.iter_mut().zip(&*sampled).map(need).collect();

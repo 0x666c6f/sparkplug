@@ -152,6 +152,7 @@ impl Runner {
             usage: Usage { prompt_tokens: q.req.prompt.len() as u32, ..Default::default() },
             timings: Timings { queue_wait: t_admit - q.enqueued, ..Default::default() },
             t_admit,
+            cramped: false,
             k_requested,
             fixed_k,
             tr: Trace { step_us: Vec::with_capacity(room), itl_us: Vec::with_capacity(room), ..Default::default() },
