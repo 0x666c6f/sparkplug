@@ -890,7 +890,7 @@ the 768 codes of a column are three lines that are read only if its `h` is not z
 
 - In the model with 4-bit experts, against the build without it, medians of four pairs of servers in turn, decode tok/s
   `[MEASURED]`: one stream 91.9 → 105.5 at K = 2 and 93.1 → 106.4 at the engine's K (+15 % and +14 %), four streams
-  173 → 221 (+27 %), eight streams 223 → 290 (+30 %; +26 to +32 % by pair). A cold prefill takes 1 to 2 % less time at
+  173.4 → 220.5 (+27 %), eight streams 222.7 → 290.0 (+30 %; +26 to +32 % by pair). A cold prefill takes 1 to 2 % less time at
   4,096, 8,192 and 32,768 tokens (−3.2 to +0.7 % by pair).
 
 **Packed scales (MXFP4-S2, `--packed-scales`, off; not run on the device yet).** Where the exponents
