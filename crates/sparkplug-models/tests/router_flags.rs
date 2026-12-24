@@ -100,16 +100,16 @@ fn a_row_keeps_the_routes_that_the_flags_give_it() {
     assert_eq!(mode, Mode::LosslessK0);
     assert_ne!(released.scores, all.scores, "no route went that counted");
 
-    // No row reaches a hundredth of its weight before its first route: `min_k` alone decides.
+    // The first route of any row has more than a hundredth of its weight, so `min_k` alone decides.
     for min_k in [1, 3, 8] {
         let (got, mode, routes) = run(&router(min_k, 0.01, &[]));
         assert!(routes.iter().flatten().all(|&n| n == min_k as usize), "{min_k}: {routes:?}");
         assert_eq!(mode, Mode::Lossy);
         assert!(got.scores != all.scores && got.scores != released.scores, "{min_k}");
     }
-    // And here the mass does, with more routes for more of it.
-    let mean = |mass: f32| run(&router(1, mass, &[])).2.concat().iter().sum::<usize>();
-    let sums = [0.2, 0.5, 0.8].map(mean);
+    // And here the weight does, with more routes for more of it.
+    let kept = |mass: f32| run(&router(1, mass, &[])).2.concat().iter().sum::<usize>();
+    let sums = [0.2, 0.5, 0.8].map(kept);
     assert!(sums.is_sorted() && sums[0] < sums[1] && sums[1] < sums[2], "{sums:?}");
 
     // A block is named by its number in the model, and only that one keeps its routes.

@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use common::artifact;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, KernelCall};
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, GenerateRequest, HeadConfig, RouterConfig};
+use sparkplug_core::backend::{Backend, KernelCall, SPK_EXPERT_PREFILL, SPK_STEP_ROWS};
+use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, GenerateRequest, HeadConfig, KPolicy, RouterConfig};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::testing::{IdleWork, InterposedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
@@ -52,7 +52,7 @@ type States = Arc<Mutex<BTreeMap<Vec<TokenId>, Vec<(Position, Vec<u8>)>>>>;
 struct Rig {
     engine: Engine,
     states: States,
-    /// The most rows a launch of the routed experts had.
+    /// The most rows that a step's launch of the routed experts had.
     rows: Arc<AtomicU32>,
 }
 
@@ -61,7 +61,9 @@ fn rig(bytes: &[u8], k: u8) -> Rig {
     let most = rows.clone();
     let after = Box::new(move |call: &KernelCall<'_>, _: &mut dyn Backend| {
         if let KernelCall::W25Decode(a) | KernelCall::Mxfp4Moe(a) = call {
-            most.fetch_max(a.rows, Relaxed);
+            if a.flags & SPK_EXPERT_PREFILL == 0 {
+                most.fetch_max(a.rows, Relaxed);
+            }
         }
     });
     let mut backend: Box<dyn Backend> = Box::new(InterposedBackend::new(CudaBackend::new().expect("CUDA backend")).after(after));
@@ -90,7 +92,11 @@ fn rig(bytes: &[u8], k: u8) -> Rig {
     let cfg = EngineConfig {
         max_context: 1024,
         queue_capacity: 32,
+        // The engine would make no drafts for these texts, which nobody can guess: here every slot has its own K, as far
+        // as the rows of a program go.
         default_k: k,
+        k_policy: KPolicy::Fixed,
+        full_k_batch: SLOTS,
         max_concurrency: SLOTS,
         step_batch: SLOTS,
         head: HeadConfig { screen: false, ..Default::default() },
@@ -171,8 +177,10 @@ fn every_batch(name: &str, bytes: &[u8]) {
                 assert!(got.states == want.states, "{at}: the bits of a state");
             }
             let rows = r.rows.load(Relaxed);
-            eprintln!("{name}, K = {k}, {streams} streams, at once: {at_once}: up to {rows} rows in a launch of the experts, every row as alone");
-            assert!(rows as usize >= streams, "{name}, K = {k}: {streams} streams stepped with {rows} rows at most");
+            eprintln!("{name}, K = {k}, {streams} streams, at once: {at_once}: up to {rows} rows in a step, every row as alone");
+            // A program has 32 rows at most: windows of three rows for up to 10 slots, and of two for 16.
+            let window = if k == 0 { 1 } else { (SPK_STEP_ROWS as usize / streams).min(3) };
+            assert_eq!(rows as usize, streams * window, "{name}, K = {k}: {streams} streams never stepped together");
         }
     }
 }
