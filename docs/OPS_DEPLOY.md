@@ -397,6 +397,9 @@ From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
 - **What to watch.** `sparkplug_process_memory_bytes{kind="committed"}` and `{kind="anonymous"}` are the server's own
   memory, and `sparkplug_unified_memory_bytes{kind="available"}` is the machine's, where a leak on the device would
   show. The alerts `SparkplugMemoryGrows` and `SparkplugLowMemory` watch them.
+  On the GPU anonymous memory also grows by 5 to 9 MiB whenever a batch has a shape that did not run before, because
+  the engine keeps the program of each shape: 318 MiB for 56 of them after seven minutes with eight clients, and
+  about half a MiB a minute besides `[MEASURED: recipe mxfp4, --max-concurrency 8]`.
 - **mlock.** `--mlock auto` (the default) locks the pages the device reads from the page cache,
   but only where nothing else pins them and only if `RLIMIT_MEMLOCK` allows it. The unit sets
   `LimitMEMLOCK=infinity`. With the weights in device memory, the default on the GPU, these are the pages that a start is
