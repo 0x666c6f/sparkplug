@@ -38,6 +38,8 @@ pub struct MemoryPlan {
     slots: u32,
     checkpoint_budget: u64,
     limits: Limits,
+    /// What the image encoder allocates beside the text model's (`--vision`): 0 without it.
+    pub image_encoder: u64,
     /// `MemAvailable` before the first allocation. Without it nobody can say what else took memory since.
     pub available_before: Option<u64>,
     /// How much of them is in memory is only counted with `profile_mem`.
@@ -54,6 +56,7 @@ struct Parts {
     pass_records: u64,
     scratch: Vec<(String, u64)>,
     control: u64,
+    image_encoder: u64,
 }
 
 impl Parts {
@@ -62,7 +65,7 @@ impl Parts {
     }
 
     fn total(&self) -> u64 {
-        self.weights + self.kv + self.rings + self.checkpoints + self.pass_records + self.scratch() + self.control
+        self.weights + self.kv + self.rings + self.checkpoints + self.pass_records + self.scratch() + self.control + self.image_encoder
     }
 }
 
@@ -70,7 +73,7 @@ impl MemoryPlan {
     /// `payload_span` is that of the artifact, `limits` are those the engine sizes its scratch by. `on_device` says that the engine runs
     /// on the GPU with a copy of the weights; the reference backend has its rows in the process and reads the weights from the file.
     pub fn new(arch: Arc<dyn ModelArch>, payload_span: u64, on_device: bool, slots: u32, checkpoint_budget: u64, limits: Limits) -> MemoryPlan {
-        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, available_before: None, files: vec![] }
+        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, image_encoder: 0, available_before: None, files: vec![] }
     }
 
     pub(crate) fn geometry(&self) -> StateGeometry {
@@ -96,6 +99,7 @@ impl MemoryPlan {
             pass_records: records(MAX_PASS_CHECKPOINTS as u64 + 1),
             scratch: self.arch.scratch_plan(&limits).buffers,
             control: entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (limits.max_prefill_rows as u64 + 1) * 4 + 16,
+            image_encoder: self.image_encoder,
         }
     }
 }
@@ -167,6 +171,9 @@ impl Ledger {
             all("scratch", place, p.scratch()),
             all("control", place, p.control),
         ];
+        if p.image_encoder > 0 {
+            out.push(all("image_encoder", place, p.image_encoder));
+        }
         if self.plan.on_device {
             out.extend([all("shim", Place::Device, SHIM_BYTES), all("staging", Place::Host, SPK_STAGING_BYTES)]);
         }
@@ -220,7 +227,10 @@ impl Ledger {
             return;
         }
         (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
-        self.trend.push(r.process.anonymous as f64, self.unexplained(r).map(|b| b as f64), worked);
+        // The rows of pictures that are kept come with use, up to a budget: they are no growth either.
+        let pictures = r.page.get(PICTURE_CACHE).map_or(0, bytes);
+        let host = r.process.anonymous.saturating_sub(pictures);
+        self.trend.push(host as f64, self.unexplained(r).map(|b| b as f64), worked);
     }
 
     pub fn leak(&self) -> Leak {
@@ -279,6 +289,8 @@ impl Ledger {
 
 /// What each tier of the prefix cache may hold, and what it holds.
 const RAM_TIER: [&str; 2] = ["sparkplug_ram_tier_budget_bytes", "sparkplug_ram_tier_used_bytes"];
+/// What the rows of pictures that are kept take of the process's memory (`--vision-cache-budget`).
+const PICTURE_CACHE: &str = "sparkplug_picture_cache_bytes";
 const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkplug_ssd_prefix_cache_live_bytes"];
 
 /// The budget of the RAM tier. The pool takes all of it at the start, where it has its slots: on a device it is in no figure of the
@@ -649,6 +661,54 @@ pub(crate) mod tests {
             assert_eq!(l.trend.per_hour().unwrap_or(0.0), 0.0);
         }
         assert_eq!(l.leak(), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
+    }
+
+    /// `--vision` allocates its encoder beside what the text model needs.
+    #[test]
+    fn the_image_encoder_is_in_the_plan() {
+        const ENCODER: u64 = 4 << 30;
+        let page = Page::default();
+        let with = |encoder: u64| ledger(MemoryPlan { image_encoder: encoder, ..nano_plan(8) });
+        let (without, l) = (with(0), with(ENCODER));
+        let row = |l: &Ledger| l.rows(&readings(&page)).into_iter().find(|r| r.id == "image_encoder").map(|r| (r.place, r.reserved_bytes, r.used_bytes));
+        assert_eq!((row(&without), row(&l)), (None, Some((Place::Device, ENCODER, Some(ENCODER)))));
+        // It is not what other programs took.
+        let unexplained = |l: &Ledger| l.memory(readings(&page)).unexplained_bytes.unwrap();
+        assert_eq!(unexplained(&without) - unexplained(&l), ENCODER as i64);
+        let json = |l: &Ledger| serde_json::from_str::<Value>(&l.json(&l.memory(readings(&page)), &[])).unwrap();
+        let (before, after) = (json(&without), json(&l));
+        assert_eq!(after["planned_bytes"].as_u64().unwrap() - before["planned_bytes"].as_u64().unwrap(), ENCODER);
+        // A new start gives it back and takes it again.
+        assert_eq!(after["fits"], before["fits"]);
+        // The same start, with less left over.
+        let needed = |l: Ledger| Ledger { plan: MemoryPlan { available_before: Some(0), ..l.plan.clone() }, ..l }.tight_start(128 << 30, &page).unwrap().1;
+        assert_eq!(needed(l) - needed(without), ENCODER);
+    }
+
+    /// The rows of pictures lie in the memory of the process, up to `--vision-cache-budget`.
+    #[test]
+    fn a_picture_cache_that_fills_is_no_leak() {
+        let mut l = ledger(nano_plan(8));
+        let explained = l.memory(readings(&Page::default())).unexplained_bytes.unwrap();
+        // It fills with 16 MiB a minute up to its 512 MiB. From the 40th minute on something else grows.
+        for minute in 0..75u64 {
+            let (kept, leaked) = ((minute * 16).min(512) << 20, (minute.saturating_sub(40) * 8) << 20);
+            let mut page = Page::default();
+            page.read(&format!("sparkplug_picture_cache_bytes {kept}\n"));
+            let taken = kept + leaked;
+            let now = || Readings {
+                machine: Machine { available: (70 << 30) - taken, ..readings(&page).machine },
+                process: Process { anonymous: (400 << 20) + taken, ..Default::default() },
+                ..readings(&page)
+            };
+            assert_eq!(l.memory(now()).unexplained_bytes, Some(explained), "the process has it");
+            l.second(minute * 60 * SECOND, &now(), true);
+            let leak = l.leak();
+            if minute <= 40 {
+                assert!(leak.half_hour.is_none_or(|(bytes, _)| bytes == 0.0) && leak.since_first == Some(0.0), "minute {minute}: {leak:?}");
+            }
+        }
+        assert_eq!(l.leak().since_first, Some(34.0 * 8.0 * MIB), "what is no picture still counts");
     }
 
     #[test]

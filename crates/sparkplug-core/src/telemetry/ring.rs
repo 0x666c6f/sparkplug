@@ -14,7 +14,7 @@ pub enum SpanKind {
     /// Prefix-cache lookup and restore (`StatePool::acquire`). `args`: cached tokens, shared prefix,
     /// prompt tokens, [`RestoreNote`].
     Restore = 1,
-    /// One eager prefill pass. `args`: start position, rows, pass index.
+    /// One eager prefill pass, or a turn of the image encoder for the prompt, which has 0 rows. `args`: start position, rows, pass index.
     PrefillChunk = 2,
     /// Last prompt row's head + first sample. `args`: position, packed shape and [`StepNote`] as in a decode step.
     FirstToken = 3,

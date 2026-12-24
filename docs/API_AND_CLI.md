@@ -1147,7 +1147,7 @@ ended: also if it was refused while it ran (`rejected`). Lost time is divided by
 
 | `cause` | The engine |
 |---|---|
-| `prompt` | read prompts of other requests |
+| `prompt` | read prompts of other requests, or had the image encoder at their pictures |
 | `slot` | gave a request a slot: the look-up, a copy within the slots, saving what the slot held |
 | `restore_ram`, `restore_ssd` | the same, and brought the prefix back from the RAM tier or the SSD |
 | `graph` | captured a step program as a graph, once for each shape |
