@@ -12,7 +12,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::iter::repeat_n;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use base64::engine::general_purpose::STANDARD;
@@ -357,16 +356,18 @@ fn data(text: &str, url: bool) -> Result<&str> {
     Ok(text)
 }
 
-/// Decodes a file, by what it is and not by what it is called. `room` is asked once the size is known.
-///
-/// A decoder that panics refuses the picture: a damaged JPEG file overflows a sum of zune-jpeg's portable transform,
-/// which stops a build with overflow checks.
-fn pixels(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels> {
-    catch_unwind(AssertUnwindSafe(|| decoded(file, room)))
-        .unwrap_or_else(|_| refuse(ErrorKind::Malformed, "a picture that cannot be read: its file is damaged"))
+/// Runs a step of a decoder, and nothing else. One that panics refuses the picture, and is no panic of the server's:
+/// png 0.17 does at a palette with a part of a colour, and zune-jpeg 0.4 at numbers of samples that do not go together.
+/// A build with overflow checks has more such files.
+fn library<T, E>(step: impl FnOnce() -> std::result::Result<T, E>, bad: impl FnOnce(E) -> TemplateError) -> Result<T> {
+    match sparkplug_core::panics::excused(step) {
+        Some(made) => made.map_err(bad),
+        None => refuse(ErrorKind::Malformed, "a picture that cannot be read: its file is damaged"),
+    }
 }
 
-fn decoded(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels> {
+/// Decodes a file, by what it is and not by what it is called. `room` is asked once the size is known.
+fn pixels(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels> {
     if file.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(file, room)
     } else if file.starts_with(b"\xff\xd8\xff") {
@@ -382,11 +383,11 @@ fn png(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels>
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(file), png::Limits { bytes: 4 * MAX_PIXELS as usize });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     decoder.set_ignore_text_chunk(true);
-    let (width, height) = decoder.read_header_info().map(|i| (i.width as usize, i.height as usize)).map_err(bad)?;
+    let (width, height) = library(|| decoder.read_header_info().map(|i| (i.width as usize, i.height as usize)), bad)?;
     room(width, height)?;
-    let mut reader = decoder.read_info().map_err(bad)?;
+    let mut reader = library(|| decoder.read_info(), bad)?;
     let mut bytes = vec![0; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut bytes).map_err(bad)?;
+    let frame = library(|| reader.next_frame(&mut bytes), bad)?;
     if (frame.width as usize, frame.height as usize) != (width, height) {
         return refuse(ErrorKind::Malformed, "a PNG file whose first frame is not the whole picture");
     }
@@ -410,10 +411,10 @@ fn jpeg(file: &[u8], room: impl Fn(usize, usize) -> Result<()>) -> Result<Pixels
     }
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(file, options);
-    decoder.decode_headers().map_err(|e| bad(&e))?;
+    library(|| decoder.decode_headers(), |e| bad(&e))?;
     let Some((width, height)) = decoder.dimensions() else { return refuse(ErrorKind::Malformed, "a JPEG file without a size") };
     room(width, height)?;
-    let mut bytes = decoder.decode().map_err(|e| bad(&e))?;
+    let mut bytes = library(|| decoder.decode(), |e| bad(&e))?;
     // A grey file stays grey, whatever is asked for.
     if decoder.get_output_colorspace() == Some(ColorSpace::Luma) {
         bytes = bytes.iter().flat_map(|&grey| [grey; 3]).collect();
@@ -472,6 +473,7 @@ mod tests {
     }
 
     fn all(_: usize, _: usize) -> Result<()> {
+        assert!(!sparkplug_core::panics::take_excuse(), "a panic between the steps of a decoder is the server's");
         Ok(())
     }
 

@@ -175,6 +175,26 @@ fn vision_without_an_encoder_is_a_wrong_artifact_and_says_what_to_do() {
     assert_eq!((code(&with("1")), code(&with("0"))), (3, 0));
 }
 
+/// A PNG file whose palette has four bytes, where a colour is three: the decoder panics. That raised a counter which
+/// alerts go by, and anybody can send such a file.
+#[test]
+fn a_file_that_stops_its_decoder_is_no_panic_of_the_server() {
+    const DAMAGED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAMAAAAoyzS7AAAABFBMVEUBAgMEI9uKqwAAAApJREFUeJxjYAAAAAIAAUivpHEAAAAASUVORK5CYII=";
+    let mut srv = Server::try_start_on(&made().whole, &["--vision"]).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+    let request = ask(0).replace(PICTURES[0], DAMAGED);
+    for _ in 0..3 {
+        let (status, answer) = http_post(&srv.addr, "/v1/chat/completions", &request);
+        assert!(status == 400 && answer.contains("its file is damaged"), "{status}: {answer}");
+    }
+    let page = srv.get("/metrics").1;
+    let counted = ["engine", "http", "background"].map(|place| metric(&page, &format!("sparkplug_panics_total{{where=\"{place}\"}}")));
+    assert_eq!(counted, [Some(0.0); 3]);
+    choice(&srv, 0);
+    srv.signal(libc::SIGTERM);
+    assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{:?}", srv.log);
+    assert!(!srv.log.iter().any(|line| line.contains("panicked")), "{:?}", srv.log);
+}
+
 #[test]
 fn run_answers_about_a_file_as_the_server_does() {
     let m = made();
