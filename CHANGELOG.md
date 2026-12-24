@@ -604,20 +604,6 @@ All notable changes to this project are documented in this file. The format is b
   `"set"` ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.15).
 - `/v1/responses` refuses two functions that the model would know by one name, such as `f` of the namespace `ns` beside a
   plain `ns__f`, with a 400 that names both. A call of the plain one came back as one of the other.
-- `/v1/messages` refuses two tools of one name, as Anthropic does. A `tool_reference` to the first, one with
-  `defer_loading`, took the definition of the other out of the prompt.
-- A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
-  stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
-  program ran although requests were there.
-- The dashboard's warning about a memory leak does not count the rows of pictures that are kept
-  (`--vision-cache-budget`). With the default budget a cache that only filled was as large as the growth it warns of.
-- The live page's plan of memory has a row for the image encoder of `--vision`. Until now the plan left it out, and the
-  page put its memory down to other programs.
-- `sparkplug export-taps --on-demand-kv` gives the slots their memory on demand, as the other commands do. It allocated them
-  whole, while its memory plan said that the start takes nothing for them.
-- With an artifact of the recipe `mxfp4`, a step of 17 to 32 rows gives every row the bits it has alone, as a step of up to
-  16 rows did. K08 changed to a kernel that adds in another order there, so what a stream got depended on how many others
-  decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 - A model whose `n_heads`, `head_dim` and `dsa.topk` need more floats for the partial sums of the attention than 32
   bits count is refused when it is opened. 64 heads of 128 with a `topk` of 524,288 need 4,362,076,160, and the kernel
   was told 67,108,864. Models that run on the device are not affected: that kernel takes at most 16 heads.
@@ -633,6 +619,20 @@ All notable changes to this project are documented in this file. The format is b
   stands on an earlier one than the last, and one of them has `tool_calls`. The template leaves such a turn open, but
   the check looked for `prefix` in the last message alone. The answer was a call that the model had not made, or a 500
   if the request had `tools` and the one called was not among them.
+- `/v1/messages` refuses two tools of one name, as Anthropic does. A `tool_reference` to the first, one with
+  `defer_loading`, took the definition of the other out of the prompt.
+- A turn of the image encoder leaves a span, as a pass over the prompt does (`prefill_chunk` with 0 rows). Streams that
+  stood still for a picture had the cause `unknown` in `sparkplug_stream_pauses_total`, and the dashboard said that no
+  program ran although requests were there.
+- The dashboard's warning about a memory leak does not count the rows of pictures that are kept
+  (`--vision-cache-budget`). With the default budget a cache that only filled was as large as the growth it warns of.
+- The live page's plan of memory has a row for the image encoder of `--vision`. Until now the plan left it out, and the
+  page put its memory down to other programs.
+- `sparkplug export-taps --on-demand-kv` gives the slots their memory on demand, as the other commands do. It allocated them
+  whole, while its memory plan said that the start takes nothing for them.
+- With an artifact of the recipe `mxfp4`, a step of 17 to 32 rows gives every row the bits it has alone, as a step of up to
+  16 rows did. K08 changed to a kernel that adds in another order there, so what a stream got depended on how many others
+  decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 
 ## [0.1.0] - 2026-12-22
 
