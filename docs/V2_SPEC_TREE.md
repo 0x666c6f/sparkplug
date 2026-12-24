@@ -777,7 +777,9 @@ above 0 a greedy draft `d` is accepted with probability `p(d)`, however good the
   drafter `[PUBLISHED: Daliri, Musco and Suresh, arXiv 2408.07978]`.
 
 The sequence for a given seed is not the one the inverse-CDF draw gives: on a device this is a new
-value of `sampler_mode`, not a change of the existing one.
+value of `sampler_mode`, not a change of the existing one. With that sampler, coupled drafts keep I8:
+the token of a position is the same at every K and whatever was drafted. The engine does not have
+them: the Gumbel draw has no kernel.
 
 ### 5.3 The rejection rule, and what each rule accepts
 
@@ -822,8 +824,55 @@ Measured over 100,000 steps each, the three are within 0.0064 of these values
 the greedy MTP drafter, where rejection accepts exactly as often. Coupling for a drafter that samples:
 it gives up 0.019 of acceptance on the toy model against rejection, and keeps I8, the K = 0 sequence
 and every test that relies on them. The rejection rule preserves the distribution but not the
-sequence, and it needs the drafter's distribution at verification; it is implemented as the reference
-for a mode that would accept that.
+sequence, and it needs the drafter's distribution at verification. The verifier's is the reference;
+the engine has it for chains of MTP drafts, as an option:
+
+**In the engine: `--draft-rule residual`.** The default is `greedy`: the draft head's most likely
+token, verified by equality, with I8. With `residual`, a request at a temperature `T` above 0 is drafted
+and verified by the rejection rule, one drawn child a row:
+
+- *The draft and its distribution.* For every draft the draft head has the exact logits of its
+  screen's candidates, 512 at most. `D` is their softmax at the temperature `T · s`
+  (`--draft-temp-scale`, 0.8), cut by `min_p` like the trunk's (0.005 at least, by weight against the
+  best), renormalised. The draft is drawn from `D`, and `D` is stored beside it: the tokens and their
+  single-precision weights, 4,104 bytes a draft (`sampled_drafts::Records`).
+- *The test.* The next step's K14 samples the row behind the draft against the same `D`, read from
+  the record: it keeps the draft `d` with probability `min(1, R(d) ÷ D(d))` and otherwise draws from
+  `max(R − D, 0)`, renormalised. A token that `D` does not list has `D = 0` and can only come from
+  the residual; a draft that the trunk's truncation dropped has `R(d) = 0` and is never kept. The
+  commit is K14's as before: a draft is accepted where the row's token equals it.
+- *Why it is exact.* The proof above asks one thing of `D`: that the draft was drawn from it. Which
+  tokens the screen found, the truncation and the rounding of the weights make `D` a worse or better
+  guess of `R`; they cannot make the output anything but `R`, because the test and the residual use
+  the bytes the draw used. Whether a row has a draft is decided before anything is drawn for it (the
+  K of the step), and the variates are apart: the draft, the test and the residual draw of a position
+  have a stream of the counter-based generator each, and none is the stream of the plain draw.
+- *What it brings.* On the GB10, in alternated pairs against `greedy`: about +6 % tok/s at c1 and
+  temperature 1.0 (13 pairs, 6 % more tokens a step, the step as long as before), +4 % at c1 and 0.6, +4 %
+  at c8 and 1.0, and no difference that the pairs could resolve at c8 and 0.6 `[MEASURED]`. An earlier
+  pair at c1 and 1.0 (+0.7 %) is not among the 13; with it the gain is +5.6 % `[MEASURED]`. More than 90 %
+  of the texts at c1 was reasoning; answers have less to gain.
+- *What it gives up: I8.* The distribution of the text is the trunk's, the one of K = 0 and of
+  `greedy`. Its tokens are not: at the same seed a row behind a draft emits another token than the
+  plain draw would, so the text of a seed depends on which positions had a draft: on K, and so on the
+  requests that were decoded beside it (a step program of more slots makes fewer drafts for each, and
+  `--k-policy auto` picks K by them). A test that compares tokens with K = 0
+  at a temperature above 0 cannot hold under `residual`; one that compares distributions does
+  (`tests/sampled_drafts.rs` of sparkplug-models).
+- *Where it does not apply.* At temperature 0 every rule is the argmax and the tokens are those of
+  today, bit for bit. A request falls back to `greedy` as a whole, decided at admission, if it has a
+  constraint (a response format, a grammar, strict tools), if the host samples it (logprobs, a logit
+  bias, penalties, a temperature above 1, `min_p` under 0.005), or if the engine has no draft records:
+  with a host drafter (`--drafter hybrid`), without the head screen or the draft screen, or on an
+  architecture without them. A row whose draft has no record (a draft that a stop cut off, a draft
+  distribution that the rounding emptied) is drawn plainly.
+- *One definition, three sites.* K14 on the device, the reference backend and the host (for a step
+  the head audit or an overflow hands back) compute the row with the same operations in the same
+  order: `sampled_drafts::coupled_draw`. `tests/seam.rs` holds it against `Rule::Residual` of the
+  verifier on chains, variate for variate.
+
+The first draft is drawn like any other, so it is no longer the drafter's most probable token.
+Sampling it is what the rejection rule needs to keep it with `min(1, R ÷ D)` and not with `R(d)`.
 
 ### 5.4 Rollback: the indices a step returns
 

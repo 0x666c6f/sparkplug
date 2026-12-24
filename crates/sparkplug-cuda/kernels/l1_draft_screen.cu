@@ -78,6 +78,7 @@
  */
 #include "argmax.cuh"
 #include "head_rescore.cuh"
+#include "sampler_math.cuh"
 
 #include "sparkplug_m2.h"
 
@@ -361,6 +362,149 @@ __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
   }
 }
 
+/* ---- k_pick_draw (SPK_HEAD_DRAW) --------------------------------------------------------------- */
+
+/* The confidence of k_pick, for the entries that ask for it. */
+__device__ __forceinline__ void pick_confidence(const float* l, uint32_t n, Pick best, uint32_t bad, float* confidence, float* sums) {
+  const uint32_t tid = threadIdx.x;
+  float sum = 0.0f;
+  for (uint32_t i = tid; i < n; i += blockDim.x) sum += expf(l[i] - best.v);
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, o);
+  if ((tid & 31u) == 0) sums[tid >> 5] = sum;
+  const int invalid = __syncthreads_or(bad);
+  if (tid == 0) {
+    float total = 0.0f;
+    for (uint32_t i = 0; i < kPickThreads / 32u; i++) total += sums[i];
+    *confidence = invalid ? 0.0f : 1.0f / total;
+  }
+}
+
+/* k_pick for the drafts of an MTP window (draft_index != 0), with a sampled draft for the entries
+ * whose control block names draft records and a drafter's temperature above 0; every other entry
+ * gets k_pick's token and confidence.
+ *
+ * The draft (sparkplug-core `sampled_drafts::draft_dist`, `draw_draft`): of the exact candidates,
+ * those of weight exp64(l/Td − best/Td) >= max(min_p, 0.005), by (logit descending, vocabulary id
+ * ascending), each with that weight rounded to single precision; the token is the inverse-CDF draw
+ * over the weights in order, summed in double precision, with the variate of the draft's stream at
+ * the position the draft is for. The record gets the token and the list, which is what K14 tests the
+ * row against (SPK_SV_COUPLED). No candidates, a logit that is no number or nothing weighable: the
+ * token of k_pick, and a record without a distribution, which no row is coupled to.
+ *
+ * Draft 1 begins the generation that is not current and makes it current: the one this step's K14
+ * read stays as it was. */
+__global__ void __launch_bounds__(kPickThreads) k_pick_draw(PickP p) {
+  __shared__ Pick red[kPickThreads / 32];
+  __shared__ float sums[kPickThreads / 32];
+  __shared__ uint32_t count;
+  __shared__ uint32_t kid[SPK_DRAFT_KEEP];
+  __shared__ float klg[SPK_DRAFT_KEEP];
+  __shared__ uint32_t sid[SPK_DRAFT_KEEP];
+  __shared__ float sw[SPK_DRAFT_KEEP];
+  const uint32_t m = blockIdx.x, tid = threadIdx.x;
+  const uint32_t n = *row_at(p.count, p.count_stride, m);
+  uint32_t* out = row_at(p.out, p.out_stride, m);
+  SpkStepCtl* window = (SpkStepCtl*)((uintptr_t)out - offsetof(SpkStepCtl, window_ids) - sizeof(uint32_t) * p.draft_index);
+  const uint32_t j = p.draft_index - 1u;
+  const float td = window->draft_temperature;
+  SpkDraft* rec = nullptr;
+  if (window->draft_records != 0u && td > 0.0f) {
+    const uint32_t gen = (window->draft_gen ^ (j == 0u ? 1u : 0u)) & 1u;
+    SpkDraftGen* g = (SpkDraftGen*)window->draft_records + gen;
+    rec = &g->drafts[j];
+    if (tid == 0 && j == 0u) {
+      g->position = window->position;
+      g->reserved = 0u;
+      for (uint32_t later = 1; later < (uint32_t)SPK_DRAFT_SLOTS; later++) g->drafts[later].n = 0u;
+    }
+  }
+  const float min_p = fmaxf(window->min_p, 0.005f);
+  const uint64_t seed = window->request_seed, position = window->position + p.draft_index;
+  float* confidence = window->flags_in & SPK_CTL_IN_DRAFT_CONFIDENCE ? &window->draft_confidence[j] : nullptr;
+  SpkStepCtl* ctl = p.ctl ? row_at(p.ctl, p.ctl_stride, m / p.entry_rows) : nullptr;
+  /* Every thread has read the control block by the first barrier below; thread 0 writes it after. */
+  if (n == 0u) {
+    __syncthreads();
+    if (tid == 0) {
+      *out = SPK_NO_DRAFT;
+      if (confidence) *confidence = 0.0f;
+      if (ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+      if (rec) {
+        rec->token = SPK_NO_DRAFT;
+        rec->n = 0u;
+        if (j == 0u) window->draft_gen = (window->draft_gen ^ 1u) & 1u;
+      }
+    }
+    return;
+  }
+  const float* l = row_at(p.logits, p.cand_stride, m);
+  const uint32_t* ids = row_at(p.ids, p.cand_stride, m);
+  uint32_t bad = 0;
+  for (uint32_t i = tid; i < n; i += blockDim.x) bad |= (uint32_t)!isfinite(l[i]);
+  if (bad && ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+  const Pick best = block_pick(l, ids, n, red);
+  const uint32_t greedy = p.shortlist ? p.shortlist[best.id] : best.id;
+  if (tid == 0) count = 0u;
+  const int invalid = __syncthreads_or(bad);
+  uint32_t kept = 0;
+  if (rec && !invalid) {
+    const float mx = __fdiv_rn(best.v, td);
+    for (uint32_t i = tid; i < n; i += blockDim.x) {
+      const float li = l[i];
+      if (!(exp64((double)rel_logit(li, td, mx)) >= (double)min_p)) continue;
+      const uint32_t slot = atomicAdd(&count, 1u);
+      if (slot < (uint32_t)SPK_DRAFT_KEEP) {
+        kid[slot] = p.shortlist ? p.shortlist[ids[i]] : ids[i];
+        klg[slot] = li;
+      }
+    }
+    __syncthreads();
+    kept = count <= (uint32_t)SPK_DRAFT_KEEP ? count : 0u;
+    for (uint32_t i = tid; i < kept; i += blockDim.x) {
+      const float li = klg[i];
+      const uint32_t idi = kid[i];
+      uint32_t rank = 0;
+      for (uint32_t o = 0; o < kept; o++) {
+        const float lo = klg[o];
+        const uint32_t ido = kid[o];
+        rank += (lo > li || (lo == li && (ido < idi || (ido == idi && o < i)))) ? 1u : 0u;
+      }
+      sid[rank] = idi;
+      sw[rank] = (float)exp64((double)rel_logit(li, td, mx));
+    }
+    __syncthreads();
+    for (uint32_t i = tid; i < kept; i += blockDim.x) {
+      rec->ids[i] = sid[i];
+      rec->weights[i] = sw[i];
+    }
+  }
+  if (tid == 0) {
+    uint32_t token = greedy;
+    if (kept > 0u) {
+      double total = 0.0;
+      for (uint32_t i = 0; i < kept; i++) total = __dadd_rn(total, (double)sw[i]);
+      const double u = __dmul_rn(uniform53(seed, position, SPK_STREAM_DRAFT), total);
+      double cum = 0.0;
+      uint32_t pick = kept - 1u;
+      for (uint32_t i = 0; i < kept; i++) {
+        cum = __dadd_rn(cum, (double)sw[i]);
+        if (u < cum) {
+          pick = i;
+          break;
+        }
+      }
+      token = sid[pick];
+    }
+    *out = token;
+    if (rec) {
+      rec->token = token;
+      rec->n = kept;
+      if (j == 0u) window->draft_gen = (window->draft_gen ^ 1u) & 1u;
+    }
+  }
+  if (confidence) pick_confidence(l, n, best, bad, confidence, sums);
+}
+
 /* ---- launch plans ------------------------------------------------------------------------------ */
 template <int R>
 SpkStatus launch_screen(SpkRt* rt, const ScreenP& p) {
@@ -480,6 +624,11 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   pp.ctl_stride = sizeof(SpkStepCtl);
   pp.entry_rows = entry_rows;
   pp.draft_index = a->draft_index;
+  if ((a->ops & SPK_HEAD_DRAW) && a->draft_index) {
+    /* Opt-in (sampled drafts). Every other program launches k_pick, as it always did. */
+    k_pick_draw<<<rows, kPickThreads, 0, spk_stream(rt)>>>(pp);
+    return spk_launched(rt, "L1 pick_draw");
+  }
   k_pick<<<rows, kPickThreads, 0, spk_stream(rt)>>>(pp);
   return spk_launched(rt, "L1 pick");
 }

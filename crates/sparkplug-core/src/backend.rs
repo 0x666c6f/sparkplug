@@ -100,6 +100,10 @@ pub const SPK_HEAD_SCREEN: u32 = 1;
 pub const SPK_HEAD_RESCORE: u32 = 2;
 pub const SPK_HEAD_FULL: u32 = 4;
 pub const SPK_HEAD_ARGMAX: u32 = 8;
+/// The draft-head screen draws the draft of an entry whose control block names draft records
+/// (`SpkStepCtl::draft_records`) instead of taking the argmax, and writes what it drew from into them
+/// ([`crate::sampled_drafts`]). An entry without records gets the argmax, as without the bit.
+pub const SPK_HEAD_DRAW: u32 = 16;
 /// `SpkHeadArgs::reserved` of a K13 call on the MTP draft head: with `SPK_HEAD_SCREEN` it is the
 /// draft-head screen of lever L1 (`spk_m2_draft_head_screen` of sparkplug_m2.h on the device,
 /// [`crate::reference::k13::draft_screen`] on the CPU), not the LM head's screen.
@@ -113,6 +117,10 @@ pub const SPK_NO_DRAFT: u32 = 0xFFFF_FFFF;
 
 pub const SPK_SV_SAMPLE: u32 = 1;
 pub const SPK_SV_VERIFY: u32 = 2;
+/// With `SPK_SV_SAMPLE` over a screened head's candidates: a row whose draft the entry's draft records
+/// vouch for is sampled by the residual rule against that draft ([`crate::sampled_drafts`]); any other
+/// row as without the bit.
+pub const SPK_SV_COUPLED: u32 = 4;
 /// M2: the most tokens K14 keeps under `min_p` when it draws at a temperature above 0 — the
 /// working set of the device kernel. A row that keeps more takes the greedy token and sets
 /// `CTL_SCREEN_OVERFLOW`; the engine then samples the step on the host, which has no limit.
@@ -213,7 +221,14 @@ pub struct SpkStepCtl {
     pub batch_index: u32,
     /// Device address of the `SpkBatchView` of a multi-slot step; 0 (NULL) = the B = 1 fast path.
     pub batch: Dev,
-    pub pad0: [u8; 48],
+    pub pad0: [u8; 32],
+    /// Sampled drafts (`sampled_drafts`): the device address of this slot's draft records, or 0 for
+    /// greedy drafts and K14's plain draw.
+    pub draft_records: Dev,
+    /// The drafter's temperature for a sampled draft.
+    pub draft_temperature: f32,
+    /// Which of the two generations of the records the last drafts are in. The draft head moves it.
+    pub draft_gen: u32,
     pub n_emit: u32,
     pub n_acc: u32,
     pub emit_ids: [u32; 8],
@@ -252,7 +267,10 @@ impl Default for SpkStepCtl {
             slot_id: 0,
             batch_index: 0,
             batch: 0,
-            pad0: [0; 48],
+            pad0: [0; 32],
+            draft_records: 0,
+            draft_temperature: 0.0,
+            draft_gen: 0,
             n_emit: 0,
             n_acc: 0,
             emit_ids: [0; 8],
@@ -317,7 +335,10 @@ impl SpkStepCtl {
         w.u32(self.slot_id);
         w.u32(self.batch_index);
         w.u64(self.batch);
-        w.at += 48;
+        w.at += self.pad0.len();
+        w.u64(self.draft_records);
+        w.f32(self.draft_temperature);
+        w.u32(self.draft_gen);
         w.u32(self.n_emit);
         w.u32(self.n_acc);
         self.emit_ids.iter().for_each(|&v| w.u32(v));
@@ -353,7 +374,10 @@ impl SpkStepCtl {
         c.slot_id = r.u32();
         c.batch_index = r.u32();
         c.batch = r.u64();
-        r.at += 48;
+        r.at += c.pad0.len();
+        c.draft_records = r.u64();
+        c.draft_temperature = r.f32();
+        c.draft_gen = r.u32();
         c.n_emit = r.u32();
         c.n_acc = r.u32();
         c.emit_ids.iter_mut().for_each(|v| *v = r.u32());
@@ -1074,6 +1098,9 @@ pub fn abi_layout() -> AbiLayout {
                 batch_index,
                 batch,
                 pad0,
+                draft_records,
+                draft_temperature,
+                draft_gen,
                 n_emit,
                 n_acc,
                 emit_ids,
@@ -1249,6 +1276,7 @@ const _: () = {
     assert!(size_of::<SpkStepCtl>() == 512 && align_of::<SpkStepCtl>() == 8);
     assert!(offset_of!(SpkStepCtl, window_ids) == 24 && offset_of!(SpkStepCtl, batch_index) == 196);
     assert!(offset_of!(SpkStepCtl, pad1) == 384 && offset_of!(SpkStepCtl, draft_confidence) == 484);
+    assert!(offset_of!(SpkStepCtl, draft_records) == 240 && offset_of!(SpkStepCtl, draft_gen) == 252 && offset_of!(SpkStepCtl, n_emit) == 256);
     assert!(align_of::<SpkSlotView>() == 8 && offset_of!(SpkSlotView, ring) == 256 && offset_of!(SpkSlotView, page_table) == 288);
     assert!(align_of::<SpkBatchView>() == 8 && offset_of!(SpkBatchView, slot_ids) == 16);
     assert!(align_of::<SpkStagingView>() == 8 && offset_of!(SpkStagingView, write_seq) == 24);
@@ -1847,8 +1875,8 @@ mod tests {
         assert_eq!(
             fields.iter().map(|f| f.1).collect::<Vec<_>>(),
             [
-                0, 8, 16, 20, 24, 56, 88, 92, 96, 100, 104, 108, 112, 176, 184, 188, 192, 196, 200, 208, 256, 260, 264, 296, 328, 332, 336, 344, 376, 380, 384,
-                484
+                0, 8, 16, 20, 24, 56, 88, 92, 96, 100, 104, 108, 112, 176, 184, 188, 192, 196, 200, 208, 240, 248, 252, 256, 260, 264, 296, 328, 332, 336, 344,
+                376, 380, 384, 484
             ]
         );
         let mut ctl = SpkStepCtl { prev_ring_base: 9, ..Default::default() };

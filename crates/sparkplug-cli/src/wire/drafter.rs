@@ -6,7 +6,7 @@ use std::path::Path;
 
 use clap::{Args, ValueEnum};
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::engine::{CostLine, EngineConfig, HostDraftConfig, HostDrafterFactory, KPolicy, StepCosts};
+use sparkplug_core::engine::{CostLine, DraftRule, EngineConfig, HostDraftConfig, HostDrafterFactory, KPolicy, StepCosts};
 use sparkplug_spec::{HybridConfig, HybridDrafter};
 
 use crate::fail::{Fail, Result};
@@ -29,6 +29,23 @@ pub enum DrafterArg {
     /// The MTP drafter, and the text itself: where a request repeats what it has seen, the host drafts how
     /// that went on.
     Hybrid,
+}
+
+/// `--draft-rule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DraftRuleArg {
+    /// The draft head's most likely token, kept where the model samples the same one.
+    Greedy,
+    /// A draft sampled from the draft head, kept by rejection sampling against the model's distribution.
+    Residual,
+}
+
+/// `--draft-temp-scale`: a factor above 0, up to 4.
+fn temp_scale(given: &str) -> std::result::Result<f32, String> {
+    match given.parse::<f32>() {
+        Ok(scale) if scale > 0.0 && scale <= 4.0 => Ok(scale),
+        _ => Err("a factor above 0, up to 4".into()),
+    }
 }
 
 /// `--step-costs`: the table, and the words it was given in, for a server that a command starts.
@@ -68,13 +85,38 @@ pub struct DraftArgs {
     /// with `--drafter hybrid`, and as many as `--mtp-k`, but at least 2, with `mtp`.
     #[arg(long, env = "SPARKPLUG_HOST_DRAFTS", value_name = "N", value_parser = clap::value_parser!(u8).range(1..=7))]
     pub host_drafts: Option<u8>,
+    /// How the MTP drafter's drafts are made and kept. `greedy`: the draft head's most likely token, kept
+    /// where the model samples the same one; a seed gives the tokens it gives without drafts (K = 0),
+    /// which is invariant I8. `residual`: at a temperature above 0 the draft is sampled, and kept by
+    /// rejection sampling against the model's distribution, which keeps more drafts. That preserves the
+    /// distribution of the text exactly, the one of K = 0, and NOT its tokens: I8 does not hold. The
+    /// tokens of a seed are others than with `greedy` or at K = 0, and they depend on which positions had
+    /// a draft: on K, and so on the requests that run beside it. At temperature 0 the tokens are the
+    /// same either way. `residual` leaves a request as it is with `greedy` if it has a
+    /// response format, a grammar or strict tools, asks for logprobs, a logit bias, penalties, a
+    /// temperature above 1 or a `min_p` under 0.005, or names more than 16 stop tokens; and every request
+    /// with `--drafter hybrid`, `--no-head-screen` or `--no-draft-screen`.
+    #[arg(long, env = "SPARKPLUG_DRAFT_RULE", value_name = "RULE", default_value = "greedy")]
+    pub draft_rule: DraftRuleArg,
+    /// With `--draft-rule residual`: the drafter's temperature, as a factor of the request's. Under 1 the
+    /// drafter is the surer of the two, which keeps a few more drafts; the distribution of the text is
+    /// the same for every factor.
+    #[arg(long, env = "SPARKPLUG_DRAFT_TEMP_SCALE", value_name = "FACTOR", default_value_t = DraftRule::DEFAULT_SCALE, value_parser = temp_scale)]
+    pub draft_temp_scale: f32,
 }
 
 impl DraftArgs {
     /// Changes nothing: what a command without these flags has.
     #[cfg(test)]
     fn none() -> DraftArgs {
-        DraftArgs { k_policy: None, step_costs: None, drafter: DrafterArg::Mtp, host_drafts: None }
+        DraftArgs {
+            k_policy: None,
+            step_costs: None,
+            drafter: DrafterArg::Mtp,
+            host_drafts: None,
+            draft_rule: DraftRuleArg::Greedy,
+            draft_temp_scale: DraftRule::DEFAULT_SCALE,
+        }
     }
 
     fn host_max_k(&self) -> Option<u8> {
@@ -97,6 +139,10 @@ impl DraftArgs {
         if let Some(max_k) = self.host_max_k() {
             cfg.host_drafts = HostDraftConfig { max_k };
         }
+        cfg.draft_rule = match self.draft_rule {
+            DraftRuleArg::Greedy => DraftRule::Greedy,
+            DraftRuleArg::Residual => DraftRule::Residual { scale: self.draft_temp_scale },
+        };
     }
 
     /// The file of `--step-costs`, unless that gives a line.
@@ -127,14 +173,22 @@ impl DraftArgs {
         v.extend(self.k_policy.into_iter().flat_map(|p| ["--k-policy".into(), name(p.to_possible_value())]));
         v.extend(self.host_drafts.into_iter().flat_map(|n| ["--host-drafts".into(), n.to_string()]));
         v.extend(self.step_costs.iter().flat_map(|c| ["--step-costs".into(), c.given.clone()]));
+        if self.draft_rule == DraftRuleArg::Residual {
+            v.extend(["--draft-rule".into(), name(self.draft_rule.to_possible_value()), "--draft-temp-scale".into(), self.draft_temp_scale.to_string()]);
+        }
         v
     }
 
     /// The flags that were given something else than a command has without them. `--k-policy` is not among
     /// them: with `--mtp-k` it says at which K a bench measures, and the gates have a rule for that
     /// (`bench::k::K::is_gated`).
-    pub fn changed(&self) -> [(&'static str, bool); 3] {
-        [("--step-costs", self.step_costs.is_some()), ("--drafter", self.drafter != DrafterArg::Mtp), ("--host-drafts", self.host_drafts.is_some())]
+    pub fn changed(&self) -> [(&'static str, bool); 4] {
+        [
+            ("--step-costs", self.step_costs.is_some()),
+            ("--drafter", self.drafter != DrafterArg::Mtp),
+            ("--host-drafts", self.host_drafts.is_some()),
+            ("--draft-rule", self.draft_rule != DraftRuleArg::Greedy),
+        ]
     }
 }
 
@@ -229,6 +283,30 @@ pub(crate) mod tests {
         assert_eq!([of(&["--host-drafter", "off"]), of(&["--host-drafter", "hybrid"])], [DrafterArg::Mtp, DrafterArg::Hybrid]);
         assert!(given(&["--drafter", "lookup"]).is_err());
         assert_eq!(given(&["--drafter", "hybrid"]).unwrap().changed()[1], ("--drafter", true));
+    }
+
+    #[test]
+    fn drafts_are_greedy_unless_the_residual_rule_is_asked_for() {
+        let d = given(&[]).unwrap();
+        assert_eq!(configured(&d, KPolicyArg::Auto).draft_rule, DraftRule::Greedy);
+        assert_eq!(EngineConfig::default().draft_rule, DraftRule::Greedy, "an engine nobody configured");
+        assert_eq!(d.argv(), ["--drafter", "mtp"], "a server that a command starts is not told about a rule");
+        assert!(d.changed().iter().all(|c| !c.1));
+        // A factor alone asks for nothing.
+        let d = given(&["--draft-temp-scale", "0.5"]).unwrap();
+        assert_eq!(configured(&d, KPolicyArg::Fixed).draft_rule, DraftRule::Greedy);
+        let d = given(&["--draft-rule", "residual"]).unwrap();
+        assert_eq!(configured(&d, KPolicyArg::Auto).draft_rule, DraftRule::Residual { scale: 0.8 });
+        assert_eq!(d.changed()[3], ("--draft-rule", true), "a bench says that its run left the default");
+        let d = given(&["--draft-rule", "residual", "--draft-temp-scale", "1"]).unwrap();
+        assert_eq!(configured(&d, KPolicyArg::Fixed).draft_rule, DraftRule::Residual { scale: 1.0 });
+        // A server that a command starts gets the rule and the factor.
+        assert_eq!(given(&d.argv().iter().map(String::as_str).collect::<Vec<_>>()).unwrap().draft_temp_scale, 1.0);
+        assert_eq!(d.argv(), ["--drafter", "mtp", "--draft-rule", "residual", "--draft-temp-scale", "1"]);
+        for bad in ["0", "-1", "4.5", "NaN", "inf", "warm"] {
+            assert!(given(&["--draft-rule", "residual", "--draft-temp-scale", bad]).is_err(), "{bad:?}");
+        }
+        assert!(given(&["--draft-rule", "coupled"]).is_err(), "coupled drafts are not implemented");
     }
 
     #[test]

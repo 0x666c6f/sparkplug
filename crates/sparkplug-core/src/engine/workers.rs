@@ -33,6 +33,7 @@ use super::host::{Drawing, Drawn, Entry, Logits};
 use super::{locked, Constraint, GenerateRequest, MAX_STEP_BATCH};
 use crate::backend::SpkStepCtl;
 use crate::ids::TokenId;
+use crate::sampled_drafts::Coupled;
 use crate::sampler::{GraphSampler, RowSampler, Sampler};
 
 /// How many there are at most, beside the engine's thread. On fast processors three find the log-probabilities of
@@ -94,6 +95,7 @@ struct Lent {
     constraint: Option<Box<dyn Constraint>>,
     masks: Vec<u64>,
     emitted: Vec<TokenId>,
+    coupled: Coupled,
 }
 
 impl Workers {
@@ -225,12 +227,19 @@ impl Job {
 
 impl Lent {
     fn empty() -> Lent {
-        Lent { req: GenerateRequest::greedy(vec![], 0), sampler: Box::new(GraphSampler), constraint: None, masks: vec![], emitted: vec![] }
+        Lent {
+            req: GenerateRequest::greedy(vec![], 0),
+            sampler: Box::new(GraphSampler),
+            constraint: None,
+            masks: vec![],
+            emitted: vec![],
+            coupled: Coupled::default(),
+        }
     }
 
     fn drawing(&mut self) -> Drawing<'_> {
-        let Lent { req, sampler, constraint, masks, emitted } = self;
-        Drawing { req, sampler, constraint, masks, emitted }
+        let Lent { req, sampler, constraint, masks, emitted, coupled } = self;
+        Drawing { req, sampler, constraint, masks, emitted, coupled }
     }
 }
 

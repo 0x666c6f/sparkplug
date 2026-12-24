@@ -154,6 +154,13 @@ All notable changes to this project are documented in this file. The format is b
 - `cache_control` on `/v1/messages` asks for the same, for five minutes or an hour. The marks of Claude Code's
   sub-agents, which name themselves in a header, keep nothing: so the conversation that waits for them stays
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
+- `--draft-rule residual` samples the MTP drafter's drafts at a temperature above 0 and keeps them by rejection
+  sampling, which keeps more of them than the default, `greedy`: +6.0 % tok/s at c1 and temperature 1.0 over 13
+  alternated pairs on the GB10, +5.6 % with an earlier pair of +0.7 % that the main series left out `[MEASURED]`.
+  About 92 % of those tokens were reasoning text; answer text gains less. It preserves the distribution of the
+  text, and not the tokens of a seed, which also depend on the requests decoded beside it: invariant I8 does not
+  hold with it. `--draft-temp-scale` sets the drafter's temperature. At temperature 0, and without the flag,
+  every token is as before ([docs/V2_SPEC_TREE.md](docs/V2_SPEC_TREE.md) §5.3).
 
 ### Changed
 

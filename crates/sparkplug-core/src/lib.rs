@@ -16,6 +16,7 @@ pub mod layouts;
 pub mod numerics;
 pub mod profile;
 pub mod reference;
+pub mod sampled_drafts;
 pub mod sampler;
 pub mod speculation;
 pub mod state;

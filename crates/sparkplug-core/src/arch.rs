@@ -523,6 +523,13 @@ pub trait BoundArch: Send {
         let _ = (backend, margin, cap);
         Ok(false)
     }
+    /// Sampled drafts ([`crate::sampled_drafts`]): later programs draw the draft of an entry whose
+    /// control block names draft records, and K14 samples the row behind such a draft by the residual
+    /// rule; an entry without records runs as before. Called once, after the screens are on and before
+    /// the first step. False when the program has no drafter, or one of its two heads has no screen.
+    fn enable_sampled_drafts(&mut self) -> bool {
+        false
+    }
     /// Dual stream (ADR-013 §3): steps fork the backend around the launches of each block that
     /// may run beside its mixer (`Backend::fork`, `lane`, `join`). Called once, before the first
     /// step. False when the program has no such blocks. The values computed never depend on it.
