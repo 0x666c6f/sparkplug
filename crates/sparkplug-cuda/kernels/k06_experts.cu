@@ -55,7 +55,7 @@ namespace {
  * bits would depend on how many rows of other prompts are read with it. */
 constexpr uint32_t kLineRows = 0;
 constexpr uint32_t kStepRows = 32;        /* rows of a step program at most (SPK_STEP_ROWS), all of which it or k06_batch.cu takes */
-constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES; /* the same for the drafter (K08), whose step programs have a row per entry */
+constexpr uint32_t kDraftRows = kStepRows; /* the same for K08: the drafter's rows, one an entry, and the windows of a trunk with MXFP4 experts */
 constexpr uint32_t kLineAhead = 1;        /* pairs of code lines a warp of `k_expert_line` has in flight (2: no gain) */
 constexpr uint32_t kScaleLines = 4;       /* scale lines of a warp's rows, at most */
 constexpr uint32_t kLineShare = 3;        /* routes of one expert a W1 item of a window takes */

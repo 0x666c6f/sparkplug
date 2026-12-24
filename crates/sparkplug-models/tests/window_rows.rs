@@ -301,6 +301,7 @@ fn the_bounds_of_a_window_are_within_those_the_cuda_kernels_name() {
         ("include/sparkplug_cuda.h", "SPK_STEP_ROWS", SPK_STEP_ROWS),
         ("kernels/k03_batch.cu", "kBatchRows", SPK_STEP_ROWS),
         ("kernels/k06_experts.cu", "kStepRows", SPK_STEP_ROWS),
+        ("kernels/k06_experts.cu", "kDraftRows", SPK_STEP_ROWS),
         ("kernels/k13_screen.cu", "kMaxRows", SPK_STEP_ROWS),
     ];
     for (file, name, least) in bounds {

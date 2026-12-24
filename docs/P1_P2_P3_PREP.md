@@ -642,7 +642,8 @@ P1 result needs a baseline of its own: recipe `mxfp4`, the same binary, the swit
    ```
    On 359a852 `build.sh` has to link `k07_ring.cu` and `k08_s2.cu` as well: `k06_experts.cu` calls both (3198d6b, 7e57e95).
 3. **Only then in the engine**, behind a switch and only for MXFP4 experts over more than 8 rows, so that decode and
-   the production recipe keep their code. Since c533a09 that is more than 16: K08's line kernels take up to 16 rows.
+   the production recipe keep their code. That is now the calls with `SPK_EXPERT_PREFILL`: K08's line kernels take
+   every step, of up to 32 rows.
 4. **A/B/A with one binary**: `bench --suite prefill --warm-passes 4` with the switch off, on, off. If the two outer
    runs differ by more than the effect, the host was not quiet.
 5. **After every merge the gates again**, on the production artifact: G-P1, G-P2, G-X1 and G-D1. P1 must change none

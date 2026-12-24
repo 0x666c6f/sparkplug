@@ -99,7 +99,7 @@ class Launches(unittest.TestCase):
     def test_every_number_of_rows(self):
         text, good = order.rows_table(self.orders, range(1, order.STEP_ROWS + 1), random.Random(3))
         self.assertTrue(good)
-        self.assertEqual(text.count("  yes"), 32 + 16)
+        self.assertEqual(text.count("  yes"), 32 + 32)
 
     def test_nothing_compared_is_not_good(self):
         for counts in ([], [order.STEP_ROWS + 1]):
@@ -559,10 +559,10 @@ class Source(unittest.TestCase):
                 self.assertNotEqual(other[0, 0], line[0, 0])
 
     def test_a_row_does_not_depend_on_the_others(self):
-        """The source, 32 rows at once (16 for the drafter) and each alone: W1 then takes another kernel."""
+        """The source, 32 rows at once and each alone: W1 then takes another kernel."""
         rng = random.Random(11)
         for s in map(self.small, STAGES):
-            rows, top_k = (order.STEP_ROWS, 9) if s.fmt == "W25" else (order.MAX_ENTRIES, 10)
+            rows, top_k = order.STEP_ROWS, 9 if s.fmt == "W25" else 10
             groups = routing(rows, rng, trunk=s.fmt == "W25")
             case = m, _, _, _, weights, x = self.case(s, groups, rows, top_k, rng)
             alone = []
@@ -625,8 +625,9 @@ class CommandLine(unittest.TestCase):
     def test_one_number_of_rows(self):
         status, out = self.run_main("--rows", 24, "--samples", 2)
         self.assertEqual(status, 0)
-        self.assertRegex(out, r"(?m)^K06 +24 +\d+ +\d+ .* yes$")
-        self.assertNotIn("K08", out)
+        for kernel in ("K06", "K08"):
+            self.assertRegex(out, rf"(?m)^{kernel} +24 +\d+ +\d+ .* yes$")
+        self.assertEqual(out.count("  yes"), 2)
         self.assertIn("a group is the 64 columns with one scale, 32 in MXFP4", out)
 
     def test_what_it_says_of_the_rows(self):

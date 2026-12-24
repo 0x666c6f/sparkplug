@@ -178,9 +178,10 @@ fn every_batch(name: &str, bytes: &[u8]) {
             }
             let rows = r.rows.load(Relaxed);
             eprintln!("{name}, K = {k}, {streams} streams, at once: {at_once}: up to {rows} rows in a step, every row as alone");
-            // A program has 32 rows at most: windows of three rows for up to 10 slots, and of two for 16.
+            // A program has 32 rows at most: windows of three rows for up to 10 slots, and of two for 16. While the
+            // streams come one after another there are fewer of them with longer windows, which can be more rows.
             let window = if k == 0 { 1 } else { (SPK_STEP_ROWS as usize / streams).min(3) };
-            assert_eq!(rows as usize, streams * window, "{name}, K = {k}: {streams} streams never stepped together");
+            assert!(rows as usize >= streams * window, "{name}, K = {k}: {streams} streams never stepped together, {rows} rows at most");
         }
     }
 }

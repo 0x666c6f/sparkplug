@@ -13,7 +13,7 @@
 //! Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
-use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkExpertArgs, SpkWeight, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
+use sparkplug_core::backend::{Backend, Dev, KernelCall, MemClass, SpkExpertArgs, SpkWeight, SPK_STEP_ROWS};
 use sparkplug_core::geometry::GroupsLayout;
 use sparkplug_core::layouts::{ExpertGeom, W25_SIGN_MASK};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes, f32_to_f16_bytes};
@@ -348,8 +348,8 @@ fn step_bits<B: Backend>(fmt: Fmt, b: &mut B, args: &SpkExpertArgs, n: u32, x: &
 }
 
 fn window_rows_have_their_bits_alone(fmt: Fmt) {
-    // K06 takes up to 32 rows (the windows of several slots), K08 a row per slot.
-    let most = if fmt == Fmt::W25 { SPK_STEP_ROWS } else { SPK_MAX_ENTRIES };
+    // The windows of several slots: a trunk's experts are W25 (K06) or MXFP4 (K08), and see up to 32 rows either way.
+    let most = SPK_STEP_ROWS;
     let mut b = CudaBackend::new().expect("backend");
     let (window, n) = setup_rows(fmt, &mut b, most);
     let (one, _) = setup_rows(fmt, &mut b, 1);
@@ -376,7 +376,7 @@ fn window_rows_have_their_bits_alone(fmt: Fmt) {
 /// The same steps against the reference, through the shadow backend.
 #[test]
 fn a_window_whose_rows_share_experts_meets_the_reference() {
-    let k08 = &[2, 3, 4, 5, 6, 7, 8, 9, 16][..];
+    let k08 = &[2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 32][..];
     for (fmt, counts) in [(Fmt::W25, &[2u32, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32][..]), (Fmt::Fp4, k08), (Fmt::S2, k08)] {
         let (mut b, parity) = ShadowBackend::new().expect("backend");
         let (args, n) = setup_rows(fmt, &mut b, *counts.last().unwrap());
@@ -574,7 +574,7 @@ fn time_the_rows_of_a_step() {
     let (pool, fewest, more) = if fmt == Fmt::W25 { (92u32, 8usize, 46) } else { (128, 10, 0) };
     let mut b = CudaBackend::new().expect("backend");
     let (mut args, n) = setup_as(fmt, &mut b, 0, 43, 1);
-    for rows in only.unwrap_or(vec![3, 4, 6, 8, 12, 16, 24, 32]).into_iter().filter(|&r| fmt == Fmt::W25 || r <= SPK_MAX_ENTRIES) {
+    for rows in only.unwrap_or(vec![3, 4, 6, 8, 12, 16, 24, 32]) {
         let r = rows as usize;
         let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(91 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
         args.a = put(&mut b, &f32_to_f16_bytes(&x), MemClass::Scratch);

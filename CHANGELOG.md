@@ -596,6 +596,9 @@ All notable changes to this project are documented in this file. The format is b
   only that it did not.
 - `sparkplug export-taps --on-demand-kv` gives the slots their memory on demand, as the other commands do. It allocated them
   whole, while its memory plan said that the start takes nothing for them.
+- With an artifact of the recipe `mxfp4`, a step of 17 to 32 rows gives every row the bits it has alone, as a step of up to
+  16 rows did. K08 changed to a kernel that adds in another order there, so what a stream got depended on how many others
+  decoded beside it. The production recipe has these experts in its drafter only, which never has more than 16 rows.
 
 ## [0.1.0] - 2026-12-22
 

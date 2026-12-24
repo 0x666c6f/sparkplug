@@ -434,7 +434,7 @@ def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True, steps=True):
 # ---- K06, K07, K08: k06_experts.cu, k06_batch.cu -----------------------------------------------------
 
 W25, MXFP4, MXFP4_S2 = 0, 1, 2  # what the kernels are called with; the last is format 22, records with packed scales
-LINE_ROWS = {"k06": 32, "k07": 0, "k08": MAX_ENTRIES}
+LINE_ROWS = {"k06": 32, "k07": 0, "k08": 32}
 BATCH_ROWS = 5  # from here on a step's W25 experts of this shape take k06_batch.cu
 BATCH_SHAPE, BATCH_ROUTES = (4096, 768), 8  # the only [n_mid, k_lat] it has; the routes of an expert that share one read
 BATCH_BLOCKS = {1: 4, 2: 1}  # blocks an SM, by stage
@@ -1140,7 +1140,7 @@ def step_table(g, entries, window):
         passes = sum(n for k, n in kernels.items() if k.startswith("k_linear") and k != "k_linear_parts")
         said = [", ".join(f"{n} x {k}" if n > 1 else k for k, n in kernels.items())]
         said += [f"{passes} passes over the matrix"] * (passes > 1)
-        if (order := sums(launches)) and order != sums(plan(g, 1, window)):  # K08 is the drafter's alone, so the text stays what it is
+        if (order := sums(launches)) and order != sums(plan(g, 1, window)):  # this table's K08 is the drafter's, so the text stays what it is
             said.append(f"not the sums of a stream alone, nor its bits: its {'drafts' if name.startswith('k08') else 'text'} can depend on its company")
         lines.append([name, len(launches), "; ".join(said)])
     return f"{entries} x {window}, {entries * window} rows: {refused} of {len(STEP)} launchers refuse\n" + table(["launcher", "launches", "kernels, or why not"], lines, left=3)

@@ -758,7 +758,7 @@ for each of a byte's 256 values; the E8M0 scale is applied per 32 columns in FP3
 
 | Entry point | Use | Grid / block |
 |---|---|---|
-| `mxfp4_w1`, `mxfp4_w2` | ≤ 16 rows (decode, drafter) | as K06 |
+| `mxfp4_w1`, `mxfp4_w2` | ≤ 32 rows (decode, drafter) | as K06 |
 | `mxfp4_mm_w1`, `mxfp4_mm_w2` | prefill, recipe `mxfp4` only | as K07 |
 
 Drafter cost: the FFN runs on one row with 10 unpruned routes, 10 × 3,342,336 = 33.4 MB per draft step.
@@ -766,8 +766,8 @@ The baseline also keeps a sparse-W2 copy of the drafter's experts (855.6 MB) tha
 160.8 MB `[STUDY §2.1, §3.1]`; sparkplug's dense-W2 draft step is 176.5 MB `[TOOL]`. Adopting the sparse
 copy is lever L2 in [SPEC.md](SPEC.md) §4.
 
-**As built (M2, device, 2762403).** A call of up to 16 rows (a draft step has one for each entry; at first it was
-four) runs K06's line kernel, `k_expert_line<X_MXFP4>`, when the records are line-aligned and a warp's rows end
+**As built (M2, device, 2762403).** A step's call, of up to 32 rows (a draft step has one for each entry, a trunk with
+MXFP4 experts the windows of all entries; at first it was four, then 16), runs K06's line kernel, `k_expert_line<X_MXFP4>`, when the records are line-aligned and a warp's rows end
 on a scale line (`lines_fit<FMT>`). Otherwise it runs the general `k_expert`.
 
 - An MXFP4 code line is 32 words of eight E2M1 codes. Four words make one 32-column group with an E8M0
