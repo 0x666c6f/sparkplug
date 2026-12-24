@@ -633,7 +633,7 @@ fn a_k08_pass_that_the_gemm_does_not_take_has_the_plain_kernel() {
         let e = by_column(rows);
         launches("spk_k_mxfp4_moe", &SpkExpertArgs { y: e.y + 8, ..e }, &["k_expert", "k_w2_columns", "k_expert_reduce"]);
     }
-    let most = SPK_MAX_ENTRIES;
+    let most = SPK_STEP_ROWS;
     launches("spk_k_mxfp4_moe", &experts(Mxfp4, most), &["k_expert_line", "k_expert_line", "k_expert_reduce"]);
     launches("spk_k_mxfp4_moe", &experts(Mxfp4, most + 1), &["k_expert_mxfp4_gemm", "k_expert_mxfp4_gemm", "k_expert_reduce"]);
 }
