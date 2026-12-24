@@ -881,6 +881,7 @@ async fn the_sampling_and_the_stop_sequences_reach_the_engine() {
         (json!({"stop_sequences": "A"}), "`stop_sequences` must be an array of strings, none of them empty"),
         (json!({"stop_sequences": ["A", ""]}), "`stop_sequences` must be an array of strings, none of them empty"),
         (json!({"stop_sequences": [1]}), "`stop_sequences` must be an array of strings, none of them empty"),
+        (json!({"stop_sequences": vec!["~"; 1_025]}), "`stop_sequences` must have at most 1024 strings, not 1025"),
         (json!({"stop": ["A"]}), "`stop` is not supported: this endpoint has `stop_sequences`"),
         (json!({"metadata": {"user_id": 7}}), "`metadata.user_id` must be a string, not a number"),
         (json!({"metadata": "me"}), "`metadata` must be an object, not a string"),

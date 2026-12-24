@@ -1190,7 +1190,7 @@ headers are ignored.
 | `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
 | `thinking` | an effort, since the model has no budget of tokens to think with. Absent or `disabled`: `reasoning_effort` `none`, whatever `--default-reasoning-effort` says; Muse-Glimmer always thinks, so there it is `low`. In Mistral's format `none` only leaves the effort out of the prompt: NemoChonk-Nano may think all the same, and then the answer has the `thinking` block. `adaptive`: the default. `enabled` with `budget_tokens` (≥ 1024 and below `max_tokens`): `low` below 4,096 tokens, `high` below 32,768, else `max`. `output_config.effort` decides instead where thinking is on. An effort that the model's format does not have becomes the nearest: `medium` is `low` except with Muse-Glimmer; `xhigh` is `max` in Mistral's format, `max` is `xhigh` in the other two. `display` is ignored: the thinking is always there in full |
 | `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
-| `stop_sequences` | strings, none empty, as many as wanted |
+| `stop_sequences` | at most 1,024 strings, none empty |
 | `temperature`, `top_p`, `top_k`, `stream` | as in §6.1, on both versions |
 | `metadata` | `user_id` must be a string: the group whose requests share one allowance in the cache, as `prompt_cache_key` in §6.1 |
 | `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |

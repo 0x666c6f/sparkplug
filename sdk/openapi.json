@@ -6266,7 +6266,8 @@
                     "items": {
                       "type": "string",
                       "minLength": 1
-                    }
+                    },
+                    "maxItems": 1024
                   },
                   {
                     "type": "null"

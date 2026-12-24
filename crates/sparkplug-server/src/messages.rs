@@ -798,11 +798,18 @@ fn format(body: &Fields) -> Result<Option<Value>, ApiError> {
     Ok(Some(object([("type", string("json_schema")), ("json_schema", held)])))
 }
 
-/// `stop_sequences`: as many as the request likes, none of them empty.
+/// The most `stop_sequences` of a request: every one of them is looked for at every token.
+const MAX_STOP_SEQUENCES: usize = 1_024;
+
+/// `stop_sequences`: none of them empty.
 fn stop_sequences(body: &Fields) -> Result<Vec<String>, ApiError> {
     let invalid = || ApiError::invalid_value("stop_sequences", "`stop_sequences` must be an array of strings, none of them empty");
     match body.get("stop_sequences") {
         None => Ok(vec![]),
+        Some(Value::Array(list)) if list.len() > MAX_STOP_SEQUENCES => {
+            let message = format!("`stop_sequences` must have at most {MAX_STOP_SEQUENCES} strings, not {}", list.len());
+            Err(ApiError::invalid_value("stop_sequences", message))
+        }
         Some(Value::Array(list)) => list.iter().map(|stop| stop.as_str().filter(|stop| !stop.is_empty()).map(str::to_owned).ok_or_else(invalid)).collect(),
         Some(_) => Err(invalid()),
     }
