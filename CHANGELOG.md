@@ -161,6 +161,10 @@ All notable changes to this project are documented in this file. The format is b
   text, and not the tokens of a seed, which also depend on the requests decoded beside it: invariant I8 does not
   hold with it. `--draft-temp-scale` sets the drafter's temperature. At temperature 0, and without the flag,
   every token is as before ([docs/V2_SPEC_TREE.md](docs/V2_SPEC_TREE.md) §5.3).
+- `tools/agent_replay.py` replays the recorded coding-agent sessions of TraceBench Agentic (Apache-2.0, downloaded at a pinned
+  commit, nothing of it is in the repository) against two servers by turns and compares TTFT, the share of the input read from
+  the prefix cache and what became of each conversation's beginning. The prompts are random ids: it says nothing about drafts,
+  decode speed or answers, and what it prints is not a TraceBench score.
 
 ### Changed
 
