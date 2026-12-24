@@ -498,6 +498,8 @@ All notable changes to this project are documented in this file. The format is b
   `{"x": null}`, and now comes as `_invalid_json`; a number too large for a double came as `null` too.
 - `/v1/messages` takes 1,024 `stop_sequences` at most. Each one is looked for at every token, and a request could bring
   millions.
+- `/v1/messages` refuses `output_format`, the earlier name of `output_config.format`, with 400. It was ignored, and
+  nothing held the answer to the schema.
 
 ## [0.1.0] - 2026-12-22
 

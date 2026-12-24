@@ -897,10 +897,14 @@ async fn the_sampling_and_the_stop_sequences_reach_the_engine() {
     assert!(invalid(&rig, PATH, &message(with(&fields, json!({"temperature": 3})))).await.contains("temperature"));
     // Nothing to connect to is nothing to refuse.
     answer(&rig, with(&fields, json!({"mcp_servers": []}))).await;
+    // As the first versions of this API's structured outputs had it: nobody would hold the answer to it.
+    let lenient = scripted(server_config());
+    let early = json!({"output_format": {"type": "json_schema", "schema": {"type": "object"}}});
+    let (status, _, says) = refusal(&lenient, PATH, &message(with(&fields, early))).await;
+    assert!(status == 400 && says.contains("`output_format`") && says.contains("`output_config.format`"), "{status}: {says}");
     // A field that nobody knows is one that a server which looks at every field refuses.
     let says = invalid(&rig, PATH, &message(with(&fields, json!({"speed": "fast"})))).await;
     assert!(says.contains("speed"), "{says}");
-    let lenient = scripted(server_config());
     answer(&lenient, with(&fields, json!({"speed": "fast", "service_tier": "auto", "context_management": {}}))).await;
 }
 

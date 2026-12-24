@@ -202,6 +202,8 @@ impl Fields {
         let form = unknown.find_map(|(name, value)| match name.as_str() {
             "response_format" => is_json(value).then_some("response_format"),
             "text" => value.get("format").is_some_and(is_json).then_some("text.format"),
+            // As Anthropic's API had it before `output_config.format`.
+            "output_format" => is_json(value).then_some("output_format"),
             // As vLLM, SGLang and llama.cpp have it.
             "guided_json" | "guided_regex" | "guided_choice" | "guided_grammar" | "structured_outputs" | "regex" | "ebnf" | "grammar" | "json_schema" => {
                 (!value.is_null()).then_some(name.as_str())
@@ -286,7 +288,8 @@ pub(crate) fn is_json(format: &Value) -> bool {
 
 /// The refusal of a field that asks for an answer of a certain form, in an endpoint that holds none to one.
 pub(crate) fn no_such_form(name: &str) -> ApiError {
-    let message = format!("this endpoint has no `{name}`: a chat has `response_format`, and a response has `text.format`");
+    let message =
+        format!("this endpoint has no `{name}`: a chat has `response_format`, a response has `text.format`, and a message has `output_config.format`");
     ApiError::unsupported_parameter(name, message)
 }
 

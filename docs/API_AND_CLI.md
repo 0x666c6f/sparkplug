@@ -1200,7 +1200,7 @@ headers are ignored.
 `document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server
 tool, the MCP blocks, a `text` with `citations`, and block types the server does not know. Tools with another `type` than
 `custom` (`web_search_…`, `bash_…`, `text_editor_…`, `code_execution_…`, `computer_…`): the server has none of Anthropic's.
-`mcp_servers`, `container`, `thread`, and OpenAI's `stop`. Other fields it does not know (`context_management`,
+`mcp_servers`, `container`, `thread`, OpenAI's `stop`, and `output_format`, which is `output_config.format` now. Other fields it does not know (`context_management`,
 `service_tier`) are ignored; at the top of a request `--strict-requests` refuses them, and with
 them Claude Code.
 
