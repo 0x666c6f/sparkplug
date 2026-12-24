@@ -211,11 +211,18 @@ fn sort_tool_results(results: &mut [Agg], latest_call_ids: &[String]) {
 /// Python's `re.match(r"^[a-zA-Z0-9_-]{1,64}$", name)`. `$` also matches before one final line
 /// feed, so `"f\n"` is a valid name for the reference, and therefore here.
 pub(super) fn valid_name(name: &str) -> bool {
+    name_of_up_to(64, name)
+}
+
+fn name_of_up_to(longest: usize, name: &str) -> bool {
     let core = name.strip_suffix('\n').unwrap_or(name);
-    (1..=64).contains(&core.len()) && core.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    (1..=longest).contains(&core.len()) && core.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 const NAME_RULE: &str = "Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.";
+/// The same with the longest name that a tool of a server's client can have. Anthropic's Messages and OpenAI's Responses
+/// allow 128 characters, and the name of an MCP server in front of that of its tool is soon longer than 64.
+const LONG_NAME_RULE: &str = "Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 128.";
 const ID_RULE: &str = "Tool call id must be a non-empty string other than 'null' for tokenizer version 13 or newer.";
 
 /// `validate_messages`: the structure of the conversation first, then each message.
@@ -318,13 +325,15 @@ fn structure(messages: &[Agg]) -> Result<()> {
 }
 
 /// `_validate_tools`: for each tool, the schema of its parameters, then its name.
-pub(super) fn validate_tools(tools: &[Tool]) -> Result<()> {
+/// `own_answers`: see [`super::MistralV15::own_answers`].
+pub(super) fn validate_tools(tools: &[Tool], own_answers: bool) -> Result<()> {
+    let (longest, rule) = if own_answers { (128, LONG_NAME_RULE) } else { (64, NAME_RULE) };
     for tool in tools {
         if let Err(fault) = schema::check(&tool.parameters) {
             return fail(ErrorKind::InvalidToolSchema, format!("Invalid tool schema: must be a valid Draft 7 JSON Schema. {fault}"));
         }
-        if !valid_name(&tool.name) {
-            return fail(ErrorKind::InvalidTool, NAME_RULE);
+        if !name_of_up_to(longest, &tool.name) {
+            return fail(ErrorKind::InvalidTool, rule);
         }
     }
     Ok(())
@@ -406,6 +415,17 @@ mod tests {
             assert!(!valid_name(bad), "{bad:?}");
         }
         assert!(!valid_name(&"n".repeat(65)));
+    }
+
+    #[test]
+    fn a_tool_of_the_server_may_have_a_name_twice_as_long_as_the_references() {
+        let tool =
+            |length: usize| Tool { name: "n".repeat(length), description: String::new(), parameters: Value::Object(vec![]), strict: false, deferred: false };
+        let verdicts = |length: usize| [false, true].map(|own_answers| validate_tools(&[tool(length)], own_answers).map_err(|e| e.kind));
+        assert_eq!(verdicts(64), [Ok(()), Ok(())]);
+        assert_eq!(verdicts(65), [Err(ErrorKind::InvalidTool), Ok(())]);
+        assert_eq!(verdicts(128), [Err(ErrorKind::InvalidTool), Ok(())]);
+        assert_eq!(verdicts(129), [Err(ErrorKind::InvalidTool); 2]);
     }
 
     #[test]

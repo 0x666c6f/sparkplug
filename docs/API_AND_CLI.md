@@ -751,6 +751,8 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
   cut while reasoning, sent back without its `reasoning`) is an empty turn, `</s>` alone; the function of
   a call may have any name that is not blank; arguments nested deeper than 256 levels are rendered like
   arguments that are not JSON, as one JSON string.
+- The name of a tool may have 128 characters, as at Anthropic and in OpenAI's Responses API; `mistral_common` refuses more
+  than 64.
 
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every

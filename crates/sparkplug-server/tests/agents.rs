@@ -151,6 +151,32 @@ async fn claude_code_finds_a_tool_and_the_prompt_goes_on_from_where_it_was() {
     assert_eq!(refused(&rig, MESSAGES, &all).await, "at least one tool must have defer_loading=false: all tools cannot be deferred");
 }
 
+/// The name of an MCP server comes before that of its tool.
+#[tokio::test]
+async fn a_tool_of_an_mcp_server_can_have_a_long_name() {
+    let rig = rig();
+    let (longest, longer) = (format!("mcp__play__{}", "n".repeat(117)), format!("mcp__play__{}", "n".repeat(118)));
+    assert_eq!(longest.len(), 128);
+    let rule = "Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 128.";
+
+    let question = json!([{"role": "user", "content": "q"}]);
+    rig.say(&[&["[TOOL_CALLS]", &longest, "[ARGS]", "{\"query\": \"x\"}", "</s>"]]);
+    let (status, stream) = send(&rig, MESSAGES, &claude_code(question.clone(), json!([claude_tool(&longest, json!({}))]))).await;
+    assert!(status == StatusCode::OK && stream.contains(&format!("\"name\":\"{longest}\"")), "{stream}");
+    let says = refused(&rig, MESSAGES, &claude_code(question.clone(), json!([claude_tool(&longer, json!({}))]))).await;
+    assert!(says.contains(rule), "{says}");
+
+    let space =
+        |name: &str| json!([{"type": "namespace", "name": "mcp__play", "description": "Tools in the mcp__play namespace.", "tools": [codex_tool(name)]}]);
+    rig.say(&[&["[TOOL_CALLS]", &longest, "[ARGS]", "{\"query\": \"x\"}", "</s>"]]);
+    let (status, stream) = send(&rig, RESPONSES, &codex(question.clone(), space(&longest[11..]))).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let item = &assembled_items(&response_events(&stream))[0];
+    assert_eq!((&item["namespace"], &item["name"]), (&json!("mcp__play"), &json!(longest[11..])));
+    let says = refused(&rig, RESPONSES, &codex(question, space(&longer[11..]))).await;
+    assert!(says.contains(rule), "{says}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Codex CLI.
 // ---------------------------------------------------------------------------------------------

@@ -244,8 +244,8 @@ pub struct MistralV15 {
     /// sparkplug's extension (API_AND_CLI.md §6.4): what the server answered is taken back as
     /// history, whatever the client kept of it. An assistant message with neither content nor tool
     /// calls is an empty turn, the name of a call may be anything but blank, and arguments nested
-    /// too deeply to be read are rendered as text, like arguments that are not JSON.
-    /// `mistral_common` refuses all three.
+    /// too deeply to be read are rendered as text, like arguments that are not JSON. And the name of a
+    /// tool may have up to 128 characters. `mistral_common` refuses all four.
     pub own_answers: bool,
 }
 
@@ -296,7 +296,7 @@ impl MistralV15 {
         let messages = normalize::aggregate(&request.messages, self.own_answers)?;
         let settings = self.settings_json(request)?;
         normalize::validate(&messages, self.own_answers)?;
-        normalize::validate_tools(declared)?;
+        normalize::validate_tools(declared, self.own_answers)?;
 
         let first_user = messages.iter().position(|m| matches!(m, Agg::User { .. }));
         let mut out = Rendered::default();
