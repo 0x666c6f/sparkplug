@@ -62,7 +62,7 @@ fn a_request_without_pages_waits_and_keeps_its_turn() {
     let waits = [e.submit(ask(prompts[1].clone(), 3)).unwrap(), e.submit(ask(prompts[2].clone(), 3)).unwrap()];
     gate.release();
     until(&e, "the second request finds no pages", |s| s.waited_for_pages == 1);
-    until(&e, "both are admitted", |s| s.active == 3);
+    until(&e, "both wait for a slot", |s| (s.active, s.queued) == (1, 2));
     for _ in 0..5 {
         gate.wait_paused();
         gate.release();
@@ -84,6 +84,43 @@ fn a_request_without_pages_waits_and_keeps_its_turn() {
     assert_eq!((s.waited_for_pages, s.ended_for_pages, s.failed, s.out_of_memory), (1, 0, 0, 0));
     assert!(s.kv_pages.evicted > 0, "the first conversation went for the second: {:?}", s.kv_pages);
     settled(&e);
+}
+
+/// For whoever looks at the engine, a request that waits for pages is in the queue: it counts there, and its wait is not
+/// one for its prompt.
+#[test]
+fn the_wait_for_pages_is_a_wait_in_the_queue() {
+    const PAUSE: Duration = Duration::from_millis(200);
+    let (_opens, gate, e) = paged(5, 4);
+    let runs = e.submit(ask(text(1, 300), 40)).unwrap();
+    gate.wait_paused();
+    let waits = [e.submit(ask(text(2, 300), 3)).unwrap(), e.submit(ask(text(3, 10), 3)).unwrap(), e.submit(ask(text(4, 10), 3)).unwrap()];
+    gate.release();
+    until(&e, "the second request finds no pages", |s| s.waited_for_pages == 1);
+    gate.wait_paused();
+    let counts = |s: EngineStats| (s.active, s.queued);
+    assert_eq!(counts(e.stats()), (1, 3));
+    std::thread::sleep(PAUSE);
+    // One leaves without ever having had a slot.
+    let [second, third, leaves] = waits;
+    leaves.cancel();
+    gate.release();
+    let left = timings(&leaves.collect_blocking());
+    gate.wait_paused();
+    assert_eq!(counts(e.stats()), (1, 2));
+    let ids = [&runs, &second, &third].map(|g| g.id.0);
+    gate.open();
+    runs.collect_blocking();
+    for t in [timings(&second.collect_blocking()), timings(&third.collect_blocking()), left] {
+        assert!(t.queue_wait >= PAUSE, "{t:?}");
+    }
+    let mut spans = vec![];
+    e.telemetry().ring.read_from(&mut 0, &mut spans);
+    let queued = ids
+        .map(|id| spans.iter().filter(|s| s.request == id && s.kind == SpanKind::QueueWait).map(|s| s.dur_us >= PAUSE.as_micros() as u64).collect::<Vec<_>>());
+    assert_eq!(queued, [vec![false], vec![true], vec![true]], "one span each");
+    settled(&e);
+    assert_eq!(counts(e.stats()), (0, 0));
 }
 
 /// A client that leaves takes its turn with it.

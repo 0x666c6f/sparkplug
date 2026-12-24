@@ -652,6 +652,9 @@ All notable changes to this project are documented in this file. The format is b
   `--vision-cache-budget`. Now the encoder reads only those whose rows are not kept.
 - With `--kv-pool`, `--queue-timeout` also holds for a request that waits for room in the pool. The engine had taken it out
   of the queue by then, so it was never told and waited for as long as its client did.
+- With `--kv-pool`, a request that waits for room in the pool counts as one in the queue: in `/healthz`, in `queue_depth` and
+  `queue_wait_seconds` of `/metrics`, and on the live page. It counted as active, its wait was taken for the time its
+  prompt took, and the live page never named the pool as the reason of a queue.
 
 ## [0.1.0] - 2026-12-22
 

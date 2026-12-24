@@ -59,6 +59,8 @@ pub(super) struct Wait {
     shares: SmallVec<[Shares; 4]>,
     /// It has asked for a slot once, and there were too few free pages.
     short: bool,
+    /// It waits for nobody's pages any more, and its time in the queue is on record.
+    begun: bool,
     /// Where the request could start now.
     cached: Position,
 }
@@ -129,7 +131,7 @@ impl Runner {
         // committed. So nothing comes after it: each step emits one token.
         let (mtp_k, host_k) = if more_stops.is_empty() { (mtp_k, host_k) } else { (0, 0) };
         let room = ROOM.min(q.req.max_new_tokens as usize);
-        let a = Active {
+        let mut a = Active {
             sampler,
             screened: in_graph && self.screen,
             speculates: mtp_k > 0,
@@ -157,9 +159,21 @@ impl Runner {
         };
         a.state(sh, RequestState::Admitted);
         sh.stat(|s| s.admitted += 1);
-        let mode = a.mode(self.lossy);
-        sh.tel.span(SpanKind::QueueWait, mode, a.q.id.0, 0, a.q.enqueued, a.timings.queue_wait, [a.q.req.prompt.len() as u64, 0, 0, 0]);
+        if !self.paged {
+            self.begin(sh, &mut a, t_admit);
+        }
         a
+    }
+
+    /// The wait in the queue is over at `at`, and goes on record. In a pool that the slots share it lasts for as long as there
+    /// are no pages for the request, or for one before it. If that comes only after a wait for a prefix that another one
+    /// reads, the time goes on record again, whole.
+    pub(super) fn begin(&self, sh: &Shared, a: &mut Active, at: Instant) {
+        if std::mem::replace(&mut a.wait.begun, true) {
+            return;
+        }
+        (a.t_admit, a.timings.queue_wait) = (at, at - a.q.enqueued);
+        sh.tel.span(SpanKind::QueueWait, a.mode(self.lossy), a.q.id.0, 0, a.q.enqueued, a.timings.queue_wait, [a.q.req.prompt.len() as u64, 0, 0, 0]);
     }
 
     /// Finds the prompts still being read that the last request of `active` shares a prefix with. A
@@ -219,10 +233,12 @@ impl Runner {
             a.wait.refresh(ahead);
             held_up |= self.pageless == Some(a.q.id);
             if held_up {
+                a.wait.begun = false;
                 short.push(a.q.id);
                 continue;
             }
             if a.wait.reader(ahead).is_some() {
+                self.begin(sh, a, Instant::now());
                 continue;
             }
             match self.restore(sh, a, others_run) {
@@ -281,6 +297,7 @@ impl Runner {
         let lease = match lease {
             Err(StateError::NoPages { .. }) if others_run => {
                 self.pageless = Some(a.q.id);
+                a.wait.begun = false;
                 if !std::mem::replace(&mut a.wait.short, true) {
                     sh.stat(|s| s.waited_for_pages += 1);
                 }
@@ -319,6 +336,7 @@ impl Runner {
             s.prompt_tokens += l;
             s.cached_tokens += restored;
         });
+        self.begin(sh, a, t);
         let dur = t.elapsed();
         a.tr.restore_us = dur.as_micros() as u64;
         sh.tel.span(SpanKind::Restore, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [restored, a.tr.shared_prefix, l, note.pack()]);

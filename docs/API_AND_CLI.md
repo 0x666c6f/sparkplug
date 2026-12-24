@@ -1055,11 +1055,11 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
 | `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`) | `cancelled`: the client went away, or a shutdown ended the request. `rejected`: the server refused it, before it began (`queue_full`, `queue_timeout`, `memory_full`, or it came during a shutdown) or after (no memory, or no token for what it is held to) |
 | `streams_stalled_total` | counter | | streams broken off because the client did not read them (§6.3) |
-| `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included |
-| `active_requests` | gauge | | requests between admission and finish |
+| `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included, and with `--kv-pool` those that wait for room in the pool |
+| `active_requests` | gauge | | requests between admission and finish, but for those that wait for room in the pool |
 | `max_concurrency` | gauge | | configured `--max-concurrency` |
 | `batch_size` | histogram | | decoding slots per engine tick; buckets 1, 2, 4, 8, 16 |
-| `queue_wait_seconds` | histogram | | |
+| `queue_wait_seconds` | histogram | | from submit to admission; with `--kv-pool` the wait for room in the pool is part of it |
 | `restore_seconds` | histogram | | prefix-cache lookup and restore |
 | `prefill_chunk_seconds`, `prefill_seconds` | histogram | | one prefill pass; all passes of a request |
 | `requests_by_mode_total` | counter | `mode` (`lossless_k0`, `speculative`, `lossy`) | |

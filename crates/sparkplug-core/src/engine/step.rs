@@ -1488,13 +1488,15 @@ impl Runner {
                 s.completed += 1;
             }
         });
-        sh.fifo.give_back();
+        sh.fifo.give_back(a.q.id);
         a.state(sh, RequestState::Done(done));
         let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
     }
 
     /// Takes back what a request was lent: its place in control memory, its drafter and its slot.
     fn vacate(&mut self, sh: &Shared, a: &mut Active, outcome: Outcome) {
+        // Of one that ends without a slot all of it was a wait for one.
+        self.begin(sh, a, Instant::now());
         self.displace(a.q.id);
         self.drafters.extend(a.drafting.host.take());
         if let Some(lease) = a.lease.take() {
@@ -1557,7 +1559,7 @@ impl Runner {
             s.failed += 1;
             s.refused += refused as u64;
         });
-        sh.fifo.give_back();
+        sh.fifo.give_back(a.q.id);
         a.state(sh, RequestState::Done(done));
         let _ = a.send(Event::Failed(e.clone()));
     }
