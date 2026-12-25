@@ -331,6 +331,14 @@ cannot fail for want of a page in its middle.
    back-pressure of ADR-003, and `wake` (`admit.rs:184`) tries again when a request ends. Admitting a smaller
    request past it would starve long prompts.
 
+With `EngineConfig::retry_shared_pages` (off by default), the head can also try again after
+a committed prefill pass. A short extension of a cached prefix can finish a page that the
+waiting prompt can inherit, even if it saved too few rows to wait for the reader in the
+first place. The engine checks that a longer prefix really can be restored and covers
+another whole page. It requires the initial reservations of the head and all live leases
+to cover their last possible writes, including draft windows. A failed retry keeps the
+same queue position and wait time. Decode steps alone never trigger this check.
+
 **A prompt that the pool could never hold**, even empty, is refused before it is queued, as `TooLong` is today
 (`engine/mod.rs:512`).
 

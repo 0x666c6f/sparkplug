@@ -291,6 +291,11 @@ pub trait StatePool: Send {
     fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         self.acquire_for(prompt, policy, true, sink)
     }
+    /// Positions guaranteed by the initial lease for a prompt of this length, including the prompt.
+    /// Zero if the pool makes no such guarantee.
+    fn initial_positions(&self, _prompt: Position) -> Position {
+        0
+    }
     /// Where [`StatePool::acquire_for`] would resume `prompt` from what the pool keeps besides its slots — a RAM
     /// tier, an SSD — if that is further than `at`, where a slot has it. What the slots have,
     /// [`StatePool::history`], [`StatePool::drafted`] and [`StatePool::checkpoints`] tell.
@@ -1827,6 +1832,10 @@ impl StatePool for HostStatePool {
             self.enforce_retention(slot);
         }
         Ok(lease)
+    }
+
+    fn initial_positions(&self, prompt: Position) -> Position {
+        (self.pages_to_start(prompt) as Position * PAGE).min(self.cfg.capacity_tokens)
     }
 
     fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {

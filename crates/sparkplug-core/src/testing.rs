@@ -864,6 +864,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     ) -> Result<SlotLease, StateError> {
         self.inner.lock().unwrap().acquire_with(prompt, policy, drafts, fork_parent, sink)
     }
+    fn initial_positions(&self, prompt: Position) -> Position {
+        self.inner.lock().unwrap().initial_positions(prompt)
+    }
     fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
         self.inner.lock().unwrap().beyond_slots(prompt, at, drafts)
     }

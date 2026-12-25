@@ -81,8 +81,8 @@ pub(super) struct Runner {
     pub(super) taken: Vec<bool>,
     /// Whether the slots share a pool of KV pages.
     pub(super) paged: bool,
-    /// The request whose turn it is, if there were too few free pages for it to begin. Until another request ends
-    /// there are no more.
+    /// The request whose turn it is, if there were too few free pages for it to begin.
+    /// A departure or a newly shareable page can let it try again.
     pub(super) pageless: Option<RequestId>,
     pub(super) lossy: bool,
     /// The runtime profile this engine runs (ADR-011): fixed for its life, on every request record.
@@ -952,6 +952,9 @@ impl Runner {
         let encoded = self.encode_pictures(sh, active)?;
         // A stream waits for one of the two, never for both.
         let read = !(encoded && active.iter().any(|a| a.phase == Phase::Decode)) && self.read_prompts(sh, active)?;
+        if read && self.cfg.retry_shared_pages && self.cut.is_none() {
+            self.retry_shared_pages(active);
+        }
         // Who waited for a prefix that was read in this round has a slot now, and may decode at once.
         self.wake(sh, active)?;
         let stepped = self.step_streams(sh, active)?;

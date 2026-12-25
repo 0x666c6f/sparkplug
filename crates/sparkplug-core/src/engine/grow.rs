@@ -29,7 +29,7 @@ pub(super) fn starved(e: StateError) -> EngineError {
 impl Runner {
     /// The positions that the next step of a request at `position` may write: its window, and the rows of the
     /// passes that draft for the window after it (`Runner::room_to_speculate`).
-    fn reach(&self, position: Position) -> Position {
+    pub(super) fn reach(&self, position: Position) -> Position {
         (position + 2 * self.k_max.max(self.host_k_max) as Position + 3).min(self.capacity)
     }
 
