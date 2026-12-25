@@ -705,6 +705,11 @@ All notable changes to this project are documented in this file. The format is b
   conversation that waits ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.1).
 - `prefix_cache_read_tokens_total` counted a prompt that had been evicted as `unknown` once another one had taken the entry of
   a single block of it, which a long prompt has hundreds of. Now any later block that is still known tells what was lost.
+- With more conversations than slots, a conversation no longer loses the checkpoint its next turn resumes from while others
+  still have some to spare. When `--checkpoint-budget` was used up, the conversation used longest ago gave up all but its
+  last two checkpoints before the next one gave up its first anchor. So with `--kv-pool`, which keeps conversations beyond
+  their slots, agents read long prompts again whose rows were still there. Now the older checkpoints of all conversations go
+  first. An edit far back in a conversation may be read again from a point further back than before.
 
 ## [0.1.0] - 2026-12-22
 

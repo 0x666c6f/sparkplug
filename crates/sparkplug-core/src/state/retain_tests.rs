@@ -63,6 +63,13 @@ impl Rig {
         Rig { b, p, clock }
     }
 
+    /// The same with one pool of `positions` for all slots, where a conversation outlives its slot (ADR-017).
+    fn shared(cfg: PoolConfig, positions: u64) -> Rig {
+        let mut b = ReferenceBackend::new();
+        let p = HostStatePool::shared(geom(), cfg, KvPoolConfig::of(positions), &mut b).unwrap();
+        Rig { b, p, clock: Arc::new(AtomicU64::new(0)) }
+    }
+
     /// With anchor checkpoints every `interval` tokens.
     fn anchors(mut self, interval: u32) -> Rig {
         self.p = self.p.with_policy(interval, DEFAULT_FORK_THRESHOLD);
@@ -376,13 +383,13 @@ fn a_sub_agent_that_shares_the_instructions_does_not_rewind_the_conversation_tha
     }
 }
 
-/// The checkpoints that a kept conversation goes on from outlast all of the others'. What it has beyond them goes when it
-/// is its turn by use, as without a hint.
+/// What a kept conversation goes on from outlasts what others go on from. What it has beyond that goes when it is its turn by
+/// use, as without a hint.
 #[test]
 fn a_hint_keeps_the_checkpoints_that_the_next_turn_needs_and_no_others() {
     for kept in [false, true] {
         // Room for two long conversations and no third.
-        let cfg = PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 13 * RB, turn_keep: 8 };
+        let cfg = PoolConfig { slots: 4, capacity_tokens: 4_096, checkpoint_budget: 13 * RB, turn_keep: 8 };
         let mut r = Rig::of(cfg, RetentionLimits::default(), 0).anchors(256);
         let hinted = if kept { hint(HIGH, 600) } else { NONE };
         let at = |r: &Rig, slot: SlotId| r.p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
@@ -391,20 +398,63 @@ fn a_hint_keeps_the_checkpoints_that_the_next_turn_needs_and_no_others() {
         let a = r.turn(&main, &seq(101, 200), &hinted).slot;
         let b = r.turn(&other, &seq(102, 200), &NONE).slot;
         assert_eq!((at(&r, a), at(&r, b)), (vec![256, 512, 768, 1_024, 1_088, 1_216, 1_280], vec![256, 512, 640, 768, 832, 896]), "the budget is used up");
-        // A third conversation needs records, one after the other.
-        let (third, _) = r.open(&seq(3, 1_600), &NONE);
-        assert_eq!(at(&r, third.slot), [256, 512, 768, 1_024, 1_280, 1_536, 1_600]);
+        // A third conversation needs records, one after the other: the three that the first can spare and the one of the
+        // second, and then its own. The hint changes nothing in this.
+        let c = r.turn(&seq(3, 1_600), &seq(103, 10), &NONE).slot;
+        assert_eq!((at(&r, a), at(&r, b)), (vec![1_024, 1_088, 1_216, 1_280], vec![512, 640, 768, 832, 896]));
+        assert_eq!(at(&r, c), [512, 1_024, 1_536, 1_600]);
+        // The fourth finds one to spare, and needs three more: they come from those that give way first.
+        let d = r.turn(&seq(4, 1_600), &seq(104, 10), &NONE).slot;
+        assert_eq!((at(&r, c), at(&r, d)), (vec![1_024, 1_536, 1_600], vec![1_024, 1_280, 1_536, 1_600]));
         if kept {
-            // The three that the conversation can spare, and then what the other one has, though it was used later.
             assert_eq!((at(&r, a), at(&r, b)), (vec![1_024, 1_088, 1_216, 1_280], vec![832, 896]));
         } else {
             assert_eq!((at(&r, a), at(&r, b)), (vec![1_216, 1_280], vec![512, 768, 832, 896]));
         }
-        r.close(third, &seq(3, 1_600), &seq(103, 10));
         // The next turn, with an answer other than the slot has.
         let ran = r.turn(&[main, seq(9, 300)].concat(), &seq(10, 5), &hinted);
         assert_eq!(ran.restored, if kept { 1_088 } else { 0 });
     }
+}
+
+/// Eight conversations take turns, on eight slots or on three with a shared pool of pages, where each outlives its slot. The
+/// budget has room for what all of them go on from and for some of their anchors. So every one goes on from the end of its last
+/// prompt: a conversation loses its place to nobody's anchors.
+#[test]
+fn no_conversation_loses_its_place_to_the_anchors_of_another() {
+    let cfg = |slots| PoolConfig { slots, capacity_tokens: 4_096, checkpoint_budget: 48 * RB, turn_keep: 8 };
+    for mut r in [Rig::of(cfg(8), RetentionLimits::default(), 0), Rig::shared(cfg(3), 65_536)].map(|r| r.anchors(128)) {
+        let mut talks: Vec<Vec<u32>> = (1..=8).map(|id| seq(id, 1_500)).collect();
+        for turn in 0..4 {
+            for (i, prompt) in talks.iter_mut().enumerate() {
+                let id = 100 + 10 * turn + i as u32;
+                // The next prompt has not the answer the slot has, so both tails are of no use to it.
+                let ran = r.turn(prompt, &seq(id, 200), &NONE);
+                assert_eq!(ran.restored, if turn == 0 { 0 } else { floor64(ran.prompt - 100) }, "conversation {i}, turn {turn}");
+                prompt.extend(seq(id + 500, 100));
+            }
+        }
+        let st = r.p.stats();
+        assert!(st.checkpoints_evicted > 0 && st.anchor_checkpoints > 0, "{st:?}");
+    }
+}
+
+/// What a `low` priority has goes whole before anybody else gives up an anchor, and a request of that priority has what it
+/// needs all the same while it runs.
+#[test]
+fn a_low_priority_gives_up_its_place_before_others_give_up_anchors() {
+    let cfg = PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 15 * RB, turn_keep: 8 };
+    let mut r = Rig::of(cfg, RetentionLimits::default(), 0).anchors(256);
+    let at = |r: &Rig, slot: SlotId| r.p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
+    let other = r.turn(&seq(1, 1_100), &seq(101, 200), &NONE).slot;
+    let low = r.turn(&seq(2, 700), &seq(102, 200), &hint(LOW, 600)).slot;
+    let (whole, had) = (at(&r, other), at(&r, low));
+    assert_eq!((whole.len(), had), (7, vec![256, 512, 640, 768, 832, 896]));
+    // The third conversation needs seven records. Two are free, the low one gives four, and only then comes an anchor of the other.
+    let (third, _) = r.open(&seq(3, 1_600), &hint(LOW, 600));
+    assert_eq!((at(&r, other), at(&r, low)), ([&whole[1..]].concat(), vec![832, 896]));
+    assert_eq!(at(&r, third.slot), [256, 512, 768, 1_024, 1_280, 1_536, 1_600]);
+    r.close(third, &seq(3, 1_600), &seq(103, 10));
 }
 
 /// One user with two agents that each wait for a sub-agent: the long conversations of the agents are kept by a hint, and

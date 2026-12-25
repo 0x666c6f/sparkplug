@@ -478,15 +478,15 @@ fn a_spill_whose_restore_points_were_evicted_meanwhile_starts_over_with_what_is_
     for _ in 0..2 {
         assert_eq!(e.unit(), Some(Duration::ZERO));
     }
-    // The other slot needs four records: the first one's anchors go, the finest spacing first.
+    // The other slot needs four records and finds one: three anchors go that the next turn of the first can do without.
     e.request(&stream(2, 300), &[]);
-    assert_eq!(held(&e), [256, 512, 576, 640]);
+    assert_eq!(held(&e), [512, 576, 640, 699]);
     e.idle();
     assert_eq!((e.ssd().aborted_spills, e.ssd().unsaved_slots), (1, 0));
     let mut at: Vec<Position> =
         e.cache().entries().iter().filter(|r| r.kind == Kind::Checkpoint && e.paths[&r.key].0[0] == 100_000).map(|r| r.position).collect();
     at.sort_unstable();
-    assert_eq!(at, [256, 512, 640], "576 was only on the way");
+    assert_eq!(at, [512, 640, 699], "576 was only on the way");
 }
 
 #[test]

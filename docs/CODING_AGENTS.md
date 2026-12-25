@@ -17,6 +17,10 @@ sparkplug serve /models/nemochonk-nano.splug --port 18001 --api-key local-key
 
 The context is 131,072 tokens unless `--max-context` says otherwise. The settings below tell each client the same number.
 
+With sub-agents, or with several clients at a time, there are soon more conversations than the server's eight slots. Add
+`--kv-pool 1048576` then: it takes no more memory, and a conversation that waits stays, whoever gets its slot
+([API_AND_CLI.md](API_AND_CLI.md) §6.1).
+
 ## Claude Code
 
 ```bash
