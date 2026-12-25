@@ -281,6 +281,8 @@ All notable changes to this project are documented in this file. The format is b
   completes a page it can inherit. It is off by default and requires room for each full answer.
 - `/v1/messages` reports how many output tokens went to thinking when the request includes
   `thinking-token-count-2026-05-13` in `anthropic-beta`.
+- NemoChonk-Nano can use the effort Pi selects for each turn on `/v1/messages` and `/v1/messages/count_tokens`.
+  This requires adaptive thinking, the per-message effort beta and `x-sparkplug-turn-effort: true`. It is off by default.
 
 ### Changed
 

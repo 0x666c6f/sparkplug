@@ -357,13 +357,10 @@
             "$ref": "#/components/parameters/anthropic-version"
           },
           {
-            "name": "anthropic-beta",
-            "in": "header",
-            "schema": {
-              "type": "string"
-            },
-            "example": "thinking-token-count-2026-05-13",
-            "description": "Include `thinking-token-count-2026-05-13` for the thinking count in the final usage. Accepts comma-separated names and repeated headers."
+            "$ref": "#/components/parameters/anthropic-beta"
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-turn-effort"
           },
           {
             "$ref": "#/components/parameters/traceparent"
@@ -477,6 +474,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/anthropic-version"
+          },
+          {
+            "$ref": "#/components/parameters/anthropic-beta"
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-turn-effort"
           }
         ],
         "requestBody": {
@@ -1013,6 +1016,25 @@
         },
         "example": "2023-06-01",
         "description": "The version of the API. The server answers both in the same way."
+      },
+      "anthropic-beta": {
+        "name": "anthropic-beta",
+        "in": "header",
+        "schema": {
+          "type": "string"
+        },
+        "example": "mid-conversation-output-config-2026-07-01",
+        "description": "Comma-separated beta names, also accepted in repeated headers. Include `thinking-token-count-2026-05-13` on Messages to request the thinking count in final usage. Per-turn effort requires `mid-conversation-output-config-2026-07-01` and `x-sparkplug-turn-effort: true`."
+      },
+      "x-sparkplug-turn-effort": {
+        "name": "x-sparkplug-turn-effort",
+        "in": "header",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        },
+        "description": "With adaptive thinking and the per-message effort beta, use effort-only system messages on NemoChonk-Nano. This can change the answer and reduce prompt cache reuse.",
+        "x-sparkplug-extension": true
       }
     },
     "responses": {
@@ -6246,6 +6268,29 @@
                 }
               }
             ]
+          },
+          "output_config": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "effort"
+            ],
+            "properties": {
+              "effort": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "description": "Only read with per-turn effort enabled. Requires an empty content array. Applies immediately after new user input, otherwise from the next new user input. Tool results alone do not start a turn."
           }
         },
         "description": "An instruction in the middle of the conversation. It is not the first message: that one is `system` of the request."

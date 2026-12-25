@@ -60,6 +60,12 @@ fn beta(headers: &HeaderMap, name: &str) -> bool {
     headers.get_all("anthropic-beta").iter().filter_map(|h| h.to_str().ok()).any(|list| list.split(',').any(|item| item.trim() == name))
 }
 
+/// Changing effort can change the answer. Require a single explicit opt-in as well as the beta.
+fn turn_effort(headers: &HeaderMap) -> bool {
+    let mut flags = headers.get_all("x-sparkplug-turn-effort").iter();
+    flags.next().is_some_and(|v| v == "true") && flags.next().is_none() && beta(headers, "mid-conversation-output-config-2026-07-01")
+}
+
 /// The versions of the API that a request can name in `anthropic-version`. The server answers both in the same way:
 /// what the later one refuses in a request, it does not refuse (`temperature`, `top_p`, `top_k`), or refuses in both
 /// (documents, and citations on what the user says).
@@ -772,6 +778,17 @@ enum Effort {
 }
 
 impl Effort {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
     /// The nearest `reasoning_effort` that the model's chat format has: each of them knows others.
     fn of_a_chat(self, grammar: Option<Grammar>) -> &'static str {
         match (grammar, self) {
@@ -786,6 +803,47 @@ impl Effort {
             (Some(_), Effort::XHigh | Effort::Max) => "xhigh",
         }
     }
+}
+
+/// A user message consisting entirely of tool results continues the previous turn.
+fn fresh_input(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    match message.get("content") {
+        Some(Value::Str(text)) => !text.is_empty(),
+        Some(Value::Array(blocks)) => blocks.iter().any(|block| block.get("type").and_then(Value::as_str) != Some("tool_result")),
+        _ => false,
+    }
+}
+
+/// A change directly after fresh input applies to that turn. Else it waits for the next fresh input.
+/// Thus only changes up to and including the position just after the last such input can affect this reply.
+fn active_effort(messages: &mut Vec<Value>) -> Result<Option<Effort>, ApiError> {
+    let through = messages.iter().rposition(fresh_input).map_or(0, |i| i + 1);
+    let mut active = None;
+    let mut end = 0;
+    for (i, message) in messages.iter().enumerate() {
+        let Some(config) = member(message, "output_config") else {
+            end = i + 1;
+            continue;
+        };
+        let invalid = || ApiError::invalid_value("messages", format!("`messages[{i}].output_config` requires an empty system message with only an effort"));
+        if i == 0
+            || message.get("role").and_then(Value::as_str) != Some("system")
+            || !matches!(message.get("content"), Some(Value::Array(blocks)) if blocks.is_empty())
+            || !matches!(config.as_object(), Some([_]))
+        {
+            return Err(invalid());
+        }
+        let level = config.get("effort").and_then(Value::as_str).and_then(Effort::parse).ok_or_else(invalid)?;
+        if i <= through {
+            active = Some(level);
+        }
+    }
+    // A trailing marker must not turn an assistant prefix into a completed answer.
+    messages.truncate(end);
+    Ok(active)
 }
 
 /// How much to think: `thinking` and `output_config.effort`. `None`: the server's default
@@ -803,12 +861,7 @@ fn effort(body: &Fields, config: Option<&Part>, budget: Option<u32>) -> Result<O
         None => None,
         Some(config) => match config.string("effort")? {
             None => None,
-            Some("low") => Some(Effort::Low),
-            Some("medium") => Some(Effort::Medium),
-            Some("high") => Some(Effort::High),
-            Some("xhigh") => Some(Effort::XHigh),
-            Some("max") => Some(Effort::Max),
-            Some(_) => return Err(config.wrong("effort", "must be \"low\", \"medium\", \"high\", \"xhigh\" or \"max\"")),
+            Some(name) => Some(Effort::parse(name).ok_or_else(|| config.wrong("effort", r#"must be "low", "medium", "high", "xhigh" or "max""#))?),
         },
     };
     let Some(thinking) = section(body, "thinking")? else { return Ok(Some(Effort::Off)) };
@@ -938,7 +991,7 @@ impl Chat {
 }
 
 /// Reads all of a request that decides its prompt. `budget` is its `max_tokens`, if it has to have one.
-fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<Chat, ApiError> {
+fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>, per_turn: bool) -> Result<Chat, ApiError> {
     let mut history = History { pictures: limits.pictures.is_some(), ..History::default() };
     // The request's own, which is nowhere in it.
     let top = Part {
@@ -953,13 +1006,19 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
     if let Some(system) = body.take("system") {
         history.system(system)?;
     }
-    let messages = match body.take("messages") {
+    let mut messages = match body.take("messages") {
         Some(Value::Array(list)) if !list.is_empty() => list,
         Some(Value::Array(_)) => return Err(ApiError::invalid_value("messages", "`messages` must not be empty")),
         Some(other) => return Err(ApiError::invalid_value("messages", format!("`messages` must be an array, not {}", article(&other)))),
         None => return Err(ApiError::invalid_value("messages", "`messages` is required")),
     };
-    let (count, native) = (messages.len(), limits.grammar.is_some());
+    let native = limits.grammar.is_some();
+    let turn = if per_turn && !native && body.get("thinking").and_then(|v| v.get("type")).and_then(Value::as_str) == Some("adaptive") {
+        active_effort(&mut messages)?
+    } else {
+        None
+    };
+    let count = messages.len();
     for (i, message) in messages.into_iter().enumerate() {
         history.message(i, message, i + 1 == count, native)?;
     }
@@ -979,7 +1038,7 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
     let (choice, parallel) = tool_choice(body)?;
     fields.extend(choice.map(|choice| ("tool_choice", choice)));
     let (effort, format) = output_config(body, budget)?;
-    fields.extend(effort.map(|effort| ("reasoning_effort", string(effort.of_a_chat(limits.grammar)))));
+    fields.extend(turn.or(effort).map(|effort| ("reasoning_effort", string(effort.of_a_chat(limits.grammar)))));
     fields.extend(format.map(|format| ("response_format", format)));
     if native {
         fields.extend(body.take("chat_template_kwargs").map(|kwargs| ("chat_template_kwargs", kwargs)));
@@ -1202,7 +1261,7 @@ impl Shape for Messages {
 // From a request to its response.
 // ---------------------------------------------------------------------------------------------
 
-fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool) -> Result<Asked<Messages>, ApiError> {
+fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_turn: bool) -> Result<Asked<Messages>, ApiError> {
     let limits = s.limits();
     let mut body = Fields::read_with_schema(body)?;
     served(&body)?;
@@ -1211,7 +1270,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool) -> Resu
     common.stop = stop_sequences(&body)?;
     let user_id = metadata(&body)?;
     let named_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
-    let mut chat = chat(&mut body, Some(budget), &limits)?;
+    let mut chat = chat(&mut body, Some(budget), &limits, per_turn)?;
 
     let mut prompt = chat.conversation(&limits)?;
     let Chat { parallel, cache, .. } = chat;
@@ -1233,24 +1292,27 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool) -> Resu
 async fn messages(headers: HeaderMap, received: Received) -> Response {
     let sub_agent = headers.contains_key(AGENT_ID);
     let count_thinking = beta(&headers, "thinking-token-count-2026-05-13");
-    answer(received, move |s, body| ask(s, body, sub_agent, count_thinking)).await
+    let per_turn = turn_effort(&headers);
+    answer(received, move |s, body| ask(s, body, sub_agent, count_thinking, per_turn)).await
 }
 
 /// How many tokens the prompt of a request is: laid out and tokenised as `/v1/messages` does it, by the same code,
 /// and however long. The engine is not asked for anything.
-fn count(s: &AppState, body: &[u8]) -> Result<Json, ApiError> {
+fn count(s: &AppState, body: &[u8], per_turn: bool) -> Result<Json, ApiError> {
     let limits = s.limits();
     let mut body = Fields::read(body)?;
     served(&body)?;
     body.model(&limits)?.ok_or_else(|| ApiError::invalid_value("model", "`model` is required"))?;
     // A request for an answer may be sent here as it is.
     body.only(&limits, &[MESSAGE_FIELDS, COMMON_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
-    let mut prompt = chat(&mut body, None, &limits)?.conversation(&limits)?;
+    let mut prompt = chat(&mut body, None, &limits, per_turn)?.conversation(&limits)?;
     let tokens = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, u32::MAX).map_err(renamed)?.tokens;
     Ok(Json::object([("input_tokens", tokens.len().into())]))
 }
 
-async fn count_tokens(Received { s, conn, body }: Received) -> Response {
+async fn count_tokens(headers: HeaderMap, Received { s, conn, body }: Received) -> Response {
+    let per_turn = turn_effort(&headers);
+    let count = move |s: &AppState, body: &[u8]| count(s, body, per_turn);
     unless_left(conn.as_ref(), async { Ok(json_response(&read(&s, body, || Ok(()), count).await?)) }).await
 }
 
@@ -1271,7 +1333,7 @@ mod tests {
     /// The fields of the chat that a request becomes, written out.
     fn as_chat(body: &str) -> Result<String, String> {
         let served = vec!["m".to_owned()];
-        let chat = chat(&mut fields(body), Some(64_000), &limits(&served)).map_err(|e| e.message)?;
+        let chat = chat(&mut fields(body), Some(64_000), &limits(&served), false).map_err(|e| e.message)?;
         Ok(pyjson::dumps(&Value::Object(
             ["messages", "tools", "tool_choice", "reasoning_effort", "response_format"]
                 .iter()
@@ -1423,7 +1485,7 @@ mod tests {
     fn cache_control_is_read_wherever_it_stands() {
         let hints = |body: &str| {
             let served = vec!["m".to_owned()];
-            chat(&mut fields(body), None, &limits(&served)).map(|chat| chat.cache).map_err(|e| e.message)
+            chat(&mut fields(body), None, &limits(&served), false).map(|chat| chat.cache).map_err(|e| e.message)
         };
         let user = r#""messages": [{"role": "user", "content": "q"}]"#;
         assert_eq!(hints(&format!("{{{user}}}")), Ok(CacheControlHints::default()));
