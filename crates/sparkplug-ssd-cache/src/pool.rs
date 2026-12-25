@@ -1,7 +1,7 @@
 //! `SsdStatePool`: the prefix cache of an engine, continued on the SSD (ADR-008, "How the engine
 //! meets it").
 //!
-//! A decorator over any [`StatePool`]. It does two things, both on the engine thread:
+//! A decorator over a [`StatePool`] with flat KV arrays. It does two things, both on the engine thread:
 //!
 //! - **Restore**, inside `acquire`. The inner pool goes first. If the SSD prefix cache holds a
 //!   restore point at least `min_gain` tokens deeper, or the very end of the prompt, its KV strips and
@@ -104,7 +104,8 @@ pub fn this_build() -> Result<String, SsdCacheError> {
     Ok(digest.finalize().to_hex().to_string())
 }
 
-/// A state pool with an SSD prefix cache behind it.
+/// A state pool with an SSD prefix cache behind it. Its slots have KV arenas of their own: both constructors refuse a
+/// pool of shared pages (ADR-017).
 pub struct SsdStatePool<P> {
     inner: P,
     /// `None` on an architecture whose slots the SSD prefix cache cannot resume ([`no_use`]): every
@@ -126,6 +127,15 @@ fn no_use(g: &StateGeometry) -> Option<&'static str> {
 }
 
 impl<P: StatePool> SsdStatePool<P> {
+    /// All slots of a shared pool have the same array bases, and their page tables tell the rows apart. [`Staging`]
+    /// copies rows by position, so it would read and write those of another conversation.
+    fn require_flat(inner: &P) -> Result<(), SsdCacheError> {
+        if inner.stats().pages.total != 0 {
+            return Err(SsdCacheError::Config("the SSD prefix cache works on slots that have KV rows of their own, and these share a pool of pages".into()));
+        }
+        Ok(())
+    }
+
     /// Opens the namespace `ns` of the SSD prefix cache directory `dir` behind `inner`. An
     /// architecture whose slots it cannot resume ([`no_use`]) has no use for one: the directory is
     /// not touched, and there is no report.
@@ -135,6 +145,7 @@ impl<P: StatePool> SsdStatePool<P> {
             tracing::warn!("SSD prefix cache: not used, {why}");
             return Ok((SsdStatePool { inner, ssd: None }, None));
         }
+        Self::require_flat(&inner)?;
         let (cache, report) = SsdPrefixCache::open(dir, ns, cfg.clone())?;
         Ok((SsdStatePool::new(inner, cache, &cfg)?, Some(report)))
     }
@@ -149,6 +160,7 @@ impl<P: StatePool> SsdStatePool<P> {
             tracing::warn!("SSD prefix cache: not used, {why}");
             return Ok(SsdStatePool { inner, ssd: None });
         }
+        Self::require_flat(&inner)?;
         let strip_bytes = g.kv_layers as u64 * g.checkpoint_grid as u64 * (g.kv_row_bytes as u64 + g.index_key_bytes as u64);
         let layout = Layout { stride: g.checkpoint_grid, strip_bytes, checkpoint_bytes: g.recurrent_bytes };
         if layout != cache.layout() {
@@ -681,8 +693,9 @@ impl Ssd {
         let grid = self.geometry.checkpoint_grid as Position;
         let note = self.note(slot);
         note.view = view;
-        if outcome == Outcome::Faulted {
-            // What a fault left is not state. The inner pool drops it too.
+        if outcome == Outcome::Faulted || view.page_table != 0 {
+            // What a fault left is not state. The inner pool drops it too. And rows behind a page table are not where a
+            // spill would read them.
             note.settle();
         } else if note.policy == CachePolicy::UseAndStore {
             note.ended_at(note.len - note.len % grid);
@@ -726,6 +739,10 @@ impl Ssd {
             return;
         }
         let view = inner.slot_view(lease);
+        // Also behind a wrapper that has tables and no pages in its statistics.
+        if view.page_table != 0 {
+            return;
+        }
         let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
         let state = view.ring + entry as u64 * self.geometry.recurrent_bytes;
         let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state, start: 0, end: 0 };
