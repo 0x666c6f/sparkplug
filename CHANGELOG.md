@@ -264,6 +264,8 @@ All notable changes to this project are documented in this file. The format is b
   answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
   for requests to `/v1/messages` that do not turn `thinking` on. It is off by default (`ask`), since answers without
   reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
+- [Optional replica proxy](docs/OPS_DEPLOY.md#one-address-for-independent-replicas) for agent sessions. It
+  prefers the server that handled the conversation and skips unavailable or full servers before dispatch.
 
 ### Changed
 

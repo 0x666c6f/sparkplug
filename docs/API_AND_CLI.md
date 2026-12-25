@@ -646,6 +646,11 @@ case; one space and the exact key follow. A W3C `traceparent` header makes the r
 trace: `--otlp-endpoint` exports its spans there, and the request log (`trace_id`) and the flight record name
 it. A malformed `traceparent` counts as none, and so do two.
 
+The [optional replica proxy](OPS_DEPLOY.md#one-address-for-independent-replicas) accepts
+`X-Sparkplug-Session` as a conversation identifier on generation requests. It can also use an agent's
+session headers or `prompt_cache_key`. Direct `serve` ignores the proxy header. The proxy forwards full
+histories and never retries a generation after dispatch.
+
 The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), which a test holds against the server, and
 [SDK.md](SDK.md) shows how to use the server from Python.
 
