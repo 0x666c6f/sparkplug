@@ -159,13 +159,15 @@ fn names_a_call(start: &Start, max_calls: usize) -> bool {
 /// What the answer to a conversation is held to: the format it is asked for, the parameters of the
 /// strict tools the model is shown, and the names of all of them if one is strict or if `tool_choice` asks for a
 /// call. `None`: it may say anything. Whoever reads the answer reads the
-/// arguments of a strict tool by what they are held to: that goes into the `markup` of the prompt.
+/// arguments of a strict tool by what they are held to: that goes into the `markup` of the prompt. `named_only`: behind
+/// the call that `tool_choice` names, the answer may have others of that tool, and of no other (`x_named_tool_only`).
 pub(crate) fn hold(
     s: &AppState,
     common: &Common,
     conversation: &Conversation,
     prompt: &mut Prompt,
     max_calls: usize,
+    named_only: bool,
 ) -> Result<Option<Box<dyn Constraint>>, ApiError> {
     let wanted = Wanted::of(conversation, &prompt.start);
     if wanted.is_nothing() && !names_a_call(&prompt.start, max_calls) {
@@ -190,7 +192,10 @@ pub(crate) fn hold(
     let begun = begun(s, conversation, &prompt.tokens);
     // A message that is to be continued may have been begun in another way than the model's.
     for options in [OWN, ANY] {
-        let (rules, strict) = rules(s.vocabulary(), marks.clone(), &wanted, &options)?;
+        let (mut rules, strict) = rules(s.vocabulary(), marks.clone(), &wanted, &options)?;
+        if let (true, Start::ToolArgs { name }) = (named_only, &prompt.start) {
+            rules = rules.only_tool(name);
+        }
         let answer = Arc::new(rules.calls(max_calls)).begin(start);
         let mut answer =
             answer.ok_or_else(|| ApiError::internal("the answer is to begin with a call that nothing in the chat format of the model stands for"))?;

@@ -299,6 +299,16 @@ impl AnswerRules {
         Ok(self)
     }
 
+    /// Lets every call of the answer be one of the tool `name`, however many tools there are.
+    pub fn only_tool(mut self, name: &str) -> AnswerRules {
+        let tools = &self.tools;
+        self.words.retain(|word| match word.then {
+            Then::Message(tool) | Then::Arguments(tool) => tools[tool].name == name,
+            _ => true,
+        });
+        self
+    }
+
     /// How many calls an answer may have at most. Without this there is no limit.
     pub fn calls(self, most: usize) -> AnswerRules {
         AnswerRules { calls: most, ..self }
