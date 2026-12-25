@@ -795,6 +795,8 @@ All notable changes to this project are documented in this file. The format is b
 - The Rust SSD cache wrapper (`SsdStatePool`) refuses a pool whose slots share their KV pages, as `serve` already did for
   `--kv-pool` with `--ssd-cache`. It copies rows by their position, and in a shared pool that is the place of another
   conversation: a restore overwrote a live one, and a save wrote one conversation's rows under the name of another.
+- Two prompts that part exactly at a checkpoint, each with a slot of its own: when the first came again, the other slot kept it
+  from its own checkpoint there, and it was read again from the one before.
 
 ## [0.1.0] - 2026-12-22
 

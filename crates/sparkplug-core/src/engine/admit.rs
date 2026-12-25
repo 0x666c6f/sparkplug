@@ -224,7 +224,7 @@ impl Runner {
 
     /// What the slots hold of the prompt of `a`.
     fn offer(&self, a: &Active) -> Offer {
-        Offer::of(self.pool.as_ref(), &self.next_token, &a.q.req.prompt, a.speculates)
+        Offer::of(self.pool.as_ref(), &self.next_token, &self.taken, &a.q.req.prompt, a.speculates)
     }
 
     /// How many tokens of its prompt the pool gets to see: all of them, unless the best its slots have for a
@@ -358,6 +358,7 @@ impl Runner {
         a.read = restored;
         a.tr.loss = lease.known.and_then(|k| k.loss(restored, l));
         let note = RestoreNote { cache: a.tr.cache, from: lease.from, loss: a.tr.loss.and_then(|l| l.note()) };
+        self.taken[lease.slot as usize] = true;
         a.lease = Some(lease);
         a.usage.cached_tokens = restored as u32;
         sh.stat(|s| {

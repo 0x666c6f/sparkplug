@@ -213,6 +213,17 @@ fn a_conversation_that_lost_its_slot_goes_on_where_it_stopped() {
     }
 }
 
+/// Two prompts part exactly at a checkpoint, and each has a slot. The first one comes again: its own slot has the drafter's row
+/// before that place, and the other one does not keep it from that.
+#[test]
+fn a_sibling_with_a_different_successor_does_not_hide_a_matching_slot() {
+    let [a, b] = [11, 12].map(|id| prompt_of(&[&stream(1, 191), &[id]]));
+    let w = Warm::new(Setup { slots: 2, tier: (0, 0), ..Default::default() });
+    let depths = [&a, &b, &a].map(|p| w.turn(p, 5).cached);
+    assert_eq!(depths, [0, 128, 192]);
+    w.assert_never_stopped(&a, 5, depths[2]);
+}
+
 /// Conversations under one system prompt take turns in a slot, and what they share ends exactly at a checkpoint.
 /// A request that drafts does not start there, because the drafter's row before that place was made with the
 /// other conversation's token. What the tier has of the request behind it is there all the same.
