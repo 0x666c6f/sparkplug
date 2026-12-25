@@ -56,7 +56,10 @@ a previous one.
   spacing first. The turn checkpoints where prompts have parted from a cached history (branch) go after those, and
   the deepest checkpoint before the end of the slot's last prompt goes last. Both are what the next prompt with the
   same beginning resumes from: without them it falls back to a coarse anchor. (2026-12-24: a request can ask to keep
-  its state longer than that of others. That changes this order within bounds, [ARCHITECTURE.md](../ARCHITECTURE.md) §8.2.)
+  its state longer than that of others. That changes this order within bounds, [ARCHITECTURE.md](../ARCHITECTURE.md) §8.2.
+  2026-12-25: no slot gives up the last one, or one after it, while another slot has an older one to spare. Slot by slot,
+  the least recently used conversation lost its place before the next one lost its first anchor. With more conversations
+  than slots, in a shared pool of pages, that was most of what agents had to read again.)
 - **Production.** In prefill the GDP scan writes exactly the grid positions the pool asks for. In decode,
   the state ring already holds the state after each row of the window, so a checkpoint at a crossed grid
   position is one copy of a ring entry (28.4 MB once per 64 tokens).

@@ -906,6 +906,8 @@ What limits this is not only pages. When the budget of the GDP checkpoints is fu
 its older checkpoints before others lose any, and keeps the one at its end: its next turn still resumes, the same prompt
 asked again does not. In the table above the last eight prompts are cold for that reason even in the large pool, which had
 1,617 of its 2,048 pages free (budget 2 GiB). An earlier build found all eight in the cache with a budget of 8 GiB `[MEASURED]`.
+*(2026-12-25: that order has changed, [ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md): the older checkpoints of all
+conversations go before any of them loses the last one before the end of its prompt. I have not run this table again.)*
 
 **Pictures.** The artifact with the image encoder, 8 slots, a context of 32,768: a conversation about two pictures over four turns, eight questions
 about six pictures at once and once more, ten long prompts that take slots and pages, then the conversation again and a question

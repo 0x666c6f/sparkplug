@@ -699,13 +699,21 @@ begins when the request ends, and the next request that uses the slot replaces w
 preference and no reservation: a request gets its slot also when everything idle is kept.
 
 What is kept costs the agents that run as little as possible. Of the GDP checkpoints, which share `--checkpoint-budget`,
-a kept conversation keeps those that its next turn goes on from, at the end of its last prompt and of its answer; its
-others, one every `--anchor-interval` tokens, go as if nobody had asked. An earlier point of it, where a message was
-edited, may then have to be read again from a point further back. And a conversation at work loses its slot to one that
+every conversation, kept or not, holds on longest to those that its next turn goes on from, at the end of its last prompt
+and of its answer. Its others, one every `--anchor-interval` tokens, go first, whoever asked for what. An earlier point of
+it, where a message was edited, may then have to be read again from a point further back. And a conversation at work loses its slot to one that
 waits once at most: if it comes back and its state is gone, it goes after `normal` from then on, until it has been silent
 for a minute. So with more conversations at work than there are slots, those that wait give way, as they do without
-these fields. Give `--slots` for every conversation that is open at a time, the sub-agents counted, and all are kept.
-`high` does not give way to agents at work.
+these fields. Give `--slots` for every conversation that is open at a time, the sub-agents counted, or `--kv-pool`, where a
+conversation outlives its slot, and all are kept. `high` does not give way to agents at work.
+
+**Coding agents with sub-agents** have more conversations open at a time than the server has slots. For them I recommend
+`serve --kv-pool 1048576`. It takes no more memory than the eight slots of the defaults, and a conversation stays when its
+slot goes to another one, as long as all of them together have at most 1,048,576 tokens. On a DGX Spark with the experts
+at 4 bits, recorded sessions of six agents with two sub-agents each finished 230 and 229 calls in two runs of 15 minutes, and
+nothing was read again that had been read before; 48.8 GiB of the machine's memory stayed free. With `--slots 14`, which
+takes 5 GiB more, a run finished 213 calls and read 268,000 tokens again (`tools/agent_replay.py --workload forks`)
+`[MEASURED]`.
 
 All requests of one
 `prompt_cache_key` keep half of the slots, half of the pages of `--kv-pool` (one that several conversations have

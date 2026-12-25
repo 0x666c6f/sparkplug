@@ -55,8 +55,11 @@
 //! oldest first, then its anchors, coarsest spacing last, then its branch checkpoints, oldest first.
 //! The deepest checkpoint before the end of the slot's last prompt goes after all of these, whatever it
 //! is kept for: a prompt that begins like that one and ends in another way has nothing nearer to resume
-//! from. Tails go only with their slot: when nothing else is left, the tail of an active request evicts
-//! the least recently used idle slot whole.
+//! from. That one and those after it are what the next turn of the conversation goes on from, and no
+//! conversation gives them up while another one has something before its own to spare. So the anchors of a
+//! long prompt do not cost others their place, however many conversations there are. Tails go only with
+//! their slot: when nothing else is left, the tail of an active request evicts the least recently used
+//! idle slot whole.
 //!
 //! **Hints.** A request can say how long its state is worth keeping and how much it matters beside that of
 //! others ([`CacheRetention`]). Wherever these rules say "least recently used", in the choice of an idle slot, of
@@ -64,8 +67,8 @@
 //! later, and among slots that stand alike the least recently used goes first, as ever. The hint of a slot is
 //! that of the request that last used it. It is a preference: no request waits or fails for another one's.
 //! And it takes no more from others than its conversation needs. Of the checkpoints it keeps those the next turn
-//! goes on from: the tails, and those from the deepest one before the end of the last prompt on. The others, most
-//! of them anchors, go as if there were no hint. And a conversation at work loses its slot to one that waits once
+//! goes on from. The others, most of them anchors, go as if there were no hint. What has [`CachePriority::Low`]
+//! gives up all but its tails before anybody else gives up an anchor. And a conversation at work loses its slot to one that waits once
 //! at most: if it came back to find its state gone, it stands above the others until it has been silent for a
 //! minute. Only [`CachePriority::High`] stands above that.
 //!
@@ -865,6 +868,12 @@ impl HostStatePool {
         out
     }
 
+    /// The last grid position a repeat of a slot's last prompt can resume from: what lies before it, a prompt that parts
+    /// from that one can use too.
+    fn prompt_end(&self, slot: SlotId) -> Position {
+        floor64(self.slots[slot as usize].last_prompt.saturating_sub(1))
+    }
+
     /// The checkpoint a slot gives up first, `None` when it has only tails: plain turn checkpoints,
     /// oldest first, then anchors, the finest spacing first, then branch checkpoints, oldest first.
     /// After all of these comes the deepest one before the end of the slot's last prompt. A prompt that
@@ -877,7 +886,7 @@ impl HostStatePool {
     ///
     /// With `spare`, only of those before that one: the conversation does not need them to go on.
     fn first_to_go(&self, slot: SlotId, spare: bool) -> Option<usize> {
-        let prompt_end = floor64(self.slots[slot as usize].last_prompt.saturating_sub(1));
+        let prompt_end = self.prompt_end(slot);
         let others = || self.owned(slot).filter(|(_, o)| o.roles & TAIL == 0);
         let last_pre_tail = others().map(|(_, o)| o.at).filter(|&at| at < prompt_end).max();
         let order = |o: &Owner| {
@@ -891,12 +900,36 @@ impl HostStatePool {
         others().filter(|(_, o)| !spare || Some(o.at) < last_pre_tail).min_by_key(|(_, o)| order(o)).map(|(i, _)| i)
     }
 
-    /// Where a slot stands when a new checkpoint needs a record, and whether it gives one to spare. A hint keeps what
-    /// its conversation goes on from and no more: what the slot has beyond that goes when it would without a hint.
-    fn order_of_checkpoints(&self, slot: SlotId, now: Duration) -> (Standing, u64, bool) {
-        let (standing, used) = self.order_by_hints(slot as usize, now);
-        let spare = standing > PLAIN && self.first_to_go(slot, true).is_some();
-        (if spare { PLAIN } else { standing }, used, spare)
+    /// Whose checkpoint goes for a new one of `slot`: the slots that have any beside their tails, in this order, each with
+    /// whether it gives only what it can spare ([`HostStatePool::first_to_go`]). First everything of a low priority, then
+    /// what the others can spare, as if there were no hints, and only then what they go on from. Within each the slot that
+    /// gives way first comes first, and the requesting slot last.
+    fn order_of_checkpoints(&self, slot: SlotId) -> Vec<(SlotId, bool)> {
+        // Two walks over the checkpoints for all slots together: a shared pool keeps many conversations.
+        let others = || self.records.iter().filter_map(|r| r.owner).filter(|o| o.roles & TAIL == 0);
+        let mut last_pre_tail = vec![None; self.slots.len()];
+        for o in others().filter(|o| o.at < self.prompt_end(o.slot)) {
+            let last = &mut last_pre_tail[o.slot as usize];
+            *last = (*last).max(Some(o.at));
+        }
+        let mut can_spare = vec![None; self.slots.len()];
+        for o in others() {
+            *can_spare[o.slot as usize].get_or_insert(false) |= Some(o.at) < last_pre_tail[o.slot as usize];
+        }
+        let now = self.now();
+        let place = |(i, can_spare): (usize, Option<bool>)| {
+            let (standing, used) = self.order_by_hints(i, now);
+            let own = i == slot as usize;
+            let (class, standing) = match can_spare? {
+                _ if standing < PLAIN && !own => (0, standing),
+                true => (1, PLAIN),
+                false => (2, standing),
+            };
+            Some(((class, own, standing, used), (i as SlotId, class == 1)))
+        };
+        let mut order: Vec<_> = can_spare.into_iter().enumerate().filter_map(place).collect();
+        order.sort_unstable();
+        order.into_iter().map(|(_, slot)| slot).collect()
     }
 
     /// A record for a new checkpoint of `slot` with `roles`, evicting by policy; `None` when
@@ -905,21 +938,12 @@ impl HostStatePool {
         if let Some(i) = self.records.iter().position(|r| r.owner.is_none()) {
             return Some(i);
         }
-        // Slot by slot from the one that gives way first ([`HostStatePool::order_of_checkpoints`]), the requesting slot last.
-        let now = self.now();
-        // An empty place for a published conversation has no checkpoints.
-        let places = (0..self.slots.len()).filter(|&i| i < self.leasable() || !self.slots[i].history.is_empty());
-        let mut order: Vec<(SlotId, _)> = places.map(|i| (i as SlotId, self.order_of_checkpoints(i as SlotId, now))).collect();
-        order.sort_by_key(|&(s, (standing, used, _))| (s == slot, standing, used));
-        // Who has more than tails, so that the walk below does not look for it conversation by conversation.
-        let mut spares = vec![false; self.slots.len()];
-        self.records.iter().filter_map(|r| r.owner).filter(|o| o.roles & TAIL == 0).for_each(|o| spares[o.slot as usize] = true);
-        for &(s, (_, _, spare)) in &order {
+        for (s, spare) in self.order_of_checkpoints(slot) {
             // An anchor does not displace the other checkpoints of its own conversation.
             if s == slot && roles & (TAIL | TURN) == 0 {
                 break;
             }
-            if let Some(i) = spares[s as usize].then(|| self.first_to_go(s, spare)).flatten() {
+            if let Some(i) = self.first_to_go(s, spare) {
                 self.records[i].owner = None;
                 self.stats.checkpoints_evicted += 1;
                 if s as usize >= self.leasable() {
@@ -942,7 +966,9 @@ impl HostStatePool {
             }
             // Tails go only with their slot: so that an active request stays resumable, the idle slot
             // that gives way first is evicted whole, whatever its hint.
-            let victim = order.iter().map(|&(s, _)| s).find(|&s| s != slot && !self.slots[s as usize].leased && self.owned(s).next().is_some())?;
+            let now = self.now();
+            let idle = |&s: &SlotId| s != slot && !self.slots[s as usize].leased && self.owned(s).next().is_some();
+            let victim = (0..self.slots.len() as SlotId).filter(idle).min_by_key(|&s| self.order_by_hints(s as usize, now))?;
             self.stats.slots_evicted += 1;
             self.clear_slot(victim);
             return self.records.iter().position(|r| r.owner.is_none());
@@ -2522,8 +2548,8 @@ mod tests {
         assert_eq!((st.checkpoints, st.checkpoints_evicted, st.checkpoints_dropped, st.slots_evicted), (9, 7, 0, 0));
     }
 
-    /// E-9 (eviction order): after the anchors go the branch checkpoints, and last of all the deepest
-    /// checkpoint before the end of the prompt.
+    /// E-9 (eviction order): of what the conversation can spare the anchors go first and then the branch checkpoints. After
+    /// that goes what it goes on from, and last of all the deepest checkpoint before the end of the prompt.
     #[test]
     fn eviction_takes_branch_checkpoints_after_anchors_and_the_last_one_before_the_prompt_s_end_at_the_end() {
         let mut s = Sim::new(2, 10, 8).policy(128, 0.5);
@@ -2538,22 +2564,22 @@ mod tests {
         want.sort_by_key(|c| c.0);
         assert_eq!((s.kinds(0), s.branch_checkpoints(0)), (want, vec![448]));
         assert_eq!((s.p.stats().checkpoints, s.p.stats().checkpoints_evicted), (10, 0));
-        // One checkpoint after the other for the other slot.
-        let (text, mut gone) = (seq(7, 1000), vec![]);
-        let mut lease = s.p.acquire(&text, CachePolicy::UseAndStore, &mut s.b).unwrap();
-        for at in (64..=576).step_by(64) {
+        // One record after the other for the other slot, which has nothing to spare itself.
+        let mut gone = vec![];
+        for at in (64..=512).step_by(64) {
             let had = s.at(0);
-            reach(&mut s.p, &mut lease, &text, at, Turn, &mut s.b);
+            let free = s.p.free_record(1, TURN).unwrap();
+            s.p.records[free].owner = Some(Owner { slot: 1, at, roles: TAIL, turn: 0 });
             gone.extend(had.into_iter().filter(|p| !s.at(0).contains(p)));
         }
-        // The prompt's end; 1, 3, 2, 6 and 4 times 128, of which the answer has reached the 6th; where the
-        // prompts part; 5 times 128. The ninth is the other slot's own, because tails are left where they are.
-        assert_eq!(gone, vec![704, 128, 384, 256, 768, 512, 448, 640]);
-        assert_eq!((s.kinds(0), s.p.stats().checkpoints_evicted), (vec![(832, Tail), (896, Tail)], 9));
+        // 1, 3, 2 and 4 times 128, and where the prompts part; the prompt's end, the anchor in the answer, 5 times 128.
+        assert_eq!(gone, vec![128, 384, 256, 512, 448, 704, 768, 640]);
+        // Tails are left where they are.
+        assert_eq!((s.p.free_record(1, TURN), s.kinds(0), s.p.stats().checkpoints_evicted), (None, vec![(832, Tail), (896, Tail)], 8));
     }
 
     /// The engine keeps the state before a prompt's last token too, off the grid. That is no help to a
-    /// prompt that parts from this one before, and goes like any other turn checkpoint.
+    /// prompt that parts from this one before, and goes before the checkpoint that is.
     #[test]
     fn the_end_of_a_prompt_does_not_take_the_place_of_the_last_checkpoint_before_it() {
         let mut b = ReferenceBackend::new();
@@ -2569,7 +2595,7 @@ mod tests {
         let at = |p: &HostStatePool| p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
         assert_eq!(at(&p), vec![128, 256, 384, 448, 469]);
         let mut lease = p.acquire(&other, CachePolicy::UseAndStore, &mut b).unwrap();
-        for (more, left) in [(64, vec![128, 256, 384, 448]), (192, vec![256, 384, 448])] {
+        for (more, left) in [(64, vec![256, 384, 448, 469]), (192, vec![256, 384, 448])] {
             reach(&mut p, &mut lease, &other, more, Turn, &mut b);
             assert_eq!(at(&p), left);
         }
@@ -2580,22 +2606,21 @@ mod tests {
 
     /// Two prompts that part shortly before the end of the first: the second resumes from the last
     /// anchor before that end, however many of the others another conversation has taken by then, and
-    /// however long the answer was.
+    /// however long the answer was. That one takes none of the later ones either: it has anchors of its own to spare.
     #[test]
     fn sibling_divergence_retains_last_pre_tail_anchor_under_budget_pressure() {
         let a = seq(10, 131_008);
         let anchors: Vec<Position> = (1..32).map(|i| i * 4_096).collect();
         // An answer of a thousand tokens takes the tails along and leaves two turn checkpoints at the end of
         // the prompt, and an anchor after it.
-        for (answer, ends, taken) in [(10, &[130_944, 131_008][..], 30), (1_000, &[130_944, 131_008, 131_072, 131_904, 131_968], 33)] {
+        for (answer, ends, theirs, taken) in [(10, &[130_944, 131_008][..], 34, 30), (1_000, &[130_944, 131_008, 131_072, 131_904, 131_968], 31, 32)] {
             // Room for the whole of one long conversation, and for three checkpoints of another.
             let mut s = Sim::long(2, 34 + 3);
             s.turn(&a, &seq(20, answer));
             assert_eq!(s.at(0), [&anchors[..], ends].concat());
             let other = s.turn(&seq(30, 131_968), &seq(40, 10));
-            assert_eq!((other.slot, s.at(1).len(), s.p.stats().checkpoints_evicted), (1, 34, taken));
-            let tails = &ends[ends.len() - 2..];
-            assert_eq!(s.kinds(0), vec![(126_976, Anchor), (tails[0], Tail), (tails[1], Tail)]);
+            assert_eq!((other.slot, s.at(1).len(), s.p.stats().checkpoints_evicted), (1, theirs, taken));
+            assert_eq!(s.at(0), [&[126_976], ends].concat());
             // Of the 130,816 tokens they share, 3,840 are read again.
             let ran = s.turn(&cat(&[&a[..130_816], &seq(50, 100)]), &seq(60, 10));
             assert_eq!((ran.slot, ran.restored, ran.shared), (0, 126_976, 130_816), "after an answer of {answer}");
@@ -2607,7 +2632,7 @@ mod tests {
     /// conversation has taken every anchor of the slot in the meantime.
     #[test]
     fn sibling_branch_checkpoint_survives_anchor_eviction() {
-        // The two long conversations below, but of the first only its tails and one checkpoint.
+        // The two long conversations below, but of the first only what the next turn goes on from.
         let mut s = Sim::long(2, 34 + 3);
         let a = seq(10, 131_968);
         let begins_like_it = |id: u32| cat(&[&a[..131_776], &seq(id, 150)]);
@@ -2621,7 +2646,7 @@ mod tests {
         assert_eq!((s.at(0).len(), &s.kinds(0)[32..], s.branch_checkpoints(0)), (36, &ends[..], vec![131_776]));
         // The other slot fills with anchors of its own.
         assert_eq!(s.turn(&seq(70, 131_968), &seq(80, 10)).slot, 1);
-        assert_eq!((s.at(1).len(), s.p.stats().checkpoints_evicted, s.kinds(0)), (34, 33, vec![ends[0], ends[2], ends[3]]));
+        assert_eq!((s.at(1).len(), s.p.stats().checkpoints_evicted, s.kinds(0)), (33, 33, ends.to_vec()));
         let ran = s.turn(&begins_like_it(90), &seq(100, 10));
         assert_eq!((ran.slot, ran.restored, ran.shared), (0, 131_776, 131_776));
     }
