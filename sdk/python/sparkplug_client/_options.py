@@ -44,6 +44,7 @@ class SamplingOptions(TypedDict, total=False):
 
 
 class ChatOptions(SamplingOptions, total=False):
+    x_exact_schema_numbers: bool
     max_tokens: int
     max_completion_tokens: int
     tools: Iterable[Tool]
@@ -61,6 +62,7 @@ class ChatOptions(SamplingOptions, total=False):
 
 
 class CompletionOptions(SamplingOptions, total=False):
+    x_output_penalties_only: bool
     max_tokens: int
     n: int
     best_of: int
@@ -71,6 +73,7 @@ class CompletionOptions(SamplingOptions, total=False):
 
 
 class ResponseOptions(SamplingOptions, total=False):
+    x_exact_schema_numbers: bool
     instructions: str
     max_output_tokens: int
     max_tool_calls: int

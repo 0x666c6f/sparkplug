@@ -888,3 +888,74 @@ async fn an_answer_goes_on_past_its_end_if_that_is_to_be_ignored() {
         }
     }
 }
+
+#[tokio::test]
+async fn schema_decimals_reach_the_answer_grammar() {
+    use sparkplug_grammar::{Grammar, GrammarOptions, GrammarState};
+
+    let rig = scripted(server_config());
+    for (schema, probes) in [
+        (r#"{"type":"integer","minimum":1.0000000000000001,"maximum":2}"#, ["1", "2"]),
+        (r#"{"const":9007199254740993.0}"#, ["9007199254740992", "9007199254740993"]),
+        (r#"{"const":9007199254740993}"#, ["9007199254740992", "9007199254740993"]),
+        (r#"{"const":0.1}"#, ["0", "0.1"]),
+        (r#"{"const":1e3}"#, ["1", "1000"]),
+    ] {
+        let direct = Arc::new(Grammar::json_schema(schema, &GrammarOptions::canonical()).unwrap());
+        let format = format_of(schema);
+        let fields = format!(r#""response_format": {format}"#);
+        rig.complete(&ask(&fields)).await;
+        let old = rig.source.last();
+        let fields = format!(r#""x_exact_schema_numbers": true, {fields}"#);
+        rig.complete(&ask(&fields)).await;
+        let request = rig.source.last();
+        assert_eq!(request.prompt, old.prompt);
+        for text in probes {
+            let mut state = GrammarState::new(&direct);
+            let accepted = state.advance(text.as_bytes()) && state.end();
+            let tokens = rig.ids(&[text, "</s>"]);
+            let mut answer = request.constraint.clone().unwrap();
+            assert_eq!(answer.allowed(&tokens) == tokens.len(), accepted, "{schema} with {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_bounds_survive_schema_aliases_and_strict_tools() {
+    let rig = scripted(server_config());
+    let bound = r#"{"type":"integer","minimum":0,"minim\u0075m":1.0000000000000001,"maximum":2}"#;
+    let params = format!(r#"{{"type":"object","properties":{{"n":{bound}}},"required":["n"],"additionalProperties":false}}"#);
+    let chat = json!({"model":"spark","messages":[{"role":"user","content":"q"}],"x_exact_schema_numbers":true});
+    let what = |mut v: Value, key: &str, value: Value| {
+        v[key] = value;
+        v.to_string().replace("\"BOUND\"", bound).replace("\"PARAMS\"", &params)
+    };
+    let messages = "/v1/messages";
+    let responses = "/v1/responses";
+    let input = json!({"model":"spark","input":"q","x_exact_schema_numbers":true});
+    let format = json!({"type":"json_schema","name":"n","schema":"BOUND","strict":true});
+    let mut m = chat.clone();
+    m["max_tokens"] = json!(32);
+    let alias = json!({"type":"json_schema","json_schema":{"name":"n","custom_schema":"BOUND","strict":true}});
+    let function = json!({"name":"check","strict":true,"parameters":"PARAMS"});
+    for (path, body, tool) in [
+        (CHAT, what(chat.clone(), "response_format", alias), false),
+        (responses, what(input.clone(), "text", json!({"format":format})), false),
+        (messages, what(m.clone(), "output_config", json!({"format":{"type":"json_schema","schema":"BOUND"}})), false),
+        (CHAT, what(chat, "tools", json!([{"type":"function","function":function}])), true),
+        (responses, what(input, "tools", json!([{"type":"function","name":"check","strict":true,"parameters":"PARAMS"}])), true),
+        (messages, what(m, "tools", json!([{"name":"check","strict":true,"input_schema":"PARAMS"}])), true),
+    ] {
+        let mut request = to(path, &body);
+        if path == messages {
+            request.headers_mut().insert("anthropic-version", "2023-06-01".parse().unwrap());
+        }
+        let (status, _, reply) = call(&rig.app, request).await;
+        assert_eq!(status.as_u16(), 200, "{path}: {reply}");
+        let mut answer = rig.source.last().constraint.unwrap();
+        for (n, allowed) in [("1", false), ("2", true)] {
+            let ids = if tool { rig.ids(&["[TOOL_CALLS]", "check", "[ARGS]", &format!(r#"{{"n": {n}}}"#), "</s>"]) } else { rig.ids(&[n, "</s>"]) };
+            assert_eq!(answer.allowed(&ids) == ids.len(), allowed, "{body} with {n}");
+        }
+    }
+}

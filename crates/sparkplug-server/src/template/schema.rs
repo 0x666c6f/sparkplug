@@ -83,7 +83,7 @@ fn check_keyword(keyword: &str, v: &Value) -> Result<(), Fault> {
 fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Int(digits) => Some(digits.parse().unwrap_or(if digits.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY })),
-        Value::Float(f) => Some(*f),
+        Value::Float(f) | Value::Decimal(f, _) => Some(*f),
         _ => None,
     }
 }
@@ -92,7 +92,7 @@ fn number(v: &Value) -> Option<f64> {
 fn non_negative_integer(v: &Value) -> bool {
     match v {
         Value::Int(digits) => !digits.starts_with('-'),
-        Value::Float(f) => f.is_finite() && f.fract() == 0.0 && *f >= 0.0,
+        Value::Float(f) | Value::Decimal(f, _) => f.is_finite() && f.fract() == 0.0 && *f >= 0.0,
         _ => false,
     }
 }

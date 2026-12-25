@@ -1,7 +1,7 @@
 //! The requests of the generating endpoints (API_AND_CLI.md §6.1): every field parsed and
 //! range-checked, or the §6.9 error that names the field.
 //!
-//! The body is read once, by the template's own JSON reader (Python's rules: key order kept,
+//! The body is read by the template's own JSON reader (Python's rules: key order kept,
 //! integers exact), into [`Fields`]. What the endpoints have in common is [`Common`]; the request of
 //! `POST /v1/chat/completions` is [`ChatRequest`]. The fields that decide its prompt — `messages`,
 //! `tools`, `tool_choice` — are converted by the template's request reader, which follows
@@ -78,6 +78,7 @@ pub(crate) const CHAT_FIELDS: &[&str] = &[
     "top_logprobs",
     "n",
     "response_format",
+    "x_exact_schema_numbers",
     "prediction",
     "continue_final_message",
 ];
@@ -167,8 +168,23 @@ impl Fields {
     }
 
     pub fn read(body: &[u8]) -> Result<Fields, ApiError> {
+        Self::parse(body, false)
+    }
+
+    /// Keep decimal literals only on request. The flag itself follows the same last-key-wins rule.
+    pub fn read_with_schema(body: &[u8]) -> Result<Fields, ApiError> {
+        let fields = Self::read(body)?;
+        if fields.boolean("x_exact_schema_numbers")?.unwrap_or(false) {
+            drop(fields);
+            Self::parse(body, true)
+        } else {
+            Ok(fields)
+        }
+    }
+
+    fn parse(body: &[u8], decimals: bool) -> Result<Fields, ApiError> {
         let text = std::str::from_utf8(body).map_err(|e| ApiError::invalid_json(format!("body is not UTF-8: {e}")))?;
-        match pyjson::parse(text) {
+        match pyjson::parse_with_decimals(text, decimals) {
             Ok(Value::Object(fields)) => Ok(Fields(fields)),
             Ok(v) => Err(ApiError::invalid_json(format!("body must be a JSON object, not {}", article(&v)))),
             Err(e @ ParseError::Syntax { .. }) => Err(ApiError::invalid_json(format!("body is not JSON: {e}"))),
@@ -409,7 +425,7 @@ pub struct ChatRequest {
 impl ChatRequest {
     /// Parses and validates a request body.
     pub fn parse(body: &[u8], limits: &Limits<'_>) -> Result<ChatRequest, ApiError> {
-        let mut body = Fields::read(body)?;
+        let mut body = Fields::read_with_schema(body)?;
         let common = Common::read(&body, limits, &[CHAT_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
         let n = choices(&body)?;
         let max_tokens = match body.budget("max_completion_tokens")? {
@@ -501,7 +517,7 @@ pub(crate) fn article(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",
-        Value::Int(_) | Value::Float(_) => "a number",
+        Value::Int(_) | Value::Float(_) | Value::Decimal(..) => "a number",
         Value::Str(_) => "a string",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
@@ -511,7 +527,7 @@ pub(crate) fn article(v: &Value) -> &'static str {
 fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Int(digits) => digits.parse().ok(),
-        Value::Float(f) => Some(*f),
+        Value::Float(f) | Value::Decimal(f, _) => Some(*f),
         _ => None,
     }
 }
@@ -521,7 +537,7 @@ fn number(v: &Value) -> Option<f64> {
 fn integer(v: &Value) -> Option<i128> {
     match v {
         Value::Int(digits) => Some(digits.parse().unwrap_or(if digits.starts_with('-') { i128::MIN } else { i128::MAX })),
-        Value::Float(f) if f.fract() == 0.0 && f.abs() < 1e30 => Some(*f as i128),
+        Value::Float(f) | Value::Decimal(f, _) if f.fract() == 0.0 && f.abs() < 1e30 => Some(*f as i128),
         _ => None,
     }
 }

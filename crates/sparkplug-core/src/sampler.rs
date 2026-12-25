@@ -914,6 +914,8 @@ impl Sampler for GraphSampler {
 /// logits), not those of the distribution these parameters shape.
 #[derive(Debug, Default)]
 pub struct HostSampler {
+    /// How many leading tokens of the emitted history belong to the prompt for penalties.
+    pub(crate) dictated: usize,
     params: SamplingParams,
     /// Per token: whether it is in the prompt, and how often it was emitted. Kept across steps
     /// (a request's history only grows) so a step costs its new tokens, not the whole context.
@@ -927,8 +929,18 @@ pub struct HostSampler {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Seen {
-    in_prompt: bool,
+    prompt: u32,
     emitted: u32,
+}
+
+impl Seen {
+    fn count(&mut self, prompt: bool) -> &mut u32 {
+        if prompt {
+            &mut self.prompt
+        } else {
+            &mut self.emitted
+        }
+    }
 }
 
 impl HostSampler {
@@ -936,12 +948,12 @@ impl HostSampler {
         if h.prompt.len() != self.prompt_len || h.emitted.len() < self.emitted_len || (self.prompt_len == 0 && self.emitted_len == 0) {
             self.seen.clear();
             for &t in h.prompt {
-                self.seen.entry(t).or_default().in_prompt = true;
+                self.seen.entry(t).or_default().prompt = 1;
             }
             (self.prompt_len, self.emitted_len) = (h.prompt.len(), 0);
         }
-        for &t in &h.emitted[self.emitted_len..] {
-            self.seen.entry(t).or_default().emitted += 1;
+        for (i, &t) in h.emitted.iter().enumerate().skip(self.emitted_len) {
+            *self.seen.entry(t).or_default().count(i < self.dictated) += 1;
         }
         self.emitted_len = h.emitted.len();
     }
@@ -997,17 +1009,17 @@ impl HostSampler {
         for (r, &at) in positions.iter().enumerate() {
             let row = if self.shape(logits.row(r)) { &self.shaped } else { logits.row(r) };
             let token = draw(&mut self.rows, row, &self.params, at);
-            // The next row of the window sees this token as emitted.
+            // A window can cross the end of the dictated prompt.
             if penalties {
-                self.seen.entry(token).or_default().emitted += 1;
+                *self.seen.entry(token).or_default().count(history.emitted.len() + r < self.dictated) += 1;
                 drawn.push(token);
             }
         }
         // Only what the engine commits stays counted: it comes back in the next history.
-        for t in drawn {
+        for (r, t) in drawn.into_iter().enumerate() {
             if let Some(e) = self.seen.get_mut(&t) {
-                e.emitted -= 1;
-                if e.emitted == 0 && !e.in_prompt {
+                *e.count(history.emitted.len() + r < self.dictated) -= 1;
+                if e.emitted == 0 && e.prompt == 0 {
                     self.seen.remove(&t);
                 }
             }
@@ -1246,6 +1258,61 @@ mod tests {
         assert_eq!(greedy(0.3, 0.15, &logits, &[], &[0, 0, 0, 2]), 1, "3.0 − 0.75 against 2.5");
         // Negative penalties favour what was emitted.
         assert_eq!(greedy(-1.0, 0.0, &logits, &[], &[1]), 1);
+    }
+
+    #[test]
+    fn dictated_prompt_tokens_leave_the_first_free_row_unchanged() {
+        let prompt = [1, 1000, 1000, 1000];
+        let mut logits = vec![-100.0; 1002];
+        logits[1000] = 3.0;
+        logits[1001] = 2.0;
+        let params = SamplingParams { presence_penalty: 0.5, frequency_penalty: 0.5, ..Default::default() };
+        let mut plain = host(params.clone());
+        let mut split = host(params);
+        split.dictated = prompt.len() - 1;
+        let one = pick(&mut plain, &logits, logits.len(), &prompt, &[]);
+        let other = pick(&mut split, &logits, logits.len(), &prompt[..1], &prompt[1..]);
+        assert_eq!((one, plain.shaped[1000]), (other, split.shaped[1000]));
+    }
+
+    #[test]
+    fn windows_can_cross_the_last_dictated_token_and_be_redrawn() {
+        let prompt = [0, 0, 2, 1];
+        let row = [2.0, 3.0, -0.5, 1.0];
+        let history = History { prompt: &prompt[..1], emitted: &prompt[1..3] };
+        for (presence_penalty, frequency_penalty, repetition_penalty) in [(0.5, 0.5, 1.0), (-0.7, -0.3, 1.3), (0.0, 0.0, 1.2)] {
+            let params = SamplingParams { temperature: 0.7, seed: 5, presence_penalty, frequency_penalty, repetition_penalty, ..Default::default() };
+            let mut split = host(params.clone());
+            split.dictated = 3;
+            for k in 0..=3 {
+                let data = [&[-100.0, 100.0, -100.0, -100.0][..], &row.repeat(k)].concat();
+                let positions: Vec<_> = (3..=3 + k as u64).collect();
+                let mut free = vec![];
+                split.each_row(LogitRows { data: &data, vocab: 4 }, &positions, history, |rows, shaped, p, pos| {
+                    let token = rows.token(shaped, p, pos);
+                    if pos == 3 {
+                        assert_eq!(token, prompt[3]);
+                    } else {
+                        let mut plain = host(params.clone());
+                        let expected = plain.tokens(LogitRows { data: &row, vocab: 4 }, &[pos], History { prompt: &prompt, emitted: &free });
+                        assert_eq!((shaped, token), (plain.shaped.as_slice(), expected[0]));
+                        free.push(token);
+                    }
+                    token
+                });
+                // Reject the draft. The last tentative prompt token must also disappear.
+                assert!(!split.seen.contains_key(&1));
+            }
+            let mut plain = host(params);
+            for n in 3..=5 {
+                let emitted = [0, 2, 1, 0, 0];
+                let draw = |sampler: &mut HostSampler, prompt: &[u32], emitted: &[u32]| {
+                    sampler.token_among(&row, &[0b1011], n as u64 + 1, History { prompt, emitted })
+                };
+                assert_eq!(draw(&mut split, &prompt[..1], &emitted[..n]), draw(&mut plain, &prompt, &emitted[3..n]));
+                assert_eq!(split.shaped, plain.shaped);
+            }
+        }
     }
 
     #[test]

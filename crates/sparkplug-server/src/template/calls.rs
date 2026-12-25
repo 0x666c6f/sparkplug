@@ -79,7 +79,7 @@ impl Type {
             Value::Null => Type::Null,
             Value::Bool(_) => Type::Boolean,
             Value::Int(_) => Type::Integer,
-            Value::Float(_) => Type::Number,
+            Value::Float(_) | Value::Decimal(..) => Type::Number,
             Value::Str(_) => Type::String,
             Value::Array(_) => Type::Array,
             Value::Object(_) => Type::Object,

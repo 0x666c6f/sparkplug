@@ -36,6 +36,8 @@ pub enum Value {
     /// Decimal digits with an optional leading `-`, of any length (`-0` is stored as `0`).
     Int(String),
     Float(f64),
+    /// A float whose original spelling the grammar needs. The prompt still uses the rounded value.
+    Decimal(f64, Box<str>),
     Str(String),
     Array(Vec<Value>),
     /// Members in document order; keys are unique.
@@ -99,7 +101,7 @@ impl Value {
             Value::Null => "null",
             Value::Bool(_) => "boolean",
             Value::Int(_) => "integer",
-            Value::Float(_) => "number",
+            Value::Float(_) | Value::Decimal(..) => "number",
             Value::Str(_) => "string",
             Value::Array(_) => "array",
             Value::Object(_) => "object",
@@ -109,7 +111,11 @@ impl Value {
 
 /// `json.loads(text)`.
 pub fn parse(text: &str) -> Result<Value, ParseError> {
-    let mut p = Parser { text, s: text.as_bytes(), i: 0 };
+    parse_with_decimals(text, false)
+}
+
+pub(crate) fn parse_with_decimals(text: &str, decimals: bool) -> Result<Value, ParseError> {
+    let mut p = Parser { text, s: text.as_bytes(), i: 0, decimals };
     p.ws();
     let v = p.value(0)?;
     p.ws();
@@ -122,7 +128,14 @@ pub fn parse(text: &str) -> Result<Value, ParseError> {
 /// `json.dumps(value, ensure_ascii=False)`.
 pub fn dumps(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value);
+    write_value(&mut out, value, false);
+    out
+}
+
+/// The same object and duplicate key rules as the prompt, with the original numbers if requested.
+pub(crate) fn dumps_schema(value: &Value) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value, true);
     out
 }
 
@@ -130,6 +143,7 @@ struct Parser<'a> {
     text: &'a str,
     s: &'a [u8],
     i: usize,
+    decimals: bool,
 }
 
 impl Parser<'_> {
@@ -218,7 +232,8 @@ impl Parser<'_> {
         if is_float {
             self.i = i;
             // Correctly rounded like Python's float(); out of range gives an infinity or a zero.
-            return Ok(Value::Float(literal.parse().expect("a JSON number is a Rust float literal")));
+            let f = literal.parse().expect("a JSON number is a Rust float literal");
+            return Ok(if self.decimals { Value::Decimal(f, literal.into()) } else { Value::Float(f) });
         }
         if literal.trim_start_matches('-').len() > MAX_INT_DIGITS {
             return self.err("integer exceeds Python's digit limit");
@@ -389,12 +404,13 @@ impl Parser<'_> {
     }
 }
 
-fn write_value(out: &mut String, value: &Value) {
+fn write_value(out: &mut String, value: &Value, schema: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Int(digits) => out.push_str(digits),
-        Value::Float(f) => write_float(out, *f),
+        Value::Decimal(_, literal) if schema => out.push_str(literal),
+        Value::Float(f) | Value::Decimal(f, _) => write_float(out, *f),
         Value::Str(s) => write_str(out, s),
         Value::Array(items) => {
             out.push('[');
@@ -402,7 +418,7 @@ fn write_value(out: &mut String, value: &Value) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_value(out, item);
+                write_value(out, item, schema);
             }
             out.push(']');
         }
@@ -414,7 +430,7 @@ fn write_value(out: &mut String, value: &Value) {
                 }
                 write_str(out, key);
                 out.push_str(": ");
-                write_value(out, item);
+                write_value(out, item, schema);
             }
             out.push('}');
         }

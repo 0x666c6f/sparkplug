@@ -664,3 +664,19 @@ async fn a_text_goes_on_past_its_end_if_that_is_to_be_ignored() {
         assert_eq!((v["choices"][0]["finish_reason"].as_str(), v["usage"]["completion_tokens"] == 40), (Some(reason), ignore), "{v}");
     }
 }
+
+#[tokio::test]
+async fn penalties_can_count_only_the_continuation_of_a_listed_prompt() {
+    let rig = real(server_config(), EngineOptions::default());
+    let ask = |echo, separate| {
+        body(json!({"prompt": [1, 300, 300, 300], "temperature": 0, "max_tokens": 4, "logprobs": 0, "echo": echo,
+            "presence_penalty": 2, "frequency_penalty": 2, "logit_bias": {"300": 100, "301": 96}, "x_output_penalties_only": separate}))
+    };
+    let plain = rig.answer(PATH, &ask(false, false)).await;
+    let echoed = rig.answer(PATH, &ask(true, true)).await;
+    let counted = rig.answer(PATH, &ask(true, false)).await;
+    let rows = |v: &Value, key: &str| v["choices"][0]["logprobs"][key].as_array().unwrap().clone();
+    assert_eq!(rows(&echoed, "tokens")[4..], rows(&plain, "tokens"));
+    assert_ne!(rows(&counted, "tokens")[4], rows(&plain, "tokens")[0]);
+    assert_eq!(rows(&counted, "token_logprobs")[..4], rows(&echoed, "token_logprobs")[..4]);
+}

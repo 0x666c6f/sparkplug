@@ -23,7 +23,8 @@ use crate::AppState;
 /// What the endpoint has besides the fields of all of them. `add_special_tokens` is vLLM's: whether a
 /// text is put behind the token that every text of the model begins with. A `response_format` can say that
 /// the answer is a text, which it is.
-const COMPLETION_FIELDS: &[&str] = &["prompt", "max_tokens", "n", "best_of", "logprobs", "echo", "suffix", "add_special_tokens", "response_format"];
+const COMPLETION_FIELDS: &[&str] =
+    &["prompt", "max_tokens", "n", "best_of", "logprobs", "echo", "suffix", "add_special_tokens", "response_format", "x_output_penalties_only"];
 
 /// `max_tokens` of a request that names none: OpenAI's.
 const DEFAULT_MAX_TOKENS: u32 = 16;
@@ -215,7 +216,15 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     }
     // The likeliest cannot be told without the log-probabilities.
     let reported = logprobs.or((candidates > n).then_some(0));
-    let prompts = tokens.into_iter().map(|tokens| s.generate(tokens, Some(max_tokens), reported, &common)).collect();
+    let output_penalties_only = body.boolean("x_output_penalties_only")?.unwrap_or(false);
+    let prompts = tokens
+        .into_iter()
+        .map(|tokens| {
+            let mut request = s.generate(tokens, Some(max_tokens), reported, &common);
+            request.output_penalties_only = output_penalties_only;
+            request
+        })
+        .collect();
     let shape = Completions { echo, n, include_usage };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading =

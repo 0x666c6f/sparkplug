@@ -55,6 +55,8 @@ pub struct GenerateRequest {
     /// `max_new_tokens`, and rows of the slot like those of a prompt. The answer behind them is free. 0: it is another
     /// constraint, or none.
     pub dictated: u32,
+    /// Count dictated tokens as prompt for presence and frequency penalties.
+    pub output_penalties_only: bool,
     /// The caller's span, which the exported trace of this request continues (ADR-007).
     pub trace: Option<TraceContext>,
     /// The client reads the answer while it is written. For the telemetry; the engine does nothing else with it.
@@ -77,6 +79,7 @@ impl GenerateRequest {
             ignore_eos: false,
             constraint: None,
             dictated: 0,
+            output_penalties_only: false,
             trace: None,
             stream: false,
         }
