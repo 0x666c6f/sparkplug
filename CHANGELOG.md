@@ -431,6 +431,8 @@ All notable changes to this project are documented in this file. The format is b
   A repetition penalty still counts both the prompt and the answer.
 - `serve --openai-effort-aliases` lets NemoChonk accept `minimal`, `medium` and `xhigh` from OpenAI clients as
   `low`, `high` and `max`. The option is off by default ([API and CLI](docs/API_AND_CLI.md) §6.1).
+- A Rust-only change in `sparkplug-core` no longer recompiles the CUDA kernels. The build still checks the C headers
+  against the Rust layouts and constants.
 
 ### Fixed
 
