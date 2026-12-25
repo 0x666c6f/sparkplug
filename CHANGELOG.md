@@ -771,6 +771,8 @@ All notable changes to this project are documented in this file. The format is b
   questions could change their category.
 - `sparkplug bench --url` keeps the path of a proxy that ends in the letters `v1`: `/dev1` became `/de`. Only a last part
   that is `/v1` is taken off.
+- `/v1/completions` with `echo`, `logprobs` and `ignore_eos` answers a prompt of a single token. It was refused with
+  400, and as a later prompt of a request it ended the answers to the others with 500.
 
 ## [0.1.0] - 2026-12-22
 
