@@ -140,8 +140,14 @@ those has none of them.
 
 ## Where it runs
 
-- `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`: for
-  every pull request, where a new push ends the run of the one before, and for every push to `main`.
+- `.github/workflows/ci.yml` runs the stages on hosted aarch64 runners with `--no-model-files` for every
+  pull request and every push to `main`. A new push to a pull request ends its previous run.
+- The `test` check requires all the CPU jobs to pass. `units` builds the examples and runs the unit and doc
+  tests. `features` repeats each opt-in crate on its own. The rest split the integration tests by target
+  name from `cargo metadata`. Each uses `--workspace` so dependency features stay the same. A name shared
+  by several crates runs in all of them on the same runner. The group names describe the main work in each.
+- To repeat one job, run e.g. `tools/ci/ci.sh --no-model-files test --shard=server`. Without `--shard`,
+  `test` still runs the whole workspace together and then the opt-in crates.
 - On a Spark, where the model's files are, set the three variables above and run it without that option.
   While somebody measures on the same machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
 

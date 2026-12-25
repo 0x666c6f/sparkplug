@@ -4,12 +4,13 @@
 Usage:
     python3 -I tools/ci/test_cpu_suite.py
 """
+import re
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cpu_suite import NEED_MODEL_FILES, ROOT, WAIVED, judge, opt_in  # noqa: E402
+from cpu_suite import NEED_MODEL_FILES, ROOT, WAIVED, judge, opt_in, shards  # noqa: E402
 
 TTOK = "token_ids_equal_mistral_common_with_the_model_tokenizer"
 DRAFTER = "the_published_file_is_what_the_inventory_says"
@@ -30,6 +31,36 @@ def binary(name, tests, output=(), stray=()):
 
 def exe(name):
     return str(ROOT / f"target/debug/deps/{name}-0123456789abcdef")
+
+
+class Shards(unittest.TestCase):
+    def test_the_matrix_covers_every_target_once_including_new_crates_and_shared_names(self):
+        def crate(name, *tests):
+            return {"id": name, "name": name, "features": {}, "targets": [{"name": t, "kind": ["test"], "test": True} for t in tests]}
+
+        packages = [
+            crate("sparkplug-cli", "shared"), crate("sparkplug-cuda"), crate("sparkplug-diag"),
+            crate("sparkplug-server", "shared", "api"), crate("sparkplug-dashboard"), crate("sparkplug-tp"),
+            crate("sparkplug-models", "api", "a", "b", "c", "d"), crate("new", "shared", "a", "extra"),
+        ]
+        packages[-1]["features"] = {"cuda": [], "extra": []}
+        packages[-1]["targets"].extend([
+            {"name": "demo", "kind": ["example"], "test": False},
+            {"name": "tested", "kind": ["example"], "test": True},
+        ])
+        parts = shards({"packages": packages})
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        matrix = re.search(r"^ +shard: \[(.*)\]$", workflow, re.M)[1].split(", ")
+        self.assertCountEqual(matrix, parts.keys())
+        self.assertEqual(parts.pop("units"), [["--workspace", "--lib", "--bins", "--example", "tested"], ["--workspace", "--doc"]])
+        self.assertEqual(parts.pop("features"), [["-p", "new", "--features", "extra"]])
+        names = []
+        for (args,) in parts.values():
+            self.assertEqual(args.pop(0), "--workspace")
+            self.assertTrue(args)
+            self.assertEqual(args[::2], ["--test"] * len(args[1::2]))
+            names.extend(args[1::2])
+        self.assertCountEqual(names, ["shared", "api", "a", "b", "c", "d", "extra"])
 
 
 class Judge(unittest.TestCase):
