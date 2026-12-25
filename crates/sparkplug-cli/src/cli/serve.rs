@@ -16,6 +16,13 @@ pub enum ReasoningEffortArg {
     Max,
 }
 
+/// `--effort-none`.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum EffortNoneArg {
+    Ask,
+    Hold,
+}
+
 /// `--reasoning-field`.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum ReasoningFieldArg {
@@ -111,6 +118,10 @@ pub struct ServeArgs {
     /// Rendered into the model settings of a request that sets no `reasoning_effort`.
     #[arg(long, env = "SPARKPLUG_DEFAULT_REASONING_EFFORT", default_value = "high")]
     pub default_reasoning_effort: ReasoningEffortArg,
+    /// What the effort `none` does: `ask` leaves the effort out of the prompt, and the model may reason all the
+    /// same; `hold` makes that impossible. The Messages API asks for `none` wherever `thinking` is not turned on.
+    #[arg(long, env = "SPARKPLUG_EFFORT_NONE", default_value = "ask")]
+    pub effort_none: EffortNoneArg,
     /// The response field of reasoning text.
     #[arg(long, env = "SPARKPLUG_REASONING_FIELD", default_value = "reasoning")]
     pub reasoning_field: ReasoningFieldArg,

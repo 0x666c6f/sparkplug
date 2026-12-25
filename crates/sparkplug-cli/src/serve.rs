@@ -19,14 +19,14 @@ use sparkplug_core::telemetry::{MemInfo, PanicSite, Telemetry};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::{EngineError, RetentionLimits};
 use sparkplug_diag::Where;
-use sparkplug_server::{Checked, Guard, KnownAnswer, Memory, ReasoningEffort, ReasoningField, ServerConfig, StreamGranularity};
+use sparkplug_server::{Checked, EffortNone, Guard, KnownAnswer, Memory, ReasoningEffort, ReasoningField, ServerConfig, StreamGranularity};
 use tokio::net::TcpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::chat_format;
-use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
+use crate::cli::{EffortNoneArg, ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 use crate::export_taps::{compared, Parity};
 use crate::fail::{leave, message_of, say, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
 use crate::memory;
@@ -146,6 +146,10 @@ pub fn server_config(a: &ServeArgs) -> ServerConfig {
             ReasoningEffortArg::High => ReasoningEffort::High,
             ReasoningEffortArg::Max => ReasoningEffort::Max,
         }),
+        effort_none: match a.effort_none {
+            EffortNoneArg::Ask => EffortNone::Ask,
+            EffortNoneArg::Hold => EffortNone::Hold,
+        },
         reasoning_field: match a.reasoning_field {
             ReasoningFieldArg::Reasoning => ReasoningField::Reasoning,
             ReasoningFieldArg::ReasoningContent => ReasoningField::ReasoningContent,

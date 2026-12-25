@@ -117,6 +117,7 @@ fn usage_errors_exit_2() {
         &["--fork-threshold", "1.5"],
         &["--cache-retention-max", "1h"],
         &["--default-reasoning-effort", "medium"],
+        &["--effort-none", "off"],
         &["--reasoning-field", "thoughts"],
         &["--stream-granularity", "byte"],
     ] {

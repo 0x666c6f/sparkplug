@@ -244,6 +244,11 @@ All notable changes to this project are documented in this file. The format is b
 - `--mtp-reuse-selection`, off by default: the drafter's passes after the first attend to what the first pass selected
   and to the drafts since, instead of scoring the whole context again. The drafts may differ, the emitted tokens do not
   ([docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §4).
+- `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
+  reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
+  answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
+  for requests to `/v1/messages` that do not turn `thinking` on. It is off by default (`ask`), since answers without
+  reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
 
 ### Changed
 

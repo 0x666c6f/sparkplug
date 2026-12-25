@@ -57,6 +57,11 @@ pub trait Constraint: Send + Sync + std::fmt::Debug {
     }
     /// Takes the tokens a step emitted. Each was allowed where it stands.
     fn commit(&mut self, emitted: &[TokenId]);
+    /// Whether the text comes to an end behind which nothing may follow. Then the request cannot ignore its stop
+    /// tokens (`ignore_eos`).
+    fn has_an_end(&self) -> bool {
+        true
+    }
     /// Another one at the same place, which goes on by itself: a request can be cloned.
     fn boxed(&self) -> Box<dyn Constraint>;
 }
