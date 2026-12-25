@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::{Dictation, Event, FinishReason, GenerateRequest, Generation, Predicted, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
@@ -1494,7 +1494,7 @@ fn tool_call_json(index: Option<usize>, c: &ToolCallOut) -> Json {
 }
 
 /// A choice of the non-streaming body (§6.2).
-fn choice_json(index: usize, choice: &mut Choice, field: ReasoningField) -> Json {
+fn choice_json(index: usize, choice: &mut Choice, chat: &Chat) -> Json {
     let logprobs = Json::from(choice.turn.take_logprobs());
     let turn = &choice.turn;
     let (content, reasoning) = (turn.content(), turn.reasoning());
@@ -1503,14 +1503,14 @@ fn choice_json(index: usize, choice: &mut Choice, field: ReasoningField) -> Json
     // `null` when the model only called tools.
     message.insert("content", if content.is_empty() && !calls.is_empty() { Json::Null } else { content.into() });
     if !reasoning.is_empty() {
-        for name in field.names() {
+        for name in chat.field.names() {
             message.insert(name, reasoning.as_str().into());
         }
     }
     if !calls.is_empty() {
         message.insert("tool_calls", calls.into());
     }
-    Json::object([("index", index.into()), ("message", message), ("logprobs", logprobs), ("finish_reason", choice.finish.into())])
+    Json::object([("index", index.into()), ("message", message), ("logprobs", logprobs), ("finish_reason", chat.finish(choice).into())])
 }
 
 /// One `chat.completion.chunk` (§6.3).
@@ -1556,6 +1556,18 @@ pub(crate) struct Chat {
     field: ReasoningField,
     /// `stream_options.include_usage`.
     include_usage: bool,
+    require_complete_batch: bool,
+}
+
+impl Chat {
+    /// A client may retry all calls together, even if the arguments so far are valid JSON.
+    fn finish(&self, choice: &Choice) -> Option<&'static str> {
+        if self.require_complete_batch && choice.cut_short && choice.turn.tool_calls().nth(1).is_some() {
+            Some("length")
+        } else {
+            choice.finish
+        }
+    }
 }
 
 impl Shape for Chat {
@@ -1565,7 +1577,7 @@ impl Shape for Chat {
 
     fn body(&mut self, run: &mut Run) -> Json {
         let mut body = run.meta.envelope("chat.completion");
-        body.insert("choices", Json::Array(run.choices.iter_mut().enumerate().map(|(i, c)| choice_json(i, c, self.field)).collect()));
+        body.insert("choices", Json::Array(run.choices.iter_mut().enumerate().map(|(i, c)| choice_json(i, c, self)).collect()));
         body.insert("usage", run.usage().json());
         body
     }
@@ -1597,7 +1609,7 @@ impl Shape for Chat {
         let choice = &mut run.choices[i];
         // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
         let logprobs = choice.last_logprobs();
-        out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), logprobs, choice.finish)));
+        out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), logprobs, self.finish(choice))));
     }
 
     fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
@@ -1609,14 +1621,16 @@ impl Shape for Chat {
 }
 
 /// Validates the body, lays the prompt out and tokenises it.
-fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
+fn ask(s: &AppState, body: &[u8], require_complete_batch: bool) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
     let mut prompt = s.renderer().render_with_updates(s.tokenizer().as_ref(), &mut req.prompt, info.max_context, s.config().instruction_updates)?;
     let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
     let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls, req.named_tool_only)?;
     let Prompt { tokens, pictures, start, markup } = prompt;
-    let shape = Chat { next_role: cfg.ordered_choice_roles.then_some(0), field: cfg.reasoning_field, include_usage: req.include_usage };
+    // Forced calls start in a tool state. Strict tools already report a cutoff as `length`.
+    let require_complete_batch = require_complete_batch && matches!(start, Start::Content | Start::Reasoning);
+    let shape = Chat { next_role: cfg.ordered_choice_roles.then_some(0), field: cfg.reasoning_field, include_usage: req.include_usage, require_complete_batch };
     let prompts = vec![GenerateRequest { constraint, pictures, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
@@ -1625,7 +1639,11 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     Ok(Asked { shape, model, stream, prompts, listed: vec![], logit_bias, n: req.n, prediction, reading, whole_listing: false })
 }
 
-pub(crate) async fn chat_completions(received: Received) -> Response {
+pub(crate) async fn chat_completions(headers: HeaderMap, received: Received) -> Response {
+    let ask: fn(&AppState, &[u8]) -> _ = match headers.get_all("x-sparkplug-require-complete-batch").iter().eq(["true"]) {
+        true => |s, body| ask(s, body, true),
+        false => |s, body| ask(s, body, false),
+    };
     answer(received, ask).await
 }
 

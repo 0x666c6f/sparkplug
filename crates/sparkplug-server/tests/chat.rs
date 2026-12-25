@@ -573,6 +573,72 @@ async fn a24_arguments_that_are_not_json_are_still_returned_and_counted() {
 }
 
 #[tokio::test]
+async fn only_an_opted_in_chat_reports_length_for_a_cut_batch_of_automatic_calls() {
+    const HEADER: &str = "x-sparkplug-require-complete-batch";
+    let rig = scripted(server_config());
+    let first: &[&str] = &["[TOOL_CALLS]", "get_weather", "[ARGS]", r#"{"city":"Paris"}"#];
+    let last: &[&str] = &["[TOOL_CALLS]", "get_weather", "[ARGS]", r#"{"city":"Ly"#];
+    let request = |extra: &str| {
+        let mut req = chat(&body(&format!("{WEATHER}, {extra}")));
+        req.headers_mut().insert(HEADER, "true".parse().unwrap());
+        req
+    };
+    let auto = r#""tool_choice": "auto""#;
+    rig.say(&[first, last]);
+    let default = rig.complete(&body(WEATHER)).await;
+    assert_eq!(finish(&default), "tool_calls");
+    let prompt = rig.source.last().prompt;
+
+    rig.say(&[first, last]);
+    let (status, _, text) = call(&rig.app, request(auto)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(finish(&v), "length");
+    assert_eq!(rig.source.last().prompt, prompt);
+    assert_eq!(v["usage"], default["usage"]);
+    let calls = &message(&v)["tool_calls"];
+    assert_eq!(calls.as_array().unwrap().len(), 2);
+    assert_ne!(calls[0]["id"], calls[1]["id"]);
+    for i in 0..2 {
+        assert_eq!(calls[i]["function"], message(&default)["tool_calls"][i]["function"]);
+    }
+
+    rig.say(&[first, last]);
+    let (_, _, stream) = call(&rig.app, request(r#""stream": true, "stream_options": {"include_usage": true}"#)).await;
+    let a = assemble(&chunks_of(&sse_events(&stream)));
+    assert_eq!(a.finish_reason.as_deref(), Some("length"));
+    assert_eq!(a.usage.as_ref(), Some(&v["usage"]));
+    assert_eq!(a.tool_calls.len(), 2);
+    assert_ne!(a.tool_calls[0].0, a.tool_calls[1].0);
+    assert_eq!((a.tool_calls[0].2.as_str(), a.tool_calls[1].2.as_str()), (first[3], last[3]));
+
+    for values in [vec!["false"], vec!["true", "true"]] {
+        rig.say(&[first, last]);
+        let mut req = chat(&body(WEATHER));
+        for value in values {
+            req.headers_mut().append(HEADER, value.parse().unwrap());
+        }
+        let (_, _, text) = call(&rig.app, req).await;
+        assert_eq!(finish(&serde_json::from_str(&text).unwrap()), "tool_calls");
+    }
+
+    // The limit matters even if every argument parses. EOS, a single call and forced calls keep their usual finish.
+    for (fields, steps, expected) in [
+        (auto, vec![first, first], "length"),
+        (auto, vec![first, first, &["</s>"]], "tool_calls"),
+        (auto, vec![last], "tool_calls"),
+        (r#""tool_choice": "required""#, vec![&first[1..], last], "tool_calls"),
+        (r#""tool_choice": {"type":"function","function":{"name":"get_weather"}}"#, vec![&first[3..], last], "tool_calls"),
+        (r#""parallel_tool_calls": false"#, vec![first, last], "tool_calls"),
+        (r#""stop": "END""#, vec![&["END"], first, last], "stop"),
+    ] {
+        rig.say(&steps);
+        let (_, _, text) = call(&rig.app, request(fields)).await;
+        assert_eq!(finish(&serde_json::from_str(&text).unwrap()), expected, "{fields}");
+    }
+}
+
+#[tokio::test]
 async fn a25_without_parallel_tool_calls_the_second_call_ends_the_generation() {
     let rig = scripted(server_config());
     rig.source.manual();

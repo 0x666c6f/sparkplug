@@ -51,6 +51,15 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/traceparent"
+          },
+          {
+            "name": "x-sparkplug-require-complete-batch",
+            "in": "header",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Send true once to report finish_reason length when a token limit cuts short a choice with multiple automatic tool calls. The whole reply and final stream chunk agree. Call IDs and arguments are unchanged."
           }
         ],
         "requestBody": {
@@ -2877,7 +2886,7 @@
                     "length",
                     "tool_calls"
                   ],
-                  "description": "`stop`: the model was done, or a text of `stop` came. `length`: the budget or the context was used up. `tool_calls`: it calls at least one function."
+                  "description": "`stop`: the model was done, or a text of `stop` came. `length`: the budget or the context was used up. `tool_calls`: it calls at least one function. A cutoff takes precedence for strict tools, a required output format or a batch covered by `x-sparkplug-require-complete-batch`."
                 }
               }
             },

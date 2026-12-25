@@ -200,6 +200,13 @@ A `null` entry hides a level. With this map both a fresh session and a session r
 The other choices send `low`, `max` or, for off, `none`. On the default server `none` leaves the effort out of the
 prompt and the model may still reason. Keep the same level through tool calls so the settings at the start of
 the prompt stay the same.
+## Pi and batches of tool calls
+
+For Pi's `openai-completions` API, add `"headers": {"x-sparkplug-require-complete-batch": "true"}` to the Sparkplug
+model in `models.json` if the calls should be retried together. Merge it with any headers already there.
+When the token limit cuts off a batch of automatic calls, Pi gets `length` and asks the model to reissue every call
+before running any of them. This can repeat a call whose arguments were already complete. Without the header Pi can
+run that call even if the next one has incomplete arguments ([API_AND_CLI.md](API_AND_CLI.md) §6.5).
 
 ## Trying a client without a model
 
