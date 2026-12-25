@@ -55,6 +55,11 @@ const MESSAGE_FIELDS: &[&str] = &[
     "thread",
 ];
 
+/// Beta names may share a header or come in separate headers.
+fn beta(headers: &HeaderMap, name: &str) -> bool {
+    headers.get_all("anthropic-beta").iter().filter_map(|h| h.to_str().ok()).any(|list| list.split(',').any(|item| item.trim() == name))
+}
+
 /// The versions of the API that a request can name in `anthropic-version`. The server answers both in the same way:
 /// what the later one refuses in a request, it does not refuse (`temperature`, `top_p`, `top_k`), or refuses in both
 /// (documents, and citations on what the user says).
@@ -1051,6 +1056,8 @@ struct Messages {
     writes: bool,
     /// Whether `max_tokens` is more than the context has room for behind the prompt.
     to_the_end: bool,
+    /// Include the parser's thinking count in the final usage.
+    count_thinking: bool,
     /// Blocks of the stream that have begun.
     begun: usize,
     /// What the last of them is, while it is open.
@@ -1074,6 +1081,13 @@ impl Messages {
         ])
     }
 
+    /// Thinking is already part of the output total, including the delimiters the model wrote.
+    fn output_details(&self, counts: &mut Json, usage: &UsageOut) {
+        if self.count_thinking {
+            counts.insert("output_tokens_details", Json::object([("thinking_tokens", usage.reasoning.into())]));
+        }
+    }
+
     /// The message: as it begins, with no content and nothing said of its end, or whole.
     fn message(&self, run: &Run, whole: bool) -> Json {
         let choice = &run.choices[0];
@@ -1083,7 +1097,11 @@ impl Messages {
         message.insert("content", if whole { choice.turn.items.iter().map(block_json).collect::<Vec<_>>().into() } else { Json::Array(vec![]) });
         let stop = if whole { stop_json(choice, self.to_the_end) } else { [("stop_reason", Json::Null), ("stop_sequence", Json::Null)] };
         stop.into_iter().for_each(|(name, value)| message.insert(name, value));
-        message.insert("usage", self.usage(&usage, if whole { usage.completion } else { 0 }));
+        let mut counts = self.usage(&usage, if whole { usage.completion } else { 0 });
+        if whole {
+            self.output_details(&mut counts, &usage);
+        }
+        message.insert("usage", counts);
         message
     }
 
@@ -1168,7 +1186,9 @@ impl Shape for Messages {
     }
 
     fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
-        let usage = Json::object([("output_tokens", run.usage().completion.into())]);
+        let totals = run.usage();
+        let mut usage = Json::object([("output_tokens", totals.completion.into())]);
+        self.output_details(&mut usage, &totals);
         event("message_delta", [("delta", Json::object(stop_json(&run.choices[0], self.to_the_end))), ("usage", usage)], out);
         event("message_stop", [], out);
     }
@@ -1182,7 +1202,7 @@ impl Shape for Messages {
 // From a request to its response.
 // ---------------------------------------------------------------------------------------------
 
-fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, ApiError> {
+fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool) -> Result<Asked<Messages>, ApiError> {
     let limits = s.limits();
     let mut body = Fields::read_with_schema(body)?;
     served(&body)?;
@@ -1204,19 +1224,16 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
     generate.fork_parent = sub_agent && s.config().fork_sub_agents;
-    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, begun: 0, open: None, blanks: None };
+    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, count_thinking, begun: 0, open: None, blanks: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading, whole_listing: false })
 }
 
 async fn messages(headers: HeaderMap, received: Received) -> Response {
-    // Functions and no closure over the headers: the body may be read on another thread.
-    let ask: fn(&AppState, &[u8]) -> _ = match headers.contains_key(AGENT_ID) {
-        true => |s, body| ask(s, body, true),
-        false => |s, body| ask(s, body, false),
-    };
-    answer(received, ask).await
+    let sub_agent = headers.contains_key(AGENT_ID);
+    let count_thinking = beta(&headers, "thinking-token-count-2026-05-13");
+    answer(received, move |s, body| ask(s, body, sub_agent, count_thinking)).await
 }
 
 /// How many tokens the prompt of a request is: laid out and tokenised as `/v1/messages` does it, by the same code,

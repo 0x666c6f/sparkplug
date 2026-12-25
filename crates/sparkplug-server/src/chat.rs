@@ -1145,7 +1145,7 @@ pub(crate) async fn read<T: Send + 'static>(
     s: &AppState,
     body: Held,
     still_wanted: impl FnOnce() -> Result<(), ApiError>,
-    ask: fn(&AppState, &[u8]) -> Result<T, ApiError>,
+    ask: impl FnOnce(&AppState, &[u8]) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     // A picture of a few bytes can have millions of pixels, and its type may be spelt with an escape.
     let small = |body: &[u8]| s.limits().pictures.is_none() || !body.windows(5).any(|w| w == b"image" || w.starts_with(b"\\u"));
@@ -1288,7 +1288,10 @@ pub(crate) async fn unless_left(conn: Option<&Conn>, answer: impl Future<Output 
 }
 
 /// Answers a request. `ask` reads its body: validates it, lays the prompts out and tokenises them.
-pub(crate) async fn answer<S: Shape>(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Asked<S>, ApiError>) -> Response {
+pub(crate) async fn answer<S: Shape>(
+    Received { s, conn, body }: Received,
+    ask: impl FnOnce(&AppState, &[u8]) -> Result<Asked<S>, ApiError> + Send + 'static,
+) -> Response {
     let caller = CALLER.try_with(|caller| *caller).unwrap_or_default();
     let answer = async {
         accepting(&s, S::NAME, false)?;

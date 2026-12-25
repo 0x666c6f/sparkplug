@@ -73,10 +73,12 @@ class Asker:
         self.server = server
         self.met = set() if met is None else met
 
-    def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None) -> Reply:
+    def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None, *, beta: Optional[str] = None) -> Reply:
         """The reply to a request. An `AssertionError` if the file does not describe it."""
         connection = http.client.HTTPConnection(urlsplit(self.server.url).netloc, timeout=60)
         headers = {"Content-Type": "application/json", "Anthropic-Version": "2023-06-01", **({"Authorization": f"Bearer {key}"} if key else {})}
+        if beta is not None:
+            headers["Anthropic-Beta"] = beta
         data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
         try:
             connection.request(method, path, data, headers)
@@ -562,6 +564,11 @@ class Replies(unittest.TestCase):
             for budget in budgets:
                 self.both_ways(weather, MESSAGES, {**body, "max_tokens": budget})
             weather.ask(COUNT, body)
+        for stream in (False, True):
+            body = {**QUESTION_BLOCKS, "model": MODEL, "max_tokens": 64, "stream": stream}
+            reply = weather.send("POST", MESSAGES, body, beta="thinking-token-count-2026-05-13")
+            usage = (json.loads(reply.events[-2][1]) if stream else reply.json)["usage"]
+            self.assertGreater(usage["output_tokens_details"]["thinking_tokens"], 0)
         weather.send("GET", "/v1/models")
         spaced = self.serve(scripted_model(**SPACED))
         for reply in self.both_ways(spaced, RESPONSES, {"input": "x", "tools": [SPACE]}):

@@ -279,6 +279,8 @@ All notable changes to this project are documented in this file. The format is b
   for an oversized body with `Input too large.` so clients such as Vibe can try a shorter history.
 - `EngineConfig::retry_shared_pages` lets the head of the shared KV queue retry when a prefill pass
   completes a page it can inherit. It is off by default and requires room for each full answer.
+- `/v1/messages` reports how many output tokens went to thinking when the request includes
+  `thinking-token-count-2026-05-13` in `anthropic-beta`.
 
 ### Changed
 

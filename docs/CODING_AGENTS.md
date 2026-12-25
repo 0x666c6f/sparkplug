@@ -46,6 +46,11 @@ claude
 Tool search may stay on. Claude Code then begins with 11,679 tokens of prompt and not with 19,431, and what it finds later
 is added behind them. `ENABLE_TOOL_SEARCH=false` puts all tools at the top.
 
+On Messages, Claude Code can request a thinking token count through `anthropic-beta`. For Pi, add
+`thinking-token-count-2026-05-13` to the provider's `anthropic-beta` header. Include any other betas the profile
+needs in the same comma-separated list because an explicit header replaces the list Pi would send. Pi reads the
+count as `usage.reasoning`. It is already part of the output total.
+
 ## Codex CLI
 
 `~/.codex/config.toml`, or `config.toml` in the directory that `CODEX_HOME` names:

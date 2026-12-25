@@ -249,6 +249,48 @@ async fn the_answer_is_a_message() {
 }
 
 #[tokio::test]
+async fn the_thinking_beta_breaks_down_only_the_final_output_count() {
+    let rig = scripted(server_config());
+    let headers = [VERSION, ("anthropic-beta", "other"), ("anthropic-beta", "a, thinking-token-count-2026-05-13 ,b")];
+    let tool = json!({"name": "now", "input_schema": {"type": "object"}});
+    let fields = json!({"messages": user("Check the time."), "tools": [tool], "thinking": {"type": "adaptive"}, "cache_control": {"type": "ephemeral"}});
+    for script in [
+        &["[THINK]", "Let me think.", "[/THINK]", "The answer.", "</s>"][..],
+        &["[THINK]", "half"],
+        &["[THINK]", "go", "[/THINK]", "[TOOL_CALLS]", "now", "[ARGS]", "{}", "</s>"],
+        &["ok", "</s>"],
+    ] {
+        rig.say(&[script]);
+        let chat = rig.complete(&body(json!({"messages": user("Check the time."), "tools": [chat_tool(&tool)]}))).await;
+        let output = &chat["usage"]["completion_tokens"];
+        let thinking = &chat["usage"]["completion_tokens_details"]["reasoning_tokens"];
+
+        rig.source.script_cached(rig.steps(&[script]), 2);
+        let (status, _, text) = call(&rig.app, sent(PATH, &headers, &message(fields.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let whole: Value = serde_json::from_str(&text).unwrap();
+        let start = usage(0, rig.source.last().prompt.len() - 2, 2, 0);
+        let end = json!({"output_tokens": output, "output_tokens_details": {"thinking_tokens": thinking}});
+        assert_eq!(whole["usage"], with(&start, end.clone()));
+
+        rig.source.script_cached(rig.steps(&[script]), 2);
+        let (_, _, text) = call(&rig.app, sent(PATH, &headers, &message(with(&fields, json!({"stream": true}))))).await;
+        let events = events_of(&text);
+        assert_eq!(events[0]["message"]["usage"], start);
+        let delta = &events[events.len() - 2];
+        assert_eq!(delta["type"], "message_delta");
+        assert_eq!(delta["usage"], end);
+        assert_eq!(delta["delta"]["stop_reason"], whole["stop_reason"]);
+    }
+
+    let other = [VERSION, ("anthropic-beta", "thinking-token-count-2026-05-13-extra")];
+    let (status, _, text) = call(&rig.app, sent(PATH, &other, &message(fields))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert!(answer["usage"].get("output_tokens_details").is_none());
+}
+
+#[tokio::test]
 async fn reasoning_text_and_calls_are_blocks_in_the_order_they_were_written() {
     let rig = scripted(server_config());
     let now = json!({"name": "now", "input_schema": {"type": "object"}});

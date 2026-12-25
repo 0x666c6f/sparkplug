@@ -1499,8 +1499,11 @@ chat: its prompt, checks, sampling, parser and cache are those of §6.1, §6.4 a
 no conversation.
 
 **Headers.** `anthropic-version` is required: `2023-06-01` or `2026-10-21`, answered in the same way. With `--api-key`
-the key comes as `x-api-key: KEY` or as `Authorization: Bearer KEY`, on these two paths only. `anthropic-beta` and other
-headers are ignored.
+the key comes as `x-api-key: KEY` or as `Authorization: Bearer KEY`, on these two paths only. On `/v1/messages`, include
+`thinking-token-count-2026-05-13` in `anthropic-beta` to request `usage.output_tokens_details.thinking_tokens`.
+The server reads comma-separated names and repeated headers. It ignores other beta names. The count is part of
+`output_tokens` and includes the thinking delimiters the model generated. It appears only on the whole answer or
+the final `message_delta` of a stream, including when the count is zero.
 
 | Field | Notes |
 |---|---|
