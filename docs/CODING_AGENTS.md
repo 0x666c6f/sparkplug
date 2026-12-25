@@ -208,6 +208,19 @@ When the token limit cuts off a batch of automatic calls, Pi gets `length` and a
 before running any of them. This can repeat a call whose arguments were already complete. Without the header Pi can
 run that call even if the next one has incomplete arguments ([API_AND_CLI.md](API_AND_CLI.md) §6.5).
 
+## Vibe and the request body limit
+
+To let Vibe try a shorter history when a conversation exceeds `--max-body-bytes`, add this setting to the
+Sparkplug `[[providers]]` entry in `config.toml` for the generic backend. Merge it with any existing headers.
+
+```toml
+extra_headers = { "x-sparkplug-size-errors" = "compact" }
+```
+
+This is off by default. The server still refuses the oversized request. Vibe can then recognize the error and ask
+for a summary before it retries the current turn. Summarizing can change the answer and may fail if the summary
+or the current attachment is itself too large ([API_AND_CLI.md](API_AND_CLI.md) §6.9).
+
 ## Trying a client without a model
 
 `scripted` is a server whose answers come from a file. The HTTP, the chat template, the tool parser and the streaming are

@@ -766,6 +766,38 @@ async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     }
 }
 
+#[tokio::test]
+async fn compact_size_errors_only_mark_oversized_conversations() {
+    let app = app(None);
+    let large = " ".repeat(4097);
+    let send = |path: &str, body: &str, values: &[&str]| {
+        let mut req = Request::post(path).header("anthropic-version", "2023-06-01");
+        for value in values {
+            req = req.header("x-sparkplug-size-errors", *value);
+        }
+        req.body(Body::from(body.to_owned())).unwrap()
+    };
+    for path in [CHAT, "/v1/responses", "/v1/messages?beta=true", "/v1/messages/count_tokens", "/v1/completions", "/tokenize", "/detokenize"] {
+        let (status, _, original) = call(&app, send(path, &large, &[])).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(original.contains("the body exceeds 4096 bytes: `--max-body-bytes` sets that"));
+        let marked = matches!(path, CHAT | "/v1/responses" | "/v1/messages?beta=true");
+        for values in [vec!["compact"], vec!["other"], vec!["compact", "compact"]] {
+            let (s, headers, text) = call(&app, send(path, &large, &values)).await;
+            assert_eq!(s, status);
+            assert!(headers.contains(&("connection".into(), "close".into())));
+            let prefix = if marked && values == ["compact"] { "Input too large. " } else { "" };
+            assert_eq!(text, original.replace("the body", &format!("{prefix}the body")), "{path} {values:?}");
+        }
+    }
+
+    // At the limit the JSON parser still gets the entire body.
+    let malformed = &large[..4096];
+    let (status, _, original) = call(&app, send(CHAT, malformed, &[])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, send(CHAT, malformed, &["compact"])).await.2, original);
+}
+
 async fn post(app: &axum::Router, path: &str, body: &str) -> (StatusCode, Value) {
     let request = Request::post(path).header("content-type", "application/json").body(Body::from(body.to_owned())).unwrap();
     let (status, headers, text) = call(app, request).await;
