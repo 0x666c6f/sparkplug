@@ -34,6 +34,8 @@ pub struct Seen {
     pass: Option<Pass>,
     /// Of a pass of more than 1,200 rows, only those are kept (all, if there is none).
     pub keep: Option<Keep>,
+    /// The passes are cut, with step programs of fewer rows between their parts, which are left out.
+    pub cut: bool,
 }
 
 struct Pass {
@@ -89,7 +91,27 @@ impl Seen {
         self.passes.push(p.segments);
     }
 
+    /// Whether a launch while a pass is under way is one of a step program.
+    fn of_a_step(&self, call: &KernelCall<'_>) -> bool {
+        let Some(p) = &self.pass else { return false };
+        match call {
+            KernelCall::EmbedGather(a) => a.plain != 0 || a.ids == 0,
+            KernelCall::ResidNorm(a) => a.rows != p.rows,
+            KernelCall::RouterTopk(a) => a.rows != p.rows,
+            KernelCall::Mxfp4Moe(a) => a.rows != p.rows,
+            // A step's mixers have a control block.
+            KernelCall::DsaIndex(a) => a.ctl != 0,
+            KernelCall::SmqaAttend(a) => a.ctl != 0,
+            KernelCall::LinearPrefill(a) => a.rows != p.rows,
+            KernelCall::W25Prefill(_) | KernelCall::GdpPrefill(_) => false,
+            _ => true,
+        }
+    }
+
     fn see(&mut self, call: &KernelCall<'_>, b: &mut dyn Backend) {
+        if self.cut && self.of_a_step(call) {
+            return;
+        }
         if let KernelCall::EmbedGather(a) = call {
             if a.plain == 0 {
                 self.finish();
@@ -221,8 +243,8 @@ pub fn watch(keep: Option<Keep>) -> (Arc<Mutex<Seen>>, AfterLaunch) {
 pub fn done(seen: &Mutex<Seen>) -> Seen {
     let mut s = seen.lock().unwrap();
     s.finish();
-    let keep = s.keep;
-    std::mem::replace(&mut *s, Seen { keep, ..Default::default() })
+    let (keep, cut) = (s.keep, s.cut);
+    std::mem::replace(&mut *s, Seen { keep, cut, ..Default::default() })
 }
 
 /// The buffers in which `a` and `b` differ at a position that both have, with the positions, in the program's order.

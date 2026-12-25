@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 
-use super::admit::Wait;
+use super::admit::{CutPass, Wait};
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry, MAX_STEP_BATCH};
 use super::draft::window_ks;
 use super::fault::{faulted, numeric_fault, too_many, Faults};
@@ -72,6 +72,8 @@ pub(super) struct Runner {
     pub(super) capacity: Position,
     /// Whose prompt the next prefill pass reads.
     pub(super) turns: Turns,
+    /// The prefill pass that is under way in parts.
+    pub(super) cut: Option<CutPass>,
     /// For each slot, the token after the last one of its history: what the drafter's last KV row
     /// there was made with.
     pub(super) next_token: Vec<Option<TokenId>>,
@@ -627,6 +629,7 @@ impl Runner {
         Ok(Runner {
             capacity,
             turns: Turns::default(),
+            cut: None,
             next_token: vec![None; held.slots as usize],
             paged,
             pageless: None,
@@ -931,8 +934,11 @@ impl Runner {
         // Requests whose client is gone leave first, whatever they were doing.
         let mut i = 0;
         while i < active.len() {
+            let read_for = self.cut.as_ref().is_some_and(|cut| cut.reads_for(active[i].q.id));
             match active[i].check(sh) {
                 Ok(()) => i += 1,
+                // Its slot is still written to. It leaves when the pass has ended.
+                Err(_) if read_for => i += 1,
                 Err(_) => {
                     let a = active.remove(i);
                     self.finalize(sh, a, FinishReason::Cancelled);

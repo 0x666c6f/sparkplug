@@ -1,4 +1,4 @@
-//! S-1…S-13: what the engine's rounds and the queue promise to several requests at once
+//! S-1…S-17: what the engine's rounds and the queue promise to several requests at once
 //! (ARCHITECTURE.md §7.3, ADR-003), at c4, c8 and c16 on the reference backend. The order of the
 //! work is read from the spans the engine recorded, so nothing here depends on how long it took.
 mod common;
@@ -12,7 +12,7 @@ use common::*;
 use sparkplug_core::backend::SPK_STEP_ROWS;
 use sparkplug_core::engine::{emitted_tokens, finish_reason, DoneReason, Event, FinishReason, GenerateRequest, Generation, RequestState as S, Usage};
 use sparkplug_core::error::Rejected;
-use sparkplug_core::ids::{RequestId, TokenId};
+use sparkplug_core::ids::{RecipeId, RequestId, TokenId};
 use sparkplug_core::sampler::SamplingParams;
 use sparkplug_core::telemetry::SpanKind;
 use sparkplug_core::StatePool;
@@ -383,12 +383,13 @@ fn s7_a_closed_loop_of_slots_plus_queue_is_never_refused() {
 fn s8_mixed_traffic_at_c4_c8_and_c16() {
     std::thread::scope(|sc| {
         for (slots, k) in [(4, 0), (4, 2), (8, 0), (8, 2), (16, 0), (16, 2)] {
-            sc.spawn(move || mixed_traffic(slots, k));
+            sc.spawn(move || mixed_traffic(slots, k, 0));
         }
     });
 }
 
-fn mixed_traffic(slots: u32, k: u8) {
+/// `layered`: the rows of a pass that is cut between the blocks, over a model that has six; 0: none is.
+fn mixed_traffic(slots: u32, k: u8, layered: u32) {
     const CAPACITY: usize = 4;
     const LIMIT: u32 = 32;
     const ROUNDS: usize = 10;
@@ -398,6 +399,8 @@ fn mixed_traffic(slots: u32, k: u8) {
         queue_capacity: CAPACITY,
         default_k: k,
         interleaved_prefill_rows: Some(LIMIT),
+        layered_prefill_rows: layered,
+        artifact: (layered > 0).then(|| six_blocks(RecipeId::W25_INT4_MXFP8)),
         ..Default::default()
     });
     let document = distinct(&r, 99, 260);
@@ -413,7 +416,7 @@ fn mixed_traffic(slots: u32, k: u8) {
         sampled(fixed(&distinct(&r, 5, 150), 14), 75),
         fixed(&distinct(&r, 6, 33), 1),
     ];
-    let truth = alone(&traffic);
+    let truth = if layered > 0 { whole(&traffic) } else { alone(&traffic) };
     let clients = slots as usize + CAPACITY;
     let all = (clients * ROUNDS) as u64;
     std::thread::scope(|sc| {
@@ -458,7 +461,10 @@ fn mixed_traffic(slots: u32, k: u8) {
             });
         }
     });
-    assert_fair(&rounds(&r), LIMIT as u64);
+    let rounds = rounds(&r);
+    assert_fair(&rounds, LIMIT.max(layered) as u64);
+    let cut = rounds.iter().any(|r| r.passes.iter().any(|p| p.rows == 0));
+    assert_eq!(cut, layered > 0, "whether a pass came in parts");
     let st = r.engine.stats();
     assert_eq!((st.submitted, st.completed + st.cancelled, st.failed, st.rejected_queue_full), (all, all, 0, 0), "{st:?}");
     assert!(st.cancelled <= all * 3 / 10 + 3, "{st:?}");
@@ -642,4 +648,132 @@ fn s13_a_client_that_does_not_read_holds_up_nobody() {
     let listens = r.engine.submit(deaf).unwrap();
     assert_eq!(emitted_tokens(&r.run(other)), emitted_tokens(&answer));
     assert_eq!(emitted_tokens(&listens.collect_blocking()), emitted_tokens(&events));
+}
+
+/// What each request emits over the model of `six_blocks` when nothing runs beside it and no pass is cut.
+fn whole(requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
+    let r = rig_with(RigOptions { artifact: Some(six_blocks(RecipeId::W25_INT4_MXFP8)), ..Default::default() });
+    requests.iter().map(|q| emitted_tokens(&r.run(q.clone()))).collect()
+}
+
+/// Passes of up to 512 rows in parts, each worth `part` rows, over a model that can be cut in six.
+fn layered(part: u32) -> RigOptions {
+    let artifact = Some(six_blocks(RecipeId::W25_INT4_MXFP8));
+    RigOptions { slots: 4, interleaved_prefill_rows: Some(part), layered_prefill_rows: 512, artifact, ..Default::default() }
+}
+
+/// `(request, rows)` of the prefill segments of each round that has any, by request.
+fn by_round(rounds: &[Round]) -> Vec<Vec<(u64, u64)>> {
+    let of = |r: &Round| {
+        let mut segments: Vec<_> = r.passes.iter().map(|p| (p.request, p.rows)).collect();
+        segments.sort_unstable();
+        segments
+    };
+    rounds.iter().map(of).filter(|p| !p.is_empty()).collect()
+}
+
+/// S-14: with `layered_prefill_rows`, one pass reads what would have taken several, in as many parts, and the streams
+/// have a step after each. Its rows count when it has ended.
+#[test]
+fn s14_the_streams_have_a_step_after_each_part_of_a_pass() {
+    for k in [0, 2] {
+        // 258 rows: six passes of 48, or six parts.
+        let (r, stream, go) = held_stream(RigOptions { default_k: k, ..layered(48) }, 60);
+        let requests = [fixed(&distinct(&r, 0, 200), 6), fixed(&distinct(&r, 1, 60), 6)];
+        let gs = requests.each_ref().map(|q| r.engine.submit(q.clone()).unwrap());
+        go(&r);
+        let got = gs.map(|g| emitted_tokens(&g.collect_blocking()));
+        assert_eq!(got[..], whole(&requests)[..], "K = {k}");
+        assert_eq!(emitted_tokens(&stream.collect_blocking()), whole(&[fixed(&r.prompt("the stream that was here first"), 60)])[0]);
+        let rounds = rounds(&r);
+        let parts = by_round(&rounds);
+        assert_eq!(parts[1..6], vec![vec![(2, 0), (3, 0)]; 5], "K = {k}");
+        assert_eq!(parts[6..], [vec![(2, 199), (3, 59)]], "K = {k}");
+        assert_fair(&rounds, 258);
+        let with_parts = rounds.iter().filter(|r| !r.passes.is_empty()).skip(1);
+        assert!(with_parts.into_iter().all(|r| r.streams().contains(&1)), "the stream had no step after a part");
+        assert_eq!(r.engine.stats().prefill_passes, 2);
+    }
+}
+
+/// S-15: what is left of a pass that was cut runs at once when the last stream has ended. A prompt that keeps nobody
+/// waiting is not cut, nor is one that fits a pass between two tokens, nor any if the setting is no more than such a pass.
+#[test]
+fn s15_only_a_pass_that_streams_wait_for_is_cut() {
+    // The stream has two more steps to go when the second request is admitted.
+    let (r, stream, go) = held_stream(layered(40), 3);
+    let q = fixed(&distinct(&r, 0, 200), 4);
+    let second = r.engine.submit(q.clone()).unwrap();
+    go(&r);
+    stream.collect_blocking();
+    assert_eq!(emitted_tokens(&second.collect_blocking()), whole(&[q])[0]);
+    assert_eq!(by_round(&rounds(&r))[1..], [vec![(2, 0)], vec![(2, 0)], vec![(2, 199)]]);
+
+    let r = rig_with(layered(40));
+    r.run(fixed(&distinct(&r, 0, 600), 2));
+    assert_eq!(passes(&rounds(&r)), [(1, 599)]);
+
+    let off = RigOptions { layered_prefill_rows: 0, ..layered(200) };
+    for (o, second) in [(layered(200), vec![(2, 199)]), (off, vec![(2, 199)]), (layered(512), vec![(2, 199)])] {
+        let (r, stream, go) = held_stream(o, 30);
+        let g = r.engine.submit(fixed(&distinct(&r, 0, 200), 2)).unwrap();
+        go(&r);
+        g.collect_blocking();
+        stream.collect_blocking();
+        assert_eq!(passes(&rounds(&r))[1..], second);
+    }
+    // No more than a pass may hold.
+    let (r, stream, go) = held_stream(RigOptions { max_prefill_rows: 256, ..layered(128) }, 30);
+    let g = r.engine.submit(fixed(&distinct(&r, 0, 400), 2)).unwrap();
+    go(&r);
+    g.collect_blocking();
+    stream.collect_blocking();
+    assert_eq!(passes(&rounds(&r)).iter().map(|p| p.1).filter(|&n| n > 0).skip(1).max(), Some(256));
+}
+
+/// S-16: a request whose client leaves while a pass over its prompt is under way stays until the pass has ended,
+/// because the rest of it writes to its slot. The prompt beside it gets the answer it gets alone, and so does the
+/// request that has the slot next.
+#[test]
+fn s16_who_leaves_a_pass_that_is_cut_keeps_the_slot_to_its_end() {
+    for whoever in [0, 1] {
+        let t = Ticks::new(RigOptions { slots: 3, ..layered(100) });
+        let requests = [1, 2, 3].map(|i| fixed(&distinct(&t.r, i, 200), 5));
+        let gs = requests.each_ref().map(|q| t.submit(q.clone()));
+        // The first of the four parts.
+        t.tick();
+        gs[whoever].cancel();
+        for _ in 1..3 {
+            t.tick();
+            assert_eq!((t.state(gs[whoever].id), t.state(gs[2].id)), (S::Prefilling, S::Queued));
+        }
+        // The last part, and the round after it.
+        t.tick();
+        assert_eq!(t.state(gs[2].id), S::Queued);
+        t.tick();
+        assert_eq!(t.state(gs[whoever].id), S::Done(DoneReason::Cancelled));
+        t.tick();
+        assert_ne!(t.state(gs[2].id), S::Queued, "the slot did not go to the next in line");
+        let r = t.go();
+        let truth = whole(&requests);
+        for (i, g) in gs.into_iter().enumerate() {
+            let events = g.collect_blocking();
+            if i == whoever {
+                assert_eq!(finish_reason(&events), Some(FinishReason::Cancelled));
+            } else {
+                assert_eq!(emitted_tokens(&events), truth[i], "request {i}, when {whoever} left");
+            }
+        }
+        assert_eq!(r.pool.stats().slots_leased, 0);
+    }
+}
+
+/// S-17: S-8 with passes that are cut.
+#[test]
+fn s17_mixed_traffic_beside_passes_that_are_cut() {
+    std::thread::scope(|sc| {
+        for (slots, k) in [(4, 0), (4, 2), (8, 2), (16, 2)] {
+            sc.spawn(move || mixed_traffic(slots, k, 256));
+        }
+    });
 }

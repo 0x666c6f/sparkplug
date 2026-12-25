@@ -246,6 +246,22 @@ pub struct PrefillSegment {
     pub record: usize,
 }
 
+/// The parts `first .. end` of a prefill pass that is cut into `of` between blocks of the trunk
+/// ([`BoundArch::emit_prefill_parts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassParts {
+    pub first: u32,
+    pub end: u32,
+    pub of: u32,
+}
+
+impl PassParts {
+    /// The whole pass.
+    pub fn all(self) -> bool {
+        self.first == 0 && self.end == self.of
+    }
+}
+
 impl PrefillSegment {
     pub fn slot(self, control: &ControlAddrs) -> Dev {
         control.slot + (self.entry * crate::backend::SpkSlotView::BYTES) as u64
@@ -565,6 +581,21 @@ pub trait BoundArch: Send {
         match pass.prompts() {
             &[rows] => self.emit_prefill(rows, sink),
             _ => Err(ArchError::Unsupported("packed prefill".into())),
+        }
+    }
+    /// The most parts that a prefill pass can be cut into, with step programs of other slots between them; 1: none
+    /// can. A cut lies between two blocks of the trunk, so the rows of the pass go through the same launches.
+    fn prefill_parts(&self) -> u32 {
+        1
+    }
+    /// Some parts of what [`BoundArch::emit_prefill_pass`] launches for `pass`. They have to come in order, each once.
+    /// Between two calls the engine may run step programs of slots that are not in the pass, and nothing else that
+    /// launches; before each call it places the slot records of the pass again. Ids, bitmaps and the staging records
+    /// of the checkpoints stay as they are from the first part to the last.
+    fn emit_prefill_parts(&self, pass: PrefillPass<'_>, parts: PassParts, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        match parts.all() {
+            true => self.emit_prefill_pass(pass, sink),
+            false => Err(ArchError::Unsupported("a prefill pass in parts".into())),
         }
     }
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;

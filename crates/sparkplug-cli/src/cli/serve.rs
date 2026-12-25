@@ -83,6 +83,10 @@ pub struct ServeArgs {
     /// more read a prompt sooner.
     #[arg(long, env = "SPARKPLUG_INTERLEAVED_PREFILL_ROWS", default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=8192))]
     pub interleaved_prefill_rows: u32,
+    /// Rows of a pass over prompts that is cut between the layers while streams decode; 0: off. They have a
+    /// step after each part, and as many parts as there would be passes of --interleaved-prefill-rows.
+    #[arg(long, env = "SPARKPLUG_LAYERED_PREFILL_ROWS", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=8192))]
+    pub layered_prefill_rows: u32,
     #[arg(long, env = "SPARKPLUG_MAX_BODY_BYTES", default_value = "32MiB", value_parser = parse_size)]
     pub max_body_bytes: u64,
     /// Seconds a client may take nothing of what is there for it, or be out of reach, before its

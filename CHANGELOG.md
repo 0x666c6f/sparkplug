@@ -244,6 +244,11 @@ All notable changes to this project are documented in this file. The format is b
 - `--mtp-reuse-selection`, off by default: the drafter's passes after the first attend to what the first pass selected
   and to the drafts since, instead of scoring the whole context again. The drafts may differ, the emitted tokens do not
   ([docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §4).
+- `--layered-prefill-rows N`, off by default: a pass over long prompts beside running streams may have N rows in place of
+  the 1,024 of `--interleaved-prefill-rows`, cut between the layers of the model into parts of about the same length as
+  before. The streams have a step after each part, so they pause no longer at a time, and the prompts are read in less
+  time altogether, because each layer's weights are read once for all of these rows. The answers do not change
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7.3).
 
 ### Changed
 
