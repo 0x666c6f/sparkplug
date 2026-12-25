@@ -41,6 +41,14 @@ pub const SEQ_STRIDE: u64 = 128;
 /// The collectives are written for the world ADR-009 plans.
 pub const WORLD: usize = 2;
 
+/// Refuse the graph at planning time as well as when opening the collectives.
+pub(crate) fn check_points(points: usize) -> Result<(), TpError> {
+    if points as u64 > SEQ_STRIDE {
+        return Err(TpError::Protocol(format!("{points} exchange points do not fit a sequence stride of {SEQ_STRIDE}")));
+    }
+    Ok(())
+}
+
 /// Mailboxes per direction a transport must offer for `points` exchange points.
 pub const fn channels(points: usize) -> usize {
     points * BANKS
@@ -155,9 +163,7 @@ impl<'t> Collectives<'t> {
         if !(1..=BANKS).contains(&banks) {
             return Err(TpError::Protocol(format!("{banks} banks per exchange point")));
         }
-        if capacities.len() as u64 > SEQ_STRIDE {
-            return Err(TpError::Protocol(format!("{} exchange points do not fit a sequence stride of {SEQ_STRIDE}", capacities.len())));
-        }
+        check_points(capacities.len())?;
         let at = |(point, &capacity): (usize, &usize)| -> Result<Point, TpError> {
             let mut received = room(point, capacity.saturating_add(seal::WORDS))?;
             received.resize(capacity + seal::WORDS, 0.0);

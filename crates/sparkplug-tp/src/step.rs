@@ -394,7 +394,10 @@ impl<'t> Decoder<'t> {
     ///
     /// On rank 0 the loss of the peer is no error: see [`Decoder::rank`].
     pub fn generate(&mut self, prompt: &[u32], max_new: usize, k: usize) -> Result<Generated, TpError> {
-        assert!(!prompt.is_empty() && max_new > 0 && k <= MAX_DRAFTS);
+        if k > MAX_DRAFTS {
+            return Err(TpError::Unavailable(format!("the tiny TP fixture supports at most {MAX_DRAFTS} drafts, asked for {k}")));
+        }
+        assert!(!prompt.is_empty() && max_new > 0);
         self.reset();
         // Two ranks with another number of drafts would wait for messages that never come.
         self.agree([prompt.len(), max_new, k].map(|n| n as u32));

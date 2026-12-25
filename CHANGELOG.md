@@ -780,6 +780,9 @@ All notable changes to this project are documented in this file. The format is b
   again 20 times a second, each time in the log and in `memory_refused_total`. That metric now counts a refused
   request once. A later prompt still waits for memory that running requests were promised. The answers to the other
   prompts of that request are lost with it, as with any other failure of one prompt.
+- `sparkplug-tp` labels the historical 2.25-bit study and reports the mapped file and registered window for
+  both Nano recipes with `tp2_report --budget`. It flags windows beyond the wire limit. The tiny CPU decoder
+  returns an error when asked for more drafts than it supports.
 
 ## [0.1.0] - 2026-12-22
 

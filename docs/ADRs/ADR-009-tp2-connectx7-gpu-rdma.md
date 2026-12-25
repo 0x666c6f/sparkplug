@@ -23,7 +23,7 @@ alive.
 Projection `[ESTIMATE: crates/sparkplug-tp, src/measured.rs and src/overlap.rs, pinned by their tests and
 printed by examples/tp2_report.rs]`:
 
-- **On the measured kernel times of today's engine**, c1 `speculative` goes from **111–117 to 185–191 tok/s**
+- **On the measured W25 kernel times of the original builds**, c1 `speculative` goes from **111–117 to 185–191 tok/s**
   (step 19.42 → 11.66 ms on one build, 18.45 → 11.31 ms on a later one) and K = 0 from 70–73 to 116–120.
 - **On the roofline at 225 GB/s**, c1 `speculative` goes from 111.0 to 174.1 tok/s with the launch order of
   TP = 1 and to 183.5 with a better one (19.31 → 12.31 and 11.68 ms), and c8 `lossless_k0` from 308.5 to
@@ -36,6 +36,29 @@ protocol, an RDMA data plane, the fallback logic, and the whole decode step of t
 two ranks, which emits the engine's tokens, also if the link is cut in the middle of a generation. **No network
 adapter, no GPU kernel and no second Spark has taken part in any of it**, and nothing in the engine depends on
 that crate.
+
+### Checking a Nano decode budget
+
+The tables below and the plain `tp2_report` reproduce the original W25 study. For both Nano recipes and
+the two-sum exchanges (`AsRun`), run the following calculation on Linux. It uses the layout code alone
+and opens no adapter.
+
+```bash
+cargo run -p sparkplug-tp --features rdma --example tp2_report -- --budget
+```
+
+- **Mapped file per rank.** Both ranks map every trunk expert. The MTP experts already use MXFP4
+  in both recipes. See [the file layouts](../WEIGHT_FORMAT.md) and `tests/deployment.rs`.
+- **Registered window per rank.** The calculation takes the largest payload of each exchange point
+  across legal batches. The first Eagle projection and draft mixer take every verification row.
+  Later drafts take one row per entry. Host proposals widen verification without adding MTP points.
+  Both banks include seals. The layout includes the aligned send and receive areas, flags, doorbells,
+  headers and both mirror channels per slot. The old estimate accounts for mirror storage separately.
+  The report gives ring entries per slot and excludes scratch, prefill, KV, checkpoints and allocator rounding.
+- **Limits.** `[MEASURED-CPU]` With up to 16 entries and 32 rows, native K = 5, 6 and 7 need 126, 131
+  and 136 points. The existing stride admits 128. The last two graphs are refused before allocating
+  mailboxes. The executable tiny decoder supports up to two drafts. No GPU decoder or link throughput
+  follows from these sizes.
 
 ## Context
 
@@ -324,8 +347,8 @@ Where they stand before any hardware:
 - TP = 2 is a second set of graphs and one registered exchange window in the CUDA backend; none of the
   six traits and no section of the artifact changes. Telemetry gains `tp` (1 or 2), `tp_fault_total`, the
   exchange time per step and the data plane.
-- Each machine needs the whole artifact resident: 31.8 GB twice. The pair's 256 GB buy speed, not a
-  larger model.
+- Each machine needs the whole artifact resident. For the reference Nano files that is 31,794,925,568 B
+  per rank for `w25-int4-mxfp8` or 54,343,503,872 B for `mxfp4` `[MEASURED-CPU]` (`tp2_report --budget`).
 - A proxy data plane spends one of 20 cores spinning.
 - The roofline projections are at the 5,633-token bench prompt. The indexer scan is read in full by both
   ranks, so a long context costs TP = 2 the milliseconds it costs TP = 1: 164.2 tok/s at 131,072 tokens

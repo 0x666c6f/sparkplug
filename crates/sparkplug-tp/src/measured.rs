@@ -1,4 +1,4 @@
-//! A step on measured kernel times: what the launches of today's engine take on a GB10, and what
+//! A step on historical W25 kernel times: what the launches of that build took on a GB10, and what
 //! two ranks would make of them.
 //!
 //! [`crate::overlap`] gives a kernel its bytes at 225 GB/s and 2.5 µs per launch: the build that the

@@ -786,7 +786,85 @@ pub struct StatePartition {
     pub kv_bytes_per_token: u64,
 }
 
-/// A deployment the footprint is computed for (ARCHITECTURE.md §6 defaults).
+/// Trunk experts in the two Nano artifacts of WEIGHT_FORMAT.md §8.4. The MTP experts
+/// are MXFP4 in both files. Changing the trunk records preserves the section alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NanoRecipe {
+    W25,
+    Mxfp4,
+}
+
+impl NanoRecipe {
+    /// Each rank maps the entire file so it can continue alone.
+    pub fn mapped_bytes(self) -> u64 {
+        let g = Geometry::NEMOCHONK_NANO;
+        let format = match self {
+            Self::W25 => Format::W25Q2,
+            Self::Mxfp4 => Format::Mxfp4,
+        };
+        let extra = record_bytes(format, &g) - record_bytes(Format::W25Q2, &g);
+        ARTIFACT_FILE_BYTES + extra * u64::from(g.moe_experts) * u64::from(g.latent_moes())
+    }
+}
+
+/// CPU budget for the AsRun decode graph. The tiny decoder and the wire each have
+/// separate limits. Only [`Self::mailboxes`] returns a layout the protocol can address.
+#[derive(Debug)]
+pub struct NanoBudget {
+    /// Maximum FP32 values per point before sealing.
+    capacities: Vec<usize>,
+    slots: usize,
+    /// GDP ring entries per slot. The leader keeps both halves for fallback.
+    pub ring_entries: u32,
+}
+
+impl NanoBudget {
+    /// One active entry per slot. Cover all batch policies, including full K wherever
+    /// the device has room (sparkplug-core: SPK_MAX_ENTRIES, SPK_STEP_ROWS, WindowLimits).
+    /// Host drafts widen verification but do not add MTP exchanges.
+    pub fn new(slots: u32, mtp_k: u32, host_k: u32) -> Result<Self, crate::TpError> {
+        let k = mtp_k.max(host_k);
+        if !(1..=16).contains(&slots) || k > 7 {
+            return Err(crate::TpError::Unavailable(format!("Nano budget for {slots} entries and K = {k}")));
+        }
+        let plan = Plan::nemochonk_nano().as_run();
+        let mut capacities = Vec::<usize>::new();
+        for entries in 1..=slots {
+            // At fixed entry count the widest window dominates every shorter one.
+            // Exchange points are a common prefix. Later drafts can fit fewer entries.
+            let drafts = k.min(32 / entries - 1);
+            let shape = StepShape { slots: entries, drafts, ..StepShape::C1_K2 };
+            for p in plan.exchange_points(&shape) {
+                if p.draft.is_some_and(|d| d >= mtp_k) {
+                    break;
+                }
+                if p.point == capacities.len() {
+                    capacities.push(p.values());
+                } else {
+                    capacities[p.point] = capacities[p.point].max(p.values());
+                }
+            }
+        }
+        Ok(Self { capacities, slots: slots as usize, ring_entries: (k + 2).max(4) })
+    }
+
+    pub fn capacities(&self) -> &[usize] {
+        &self.capacities
+    }
+
+    /// Channel capacities in FP32 words, including both banks, seals, and two mirror
+    /// regions per slot. Refuse an unaddressable graph before allocating the window.
+    pub fn mailboxes(&self) -> Result<Vec<usize>, crate::TpError> {
+        use crate::{collective, mirror, seal};
+        collective::check_points(self.capacities.len())?;
+        let mut channels: Vec<_> = self.capacities.iter().flat_map(|&n| [n + seal::WORDS; collective::BANKS]).collect();
+        let half = Plan::nemochonk_nano().state().gdp_rank_bytes as usize / 4;
+        channels.extend(std::iter::repeat_n(half + seal::WORDS, self.slots * mirror::REGIONS));
+        Ok(channels)
+    }
+}
+
+/// Historical W25 deployment used to reproduce the ADR tables. See [`NanoBudget`] for current decode limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deployment {
     pub context: u32,
@@ -1159,7 +1237,7 @@ impl Plan {
         }
     }
 
-    /// Bytes of one rank's exchange window: per exchange point two banks, each a send area, a
+    /// Historical two-draft estimate, before seals and registered layout. Each point has two banks, each a send area, a
     /// receive area and their two flags; one abort word and one fault word; whole pages.
     pub fn exchange_window_bytes(&self, d: &Deployment) -> u64 {
         // The graph with the most points: every draft step present.
@@ -1170,7 +1248,7 @@ impl Plan {
         (crate::collective::BANKS as u64 * (2 * areas + 16 * points.len() as u64) + 16).div_ceil(4096) * 4096
     }
 
-    /// The memory plan of ARCHITECTURE.md §6, per rank. Scratch and staging are the same on
+    /// The historical W25 memory plan of ARCHITECTURE.md §6, per rank. Scratch and staging are the same on
     /// every rank and at TP = 1 and are left out.
     pub fn footprint(&self, d: &Deployment) -> Footprint {
         let s = self.state();
