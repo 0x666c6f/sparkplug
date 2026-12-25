@@ -633,6 +633,8 @@ impl ModelArch for HybridArch {
             // writes goes to trunk scratch that is free by then.
             let e = entries as u64;
             add("mtp_row", e * MTP_ROWS as u64 * dm * BF16);
+            // The selection of a draft pass that has no indexer (`reuse_draft_selection`).
+            add("mtp_sel", e * (d.idx_topk + SPK_DSA_EXTRA) as u64 * 4);
             add("mtp_logits", e * mtp.shortlist as u64 * F32);
             if self.screen {
                 // The draft head's own screen (lever L1, `enable_draft_screen`): a row of
@@ -855,6 +857,7 @@ impl ModelArch for HybridArch {
             step_rows: scratch.buffers.get("logits").map(|b| (b.bytes / (self.dims.vocab as u64 * F32)) as u32).unwrap_or(1),
             mtp_entries: scratch.buffers.get("mtp_row").map_or(SPK_MAX_BATCH, |b| (b.bytes / (MTP_ROWS as u64 * self.dims.d_model as u64 * BF16)) as u32),
             mtp_row: opt("mtp_row"),
+            mtp_sel: opt("mtp_sel"),
             mtp_logits: opt("mtp_logits"),
             mtp_approx: opt("mtp_approx"),
             mtp_cand_ids: opt("mtp_cand_ids"),
@@ -874,6 +877,7 @@ impl ModelArch for HybridArch {
             screen: None,
             draft_screen: None,
             sampled_drafts: false,
+            reuse_selection: false,
             dual: false,
             fp8: PrefillFp8::NONE,
             fp8_bytes: scratch.buffers.get(FP8_SCRATCH).map_or(0, |b| b.bytes),
@@ -1081,6 +1085,8 @@ struct Bufs {
     /// Five blocks of one row per entry: the commit row's residual after attention, its block
     /// input, a draft pass's output, and the two normed inputs of the drafter's FFN.
     mtp_row: Dev,
+    /// i32 `[entries, topk + SPK_DSA_EXTRA]`.
+    mtp_sel: Dev,
     mtp_logits: Dev,
     /// The draft screen's approximate logits (rows at the device's pitch) and candidates.
     mtp_approx: Dev,
@@ -1113,6 +1119,8 @@ struct BoundHybrid {
     /// The draft head draws for the entries that have draft records, and K14 samples the rows behind such
     /// drafts by the residual rule (`sparkplug_core::sampled_drafts`).
     sampled_drafts: bool,
+    /// The drafter's passes j ≥ 1 take pass 0's selection and the drafts since (`SPK_DSA_EXTEND`).
+    reuse_selection: bool,
     /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane, each
     /// if its lanes pass the gate ([`Self::two_lanes`]).
     dual: bool,
@@ -1578,7 +1586,7 @@ impl BoundHybrid {
                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND)?;
                 self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK)?;
-                self.attend(sink, pass, *kv_layer)?;
+                self.attend(sink, pass, *kv_layer, (b.sel, dm.idx_topk))?;
                 self.linear_as(sink, pass, Some(Fp8Class::DsaOProj), *o_proj, b.attn, b.upd, Epi::None)
             }
         }
@@ -1617,7 +1625,7 @@ impl BoundHybrid {
             scores_stride: b.score_stride,
             scores_rows: SCORE_ROWS,
             entry_rows: pass.entry_rows(),
-            reserved: 0,
+            window: 0,
         };
         if let Pass::Prefill(prefill) = pass {
             // Slot-local absolute positions bound both the append and the causal top-k.
@@ -1644,15 +1652,15 @@ impl BoundHybrid {
         Ok(())
     }
 
-    /// K12 over `pass.rows()` rows: the queries from `qkv`, the selection from `sel`, the result
-    /// into `attn`. A prefill hands it no `parts`: K12 would split a row's sum over more blocks the fewer rows a
+    /// K12 over `pass.rows()` rows: the queries from `qkv`, the selection of `topk` slots a row from `sel`,
+    /// the result into `attn`. A prefill hands it no `parts`: K12 would split a row's sum over more blocks the fewer rows a
     /// segment has, which is another order of the sum, and how many rows are left for a segment is up to the
     /// other prompts of the pass.
-    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32) -> Result<(), ArchError> {
+    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32, (sel, topk): (Dev, u32)) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let att = SpkSmqaArgs {
             qkv: b.qkv,
-            sel: b.sel,
+            sel,
             out: b.attn,
             ctl: pass.ctl(c),
             slot: c.slot,
@@ -1660,7 +1668,7 @@ impl BoundHybrid {
             kv_layer,
             heads: dm.attn_heads,
             head_dim: dm.head_dim,
-            topk: dm.idx_topk,
+            topk,
             row_sel: SPK_ROWS_ALL,
             parts: b.attn_parts,
             parts_floats: b.attn_parts_floats,
@@ -1892,8 +1900,41 @@ impl BoundHybrid {
         let b = &self.bufs;
         self.linear(sink, pass, m.wq_b, b.x_ln, b.q_idx, Epi::None)?;
         self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_TOPK)?;
-        self.attend(sink, pass, m.kv_layer)?;
+        self.attend(sink, pass, m.kv_layer, (b.sel, self.dims.idx_topk))?;
         self.linear(sink, pass, m.o_proj, b.attn, b.xb, Epi::Add(b.upd))
+    }
+
+    /// The attention of draft pass `j ≥ 1` without an indexer, from the block's input in `upd`: K11 writes the KV
+    /// row and extends what the commit row of the entry's `window` rows selected by the drafts so far.
+    /// The key it leaves out is of a position the next window's pass writes before anything reads it.
+    fn mtp_attend_extended(&self, m: &MtpW, one: Pass, window: u32, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        self.norm(sink, one.rows(), b.upd, m.attn_norm, b.xa)?;
+        self.linear(sink, one, m.qkv, b.xa, b.qkv, Epi::None)?;
+        let a = SpkDsaIndexArgs {
+            qkv: b.qkv,
+            x: b.sel,
+            sel: b.mtp_sel,
+            ctl: c.ctl,
+            slot: c.slot,
+            start_position: j as u64 - 1,
+            ops: SPK_DSA_EXTEND,
+            rows: one.rows(),
+            kv_layer: m.kv_layer,
+            topk: dm.idx_topk,
+            from_ctl: 1,
+            row_sel: SPK_ROWS_ALL,
+            q_heads: dm.attn_heads,
+            head_dim: dm.head_dim,
+            idx_heads: dm.idx_heads,
+            idx_dim: dm.idx_dim,
+            entry_rows: one.entry_rows(),
+            window,
+            ..Default::default()
+        };
+        sink.launch(&KernelCall::DsaIndex(&a))?;
+        self.attend(sink, one, m.kv_layer, (b.mtp_sel, dm.idx_topk + SPK_DSA_EXTRA))?;
+        self.linear(sink, one, m.o_proj, b.attn, b.xb, Epi::Add(b.upd))
     }
 
     /// Block `i` of `mtp_row`: a row per entry of `one`.
@@ -1992,13 +2033,16 @@ impl BoundHybrid {
     /// Drafts `1 … n − 1`, after K14 advanced the control block: pass `j` pairs the previous
     /// pass's normed output (`xa`) with the embedding of draft `j − 1` (`window_ids[j]`) at position
     /// `ctl->position + j − 1`. The KV rows it writes are beyond the context: the next window's
-    /// pass writes them again from what was sampled.
-    fn mtp_more_drafts(&self, m: &MtpW, one: Pass, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+    /// pass writes them again from what was sampled. The windows had `window` rows.
+    fn mtp_more_drafts(&self, m: &MtpW, one: Pass, window: u32, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let b = &self.bufs;
         for j in 1..n {
             let at = KvAt::FromCtl(j as u64 - 1);
             self.mtp_input(m, one, 0, self.ctl_field(SpkStepCtl::window_id_offset(j as usize)), b.xa, sink)?;
             let attention = |sink: &mut dyn Backend| -> Result<(), ArchError> {
+                if self.reuse_selection {
+                    return self.mtp_attend_extended(m, one, window, j, sink);
+                }
                 self.mtp_kv(m, one, at, sink)?;
                 self.mtp_attend(m, one, at, sink)
             };
@@ -2044,7 +2088,7 @@ impl BoundHybrid {
             // Draft 0 of each entry, from its commit row.
             self.mtp_ffn(m, one, 0, (r1, h), &|_| Ok(()), sink)?;
             self.mtp_head(m, one, 0, sink)?;
-            self.mtp_more_drafts(m, one, drafts, sink)?;
+            self.mtp_more_drafts(m, one, pass.rows() / pass.entries(), drafts, sink)?;
         }
         Ok(())
     }
@@ -2125,6 +2169,11 @@ impl BoundArch for BoundHybrid {
         // The draft is drawn from the draft screen's candidates, and K14 holds it against the LM head's.
         self.sampled_drafts = self.mtp.is_some() && self.draft_screen.is_some() && self.screen.is_some();
         self.sampled_drafts
+    }
+
+    fn reuse_draft_selection(&mut self) -> bool {
+        self.reuse_selection = self.mtp.is_some();
+        self.reuse_selection
     }
 
     fn enable_dual_stream(&mut self) -> bool {

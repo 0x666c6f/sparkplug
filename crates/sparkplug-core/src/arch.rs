@@ -591,6 +591,13 @@ pub trait BoundArch: Send {
     fn enable_sampled_drafts(&mut self) -> bool {
         false
     }
+    /// The drafter's passes `j ≥ 1` attend to what its pass 0 selected and to the drafts since
+    /// (`SPK_DSA_EXTEND`), instead of running their own indexer. Called once, before the first
+    /// step. False when the program has no such drafter. A context of more than the indexer's top-k
+    /// may get other drafts; the emitted tokens never depend on it.
+    fn reuse_draft_selection(&mut self) -> bool {
+        false
+    }
     /// Dual stream (ADR-013 §3): steps fork the backend around the launches of each block that
     /// may run beside its mixer (`Backend::fork`, `lane`, `join`). Called once, before the first
     /// step. False when the program has no such blocks. The values computed never depend on it.

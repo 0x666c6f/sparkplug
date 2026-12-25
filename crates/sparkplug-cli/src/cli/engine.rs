@@ -163,6 +163,10 @@ pub struct EngineArgs {
     /// second stream (ADR-013 §3). The tokens are the same either way.
     #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM", value_parser = boolean())]
     pub no_dual_stream: bool,
+    /// Let the drafter's passes after the first reuse its attention's selection instead of running
+    /// their own indexer. The drafts may differ, the emitted tokens do not.
+    #[arg(long, env = "SPARKPLUG_MTP_REUSE_SELECTION", value_parser = boolean())]
+    pub mtp_reuse_selection: bool,
     /// The most decoding slots one step program advances together; 1 runs a program per slot, one
     /// after the other. Greedy drafting keeps the same tokens. Residual sampling may change them.
     #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = DEFAULT_STEP_BATCH, value_parser = clap::value_parser!(u32).range(1..=MAX_STEP_BATCH as i64))]

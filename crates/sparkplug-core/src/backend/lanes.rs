@@ -257,8 +257,17 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
             #[rustfmt::skip]
             let SpkDsaIndexArgs { qkv, x, q_idx, wk_wp, q_norm, k_norm, head_w, x_ln, sel, ctl, slot, ops, rows, topk,
                 row_sel, q_heads, head_dim, idx_heads, idx_dim, scores, scores_stride, scores_rows, entry_rows,
-                start_position: _, kv_layer: _, from_ctl: _, reserved: _ } = *a;
+                start_position: _, kv_layer: _, from_ctl: _, window } = *a;
             every_row(row_sel)?;
+            if ops == SPK_DSA_EXTEND {
+                let (r, entries) = (rows as Bytes, entries(rows, entry_rows)?);
+                t.read_controls(ctl, entries);
+                t.state(slot, entries, true);
+                t.read(qkv, r * (q_heads as Bytes + 2) * head_dim as Bytes * 2);
+                t.read(x, r * window as Bytes * topk as Bytes * 4);
+                t.write(sel, r * (topk as Bytes + SPK_DSA_EXTRA as Bytes) * 4);
+                return (!t.beyond).then_some(t.node);
+            }
             if ops & !(SPK_DSA_APPEND | SPK_DSA_TOPK | SPK_DSA_PACKED_NORMS) != 0 {
                 return None;
             }

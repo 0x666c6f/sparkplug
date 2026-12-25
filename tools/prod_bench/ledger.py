@@ -48,6 +48,7 @@ DEFAULTS = {
     "no_head_screen": False,
     "no_draft_screen": False,
     "no_dual_stream": False,
+    "mtp_reuse_selection": False,
     "step_batch": 16,
     "mtp_full_batch": 3,
     "head_audit": 0,

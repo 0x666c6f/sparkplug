@@ -270,6 +270,36 @@ fn windows_of_up_to_eight_rows_on_the_device_emit_the_tokens_of_k0() {
     }
 }
 
+/// The drafter's passes after the first reuse its selection (`--mtp-reuse-selection`): the tokens of K = 0, and every
+/// launch of such steps within its tolerance of the reference backend's.
+#[test]
+fn a_reused_selection_changes_no_token_on_the_device() {
+    for k in [2u8, 7] {
+        let cfg = || EngineConfig { max_prefill_rows: 8_192, reuse_draft_selection: true, ..Default::default() };
+        let (shadow, parity) = ShadowBackend::new().unwrap();
+        let script = Script::default();
+        let on: [(&str, Box<dyn Backend>); 2] = [
+            ("the device", Box::new(InterposedBackend::new(CudaBackend::new().unwrap()).after(script.hook()))),
+            ("the shadow backend", Box::new(InterposedBackend::new(shadow).after(script.hook()))),
+        ];
+        for (name, backend) in on {
+            let r = rig_window(backend, RecipeId::MXFP4, WindowLimits::for_k(k).unwrap(), cfg());
+            for (len, sampling) in [(63usize, SamplingParams::greedy()), (150, warm(k as u64).remove(0))] {
+                let prompt = r.long_prompt(len);
+                script.clear();
+                let (truth, _) = generate_with(&r, &prompt, 90, 0, None, sampling.clone());
+                script.set(len, &truth, &ladder(k));
+                let (got, t) = generate_with(&r, &prompt, 90, k, None, sampling);
+                assert_eq!(got, truth, "{name}: prompt {len}, K = {k}");
+                assert!(t.mean_a > 0.8 * (2.0 + k as f64) / 2.0, "{name}: prompt {len}, K = {k}: mean_a {} over {} steps", t.mean_a, t.steps);
+            }
+        }
+        let rep = parity.snapshot();
+        assert!(rep.failures.is_empty(), "K = {k}: {} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+        assert!(rep.reference_only().is_empty(), "K = {k}: families on the reference only: {:?}", rep.reference_only());
+    }
+}
+
 /// Every launch of windows of eight rows on the device and on the reference backend over the same
 /// memory, each output within its tolerance.
 #[test]

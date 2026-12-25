@@ -203,6 +203,9 @@ pub struct EngineConfig {
     /// beyond the prefix that was restored whose rows are not kept either. One that needs more ends with
     /// [`EngineError::TooManyPictures`]. How many a prompt may have in all is up to the context.
     pub max_new_pictures: u32,
+    /// The drafter's passes after the first reuse its selection instead of running their indexer
+    /// (`--mtp-reuse-selection`, off). The drafts may differ, the tokens do not.
+    pub reuse_draft_selection: bool,
 }
 
 impl EngineConfig {
@@ -240,6 +243,7 @@ impl Default for EngineConfig {
             engine_cpus: None,
             picture_cache: DEFAULT_PICTURE_CACHE,
             max_new_pictures: DEFAULT_MAX_NEW_PICTURES,
+            reuse_draft_selection: false,
         }
     }
 }

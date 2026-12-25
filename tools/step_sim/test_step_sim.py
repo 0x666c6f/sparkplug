@@ -144,7 +144,7 @@ class Measured(unittest.TestCase):
 
     def test_the_newest_kernels_are_todays(self):
         self.assertEqual(list(BUILDS)[-1], step_sim.KERNELS)
-        self.assertEqual(BUILDS[step_sim.KERNELS], Build(k08="by route"))  # what plan.py knows of later kernels, which no step here was timed with
+        self.assertEqual(BUILDS[step_sim.KERNELS], Build(k08="by route", k11="one to four rows a copy"))  # what plan.py knows of later kernels, which no step here was timed with
         ages = [b.age for b in BUILDS.values()]
         self.assertEqual(ages, sorted(ages, reverse=True))
 
@@ -350,7 +350,7 @@ class Costs(unittest.TestCase):
         for (n, w), s in got.items():
             self.assertEqual(s["rows"], n * w)
             self.assertEqual(len(s["draft"]), min(32 // n, 8) - 1)
-        self.assertEqual(got[1, 3]["draft"][1], round(step_ms(1, 3, 2), 2))
+        self.assertEqual(got[1, 3]["draft"][1], round(step_ms(1, 3, 2, BUILDS[step_sim.KERNELS]), 2))
 
     def test_more_work_never_costs_less(self):
         got = {(s["streams"], s["window"]): s for s in self.table["steps"]}

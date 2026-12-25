@@ -420,6 +420,12 @@ typedef struct SpkGdpPrefillArgs {
  * M2: with from_ctl != 0, start_position is an offset added to ctl->position (0 in the trunk,
  * j − 1 in draft pass j). */
 enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2, SPK_DSA_PACKED_NORMS = 4 };
+/* SPK_DSA_EXTEND is a call of its own, for a drafter's pass j >= 1 without an indexer: one row per
+ * entry at ctl->position + start_position (from_ctl = 1, start_position = j − 1). It writes the KV
+ * row from qkv, and into sel, i32 [entries, topk + SPK_DSA_EXTRA], what the entry's commit row
+ * selected — row ctl->commit_row of its `window` rows in x, i32 [entries · window, topk] — then
+ * the positions ctl->position … + j − 1, then −1. */
+enum { SPK_DSA_EXTEND = 8, SPK_DSA_EXTRA = 32 };
 typedef struct SpkDsaIndexArgs {
   const void* qkv;  const void* x;  const void* q_idx;
   SpkWeight wk_wp;  const void* q_norm;  const void* k_norm;
@@ -433,7 +439,7 @@ typedef struct SpkDsaIndexArgs {
    * passes the indexer projection through it, idx_dim + idx_heads floats per row, as many rows at
    * a time as it holds. The reference backend ignores it. */
   void* scores;  uint32_t scores_stride, scores_rows;
-  uint32_t entry_rows, reserved;
+  uint32_t entry_rows, window;                        /* window: SPK_DSA_EXTEND */
 } SpkDsaIndexArgs;
 
 typedef struct SpkSmqaArgs {

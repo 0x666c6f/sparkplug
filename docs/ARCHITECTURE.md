@@ -242,6 +242,7 @@ pub struct EngineConfig {
     pub packed_scales: bool,       // default false: pack the scales of MXFP4 experts at start (ADR-013 §4)
     pub w2_columns: bool,          // default true: recipe mxfp4, W2 of the experts by column (CUDA_KERNELS.md K08)
     pub dual_stream: bool,         // default true: routed experts beside the mixer (ADR-013 §3)
+    pub reuse_draft_selection: bool, // default false: draft passes after the first run no indexer (`--mtp-reuse-selection`)
     pub engine_cpus: Option<CpuSet>, // default None: the cores of the engine thread (§4)
 }
 
@@ -325,6 +326,8 @@ pub trait BoundArch: Send {
     /// The same for the drafter's head (lever L1), for which the program may build a screen through `backend`.
     fn enable_draft_screen(&mut self, backend: &mut dyn Backend, margin: f32, cap: u32) -> Result<bool, ArchError>;
     /// Steps fork the backend around what may run beside a block's mixer (ADR-013 §3); false when there is nothing.
+    /// Draft passes after the first reuse the selection of the first (`--mtp-reuse-selection`); false without such a drafter.
+    fn reuse_draft_selection(&mut self) -> bool;
     fn enable_dual_stream(&mut self) -> bool;
     /// Packs the scales of MXFP4 experts where they are (`--packed-scales`, ADR-013 §4).
     fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError>;

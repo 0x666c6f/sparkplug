@@ -19,6 +19,7 @@ from lab import export  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
+A_ROW_ALONE = Build(k11="one to four rows a copy")  # main before k_dsa_scan_step and k_dsa_select_step
 COPIES = Build(k11="one, three or four rows a copy")  # main before 6562d82
 NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 5fcf539
 WIDE_SCREEN = replace(NO_ROOM, heads="512 threads")  # main before 6687771
@@ -320,7 +321,7 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("0 in steps cut off by the trace, 0 others", out)
 
     def test_an_earlier_build(self):
-        for build in COPIES, NO_ROOM, WIDE_SCREEN, SPILLING, WARPS_24, BY_ROUTE, FOUR_ROWS, ONE_LOAD, EAGLE_TWICE, NO_QUEUE, B809F2A, replace(ONE_LANE, heads="spilling"), K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
+        for build in A_ROW_ALONE, COPIES, NO_ROOM, WIDE_SCREEN, SPILLING, WARPS_24, BY_ROUTE, FOUR_ROWS, ONE_LOAD, EAGLE_TWICE, NO_QUEUE, B809F2A, replace(ONE_LANE, heads="spilling"), K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
             self.path.unlink(missing_ok=True)
             prefill = fake_export.eager(Prefill(102, build=build))
             status, out = self.check(prefill + self.steps((1, 2, 2), (4, 2, 2), build=build))
@@ -395,11 +396,11 @@ class AgainstAnExport(unittest.TestCase):
             self.assertEqual((plan.same_kernel(a, b), plan.same_kernel(b, a)), (same, same), (a, b))
 
     def test_another_block_is_named(self):
-        kernels = [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in self.steps((1, 2, 2))]
+        kernels = [k._replace(threads=256) if k.name == "k_dsa_select_step" else k for k in self.steps((1, 2, 2))]
         status, out = self.check(kernels)
         self.assertEqual(status, 0, out)
         self.assertIn("not all their grids and blocks", out)
-        self.assertIn("ran k_dsa_select 3x1x1, 256 threads, 0 B; planned k_dsa_select 3x1x1, 512 threads, 0 B", out)
+        self.assertIn("ran k_dsa_select_step 3x1x1, 256 threads, 42,128 B; planned k_dsa_select_step 3x1x1, 512 threads, 42,128 B", out)
 
     def test_a_trial_with_other_blocks_in_some_steps(self):
         """One more block of W1 an SM: the steps of few rows are as planned to the byte, the others by their kernels."""
@@ -492,7 +493,7 @@ class AgainstAnExport(unittest.TestCase):
             self.assertIn("1 steps, 1 as planned", out)
             self.path.unlink()
         two = self.steps((1, 2, 2), (1, 2, 2))[:-3]
-        trial = [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in two]
+        trial = [k._replace(threads=256) if k.name == "k_dsa_select_step" else k for k in two]
         status, out = self.check(trial)
         self.assertEqual(status, 0, out)
         self.assertIn("1 steps, 1 as planned", out)
@@ -546,7 +547,7 @@ class AgainstAnExport(unittest.TestCase):
         for kernels, says in (
             (prefill + steps, "prefill as planned, rows"),
             (other + steps, None),
-            (other + [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in steps], "prefill as planned by the kernels' names, rows"),
+            (other + [k._replace(threads=256) if k.name == "k_dsa_select_step" else k for k in steps], "prefill as planned by the kernels' names, rows"),
         ):
             self.path.unlink(missing_ok=True)
             status, out = self.check(kernels)
@@ -648,7 +649,7 @@ class CommandLine(unittest.TestCase):
 
 class Recorded(unittest.TestCase):
     def test_every_step_of_every_export(self):
-        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once", k11=TODAY.k11)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", replace(WIDE_SCREEN, k03="once")), ("x-z8-z2a", NO_ROOM), ("x-u4-twoal-c", COPIES), ("f1a", TODAY), ("x-f4-b", TODAY), ("x-f8-b", TODAY)]:
+        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once", k11=A_ROW_ALONE.k11)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", replace(WIDE_SCREEN, k03="once")), ("x-z8-z2a", NO_ROOM), ("x-u4-twoal-c", COPIES), ("f1a", A_ROW_ALONE), ("x-f4-b", A_ROW_ALONE), ("x-f8-b", A_ROW_ALONE)]:
             with self.subTest(name):
                 if not (path := export(name)):
                     self.skipTest(f"no {name}.sqlite")

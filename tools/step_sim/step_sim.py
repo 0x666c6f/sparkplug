@@ -56,7 +56,9 @@ ROW_US_PER_MB = 0.08  # K03: what each row adds for every MB of the matrix
 NORM_US = 8.0
 ROUTER_US = 16.0
 ATTENTION_US = 15.0
-TOPK_US = {"one to four rows a copy": (28.0, 1.7), "one, three or four rows a copy": (12.0, 9.5)}  # once; for each stream
+# "a step's own" is from traces at 8,000 tokens with 1 and 4 streams: once 1.1 µs less than the kernels before, and for each
+# stream 0.4 beyond the bytes. The size of the context counts through the bytes alone, so long ones come out too fast.
+TOPK_US = {"a step's own": (26.9, 0.4), "one to four rows a copy": (28.0, 1.7), "one, three or four rows a copy": (12.0, 9.5)}  # once; for each stream
 # The screens compute more than they read. By the rows of the kernel that takes them:
 HEAD_US = {1: 60, 2: 65, 3: 75, 4: 95, 8: 180, 12: 385, 16: 690, 24: 1740}
 OLDER_HEAD_US = {  # how much more by plan.py's `Build.heads`
@@ -239,7 +241,7 @@ def step_ms(streams, window, drafts, build=Build(), same_text=False):
 
 # ---- against what was timed ------------------------------------------------------------------------------------
 
-TIMED = Build(k08="by route")  # none of them read W1 of the drafter's experts once for the rows of a step
+TIMED = Build(k08="by route", k11="one to four rows a copy")  # none of them read W1 of the drafter's experts once for the rows of a step
 BEFORE = replace(TIMED, k11="one, three or four rows a copy", k03="48 blocks")
 FIRST = replace(BEFORE, k09="three records", k06="by route", k03="24 warps", heads="spilling")
 BUILDS = {

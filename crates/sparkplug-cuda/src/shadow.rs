@@ -470,6 +470,13 @@ impl ShadowBackend {
                 // From the control block, `start_position` is an offset (draft pass j: j − 1).
                 let base = if a.from_ctl != 0 { self.ctl(a.ctl)?.position + a.start_position } else { a.start_position };
                 let l = a.kv_layer as usize;
+                if a.ops & SPK_DSA_EXTEND != 0 {
+                    let (kvb, sel) = (kv_row_bytes(a.head_dim) as u64, (a.topk + SPK_DSA_EXTRA) as u64 * 4);
+                    for (at, count) in self.places(&sv, base, 1)? {
+                        o.push(Out { label: "kv_rows", dev: sv.kv_rows[l] + at * kvb, bytes: count * kvb, check: Check::Exact });
+                    }
+                    o.push(Out { label: "sel", dev: a.sel, bytes: sel, check: Check::Exact });
+                }
                 if a.ops & SPK_DSA_APPEND != 0 {
                     // State is bit-exact; x_ln is scratch whose LayerNorm sums are trees on the
                     // device (stored BF16, hence the same bound as the mixer outputs).

@@ -104,6 +104,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         (e.no_head_screen, "--no-head-screen"),
         (e.no_draft_screen, "--no-draft-screen"),
         (e.no_dual_stream, "--no-dual-stream"),
+        (e.mtp_reuse_selection, "--mtp-reuse-selection"),
         (e.no_telemetry, "--no-telemetry"),
     ] {
         if on {
@@ -520,7 +521,7 @@ mod tests {
         let given = "--backend reference --profile moe --max-context 1024 --mtp-k 3 --k-policy auto --drafter hybrid --host-drafts 5 --step-costs row=1.6 \
                      --draft-rule residual --draft-temp-scale 0.5 \
                      --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
-                     --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --step-batch 2 \
+                     --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --mtp-reuse-selection --step-batch 2 \
                      --mtp-full-batch 3 --expert-ring --on-demand-kv --prefill-fp8 gdp.wqkv_gate,mlp.w2 --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
                      --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000 --vision-cache-budget 3MiB --no-w2-columns \
                      --vision-max-new-pictures 7 --vision-request-budget 5MiB";

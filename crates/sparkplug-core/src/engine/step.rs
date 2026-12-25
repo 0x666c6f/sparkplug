@@ -621,6 +621,9 @@ impl Runner {
         } else {
             0
         };
+        if cfg.reuse_draft_selection {
+            bound.reuse_draft_selection();
+        }
         Ok(Runner {
             capacity,
             turns: Turns::default(),

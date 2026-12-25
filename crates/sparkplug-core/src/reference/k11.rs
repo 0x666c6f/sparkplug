@@ -1,7 +1,7 @@
 //! K11 `dsa_index`: KV-row and indexer-key append; indexer scoring and top-k (CUDA_KERNELS.md K11).
 use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, Matrix};
 use super::Mem;
-use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
+use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_EXTEND, SPK_DSA_EXTRA, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
 use crate::error::BackendError;
 use crate::geometry::{index_key_bytes, kv_row_bytes};
 
@@ -44,6 +44,32 @@ fn slot(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
     Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
 }
 
+/// `SPK_DSA_EXTEND` for one entry: the KV row of draft pass `start_position + 1`, and the commit row's
+/// selection with the drafts' positions behind it.
+fn extend(m: &mut Mem, a: &SpkDsaIndexArgs, sv: &SpkSlotView) -> Result<(), BackendError> {
+    let (hd, topk, drafts) = (a.head_dim as usize, a.topk as usize, a.start_position + 1);
+    let ctl = read_ctl(m, a.ctl)?;
+    if a.ops != SPK_DSA_EXTEND || a.rows != 1 || a.from_ctl != 1 || drafts > SPK_DSA_EXTRA as u64 || ctl.commit_row >= a.window {
+        return invalid("SPK_DSA_EXTEND takes the commit row of one window and a draft's position");
+    }
+    let (l, p) = (a.kv_layer as usize, ctl.position + a.start_position);
+    if l >= sv.kv_layers as usize {
+        return invalid("kv_layer out of range");
+    }
+    if p >= sv.capacity_tokens {
+        return invalid("position beyond the slot's capacity");
+    }
+    let (q, w) = (a.q_heads as usize * hd, (a.q_heads as usize + 2) * hd);
+    let qkv = m.bf16(a.qkv, w)?;
+    let at = if sv.page_table == 0 { p } else { super::paged::record(m, sv, p)? };
+    m.write(sv.kv_rows[l] + at * kv_row_bytes(a.head_dim) as u64, &encode_kv_row(&qkv[q..q + hd], &qkv[q + hd..]))?;
+    let mut sel = m.i32s(a.x + (ctl.commit_row as usize * topk * 4) as u64, topk)?;
+    sel.truncate(ctl.position.min(topk as u64) as usize);
+    sel.extend((0..drafts).map(|i| (ctl.position + i) as i32));
+    sel.resize(topk + SPK_DSA_EXTRA as usize, -1);
+    m.put_i32(a.sel, &sel)
+}
+
 pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
     dsa_rows(m, a, None)
 }
@@ -52,6 +78,9 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
 /// position window row `j` was appended at. Without it row `r` sees every position up to its own.
 pub(super) fn dsa_rows(m: &mut Mem, a: &SpkDsaIndexArgs, attend: Option<&[u64]>) -> Result<(), BackendError> {
     let sv = slot(m, a.slot)?;
+    if a.ops & SPK_DSA_EXTEND != 0 {
+        return extend(m, a, &sv);
+    }
     if sv.page_table != 0 {
         // The record says where a position's rows lie (ADR-017 §4). A draft tree has no such form yet.
         return match attend {

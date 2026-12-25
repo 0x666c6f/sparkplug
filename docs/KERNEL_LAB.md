@@ -415,7 +415,7 @@ The table combines the Nano launch shapes with `ptxas` output for `sm_121a` in `
 |---|---:|---:|---:|
 | K03 U4, 25–32 rows | up to 75,776 | 256 | 204 |
 | K03 FP16, 25–32 rows, INT4 / MXFP8 | up to 70,656 / 66,560 | 512 | 128 / 109 |
-| K11 two-row index scan | 37,920 | 256 | 64 |
+| K11 index scan of a step, two rows a copy | 37,920 | 256 | 96 |
 | K13 screen, 25–32 rows | (768 + 8) × 32 × 4 = 99,328 | 256 | 255 |
 | L1 screen, 8 entries, 44,800 tokens | (3,072 + 32) × 8 × 4 = 99,328 | 960 | 64 |
 | Step graph begin / end, 16 entries | 16 × 512 = 8,192 | 512 | 19 / 38 |
