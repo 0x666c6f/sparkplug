@@ -227,6 +227,43 @@ fn an_answer_ends_at_any_of_its_stop_tokens_however_many_there_are() {
     stopped_by(&[&[20; 30][..], &[EOS; 3], &[9]].concat(), false);
 }
 
+/// A matched stop is an accepted draft. It ends the window before the bonus or any further matches.
+#[test]
+fn stops_only_credit_emitted_drafts() {
+    for k in [0u8, 2, 7] {
+        let words: Vec<_> = (2..4 + k as u32).collect(); // first token, k drafts and a bonus
+        for stop in words.iter().copied().map(Some).chain([None]) {
+            let e = open(config(), CONTEXT as Position).unwrap();
+            let count = stop.map_or(words.len(), |t| t as usize - 1);
+            let accepted = (count - 1).min(k as usize);
+            for (i, logprobs) in [None, Some(1)].into_iter().enumerate() {
+                let request = GenerateRequest {
+                    k: Some(k),
+                    constraint: Some(Box::new(Dictation::of(&words))),
+                    dictated: words.len() as u32,
+                    stop_token_ids: stop.into_iter().collect(),
+                    logprobs,
+                    ..GenerateRequest::greedy(vec![1], words.len() as u32)
+                };
+                let ev = e.submit(request).unwrap().collect_blocking();
+                assert_eq!(emitted_tokens(&ev), words[..count]);
+                assert_eq!(finish_reason(&ev), Some(if stop.is_some() { FinishReason::Stop } else { FinishReason::Length }));
+                assert_eq!(steps(&ev), if count == 1 { vec![1] } else { vec![1, count - 1] });
+                assert_eq!(timings(&ev).steps, u32::from(count > 1));
+                assert_eq!(timings(&ev).mean_a, (count - 1) as f64);
+                assert_eq!(e.telemetry().mean_accepted_tokens(), (count - 1) as f64);
+                assert_eq!(e.stats().forced_accepted, ((i + 1) * accepted) as u64);
+            }
+            if count > 1 {
+                let by = e.telemetry().steps_by_shape();
+                assert_eq!(by.len(), 1);
+                assert_eq!(by[0].drafted, std::array::from_fn(|p| if p < k as usize { 2 } else { 0 }));
+                assert_eq!(by[0].accepted, std::array::from_fn(|p| if p < accepted { 2 } else { 0 }));
+            }
+        }
+    }
+}
+
 /// An answer behind a text that is dictated is free, so no token has to end it. One that is held to anything else ends
 /// with a stop token or not at all, and a request for both is refused.
 #[test]

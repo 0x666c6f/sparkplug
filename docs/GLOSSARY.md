@@ -92,7 +92,8 @@ The label every telemetry record and `bench` report carries: `lossless_k0` (K = 
 defaults). Numbers with different mode tags are not comparable.
 
 **mean_a**:
-Tokens committed per decode step of a request, `Σ(1 + accepted) ÷ steps`; 1.0 at K = 0.
+Tokens emitted per decode step of a request, excluding the first-token step; zero without any decode step. A step
+emits its accepted drafts and one token more, unless an accepted draft is a stop token: nothing comes behind that.
 _Avoid_: acceptance rate (that is accepted ÷ drafted)
 
 **Event gap**:

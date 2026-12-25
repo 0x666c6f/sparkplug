@@ -333,9 +333,9 @@ impl Sampled {
     fn stands(&self) -> bool {
         !faulted(&self.ctl) && self.dead_end.is_none()
     }
-    /// How many of the `k` drafts its window had were kept.
+    /// A matched stop token counts, even when the verifier also matched drafts after it.
     fn kept(&self, k: u8) -> usize {
-        self.ctl.n_acc.min(k as u32) as usize
+        self.ctl.n_acc.min(self.ctl.n_emit).min(k as u32) as usize
     }
 }
 
@@ -1266,7 +1266,7 @@ impl Runner {
                 a.tr.accepted[p] += acc[p];
             }
         }
-        a.tr.committed += 1 + kept as u64;
+        a.tr.committed += ctl.n_emit as u64;
         a.tr.step_us.push(dur.as_micros() as u64);
         sh.tel.step_from(note, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;

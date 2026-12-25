@@ -127,7 +127,7 @@ pub struct Timings {
     pub steps: u32,
     /// What these numbers were measured under (ADR-007): never mix `lossless_k0` with the others.
     pub mode: Mode,
-    /// Mean tokens committed per decode step (1 + mean accepted drafts; 1.0 at K = 0).
+    /// Mean tokens emitted per decode step, excluding the first-token step. Zero without decode steps.
     pub mean_a: f64,
     /// Engine-side inter-token latency, µs (exact quantiles over this request).
     pub itl: Quantiles,
