@@ -896,10 +896,19 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "sparkplug-core",
+ "sparkplug-cuda-abi",
  "sparkplug-format",
  "sparkplug-models",
  "sparkplug-mxfp4s2",
  "tempfile",
+]
+
+[[package]]
+name = "sparkplug-cuda-abi"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "sparkplug-core",
 ]
 
 [[package]]

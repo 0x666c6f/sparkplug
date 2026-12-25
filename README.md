@@ -321,6 +321,7 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · e
 | `crates/sparkplug-server` | Axum HTTP server, OpenAI-compatible routes, SSE, parsers |
 | `crates/sparkplug-core` | Inference engine, continuous batching, prefix cache, telemetry, CPU reference backend |
 | `crates/sparkplug-cuda` | CUDA C++ kernels for `sm_121a`, `build.rs` nvcc + SASS lint, C FFI shim |
+| `crates/sparkplug-cuda-abi` | Build-time checks of the C headers against the Rust layouts and constants |
 | `crates/sparkplug-format` | `.splug` binary container format, converter, checksums, Tekken tokenizer |
 | `crates/sparkplug-models` | Model programs: `HybridArch` (NemoChonk-Nano and the tiny fixture), `DenseArch` (dense GQA, Muse-Glimmer's text model), `Qwen4Arch` (Qwen4 MoE) |
 | `crates/sparkplug-grammar` | Constrained decoding for JSON and JSON Schema: `response_format` and strict tools |

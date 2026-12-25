@@ -5,6 +5,7 @@ members = [
     "crates/sparkplug-diag",
     "crates/sparkplug-format",
     "crates/sparkplug-cuda",
+    "crates/sparkplug-cuda-abi",
     "crates/sparkplug-dashboard",
     "crates/sparkplug-models",
     "crates/sparkplug-live",
@@ -36,6 +37,7 @@ sparkplug-core = { path = "crates/sparkplug-core" }
 sparkplug-diag = { path = "crates/sparkplug-diag" }
 sparkplug-format = { path = "crates/sparkplug-format" }
 sparkplug-cuda = { path = "crates/sparkplug-cuda" }
+sparkplug-cuda-abi = { path = "crates/sparkplug-cuda-abi" }
 sparkplug-models = { path = "crates/sparkplug-models" }
 sparkplug-live = { path = "crates/sparkplug-live" }
 sparkplug-dashboard = { path = "crates/sparkplug-dashboard" }

@@ -25,3 +25,15 @@ fn the_job_limit_keeps_every_source_and_reports_failures_in_order() {
         assert_eq!(failures, ["0", "2", "4"]);
     }
 }
+
+#[test]
+fn the_nvcc_build_script_does_not_depend_on_core() {
+    // Cargo reruns a build script when its build dependencies change, even with rerun-if-changed.
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["tree", "--frozen", "-p", "sparkplug-cuda", "--features", "cuda", "--edges", "build", "--prefix", "none"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let tree = String::from_utf8(output.stdout).unwrap();
+    assert!(!tree.lines().any(|line| line.starts_with("sparkplug-core ")), "{tree}");
+}

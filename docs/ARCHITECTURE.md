@@ -100,6 +100,9 @@ sparkplug/
     │       ├── image.rs  fixture.rs # small artifacts for tests; the tiny fixture
     │       └── convert/             # safetensors.rs keys.rs inventory.rs plan.rs staged.rs write.rs verify.rs inspect.rs
     │                                # tokenizer.rs rope.rs; by family: dense.rs muse.rs muse_packed.rs dflash.rs qwen4/
+    ├── sparkplug-cuda-abi/
+    │   ├── build.rs                 # C assertions against the Rust layouts and constants (§5)
+    │   └── src/lib.rs               # the C compiler's layout table for the ABI tests
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
     │   ├── include/                 # the whole C interface (§5): sparkplug_cuda.h, sparkplug_m2.h (the step graph),
@@ -160,10 +163,11 @@ sparkplug/
 (`mmap`, `mlock2`, `madvise`), `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead),
 `rayon`, `tracing` and `tracing-subscriber`, `smallvec`, `socket2`, `base64`, `png` and `zune-jpeg` (the files of
 pictures), `futures-core`, `tempfile`.
-Build-time: `cc` for the layout check; `build.rs` runs `nvcc` itself. No Python, no PyTorch, no bindgen (the C
-header is small enough to mirror by hand and is checked by size/offset assertions generated in `build.rs`).
+The build needs no Python, PyTorch or bindgen. The private crate `sparkplug-cuda-abi` uses `cc` to check the
+headers in `sparkplug-cuda/include/` against `sparkplug-core` in every build, including CPU and check-only builds.
+A Rust edit in core reruns these checks without recompiling the kernels. Both build scripts watch the headers.
 
-**Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
+**Build.** `sparkplug-cuda/build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
 `nvcc -arch=sm_121a -O3 -std=c++17 -Xcompiler -fPIC` (the baseline's flags `[WT:w25/Makefile]`), archives
 them into one static library, and links `cudart`. The feature `cuda` is off by default; without it the
 workspace builds with the reference backend only (CI on machines without a GPU, and all seam-S1 and
@@ -604,10 +608,10 @@ glue, the variants of levers L1, L2 and L4 and a test's view of K14's weights
 scales of MXFP4 experts when a model is loaded
 ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4), and `sparkplug_columns.h` one, `spk_rt_w2_columns`,
 which then stores their W2 by column ([CUDA_KERNELS.md](CUDA_KERNELS.md) K08). Nothing else crosses the language line. All structs are plain
-old data, fixed layout, little-endian, with explicit padding. For those of `sparkplug_cuda.h`, `build.rs` emits
-`static_assert`s for every size and field offset against the Rust `#[repr(C)]` mirrors in
-`sparkplug-core::backend`. Unit tests hold the two of the step graph to theirs (`step_graph/glue.rs`), and of
-`SpkS2Stats` in `sparkplug_s2.h` only the size is checked, on the Rust side.
+old data, fixed layout, little-endian, with explicit padding. For the structs of `sparkplug_cuda.h`, `SpkS2Stats`
+and `SpkColumnsStats`, `sparkplug-cuda-abi/build.rs` emits C assertions for every size and field offset against
+the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`. Unit tests hold the two of the step graph to theirs
+(`step_graph/glue.rs`).
 
 ### 5.1 Common types
 

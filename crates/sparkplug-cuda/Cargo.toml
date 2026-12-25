@@ -16,10 +16,10 @@ cuda = []
 
 [dependencies]
 sparkplug-core = { workspace = true }
+sparkplug-cuda-abi = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }
-sparkplug-core = { workspace = true }
 
 [dev-dependencies]
 cc = { workspace = true }

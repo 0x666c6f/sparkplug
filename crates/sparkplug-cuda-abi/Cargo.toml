@@ -1,0 +1,13 @@
+[package]
+name = "sparkplug-cuda-abi"
+description = "Build-time checks of the CUDA C headers against sparkplug-core"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+cc = { workspace = true }
+sparkplug-core = { workspace = true }
