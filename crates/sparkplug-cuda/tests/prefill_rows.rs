@@ -8,7 +8,7 @@ mod common;
 #[path = "common/rows.rs"]
 mod rows;
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
 use common::rig_slots;
@@ -19,6 +19,7 @@ use sparkplug_core::ids::RecipeId;
 use sparkplug_core::layouts::{int4_stride, mxfp8_stride, ExpertGeom};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16_bytes, f32_to_f16_bytes};
 use sparkplug_core::state::CachePolicy;
+use sparkplug_core::telemetry::SpanKind;
 use sparkplug_core::testing::{InterposedBackend, OpenOnDrop};
 use sparkplug_core::weights::TensorFormat;
 use sparkplug_cuda::CudaBackend;
@@ -400,5 +401,56 @@ fn two_prompts_side_by_side() {
                 assert_eq!(said, together[i]);
             }
         }
+    }
+}
+
+/// A pass that is cut between the blocks, with a step of a stream after each part (`layered_prefill_rows`): every launch
+/// of it leaves the bits that it leaves for each prompt alone, in a pass of its own that is not cut.
+#[test]
+fn a_pass_in_parts_with_steps_between_them() {
+    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+        let bytes = wide::artifact(&wide::nemochonk("ME*EME"), recipe, 7).unwrap();
+        let (seen, hook) = rows::watch(None);
+        let (waits, steps) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (w, n) = (waits.clone(), steps.clone());
+        let mut hook = hook;
+        let after = Box::new(move |call: &KernelCall<'_>, b: &mut dyn Backend| {
+            n.fetch_add(matches!(call, KernelCall::EmbedGather(a) if a.ids == 0) as usize, SeqCst);
+            hook(call, b)
+        });
+        let backend = InterposedBackend::new(CudaBackend::new().unwrap()).after(after).pause_on(Box::new(move |_| w.swap(false, SeqCst)));
+        let gate = backend.gate.clone();
+        // 1,098 rows in three parts.
+        let cfg = EngineConfig { interleaved_prefill_rows: 400, layered_prefill_rows: 2_048, max_prefill_rows: 2_048, ..Default::default() };
+        let r = rig_slots(Box::new(backend), &bytes, 3, cfg);
+        let _open = OpenOnDrop(gate.clone());
+        let text = r.long_prompt(1000);
+        let ask = |prompt: &[u32], n: u32| GenerateRequest { cache: CachePolicy::Bypass, k: Some(0), ..GenerateRequest::greedy(prompt.to_vec(), n) };
+        let prompts = [ask(&text[..600], 6), ask(&text[411..911], 6)];
+        seen.lock().unwrap().cut = true;
+        waits.store(true, SeqCst);
+        let stream = r.engine.submit(GenerateRequest { ignore_eos: true, ..ask(&text[..1], 60) }).unwrap();
+        gate.wait_paused();
+        let together = prompts.each_ref().map(|p| r.engine.submit(p.clone()).unwrap());
+        gate.release();
+        let together = together.map(|t| emitted_tokens(&t.collect_blocking()));
+        assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 60);
+        let beside = rows::done(&seen);
+        let passes: Vec<Vec<u32>> = beside.passes.iter().map(|p| p.iter().map(|s| s.2).collect()).collect();
+        assert_eq!(passes, [[599, 499]], "{recipe:?}");
+        assert!(steps.load(SeqCst) >= 60);
+        seen.lock().unwrap().cut = false;
+        for (i, p) in prompts.iter().enumerate() {
+            let said = emitted_tokens(&r.run(p.clone()));
+            let alone = rows::done(&seen);
+            let differ = rows::differences(&alone.prompts[0].1, &beside.prompts[i].1);
+            let told: Vec<String> = differ.iter().take(8).map(|(at, what, rows)| format!("buffer {at}, {what}: positions {rows:?}")).collect();
+            assert!(differ.is_empty(), "{recipe:?}, prompt {i}: {} buffers differ, first\n{}", differ.len(), told.join("\n"));
+            assert_eq!(said, together[i], "{recipe:?}, prompt {i}");
+        }
+        let mut spans = vec![];
+        r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
+        let parts = spans.iter().filter(|s| s.kind == SpanKind::PrefillChunk && s.args[1] == 0).count();
+        assert_eq!(parts, 4, "two of the three parts, with a span for each prompt");
     }
 }

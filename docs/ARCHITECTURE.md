@@ -232,6 +232,7 @@ pub struct EngineConfig {
     pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
     pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
+    pub layered_prefill_rows: u32, // default 0 (off): rows of a pass cut between blocks while streams decode (§7.3)
     pub expert_ring: bool,         // default false: K07 through a ring that stays in the L2 (CUDA_KERNELS.md K07)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // pruning on: min_k 6, cum_mass 0.90, unpruned_blocks [27]
@@ -317,6 +318,8 @@ pub trait BoundArch: Send {
     /// Programs that isolate each segment can share the projections of a packed pass.
     fn packs_prefill(&self) -> bool;
     fn emit_prefill_pass(&self, pass: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    fn prefill_parts(&self) -> u32; // 1: a pass cannot be cut between blocks (§7.3)
+    fn emit_prefill_parts(&self, pass: PrefillPass<'_>, parts: PassParts, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// One decode step, or one part of it when the sampler runs on the host.
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// Where a program leaves the full head's logits and the sampled tokens.
@@ -1099,6 +1102,17 @@ still being read, beyond what is cached for it, takes its slot only when that pr
 (`engine/prefix.rs`). If the checkpoints of a segment cannot fit in the remaining staging records,
 the scheduler defers that segment to a later tick.
 
+A large part of what a pass costs does not depend on its rows: every block's weights are read once per pass. With
+`layered_prefill_rows` (`--layered-prefill-rows`, off by default), a pass beside streams may therefore have that many
+rows instead. It is cut between blocks of the trunk into as many parts as there would be passes of
+`interleaved_prefill_rows`, one part runs per tick, and the streams have their step after each. The rows go through the
+same launches, so no bit of an answer depends on it. What a step program writes over in the scratch (the first
+`SPK_STEP_ROWS` rows of the residual streams, of the update that waits for the next block and of the drafter's taps) is
+copied behind the rows of a step in `fin` at a cut, and back before the next part. The rows of a pass count, and its
+checkpoints exist, when the last part has run. Until then its requests keep their slots, also one whose client has left. If the
+last stream ends meanwhile, the rest of the pass runs at once. An engine with an image encoder does not cut passes, nor
+does one whose passes have less than eight times the rows of a step.
+
 The pass shares projections and expert launches. Each segment has a separate slot record and
 absolute position range for attention, rotary embeddings and KV writes. Recurrent scans use the
 segment's own ring entries and bitmap and write disjoint checkpoint records. After one sync, the
@@ -1106,7 +1120,8 @@ engine commits each segment to its lease. The final prompt token stays in its ow
 window. Statistics count the pass once and each request records its own range of rows.
 
 A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
-next tick and its slot released, whether or not it had a turn.
+next tick and its slot released, whether or not it had a turn (behind the last part of a pass that is cut, if that
+one reads its prompt).
 
 The table has the drafts of `--k-policy fixed` at `--mtp-k 2`. The default of `serve`, `auto`, prices them
 program by program, from none up to `--mtp-k` (§9.1); for text of average acceptance it comes to the same numbers.
