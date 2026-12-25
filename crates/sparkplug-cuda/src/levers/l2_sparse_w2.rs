@@ -362,9 +362,13 @@ mod tests {
         assert_eq!(m.read(out_sparse, rows as usize * 64 * 2).unwrap(), m.read(out_dense, rows as usize * 64 * 2).unwrap());
 
         // Without the reduction only y is written.
-        m.fill(out_sparse, rows as u64 * 64 * 2, 0).unwrap();
-        sparse_w2(m, &SpkExpertArgs { flags: 1, out: 0, ..sparse }).unwrap();
-        assert!(m.read(out_sparse, 16).unwrap().iter().all(|b| *b == 0));
+        for out in [0, out_sparse] {
+            m.fill(y_sparse, slots * 64 * 4, 0xff).unwrap();
+            m.fill(out_sparse, rows as u64 * 64 * 2, 0xcd).unwrap();
+            sparse_w2(m, &SpkExpertArgs { flags: 1, out, ..sparse }).unwrap();
+            assert_eq!(m.f32s(y_sparse, (slots * 64) as usize).unwrap(), yd);
+            assert!(m.read(out_sparse, rows as usize * 64 * 2).unwrap().iter().all(|b| *b == 0xcd));
+        }
     }
 
     #[test]

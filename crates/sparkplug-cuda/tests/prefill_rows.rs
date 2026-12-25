@@ -330,6 +330,9 @@ fn the_attention() {
     let mut run = |starts: &[usize]| {
         b.write(view.kv_rows[0], &kv).unwrap();
         b.write(view.index_keys[0], &keys).unwrap();
+        let marker = if starts.len() == 1 { -2i32 } else { -3 };
+        b.write(idx.sel, &marker.to_le_bytes().repeat(LONG * TOPK)).unwrap();
+        b.write(att.out, &(marker as i16).to_le_bytes().repeat(LONG * QH * HD)).unwrap();
         for (i, &at) in starts.iter().enumerate() {
             let rows = (starts.get(i + 1).copied().unwrap_or(LONG) - at) as u32;
             let row = |p: Dev, bytes: usize| p + (at * bytes) as u64;

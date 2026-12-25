@@ -112,7 +112,7 @@ fn events_of(stream: &str) -> Vec<Value> {
 fn assembled(events: &[Value]) -> Value {
     let mut message = events[0]["message"].clone();
     assert_eq!(events[0]["type"], "message_start");
-    assert_eq!((&message["content"], &message["stop_reason"], &message["stop_sequence"]), (&json!([]), &Value::Null, &Value::Null));
+    assert_eq!((&message["content"], message.get("stop_reason"), message.get("stop_sequence")), (&json!([]), Some(&Value::Null), Some(&Value::Null)));
     assert_eq!(message["usage"]["output_tokens"], 0);
     let (mut blocks, mut open, mut partial) = (Vec::<Value>::new(), false, String::new());
     let [ending, end] = [&events[events.len() - 2], &events[events.len() - 1]];
@@ -160,8 +160,9 @@ fn assembled(events: &[Value]) -> Value {
     assert_eq!(ending.as_object().unwrap().len(), 3, "{ending}");
     assert_eq!(ending["usage"].as_object().unwrap().len(), 1, "{ending}");
     message["content"] = json!(blocks);
+    assert!(ending["delta"]["stop_reason"].is_string(), "{ending}");
     for name in ["stop_reason", "stop_sequence"] {
-        message[name] = ending["delta"][name].clone();
+        message[name] = ending["delta"].get(name).unwrap_or_else(|| panic!("missing {name} in {ending}")).clone();
     }
     message["usage"]["output_tokens"] = ending["usage"]["output_tokens"].clone();
     message

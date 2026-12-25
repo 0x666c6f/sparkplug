@@ -290,6 +290,7 @@ fn max_rel(got: &[f32], want: &[f32], n: usize) -> f64 {
     for (g, w) in got.chunks(n).zip(want.chunks(n)) {
         let (mut d, mut r) = (0.0f64, 0.0f64);
         for (a, b) in g.iter().zip(w) {
+            assert!(a.is_finite() && b.is_finite(), "nonfinite dense or sparse result: {a} vs {b}");
             d += (*a as f64 - *b as f64).powi(2);
             r += (*b as f64).powi(2);
         }
@@ -360,11 +361,14 @@ fn check(c: &Case) {
     }
 
     // Flags bit 0: the same y, nothing else written (out and the norm weight may be null).
-    dev.write(d.y, &vec![0xFF; ny]).unwrap();
-    dev.write(d.out, &vec![0xCD; no]).unwrap();
-    dev.launch_m2(&M2Call::SparseW2(SpkExpertArgs { out: 0, latent_norm_weight: 0, ..args(&d, c, 1) })).unwrap();
-    assert_y_identical(c, &get(&mut dev, d.y, ny), &y_ref, "flags bit 0");
-    assert!(get(&mut dev, d.out, no).iter().all(|b| *b == 0xCD), "{}: flags bit 0 wrote out", c.name);
+    let skip = args(&d, c, 1);
+    for a in [SpkExpertArgs { out: 0, latent_norm_weight: 0, ..skip }, skip] {
+        dev.write(d.y, &vec![0xFF; ny]).unwrap();
+        dev.write(d.out, &vec![0xCD; no]).unwrap();
+        dev.launch_m2(&M2Call::SparseW2(a)).unwrap();
+        assert_y_identical(c, &get(&mut dev, d.y, ny), &y_ref, "flags bit 0");
+        assert!(get(&mut dev, d.out, no).iter().all(|b| *b == 0xCD), "{}: flags bit 0 wrote out", c.name);
+    }
 }
 
 /// NemoChonk-Nano's drafter: one row, ten slots, seven routes (three pruned), expert 3 twice.
@@ -383,7 +387,7 @@ fn twelve_rows_and_a_partial_column_tile_match_the_cpu_definition_and_the_device
     check(&Case { name: "12 rows, k_lat 800", g: ExpertGeom { n_mid: 256, k_lat: 800 }, n_experts, rows, top_k, routes, mid: Mid::FromK08 });
 }
 
-/// The largest window, 16 rows × 64 slots (past K08's 32), on test-made activations: empty,
+/// The largest window, 16 rows × 32 slots, on test-made activations: empty,
 /// full and sparse routes, −0 entries, FP16 subnormals.
 #[test]
 fn the_largest_window_matches_the_cpu_definition() {
@@ -453,7 +457,7 @@ fn malformed_calls_are_rejected_as_the_cpu_definition_rejects_them() {
         (|a| SpkExpertArgs { groups: 0, ..a }, "no Groups record"),
         (|a| SpkExpertArgs { rows: 0, ..a }, "no rows"),
         (|a| SpkExpertArgs { rows: 17, ..a }, "too many rows"),
-        (|a| SpkExpertArgs { top_k: 33, ..a }, "too many routes per row"),
+        (|a| SpkExpertArgs { top_k: 33, ..a }, "over the device limit and beyond the reference buffers"),
         (|a| SpkExpertArgs { out: 0, ..a }, "a reduction without an output"),
         (|a| SpkExpertArgs { latent_norm_weight: 0, ..a }, "a reduction without the norm weight"),
     ];
@@ -461,6 +465,12 @@ fn malformed_calls_are_rejected_as_the_cpu_definition_rejects_them() {
         assert!(matches!(dev.launch_m2(&M2Call::SparseW2(f(ok(&d)))), Err(BackendError::Invalid(_))), "device: {why}");
         assert!(matches!(cpu.launch_m2(&M2Call::SparseW2(f(ok(&r)))), Err(BackendError::Invalid(_))), "CPU: {why}");
     }
+    // Give each backend a layout that really has 33 slots per row.
+    let wide = Case { top_k: 33, routes: vec![(0, 0, 32, 1.0)], ..c };
+    let (device, reference) = (upload(&mut dev, &wide, None, &copy), upload(&mut cpu, &wide, None, &copy));
+    let err = dev.launch_m2(&M2Call::SparseW2(args(&device, &wide, 0))).unwrap_err();
+    assert!(matches!(err, BackendError::Invalid(ref why) if why.contains("1..=32 routes")), "{err}");
+    cpu.launch_m2(&M2Call::SparseW2(args(&reference, &wide, 0))).unwrap();
     // A device-only limit: the copy's u64 scale loads need 8-byte alignment.
     let off = SpkExpertArgs { experts: SpkWeight { dev: d.copy.dev + 4, ..d.copy }, ..ok(&d) };
     assert!(matches!(dev.launch_m2(&M2Call::SparseW2(off)), Err(BackendError::Unsupported(_))));
