@@ -340,6 +340,24 @@ text.
 - Memory: one KV arena and one GDP ring per slot. With the defaults (8 slots, 131,072 tokens) the arenas
   reserve 6,228,541,440 B, touched lazily, and the rings 909,115,392 B (ARCHITECTURE.md §6).
 
+### An extra decode round during a long prompt
+
+I kept the normal prefill turn. I tried letting a sole reader yield after a pass beside
+decoders, with more than a pass left and at least two decoders ready. One had to be
+within its first 32 output tokens. The reader got the next turn even if a shorter prompt
+arrived. This can speed up the start of a reply while delaying someone else's first token.
+
+[MEASURED-CPU] I replayed 208 completed calls from `agent_replay.py` forks with carried
+tails, seed 4, four clients, eight slots and a shared pool of 1,048,576 positions. The Rust
+scheduler and cache made the admission, restore and pass decisions. The policy deferred
+110 passes. I held the recorded emissions per step and delays after dependencies fixed.
+
+[ESTIMATE] Summing GB10 MXFP4 trace costs (median by pass size and context for interleaved
+prefill, linear cost for larger passes, mean by batch size, preceding prefill and first
+output for decode), p90 from submission to token 32 fell from 6.484 to 6.292 s. But p90
+to first token rose from 3.772 to 4.056 s. These percentiles can describe different calls.
+Compare both from submission and check time to drain the same work in any further trial.
+
 ## History
 
 The original decision (2026-12-20): exactly one request generated at a time (c1); others wait in a
