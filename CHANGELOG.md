@@ -255,6 +255,11 @@ All notable changes to this project are documented in this file. The format is b
 - `x_resume_items` for `/v1/responses`, off by default: the items of an answer that was cut go on exactly where it
   was, also after a second cut. A thought that the model had closed is `completed`, so it is not opened again, and the
   pieces of one text are joined without the blank line that a string in a JSON answer cannot have.
+- `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
+  reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
+  answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
+  for requests to `/v1/messages` that do not turn `thinking` on. It is off by default (`ask`), since answers without
+  reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
 
 ### Changed
 

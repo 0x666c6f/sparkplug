@@ -276,6 +276,9 @@ what the references read in them, in `tests/common/answers`.
     model settings, and the block out of the prompt when nothing else is in it. `mistral_common` has no
     such prompt (its builder does not list `none`); the default `high` is what the corpus shows the
     reference renders for a request that names none (`single/hello`), so the default matches the baseline.
+    `--effort-none hold` also puts an empty `[THINK][/THINK]` in front of the answer, and of every earlier one without
+    reasoning (`MistralV15::empty_reasoning`), and takes the two marks from the answer as a constraint of the request
+    (`no_reasoning`). Without the flag, the default, there is neither.
 17. **Keep-alive.** `: keep-alive` comments are sent every `ServerConfig::keep_alive` (15 s) until the
     first token, as §6.3 says, and not after: once tokens flow, the chunks are the keep-alive.
 

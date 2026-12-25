@@ -2370,7 +2370,7 @@
               "max",
               null
             ],
-            "description": "How much the model thinks before it answers. Each model knows some of these words, and the server refuses the others: NemoChonk `none`, `low`, `high` and `max`; Qwen4 `none` or `off`, `low`, `high` and `xhigh`; Muse-Glimmer `low`, `medium`, `high` and `xhigh`. Default: `--default-reasoning-effort` for NemoChonk, which is `high` unless set, `high` for Qwen4 and `xhigh` for Muse-Glimmer."
+            "description": "How much the model thinks before it answers. Each model knows some of these words, and the server refuses the others: NemoChonk `none`, `low`, `high` and `max`, where `none` rules reasoning out only with `serve --effort-none hold`; Qwen4 `none` or `off`, `low`, `high` and `xhigh`; Muse-Glimmer `low`, `medium`, `high` and `xhigh`. Default: `--default-reasoning-effort` for NemoChonk, which is `high` unless set, `high` for Qwen4 and `xhigh` for Muse-Glimmer."
           },
           "response_format": {
             "anyOf": [
