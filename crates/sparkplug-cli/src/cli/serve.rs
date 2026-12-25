@@ -112,6 +112,9 @@ pub struct ServeArgs {
     /// Leave Nagle's algorithm on for accepted sockets (TCP_NODELAY is on by default).
     #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY", value_parser = boolean())]
     pub no_tcp_nodelay: bool,
+    /// On the OpenAI endpoints for NemoChonk, map minimal to low, medium to high and xhigh to max.
+    #[arg(long, env = "SPARKPLUG_OPENAI_EFFORT_ALIASES", value_parser = boolean())]
+    pub openai_effort_aliases: bool,
     /// Applied when a request omits `temperature` (model card: 1.0).
     #[arg(long, env = "SPARKPLUG_DEFAULT_TEMPERATURE", default_value_t = 1.0)]
     pub default_temperature: f32,
@@ -132,6 +135,9 @@ pub struct ServeArgs {
     /// One SSE chunk per step, or one per token.
     #[arg(long, env = "SPARKPLUG_STREAM_GRANULARITY", default_value = "step")]
     pub stream_granularity: StreamGranularityArg,
+    /// Allow system and developer updates after complete replies and tool results in Mistral chats.
+    #[arg(long, env = "SPARKPLUG_INSTRUCTION_UPDATES", value_parser = boolean())]
+    pub instruction_updates: bool,
     /// Reject unknown request fields instead of ignoring them.
     #[arg(long, env = "SPARKPLUG_STRICT_REQUESTS", value_parser = boolean())]
     pub strict_requests: bool,

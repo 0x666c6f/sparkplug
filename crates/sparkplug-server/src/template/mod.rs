@@ -321,13 +321,17 @@ impl MistralV15 {
 
     /// Lays a request out as control tokens and text, or says why it cannot be.
     pub fn render(&self, request: &ChatRequest) -> Result<Rendered> {
+        self.render_with_updates(request, false)
+    }
+
+    pub(crate) fn render_with_updates(&self, request: &ChatRequest, updates: bool) -> Result<Rendered> {
         let declared: &[Tool] = request.tools.as_deref().unwrap_or(&[]);
         // `tool_choice: "none"`: the tools are checked like any others but the model is not shown them.
         let shown: Vec<&Tool> = declared.iter().filter(|tool| request.tool_choice != ToolChoice::None && !tool.deferred).collect();
 
         let messages = normalize::aggregate(&request.messages, self.own_answers)?;
         let settings = self.settings_json(request)?;
-        normalize::validate(&messages, self.own_answers)?;
+        normalize::validate(&messages, self.own_answers, updates)?;
         normalize::validate_tools(declared, self.own_answers)?;
 
         let first_user = messages.iter().position(|m| matches!(m, Agg::User { .. }));

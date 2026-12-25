@@ -78,6 +78,11 @@ codex
 | `stream_max_retries` | how often Codex asks again. Without it a full queue ended the turn after 6 requests in 5 s; with 100 it was still asking after 30 s, once a second, and then had its answer |
 | `wire_api = "responses"` | the only one that Codex has |
 
+Changing mode after an answer or saving an approved command prefix can put new developer instructions right
+after an assistant message or a tool result. Use `serve --instruction-updates` for those histories. The option
+is off by default. For Plan mode also put `plan_mode_reasoning_effort = "high"` above the provider table to
+request a supported effort.
+
 Codex tries `chatgpt.com`, `ab.chatgpt.com`, `github.com` and `api.github.com` beside the server. With these lines it did not:
 
 ```toml
@@ -87,6 +92,11 @@ enabled = false
 [features]
 plugins = false
 ```
+
+The Plan preset requests `medium`, which the default server refuses. To keep the default effort in Plan, set
+`plan_mode_reasoning_effort = "high"` above the provider table. A server started with `--openai-effort-aliases`
+also takes `medium` as `high`. This translates the effort only. The history must still have a supported order
+of messages ([API and CLI](API_AND_CLI.md) §6.4).
 
 It warns that it has no "model metadata" for the name and takes its defaults. The runs were not hurt by that.
 

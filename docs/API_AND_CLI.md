@@ -179,6 +179,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--vision-cache-budget SIZE` | `256MiB` | with `--vision`: host memory for what the encoder has made of recent pictures, so that another question about one of them does not encode it again (§6.16). A picture takes 6,144 bytes for each of its image tokens, 8.0 MiB at the default size: the default holds 31 of these, or 14 of the largest that the encoder can take. The least recently used goes first. The memory plan counts all of it in `vision`; it is taken as pictures come. `0` keeps nothing |
 | `--vision-max-new-pictures N` | `100` | with `--vision`: the most different pictures that the encoder reads for one request. A picture of an earlier turn does not count while the prefix cache has it or its rows are kept, so a conversation may have any number that `--max-context` has room for (§6.16). The default is more than the 93 pictures of the default size that fit into 131,072 tokens |
 | `--vision-request-budget SIZE` | `512MiB` | with `--vision`: host memory for the pictures of all requests together that wait or are being read (§6.16). The memory plan counts all of it in `vision`, and with it the pixels of the one picture that the encoder is given; it is taken as pictures come |
+| `--openai-effort-aliases` | off | translate extra OpenAI effort values for NemoChonk (§6.1) |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
@@ -195,6 +196,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--dashboard` | off | serve a live page at `/dashboard`, and the figures behind it (§6.15): speed, pauses and their causes, requests, memory. It answers only to this machine, whatever `--host` says; with `--api-key` the figures need the key. One thread more, and nothing new in a step. Without it the server has none of these routes. Also `SPARKPLUG_DASHBOARD` |
 | `--dashboard-allow-other-machines` | off | with `--dashboard`: other machines may see the page too, as far as `--host` lets them reach the server, and whoever comes through a proxy on this one. The page goes over the network without encryption; without `--api-key`, `serve` warns that everybody sees it. Without `--dashboard` it exits 2. Also `SPARKPLUG_DASHBOARD_ALLOW_OTHER_MACHINES` |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
+| `--instruction-updates` | off | accept system and developer messages after a completed reply or tool results (§6.4) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
 The configuration is checked before the artifact is read. One that would come up and then answer every
@@ -707,6 +709,15 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` the
 | `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention`. 0 asks for nothing, whatever the priority |
 | `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else, agents at work included. Without a time it holds for five minutes |
 
+**OpenAI effort aliases.** With `serve --openai-effort-aliases`, NemoChonk accepts `minimal` as `low`,
+`medium` as `high`, and `xhigh` as `max`. This applies to Chat, chat requests to `/tokenize`, and
+`reasoning.effort` in Responses. Responses echoes the requested word. These are approximations that can
+affect the answer and how long it takes. In particular `medium` uses the ordinary high setting even on a
+server configured with a different default. Use the effective value when rendering prompts locally.
+
+The option is off by default. It leaves native values, omitted efforts, the CLI's choice of defaults and the
+Messages API unchanged.
+
 **Keeping the state of a conversation that waits.** While an agent waits for a tool, the sub-agents it started use
 the slots more recently than it did, so it would be the first to lose its own. A request that names a time or a
 priority changes that order: idle state is given up `low` first, then what no request asked to keep, then `normal`
@@ -891,6 +902,14 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
   arguments that are not JSON, as one JSON string.
 - The name of a tool may have 128 characters, as at Anthropic and in OpenAI's Responses API; `mistral_common` refuses more
   than 64.
+
+**Instruction changes.** By default a system or developer message cannot follow an assistant or tool message.
+With `serve --instruction-updates`, Chat, Responses and chat requests to `/tokenize` accept a run of such messages
+after a finished assistant reply before the next user message. They also accept it after the last result of a
+tool group, even when the assistant is to continue at once. All calls still need their own results. Each update
+keeps its own `[SYSTEM_PROMPT]` block where it arrived. Earlier turns keep their tokens when the tools and
+settings are unchanged. This placement extends the reference template. Use `MISTRAL.render(...,
+instruction_updates=True)` for the same layout in the Python client.
 
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every

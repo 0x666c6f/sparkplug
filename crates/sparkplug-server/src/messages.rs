@@ -1247,7 +1247,7 @@ mod tests {
     }
 
     fn limits(served: &[String]) -> Limits<'_> {
-        Limits { served, strict: false, vocab_size: 512, grammar: None, pictures: None }
+        Limits { served, strict: false, vocab_size: 512, grammar: None, pictures: None, openai_effort_aliases: false }
     }
 
     /// The fields of the chat that a request becomes, written out.

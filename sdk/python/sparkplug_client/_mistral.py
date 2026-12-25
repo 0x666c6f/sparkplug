@@ -90,15 +90,17 @@ class Mistral(ChatFormat):
         tools: Optional[Iterable[Tool]] = None,
         reasoning_effort: Optional[str] = None,
         response_format: Optional[Mapping[str, Any]] = None,
+        instruction_updates: bool = False,
     ) -> Prompt:
         """The prompt of a conversation. The options are those of `chat`.
 
         `reasoning_effort` is `low`, `high` (the default), `max`, or `none` to leave it out. With a
         `response_format` the model is told what to write, and nothing holds it to that.
+        Set `instruction_updates` for the extra system message positions of `serve --instruction-updates`.
         """
         functions = described(tools)
         turns = _merged([_turn(message) for message in conversation(messages)])
-        _check(turns)
+        _check(turns, instruction_updates)
         settings = _settings(reasoning_effort, response_format)
         # What stands in front of the first message of the user.
         introduction = []
@@ -272,19 +274,25 @@ def _merged(turns: Iterable[_Turn]) -> List[_Turn]:
     return out
 
 
-def _check(turns: Sequence[_Turn]) -> None:
+def _check(turns: Sequence[_Turn], instruction_updates: bool) -> None:
     """Refuses a conversation that the model was never shown. The server does as well."""
     roles = [turn.role for turn in turns]
     if roles[0] == "tool" or roles == ["assistant"]:
         raise ValueError("a conversation begins with a message of the system or the user")
     if roles[-1] == "assistant":
         raise ValueError("a conversation ends with what is to be answered, and here with an answer")
-    for before, after in zip(roles, roles[1:]):
+    for i, (before, after) in enumerate(zip(roles, roles[1:])):
+        if instruction_updates and after == "system" and before in ("assistant", "tool"):
+            following = next((roles[j] for j in range(i + 2, len(roles)) if roles[j] != "system"), None)
+            if before == "tool" or following == "user":
+                continue
         if after not in _AFTER[before]:
             raise ValueError(f"a {after} message cannot follow {'an' if before == 'assistant' else 'a'} {before} message")
     asked: List[str] = []
     answered: List[Optional[str]] = []
-    for turn in turns:
+    for i, turn in enumerate(turns):
+        if instruction_updates and turn.role == "system" and i and roles[i - 1] in ("assistant", "tool") and len(asked) != len(answered):
+            raise ValueError("an instruction cannot split the calls from their results")
         if turn.role == "tool":
             if turn.id not in asked or turn.id in answered:
                 raise ValueError(f"the result for {turn.id!r} answers no call, or one that has a result")

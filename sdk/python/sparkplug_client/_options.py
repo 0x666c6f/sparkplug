@@ -51,7 +51,7 @@ class ChatOptions(SamplingOptions, total=False):
     tool_choice: ToolChoice
     parallel_tool_calls: bool
     x_named_tool_only: bool
-    reasoning_effort: Literal["none", "off", "low", "medium", "high", "xhigh", "max"]
+    reasoning_effort: Literal["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
     logprobs: bool
     top_logprobs: int
     n: int
