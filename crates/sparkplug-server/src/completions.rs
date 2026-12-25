@@ -23,8 +23,10 @@ use crate::AppState;
 /// What the endpoint has besides the fields of all of them. `add_special_tokens` is vLLM's: whether a
 /// text is put behind the token that every text of the model begins with. A `response_format` can say that
 /// the answer is a text, which it is.
-const COMPLETION_FIELDS: &[&str] =
-    &["prompt", "max_tokens", "n", "best_of", "logprobs", "echo", "suffix", "add_special_tokens", "response_format", "x_output_penalties_only"];
+const COMPLETION_FIELDS: &[&str] = &[
+    "prompt", "max_tokens", "n", "best_of", "logprobs", "echo", "suffix", "add_special_tokens", "response_format", "x_output_penalties_only",
+    "x_require_prompt_scores",
+];
 
 /// `max_tokens` of a request that names none: OpenAI's.
 const DEFAULT_MAX_TOKENS: u32 = 16;
@@ -206,6 +208,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
         Some(0) if listed => 0,
         _ => body.budget("max_tokens")?.unwrap_or(DEFAULT_MAX_TOKENS),
     };
+    let whole_listing = body.boolean("x_require_prompt_scores")?.unwrap_or(false);
     let include_usage = body.include_usage()?;
     if body.string("suffix")?.is_some_and(|suffix| !suffix.is_empty()) {
         return Err(ApiError::unsupported_parameter("suffix", "the model goes on with a text; it does not fill in what is missing before a `suffix`"));
@@ -229,7 +232,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading =
         Reading { markup: Markup::Plain, start: Start::Content, max_calls: 0, held: false, stop: stop.into(), logprobs: logprobs.map(|_| Listing::Columns) };
-    Ok(Asked { shape, model, stream, prompts, listed, logit_bias, n: candidates, prediction: vec![], reading })
+    Ok(Asked { shape, model, stream, prompts, listed, logit_bias, n: candidates, prediction: vec![], reading, whole_listing })
 }
 
 pub(crate) async fn completions(received: Received) -> Response {

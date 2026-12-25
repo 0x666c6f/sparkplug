@@ -342,6 +342,7 @@ fn completion_body(rng: &mut Rng) -> J {
         ("suffix", raw(Value::Null)),
         ("stop", text(rng)),
         ("add_special_tokens", raw(json!(rng.one_in(2)))),
+        ("x_require_prompt_scores", raw(json!(rng.one_in(2)))),
         ("stream_options", raw(json!({"include_usage": true}))),
     ]);
     some_of(rng, vec![("model", raw(json!("spark"))), ("prompt", prompt)], maybe)

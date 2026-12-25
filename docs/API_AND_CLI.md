@@ -1299,6 +1299,7 @@ control tokens are left out of the text. The rest:
 | `logprobs` | integer 0–20 | the columns `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`. The sampled token is always among the alternatives, and one that is no text by itself is `bytes:\xc3` |
 | `echo` | boolean | the answers begin with the prompt. With `logprobs` its tokens are listed as well, before those of the answer; the first one's `token_logprobs` and `top_logprobs` are `null`. `ignore_eos` is about the answer behind it |
 | `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
+| `x_require_prompt_scores` | boolean | extension, default false: with `echo` and `logprobs`, a prompt that cannot be listed to its end fails the request |
 | `suffix` | string | refused unless empty |
 | `response_format` | object | refused unless `{"type":"text"}`: chats and responses can be held to a format (§6.5) |
 
@@ -1311,6 +1312,11 @@ engine reads the first token and is made to say the others, in windows of its la
 Set `x_output_penalties_only: true` to count only the continuation for presence and frequency penalties.
 Repetition still applies to both prompt and continuation. This option is off by default and can change the answer.
 A prompt with a token inside that ends a text is refused.
+
+With `--kv-pool` other requests can have the pages that the rest of such a prompt needs. Its list then ends early
+with `finish_reason: "length"`: `logprobs.tokens` has fewer entries than the prompt has tokens, and `best_of` can
+choose that answer. With `x_require_prompt_scores: true` the whole request fails instead, with 429 `memory_full`
+and `Retry-After: 5`, or with that as the last event of a stream: send its prompts one by one, or later.
 
 A control token spelled in a prompt is ordinary text to a Mistral model, as in `mistral_common`: send
 token ids. The tokenizers of Qwen4 and Muse-Glimmer take the names for the tokens, and so does the
