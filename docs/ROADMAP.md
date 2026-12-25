@@ -65,8 +65,9 @@ M3  full HTTP contract ─ prefix cache ─ long context ─ cold start ─ soak
 5. **Nothing that changes model outputs is on by default.** Levers L6–L8 stay behind G-Q1 and G-Q2.
 6. **Spark A is a shared machine.** Every timed run needs the GPU to itself. Parity work does not: with
    the baseline serving, `MemAvailable` is 60.05 GiB `[STUDY §4.1]` and sparkplug plans 29.611 GiB of
-   artifact `[TOOL]` plus about 13.6 GiB of state and scratch ([ARCHITECTURE.md](ARCHITECTURE.md) §6), about
+   artifact in recipe `w25-int4-mxfp8` `[TOOL]` plus about 13.6 GiB of state and scratch ([ARCHITECTURE.md](ARCHITECTURE.md) §6), about
    43.2 GiB `[ESTIMATE: 29.611 + 13.6]`, so both can be resident for comparisons — never for a measurement.
+   An artifact of the default recipe `mxfp4` is 21 GiB larger and does not fit beside it.
 
 ---
 
@@ -353,7 +354,7 @@ Needle at 32K `[MEASURED: <baseline-run>/SUMMARY.md and evidence/]`.
 | G-N2 cannot be met with calibrated thresholds | bisect by block in eager mode; M2 does not start on an unexplained mismatch |
 | G-X1 fails | a correctness defect in verification, rollback or randomness; no performance work until it passes |
 | G-D1 fails after L1–L4 | §5, "Decisions due at exit" |
-| G-Q1 or G-Q2 fails with the default recipe and router | a defect, not a trade-off: the weights and router are the baseline's ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md)) |
+| G-Q1 or G-Q2 fails with recipe `w25-int4-mxfp8` and the default router | a defect, not a trade-off: the weights and router are the baseline's ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md)) |
 
 ---
 

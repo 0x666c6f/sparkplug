@@ -26,7 +26,7 @@ use crate::startup::{Startup, STAGES, TOTAL_BUDGET_S};
 
 /// G-C3 is the median of this many starts.
 const GATE_RUNS: usize = 5;
-/// A start that has not answered by then has failed (a cold disk reads 31.8 GB in seconds, not minutes).
+/// A start that has not answered by then has failed (a cold disk reads 54 GB in seconds, not minutes).
 const START_DEADLINE: Duration = Duration::from_secs(600);
 /// A drain with nothing active is immediate; past this the child is killed and the run says so.
 const STOP_DEADLINE: Duration = Duration::from_secs(30);

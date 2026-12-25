@@ -370,6 +370,14 @@ All notable changes to this project are documented in this file. The format is b
   (`--vision-request-budget`, 512 MiB, in the memory plan). A refusal names the option that sets its limit, that of
   a request larger than `--max-body-bytes` too. A picture that the server has seen before is not decoded again, and
   requests with new pictures take turns at the encoder ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.16).
+- **`sparkplug convert` without `--w25` now makes a larger artifact.** The default recipe for NemoChonk-Nano is `mxfp4`, which
+  keeps the checkpoint's own routed experts at 4 bits: a file of 54 GB, not 32, and 21 GiB more memory when it is
+  served. It answers more questions right in strict JSON and is slower, by 4 to 6 % with one stream and 10 to 12 % with eight.
+  Before, the command ended with an error that asked for the file. To get the artifact with the experts at 2.25 bits,
+  give `--w25 FILE` as before: `--recipe auto` then picks `w25-int4-mxfp8`, and the file it writes has not changed.
+  `convert` says on stderr which recipe it took and why. `bench` and `prod-bench` judge the gates of speed, time and size on
+  `w25-int4-mxfp8` only, and G-X1, G-S1, G-I1, G-A2 and the long contexts on both
+  ([ADR-018](docs/ADRs/ADR-018-mxfp4-experts-by-default.md)).
 
 ### Fixed
 

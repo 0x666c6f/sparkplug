@@ -641,7 +641,7 @@ fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], f
     file.sync_all().map_err(io(path))?;
     file.write_all_at(&hb, 0).map_err(io(path))?;
     file.sync_all().map_err(io(path))?;
-    // Written and synced: the converter's ~32 GB of output need not stay resident.
+    // Written and synced: the converter's 32 or 54 GB of output need not stay resident.
     pagecache::drop_file(file);
     Ok(payload_blake3)
 }

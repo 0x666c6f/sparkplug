@@ -19,7 +19,8 @@ pub struct ConvertArgs {
     /// Checkpoint directory of Muse-Glimmer's DFlash-2 drafter, which then is a part of the artifact.
     #[arg(long, value_name = "DIR", requires = "from_safetensors")]
     pub drafter: Option<PathBuf>,
-    /// CHW25V01 routed-expert file (required for recipe w25-int4-mxfp8).
+    /// CHW25V01 file with the routed experts at 2.25 bits per weight: `auto` then picks recipe w25-int4-mxfp8, which cannot do
+    /// without it.
     #[arg(long, value_name = "FILE")]
     pub w25: Option<PathBuf>,
     /// The tokens that are drafted. Without it a hybrid's artifact supports only K = 0, and Qwen4's draft
@@ -29,10 +30,11 @@ pub struct ConvertArgs {
     /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
     #[arg(long, value_name = "N", requires = "dry_run", conflicts_with = "shortlist")]
     pub shortlist_rows: Option<u64>,
-    /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model), packed-int4 (Muse-Glimmer's INT4
+    /// mxfp4 or w25-int4-mxfp8 (the hybrid), int4 (a dense GQA model), packed-int4 (Muse-Glimmer's INT4
     /// release, whose codes it keeps), fp8, nvfp4 or int4-fp8 (Qwen4 MoE); `auto` picks from the
     /// checkpoint: int4 without routed experts, packed-int4 for that release, fp8 or nvfp4 for Qwen4 MoE as
-    /// it was released, w25-int4-mxfp8 for the hybrid.
+    /// it was released; for the hybrid mxfp4, which keeps the checkpoint's own experts at 4 bits, or with --w25
+    /// w25-int4-mxfp8.
     #[arg(long, default_value = "auto")]
     pub recipe: String,
     #[arg(short, long, value_name = "FILE.splug")]

@@ -262,7 +262,7 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     ));
     let builtin = texts.iter().map(String::as_str).eq(PROMPTS);
     // `--no-head-screen` changes nothing here.
-    let unjudged = info.withheld(off_default(&a.engine, &["--mtp-k", "--no-head-screen"], &[]).into_iter().collect());
+    let unjudged = info.withheld_in_either_recipe(off_default(&a.engine, &["--mtp-k", "--no-head-screen"], &[]).into_iter().collect());
     s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, screens }, unjudged)];
     let b = &mut s.body;
     b.insert("full_head".into(), json!(!screens.lm_head));

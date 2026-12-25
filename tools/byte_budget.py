@@ -2,8 +2,10 @@
 """Exact `.splug` byte budget for NemoChonk-Nano-95B-A7B (stdlib only, CPU only, no GPU).
 
 Usage:
-    python3 -I tools/byte_budget.py <ckpt_dir> [--w25 <CHW25V01.bin>] [--recipe w25-int4-mxfp8|mxfp4]
+    python3 -I tools/byte_budget.py <ckpt_dir> [--w25 <CHW25V01.bin>] [--recipe mxfp4|w25-int4-mxfp8]
                                     [--shortlist-rows 44800]
+
+Without --recipe the budget is that of what `sparkplug convert` makes of the same files: mxfp4, or w25-int4-mxfp8 with --w25.
 
 Reads only SafeTensors JSON headers, `params.json`, the size of `tekken.json` and (optionally)
 the 64-byte header + directory of the CHW25V01 file. Never reads tensor payloads.
@@ -348,9 +350,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt_dir")
     ap.add_argument("--w25", default=None)
-    ap.add_argument("--recipe", default="w25-int4-mxfp8", choices=["w25-int4-mxfp8", "mxfp4"])
+    ap.add_argument("--recipe", choices=["mxfp4", "w25-int4-mxfp8"], help="default: mxfp4, or w25-int4-mxfp8 with --w25")
     ap.add_argument("--shortlist-rows", type=int, default=44800)
     args = ap.parse_args()
+    args.recipe = args.recipe or ("w25-int4-mxfp8" if args.w25 else "mxfp4")
     if args.shortlist_rows < 1 or args.shortlist_rows % 256:  # as the converter: crates/sparkplug-format/src/formats/raw.rs
         ap.error("--shortlist-rows has to be a positive multiple of 256")
     ckpt = Path(args.ckpt_dir)

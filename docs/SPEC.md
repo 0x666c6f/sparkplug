@@ -58,7 +58,8 @@ for the GB10 and nothing else, serving one user's requests with multi-slot conti
 - **A file that is the model.** The **artifact** (`.splug`) stores every tensor in the byte order its
   kernel reads, aligned for the GB10, memory-mapped and handed to the GPU without a copy, or copied into device
   memory at start: that streams faster and is what `--residency auto` came to choose
-  ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6). 31,794,925,568 bytes for the default recipe `[TOOL]`.
+  ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6). 54,343,503,872 bytes for the default recipe, `mxfp4`, and
+  31,794,925,568 for `w25-int4-mxfp8` `[TOOL]`.
 - **A step that is one graph.** A decode **step** — trunk over the window, LM head, sampling,
   verification, drafting — is a single CUDA Graph whose only host interaction is launching it, in two parts so
   that the device starts while the rest is submitted ([M2_NOTES.md](M2_NOTES.md) §5), and reading a 512-byte
@@ -357,13 +358,13 @@ extends the open-source project).
 
 40. As an operator, I want one command that turns the upstream checkpoint, the W25 expert file and the shortlist into one artifact, so that there is a single thing to deploy.
 41. As an operator, I want the converter to run without a GPU, so that I can build artifacts while the GPU is busy.
-42. As an operator, I want a dry run that prints the exact layout and size before writing 32 GB, so that I can check disk space and catch mistakes.
+42. As an operator, I want a dry run that prints the exact layout and size before writing 32 or 54 GB, so that I can check disk space and catch mistakes.
 43. As an operator, I want the converter to fail loudly on any tensor whose shape or type differs from what the architecture expects, so that a wrong checkpoint never produces a plausible artifact.
 44. As an operator, I want every tensor and section checksummed and a verify command, so that I can prove an artifact is intact after copying it.
 45. As an operator, I want identical inputs to produce a byte-identical artifact, so that artifacts can be compared by hash.
 46. As an operator, I want an interrupted conversion to leave no file that looks valid, so that a crash cannot be deployed.
 47. As an operator, I want the artifact to record where its weights came from and under which licence, so that provenance travels with the file.
-48. As an operator, I want to build the secondary recipe with the checkpoint's native MXFP4 experts, so that I can compare against W25 with the same engine.
+48. As an operator, I want to choose between the checkpoint's native MXFP4 experts and W25 experts, so that I can compare them with the same engine, and give up some answers for memory and speed where I need those.
 49. As an operator, I want an inspect command that prints an artifact's header, sections and tensors, so that I can answer "what is in this file" without loading it.
 
 ### Measuring
@@ -483,10 +484,12 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 
 6. The artifact format is `.splug` version 1.0 as specified; it is the only format the engine loads
    ([ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md)).
-7. The default recipe reproduces the baseline's formats tensor for tensor: W25 routed experts, INT4-g32
+7. The recipe `w25-int4-mxfp8` reproduces the baseline's formats tensor for tensor: W25 routed experts, INT4-g32
    (group 32, asymmetric, MSE-clipped) for GDP, dense MLP, shared experts, LM head and draft head; MXFP8
    for DSA projections, the indexer query projection and the latent projections; BF16 for the rest
-   ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md)).
+   ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md)). It was the default until 2026-12-25. The default is
+   now `mxfp4`, which has the checkpoint's own routed experts and the same trunk
+   ([ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)). §4 projects the step of `w25-int4-mxfp8`.
 8. W25 weights are imported from an existing CHW25V01 file. The converter does not perform W25
    calibration.
 9. Dense matrices are stored in tensor-core fragment order in 16-row tiles; W25 and MXFP4 experts in
@@ -649,6 +652,12 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 
 All measurements on Spark A, with no other GPU workload running, artifact = recipe `w25-int4-mxfp8`,
 default configuration unless stated. "Baseline" values are from §3.3.
+
+**That recipe is no longer the default, and the gates stay on it** ([ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)).
+The speeds, times and sizes below were set for its artifact (G-F1, G-C0, G-C3, G-D0, G-D1, G-D2, G-P1, G-P2), and G-Q1 and
+G-Q2 are paired with a baseline that has the same weights. An artifact of `mxfp4` is slower and larger, so `bench` and
+prod-bench report its figures for these gates and judge none of them. The gates that promise neither a speed nor the
+baseline's answers hold for both recipes: G-X1, G-A2 and G-S1, whose clause on speed compares a soak with itself.
 
 ### Format and converter (M0)
 

@@ -264,7 +264,8 @@ class Budget(Files):
     TOKENS = [{"token_bytes": base64.b64encode(t).decode()} for t in (b"a", b"bc", b"def", b"past the end")]
     CONFIG = {"version": "v15", "pattern": "x+", "default_vocab_size": 5, "default_num_special_tokens": 2}
     MOES = [mixer.start() for mixer in re.finditer(".(?=E)", PATTERN)]
-    TOTAL = f"TOTAL    {31_754_837_438:>15,d} B"
+    TOTAL = f"TOTAL    {54_303_415_742:>15,d} B"
+    TOTAL_W25 = f"TOTAL    {31_754_837_438:>15,d} B"
 
     def setUp(self):
         super().setUp()
@@ -311,8 +312,11 @@ class Budget(Files):
     def test_the_w25_file_of_the_checkpoint_is_described(self):
         status, out, err = run(byte_budget, self.root, "--w25", self.w25())
         self.assertEqual((status, err), (0, ""))
-        for says in ("'num_layers': 28,", "'file_bytes': 25367181120, 'entries': 28}", f"ckpt_layer_idx list {self.MOES}\n", "q3 counts [(0, 0)]\n", self.TOTAL):
+        for says in ("'num_layers': 28,", "'file_bytes': 25367181120, 'entries': 28}", f"ckpt_layer_idx list {self.MOES}\n", "q3 counts [(0, 0)]\n", self.TOTAL_W25):
             self.assertIn(says, out)
+        # The file does not say which recipe is wanted if somebody does.
+        status, out, err = run(byte_budget, self.root, "--w25", self.w25(), "--recipe", "mxfp4")
+        self.assertEqual((status, err, self.TOTAL in out), (0, "", True))
 
     def test_any_other_w25_file_is_refused(self):
         for why, change, says in (

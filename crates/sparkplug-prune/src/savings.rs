@@ -30,7 +30,7 @@ pub const BANDWIDTHS: [(f64, &str); 3] =
 pub struct StepModel {
     /// Bytes one decode step streams.
     pub step_bytes: f64,
-    /// Of which routed-expert records, in the default recipe.
+    /// Of which routed-expert records, in recipe `w25-int4-mxfp8`.
     pub routed_bytes: f64,
     pub launches: f64,
     pub launch_seconds: f64,
@@ -195,7 +195,7 @@ pub fn project(report: &ModelReport, routed_target: Option<PayloadKind>, granula
         }
     }
     let matches_reference = same_shape && routed_layers == model.routed_layers;
-    // The reference step holds the routed experts of the default recipe; another kind replaces them.
+    // The reference step holds the routed experts of recipe `w25-int4-mxfp8`; another kind replaces them.
     let step_bytes = if matches_reference { model.step_bytes - model.routed_bytes + routed_bytes } else { routed_bytes + drafter_bytes };
     let rows = bandwidth_rows(model, step_bytes, step_bytes - routed_saved - drafter_saved);
     Projection {
