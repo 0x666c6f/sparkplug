@@ -1158,6 +1158,9 @@ pub(crate) async fn read<T: Send + 'static>(
 /// Has the model say a prompt, token by token, instead of reading it: that is how each of its tokens gets a
 /// log-probability. The answer goes on behind it.
 fn say(request: &mut GenerateRequest) {
+    if request.prompt.len() == 1 {
+        return;
+    }
     let rest = &request.prompt[1..];
     request.dictated = rest.len() as u32;
     request.max_new_tokens += request.dictated;
@@ -1621,6 +1624,15 @@ pub(crate) async fn chat_completions(received: Received) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_a_single_token_leaves_the_answer_free() {
+        let mut request = GenerateRequest::greedy(vec![300], 40);
+        request.ignore_eos = true;
+        say(&mut request);
+        assert!(request.constraint.is_none());
+        assert_eq!((request.prompt, request.dictated, request.max_new_tokens), (vec![300], 0, 40));
+    }
 
     #[test]
     fn the_fingerprint_is_spk_and_eight_hex_digits_of_the_uuid() {
