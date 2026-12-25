@@ -12,6 +12,7 @@ type Status = c_int;
 const SUCCESS: Status = 0;
 /// Answers that will not change: not supported, no permission, function not found.
 const NEVER: [Status; 3] = [3, 4, 13];
+const NOT_FOUND: Status = 6;
 const INSUFFICIENT_SIZE: Status = 7;
 const TEMPERATURE_GPU: c_int = 0;
 const CLOCK_SM: c_int = 1;
@@ -49,6 +50,18 @@ pub(crate) struct ProcessInfo {
     compute_instance: c_uint,
 }
 
+/// `nvmlProcessUtilizationSample_t`.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ProcessLoad {
+    pid: c_uint,
+    at: c_ulonglong,
+    sm: c_uint,
+    memory: c_uint,
+    encoder: c_uint,
+    decoder: c_uint,
+}
+
 type OneNumber = unsafe extern "C" fn(Device, *mut c_uint) -> Status;
 type OneOf = unsafe extern "C" fn(Device, c_int, *mut c_uint) -> Status;
 
@@ -65,12 +78,31 @@ pub(crate) struct Functions {
     pub reasons: Option<unsafe extern "C" fn(Device, *mut c_ulonglong) -> Status>,
     pub processes: Option<unsafe extern "C" fn(Device, *mut c_uint, *mut ProcessInfo) -> Status>,
     pub memory: Option<unsafe extern "C" fn(Device, *mut MemoryInfo) -> Status>,
+    pub loads: Option<unsafe extern "C" fn(Device, *mut ProcessLoad, *mut c_uint, c_ulonglong) -> Status>,
+}
+
+/// What other programs have lately computed on the GPU, by the driver's count of each process. It has shaders in it as well as
+/// kernels: both keep a step waiting. A program that only holds memory is not on the driver's list, and has none of it.
+///
+/// While one program computes, the driver counts too little for the others. On a GB10 one that computed for 40 % of the time was shown
+/// with nothing beside the steps of this server, and one that did for 96 % with 17 to 37 % beside a program that computed all the time
+/// `[MEASURED: driver 580.196.07]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Load {
+    /// The part of the GPU's time that they had, all together.
+    pub share: f64,
+    /// The process that had the most of it, 0 if none had any.
+    pub most: u32,
 }
 
 /// What the sensors said.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Sensors {
     pub gpu: Gpu,
+    /// `None` if nobody asked, and where the driver does not say or does not know which process is this one.
+    pub beside: Option<Load>,
+    /// The programs of `gpu.other_processes`, if somebody asked.
+    pub programs: Vec<u32>,
     pub vram: Option<Vram>,
     /// All that `gpu.throttle` can hold here.
     pub reasons: &'static [&'static str],
@@ -125,7 +157,8 @@ impl Sensor {
         Sensor { f, device, name: name.unwrap_or_else(|| "GPU".into()), pid: std::process::id(), highest_clock: 0, _library: library }
     }
 
-    pub fn read(&mut self) -> Sensors {
+    /// `beside`: also what other programs compute, for which the driver takes its time.
+    pub fn read(&mut self, beside: bool) -> Sensors {
         let (d, f) = (self.device, &mut self.f);
         // SAFETY, for all of them: `d` is the handle that NVML gave for this device, and every pointer is to a value of the type that
         // the function writes, which lives until it returns.
@@ -137,7 +170,9 @@ impl Sensor {
         let max_clock = ask(&mut f.max_clock, |f, out| unsafe { f(d, CLOCK_SM, out) });
         let reasons = ask(&mut f.reasons, |f, out| unsafe { f(d, out) });
         let vram = ask(&mut f.memory, |f, out: &mut MemoryInfo| unsafe { f(d, out) });
-        let others = self.others();
+        let mut programs = vec![];
+        let (others, ours) = self.others(beside.then_some(&mut programs)).unzip();
+        let beside = if beside && ours == Some(true) { self.beside() } else { None };
         let works = utilization.unwrap_or(0.0) >= WORKING;
         if works {
             self.highest_clock = self.highest_clock.max(clock.unwrap_or(0));
@@ -162,12 +197,12 @@ impl Sensor {
             other_processes: others,
         };
         let vram = vram.map(|m| Vram { total_bytes: m.total, used_bytes: m.used, free_bytes: m.free });
-        Sensors { gpu, vram, reasons: if self.f.reasons.is_some() { &NAMES } else { &["low_clock"] } }
+        Sensors { gpu, beside, programs, vram, reasons: if self.f.reasons.is_some() { &NAMES } else { &["low_clock"] } }
     }
 
-    /// Programs besides this one that compute on the GPU. In a container the numbers are not ours: one of them is this process all
-    /// the same.
-    fn others(&mut self) -> Option<u32> {
+    /// Programs besides this one that can compute on the GPU, whether they do or not. In a container the numbers are not ours: one of
+    /// them is this process all the same, and nobody can say which. That is told as well. `which`: room for those that are not this one.
+    fn others(&mut self, which: Option<&mut Vec<u32>>) -> Option<(u32, bool)> {
         const ROOM: usize = 64;
         let (d, pid) = (self.device, self.pid);
         let mut list = [ProcessInfo::default(); ROOM];
@@ -179,8 +214,35 @@ impl Sensor {
                 status => status,
             }
         })?;
-        let ours = list[..(n as usize).min(ROOM)].iter().any(|p| p.pid == pid);
-        Some(if ours || n > 0 { n - 1 } else { 0 })
+        let list = &list[..(n as usize).min(ROOM)];
+        let ours = list.iter().any(|p| p.pid == pid);
+        if let Some(which) = which {
+            which.extend(list.iter().map(|p| p.pid).filter(|p| *p != pid));
+        }
+        Some((if ours || n > 0 { n - 1 } else { 0 }, ours))
+    }
+
+    /// NVML would have the stamp of the last answer, to count from there. On a GB10 that changes nothing, and the clock of the stamps
+    /// jumps by hours from one second to the next `[MEASURED: driver 580.196.07]`. So it is given none, and says what was of late.
+    fn beside(&mut self) -> Option<Load> {
+        const ROOM: usize = 256;
+        let (d, pid) = (self.device, self.pid);
+        let mut list = [ProcessLoad::default(); ROOM];
+        let n = ask(&mut self.f.loads, |f, n: &mut c_uint| {
+            *n = ROOM as c_uint;
+            // SAFETY: `list` has room for the `n` entries that the call is told.
+            match unsafe { f(d, list.as_mut_ptr(), n, 0) } {
+                NOT_FOUND => {
+                    *n = 0; // no process had any of it
+                    SUCCESS
+                }
+                status => status,
+            }
+        })?;
+        let list = &list[..(n as usize).min(ROOM)];
+        let others = list.iter().filter(|p| p.pid != pid && p.sm > 0);
+        let most = others.clone().max_by_key(|p| p.sm).map_or(0, |p| p.pid);
+        Some(Load { share: others.map(|p| p.sm.min(100)).sum::<u32>() as f64 / 100.0, most })
     }
 }
 
@@ -243,6 +305,7 @@ impl Library {
             reasons: function!(c"nvmlDeviceGetCurrentClocksEventReasons", c"nvmlDeviceGetCurrentClocksThrottleReasons"),
             processes: function!(c"nvmlDeviceGetComputeRunningProcesses_v3", c"nvmlDeviceGetComputeRunningProcesses_v2"),
             memory: function!(c"nvmlDeviceGetMemoryInfo"),
+            loads: function!(c"nvmlDeviceGetProcessUtilization"),
         };
         Some((library, f, d))
     }
@@ -279,6 +342,8 @@ pub(crate) mod tests {
         pub processes: Answer,
         pub ours: AtomicU32,
         pub memory: Answer,
+        /// Percent of the GPU's time that process 100,001 has. This one has the rest.
+        pub loads: Answer,
     }
 
     #[derive(Default)]
@@ -357,6 +422,16 @@ pub(crate) mod tests {
         fake(d).memory.give(|v| unsafe { *out = MemoryInfo { total: v, free: v / 4, used: v - v / 4 } })
     }
 
+    unsafe extern "C" fn loads(d: Device, list: *mut ProcessLoad, n: *mut c_uint, _: c_ulonglong) -> Status {
+        // SAFETY: `list` has room for the two entries.
+        fake(d).loads.give(|v| unsafe {
+            let of = |pid, sm| ProcessLoad { pid, sm, ..Default::default() };
+            *list = of(fake(d).ours.load(SeqCst), 100 - v as c_uint);
+            *list.add(1) = of(100_001, v as c_uint);
+            *n = 2;
+        })
+    }
+
     /// A sensor on `f`, which has to outlive it.
     pub(crate) fn sensor(f: &Fake) -> Sensor {
         let table = Functions {
@@ -370,6 +445,7 @@ pub(crate) mod tests {
             reasons: Some(reasons),
             processes: Some(processes),
             memory: Some(memory),
+            loads: Some(loads),
         };
         Sensor::new(table, f as *const Fake as Device, None)
     }
@@ -395,7 +471,7 @@ pub(crate) mod tests {
         let f = gb10();
         let mut s = sensor(&f);
         for _ in 0..5 {
-            let r = s.read();
+            let r = s.read(true);
             assert_eq!(r.vram, None);
             let want = Gpu {
                 name: "NVIDIA GB10".into(),
@@ -421,14 +497,14 @@ pub(crate) mod tests {
         let mut s = sensor(&f);
         f.power.set(10, 0);
         f.temperature.set(13, 0);
-        assert_eq!((s.read().gpu.power_w, s.read().gpu.temperature_c), (None, None));
+        assert_eq!((s.read(true).gpu.power_w, s.read(true).gpu.temperature_c), (None, None));
         f.power.set(SUCCESS, 40_000);
         f.temperature.set(SUCCESS, 40_000);
-        let r = s.read().gpu;
+        let r = s.read(true).gpu;
         assert_eq!((r.power_w, r.temperature_c), (Some(40.0), None));
         assert_eq!((f.power.asked(), f.temperature.asked()), (3, 1));
         let mut none = Sensor::new(Functions::default(), std::ptr::null_mut(), None);
-        let r = none.read();
+        let r = none.read(true);
         assert_eq!((r.gpu.name.as_str(), r.gpu.throttle, r.gpu.utilization, r.vram), ("GPU", None, None, None));
     }
 
@@ -443,23 +519,23 @@ pub(crate) mod tests {
             (0xEC, vec!["sw_power_cap", "hw_slowdown", "sw_thermal", "hw_thermal", "power_brake"]),
         ] {
             f.reasons.set(SUCCESS, bits);
-            assert_eq!(s.read().gpu.throttle.unwrap(), want, "{bits:#x}");
+            assert_eq!(s.read(true).gpu.throttle.unwrap(), want, "{bits:#x}");
         }
         // With reasons there is no guessing from the clock.
         f.clock.set(SUCCESS, 300);
         f.reasons.set(SUCCESS, 0);
-        assert_eq!(s.read().gpu.throttle, Some(vec![]));
+        assert_eq!(s.read(true).gpu.throttle, Some(vec![]));
     }
 
     #[test]
     fn a_low_clock_is_a_sign_only_while_the_gpu_works() {
         let f = gb10();
         let mut s = sensor(&f);
-        s.read();
+        s.read(true);
         let mut at = |clock, busy| {
             f.clock.set(SUCCESS, clock);
             f.busy.set(SUCCESS, busy);
-            s.read().gpu.throttle.unwrap()
+            s.read(true).gpu.throttle.unwrap()
         };
         assert_eq!(at(1930, 96), [""; 0], "above 80 % of 2,400 MHz");
         assert_eq!(at(1910, 96), ["low_clock"]);
@@ -474,7 +550,7 @@ pub(crate) mod tests {
         let mut at = |clock, busy| {
             f.clock.set(SUCCESS, clock);
             f.busy.set(SUCCESS, busy);
-            s.read().gpu.throttle.unwrap()
+            s.read(true).gpu.throttle.unwrap()
         };
         assert_eq!(at(3_000, 10), [""; 0]);
         assert_eq!(at(2_300, 96), [""; 0], "the best clock it has had at work");
@@ -487,20 +563,55 @@ pub(crate) mod tests {
         let f = gb10();
         let mut s = sensor(&f);
         f.processes.set(SUCCESS, 3);
-        assert_eq!(s.read().gpu.other_processes, Some(2));
+        assert_eq!(s.read(true).gpu.other_processes, Some(2));
         // In a container the numbers are those of the host. One of the three is this process all the same.
         f.ours.store(1, SeqCst);
-        assert_eq!(s.read().gpu.other_processes, Some(2));
+        assert_eq!(s.read(true).gpu.other_processes, Some(2));
         f.processes.set(SUCCESS, 0);
-        assert_eq!(s.read().gpu.other_processes, Some(0));
+        assert_eq!(s.read(true).gpu.other_processes, Some(0));
         f.processes.set(INSUFFICIENT_SIZE, 90);
-        assert_eq!(s.read().gpu.other_processes, Some(89));
+        assert_eq!(s.read(true).gpu.other_processes, Some(89));
+    }
+
+    #[test]
+    fn a_program_that_computes_is_told_from_one_that_holds_memory() {
+        let f = gb10();
+        let mut s = sensor(&f);
+        f.processes.set(SUCCESS, 3);
+        let mut at = |status, percent| {
+            f.loads.set(status, percent);
+            let r = s.read(true);
+            assert_eq!(r.gpu.other_processes, Some(2));
+            r.beside
+        };
+        let idle = Some(Load { share: 0.0, most: 0 });
+        assert_eq!(at(SUCCESS, 0), idle, "this process alone");
+        assert_eq!(at(SUCCESS, 40), Some(Load { share: 0.4, most: 100_001 }));
+        assert_eq!(at(NOT_FOUND, 0), idle, "nobody computes");
+        assert_eq!(at(10, 40), None, "it may answer the next time");
+        assert_eq!(at(SUCCESS, 100), Some(Load { share: 1.0, most: 100_001 }));
+        assert_eq!((s.read(true).programs, s.read(false).programs), (vec![100_001, 100_002], vec![]), "all but this one, if somebody asks");
+    }
+
+    #[test]
+    fn what_others_compute_is_unknown_where_nobody_can_say() {
+        let f = gb10();
+        let mut s = sensor(&f);
+        f.processes.set(SUCCESS, 2);
+        f.loads.set(SUCCESS, 40);
+        assert_eq!((s.read(false).beside, f.loads.asked()), (None, 0), "nobody wants to know");
+        // In a container this process is not to be found on the list, and what it computes would count as that of another.
+        f.ours.store(1, SeqCst);
+        assert_eq!((s.read(true).beside, f.loads.asked()), (None, 0));
+        f.ours.store(std::process::id(), SeqCst);
+        f.loads.set(3, 0);
+        assert_eq!((s.read(true).beside, s.read(true).beside, f.loads.asked()), (None, None, 1), "not supported");
     }
 
     #[test]
     fn a_discrete_gpu_says_how_full_its_memory_is() {
         let f = gb10();
         f.memory.set(SUCCESS, 4000);
-        assert_eq!(sensor(&f).read().vram, Some(Vram { total_bytes: 4000, used_bytes: 3000, free_bytes: 1000 }));
+        assert_eq!(sensor(&f).read(true).vram, Some(Vram { total_bytes: 4000, used_bytes: 3000, free_bytes: 1000 }));
     }
 }
