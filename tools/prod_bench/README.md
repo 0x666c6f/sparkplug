@@ -265,7 +265,9 @@ against theirs.
   passes vary by 1 %, noise alone puts one of them beyond that in 46 runs of 100. So what came out
   slower is measured once more, and only what is slower both times counts. That leaves 11 runs of 100,
   or 1 of 1,000 where passes vary by 0.5 %, and still finds a loss of 3 % in 99 of 100. (Simulated, for
-  an unchanged server and five passes a side.) A wrong text is no noise: one is enough.
+  an unchanged server and five passes a side.) A repeat must measure the same setting, prompts and passes
+  and report conforming usage. An invalid repeat leaves the timing unjudged. A wrong text still counts
+  as a regression when the timing cannot be compared.
 - **A quiet machine.** Other work on the CPUs shows in the passes. With compilers running beside the
   server, the passes of a DGX Spark varied by 1.6 to 2.0 % (e9a437f; §10 of
   `git show 6562d82:docs/M2_NOTES.md`). On a quiet one they varied by 0.1 to 0.3 %, at one, four and
@@ -284,9 +286,17 @@ prod-bench matrix --url http://127.0.0.1:8000 --label "<machine, driver>" \
   --write-reference tools/prod_bench/matrix.json
 ```
 
-It is written only if every setting followed the protocol and every stream kept to the text of its
-prompt. What rules a run out beforehand ends the command before the first request (exit code 2): another
-model, fewer passes, or more streams than the 16 that have a prompt each. The file has one line for each
+Keep a separate file for each machine and recipe. Both `mxfp4` and `w25-int4-mxfp8` can have a reference.
+Use `--reference FILE` for subsequent runs of that recipe. The historical speed floors still apply only
+to `w25-int4-mxfp8`.
+
+The file is written only if every setting and repeat followed the protocol. When prompts were run
+alone, every stream must have matched its solo text, including the warm-up. A sweep with only one
+stream has no solo pass. An invalid run leaves the previous file intact. A comparison that finds
+a regression still exits 8 when you explicitly refresh a valid reference.
+
+An unsupported model, fewer passes or more streams than the 16 that have a prompt each end the command
+before the first request (exit code 2). The file has one line for each
 setting, and it doesn't say at which URL it was measured. It holds for one machine. On another, record a
 reference there and name it with `--reference`. The report says how old it is: a machine drifts by more
 than 1 % over days, so after a surprise measure the old revision again next to the new one.

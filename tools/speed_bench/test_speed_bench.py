@@ -296,6 +296,74 @@ class Run(Case):
         self.assertTrue(all(r["tokens_estimated"] for r in out["requests"]))
 
 
+class Reply(FakeSparkplug):
+    """Serve the specified JSON response or sequence of stream events."""
+    def complete(self, h, body, leave):
+        leave()
+        if body["stream"]:
+            events = "".join(f"data: {json.dumps(event)}\n\n" for event in self.reply)
+            self.send(h, 200, events + "data: [DONE]\n\n", "text/event-stream")
+        else:
+            self.send(h, 200, json.dumps(self.reply))
+
+
+class SingleAnswer(Case):
+    def test_extensions_do_not_replace_the_workload(self):
+        reserved = ("model", "messages", "max_tokens", "max_completion_tokens", "seed", "temperature", "stream", "stream_options")
+        with FakeSparkplug() as fake:
+            for body in [{name: None} for name in reserved] + [{"n": n} for n in (2, 0, "1", True, 1.0, None)]:
+                code, out, _, err = self.run_bench(fake, "--extra-body", json.dumps(body))
+                self.assertEqual((code, out), (2, None), body)
+                self.assertIn("--extra-body", err)
+            self.assertEqual(fake.requests, [])
+            self.assertEqual(self.run_bench(fake, "--extra-body", '{"n":1, "x_mtp_k":0}', "--turns", "first")[0], 0)
+
+    def test_an_incomplete_or_mixed_answer_cannot_start_the_next_turn(self):
+        rows = self.write_rows([{"question_id": "q", "category": "c", "turns": ["one", "two"]}])
+        first = {"index": 0, "delta": {"content": "partial"}}
+        last = {"delta": {}, "finish_reason": "stop"}
+        whole = {"message": {"content": ""}, "finish_reason": "stop"}
+        usage = {"choices": [], "usage": {"completion_tokens": 11}}
+        error = {"error": {"message": "aborted"}}
+        streams = [[], [error], [usage], [{"choices": [first]}], [{"choices": [first, last]}],
+                   [{"choices": [first]}, {"choices": [dict(last, index=1)]}, usage],
+                   [{"choices": [last]}, {"choices": [first]}], [{"choices": [dict(last, finish_reason="abort")]}],
+                   [{"choices": [dict(last, delta={"content": []})]}], [{"choices": [last]}, dict(usage, usage={"completion_tokens": True})]]
+        answers = [error, {}, [], {"object": "error", "choices": [whole]}, {"choices": [dict(whole, message={})]}, {"choices": []}, {"choices": [whole, whole]}, {"choices": [None]},
+                   {"choices": [dict(whole, index=False)]}, {"choices": [dict(whole, message=None)]},
+                   {"choices": [dict(whole, finish_reason="error")]}, {"choices": [dict(whole, finish_reason=None)]},
+                   {"choices": [dict(whole, message={"reasoning": 1})]}, {"choices": [whole], "usage": {"prompt_tokens": -1}}]
+        with Reply() as fake:
+            for flags, replies in [([], streams), (["--no-stream"], answers)]:
+                for fake.reply in replies:
+                    with self.subTest(reply=fake.reply):
+                        before = len(fake.requests)
+                        code, out, _, _ = self.run_bench(fake, *flags, "--warmup", "0", "--no-metrics", rows=rows)
+                        self.assertEqual((code, len(fake.requests) - before), (1, 1))
+                        self.assertEqual((out["overall"]["errors"], out["overall"]["completion_tokens"]), (1, 0))
+                        self.assertTrue(out["requests"][0]["error"])
+            fake.reply = []
+            code, out, _, err = self.run_bench(fake, rows=rows)
+            self.assertEqual((code, out), (2, None))
+            self.assertIn("warm-up failed", err)
+
+    def test_a_terminal_answer_can_be_empty_or_only_reasoning(self):
+        with Reply() as fake:
+            for flags in ([], ["--no-stream"]):
+                for thought in ("", "thought"):
+                    message = {"role": "assistant", "reasoning_content": thought, "content": None}
+                    if flags:
+                        fake.reply = {"choices": [{"message": message, "finish_reason": "stop"}]}
+                    else:
+                        fake.reply = [{"choices": [{"delta": {"role": "assistant"}}]}, {"choices": [{"delta": message}]},
+                                      {"choices": [{"delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": {"completion_tokens": 0}}]
+                    output = self.path("answers.jsonl")
+                    code, _, _, err = self.run_bench(fake, *flags, "--turns", "first", "--save-outputs", output)
+                    self.assertEqual(code, 0, err)
+                    for row in compare_outputs.load(output).values():
+                        self.assertEqual((row["content"], row["reasoning"]), ("", thought))
+
+
 class Failures(Case):
     def test_a_request_that_fails_is_counted_and_the_rest_goes_on(self):
         rows = self.write_rows([{"question_id": "a", "category": "c", "turns": ["fine"]}, {"question_id": "b", "category": "c", "turns": ["FAIL", "never sent"]},
@@ -456,6 +524,24 @@ class Outputs(Case):
         self.assertIn("6 of 9 answers identical, 2 different, 0 after a divergence, 1 missing, 1 extra, 0 failed", text)
         self.assertIn(f"{lines[3]['question_id']} turn 0: content", text)
         self.assertIn(f"{lines[5]['question_id']} turn 0: completion_tokens", text)
+
+    def test_only_complete_records_can_agree(self):
+        key = {"question_id": "q", "turn": 0}
+        good = dict(key, category="c", ok=True, content="", reasoning="", finish_reason="stop", completion_tokens=0)
+        changes = [{"question_id": []}, {"category": ""}, {"turn": -1}, {"turn": False}, {"ok": 1}, {"content": None},
+                   {"reasoning": []}, {"finish_reason": "abort"}, {"completion_tokens": True}, {"completion_tokens": -1}]
+        for rows in [[], [key], [good, good]] + [[dict(good, **change)] for change in changes] + [
+                [{k: v for k, v in good.items() if k != missing}] for missing in good]:
+            file = self.write_rows(rows)
+            code, text = self.compare(file, file)
+            self.assertEqual(code, 2, rows)
+            self.assertIn(file + ":", text)
+        file = self.write_rows([dict(good, ok=False, finish_reason=None, completion_tokens=None)])
+        code, text = self.compare(file, file)
+        self.assertEqual(code, 1)
+        self.assertIn("1 failed", text)
+        file = self.write_rows([good])
+        self.assertEqual(self.compare(file, file)[0], 0)
 
     def test_a_file_that_is_no_outputs_file(self):
         a = self.answers({}, "a", "--turns", "first", "--categories", "coding")
