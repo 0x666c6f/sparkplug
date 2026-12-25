@@ -339,8 +339,15 @@ class Recorder:
 
 
 def setUpModule():
-    global recorder, unavailable, folder
-    recorder, unavailable, folder = None, None, tempfile.TemporaryDirectory(prefix="kernel-lab-")
+    global recorder, unavailable
+    recorder = unavailable = None
+
+
+def prepare_launchers():
+    """Both the comparisons and Model use the registers of this build. Constants reads only source files."""
+    global recorder, unavailable
+    if recorder is not None or unavailable is not None:
+        return
     try:
         Toolchain().version()
     except CannotMeasure as e:
@@ -348,11 +355,9 @@ def setUpModule():
         print(f"skipped: the comparison with the real launchers ({unavailable})", file=sys.stderr)
         return
     wait_until_quiet_flag_clears()
+    folder = tempfile.TemporaryDirectory(prefix="kernel-lab-")
+    unittest.addModuleCleanup(folder.cleanup)
     recorder = Recorder(folder.name)
-
-
-def tearDownModule():
-    folder.cleanup()
 
 
 EPILOGUES = {"none": 0, "wht64": 3, "f32": 4, "half": 5}
@@ -511,6 +516,8 @@ def quietly():
 
 
 class AgainstTheLaunchers(unittest.TestCase):
+    setUpClass = staticmethod(prepare_launchers)
+
     def setUp(self):
         if recorder is None:
             self.skipTest(unavailable)
@@ -724,6 +731,8 @@ class Constants(unittest.TestCase):
 
 
 class Model(unittest.TestCase):
+    setUpClass = staticmethod(prepare_launchers)
+
     def test_k09_rows(self):
         """The three layouts of docs/CUDA_KERNELS.md: 94,672 B at three rows, 96,880 at six, 96,000 at eight."""
         layouts = {rows: limits.k09_layout(NANO, rows) for rows in range(1, 9)}

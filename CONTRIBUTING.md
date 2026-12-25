@@ -14,6 +14,20 @@ Open an [issue](https://github.com/0x666c6f/sparkplug/issues) with:
 
 Remove prompts, API keys and other private data first.
 
+## Reading Rust code
+
+Git uses its Rust diff driver for `*.rs`. To see a method in each implementation, or the method around a
+match, try these from the root of the checkout.
+
+```bash
+git grep -n -h -W -F 'fn beyond_slots(' -- crates/sparkplug-core/src/state.rs
+git grep -n -h -p -F 'self.policy == CachePolicy::UseAndStore' -- crates/sparkplug-core/src/state.rs
+```
+
+`-W` shows function context and `-p` adds just the enclosing declaration to the matching lines. Git guesses
+the boundaries from declarations. The context can include a neighbour or stop early at a nested function.
+Use the line numbers to read further in that case. The same declarations appear in `git diff` hunk headers.
+
 ## Building
 
 Rust 1.85 or newer is required: `tools/ci/ci.sh msrv` checks that the workspace and its tests compile on that version.
@@ -39,6 +53,19 @@ cargo test --workspace
 
 CI runs more: warnings are errors there, and a test that skips counts as a failure.
 `tools/ci/ci.sh --no-model-files` runs every stage locally; [tools/ci/README.md](tools/ci/README.md) describes them.
+
+For a short result from a long check, run it through [check_log.py](tools/check_log.py).
+It prints the path of a private temporary log at startup, then the first diagnostic it recognises,
+the last lines and the exit status. It returns the command's status, even if a later stage passed.
+For example,
+
+```bash
+python3 -IB tools/check_log.py cargo test -p sparkplug-cuda --test nc_loads
+python3 -IB tools/check_log.py tools/ci/ci.sh --no-model-files fmt clippy cuda
+```
+
+The display adds up libtest summaries and unittest skip counts, including retries. Check the full log
+for warnings and the reasons for any skips, then remove it. It keeps both streams even on success.
 
 Some tests read files that were released with a model, and skip themselves where those are missing. For
 NemoChonk-Nano, these variables name the files:

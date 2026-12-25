@@ -152,8 +152,10 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
 
 - `test_limits.py` links the real launchers with a stand-in for the CUDA runtime that writes launches down and
   starts none. It compares each launch with `limits.py` on this model's geometry, the test fixture's and random
-  ones, for up to 16 streams and 32 rows, and holds the constants the tools repeat against the source. It needs
-  nvcc.
+  ones, for up to 16 streams and 32 rows. The comparison needs nvcc. To check just the constants the tools
+  repeat against the source, run `python3 -IB tools/kernel_lab/test_limits.py Constants`. This reads the
+  source files without compiling. For the register and memory budget of a single source, for example K11,
+  run `python3 -IB tools/kernel_lab/report.py --check k11_dsa`. Run the full suite before submitting a change.
 - `test_k06_order.py` compiles the text of `k_expert_line`, `k_expert_batch_w1`, `_w2` and `_mxfp4` with g++ against stand-ins
   for the CUDA built-ins and runs it on the CPU. It compares every sum of the line kernel with the model, and
   every value of the batch kernels with the line kernel's. It also looks for fused operations in the machine code,
