@@ -55,7 +55,7 @@ fn tokens(s: &AppState, body: &mut Fields) -> Result<Vec<TokenId>, ApiError> {
             if body.boolean("add_generation_prompt")? == Some(false) {
                 return Err(ApiError::unsupported_parameter("add_generation_prompt", "a prompt is laid out up to where the answer begins"));
             }
-            Ok(renderer.render(t, &mut conversation(body, &s.limits())?, u32::MAX)?.tokens)
+            Ok(renderer.render_with_updates(t, &mut conversation(body, &s.limits())?, u32::MAX, s.config().instruction_updates)?.tokens)
         }
     }
 }

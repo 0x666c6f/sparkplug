@@ -924,3 +924,61 @@ async fn only_an_explicitly_unfinished_item_joins_the_next() {
         assert_eq!(rig.show(&rig.source.last().prompt), format!("<s>[INST]q[/INST]{want}"));
     }
 }
+
+#[tokio::test]
+async fn the_efforts_of_openai_clients() {
+    use sparkplug_format::toktab::TokTab;
+    use sparkplug_format::Tekken;
+
+    for enabled in [false, true] {
+        let cfg = ServerConfig { openai_effort_aliases: enabled, ..server_config() };
+        let mini = include_bytes!("../../../tests/golden/ttok/tekken_mini.json");
+        let tokenizer = Tekken::from_toktab(TokTab::from_tekken_json(mini).unwrap()).unwrap();
+        let (engine, _, gate) = engine(EngineOptions::default());
+        let rig = with_script(cfg, engine, tokenizer, gate, &[]);
+        let chat = |effort: &str| json!({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":effort});
+        for (requested, native) in
+            [("none", "none"), ("low", "low"), ("high", "high"), ("max", "max"), ("minimal", "low"), ("medium", "high"), ("xhigh", "max")]
+        {
+            let expected = rig.answer("/tokenize", &body(chat(native))).await;
+            let ids = &expected["tokens"];
+            assert_eq!(ids.as_array().unwrap().contains(&json!(rig.tok_id("[MODEL_SETTINGS]"))), native != "none");
+            let accepted = enabled || requested == native;
+            let req = body(chat(requested));
+            if accepted {
+                assert_eq!(&rig.answer("/tokenize", &req).await["tokens"], ids);
+            } else {
+                assert_eq!(rig.refusal("/tokenize", &req).await.0, 400);
+            }
+            for stream in [false, true] {
+                for (path, param, fields) in [
+                    (CHAT, "reasoning_effort", chat(requested)),
+                    (PATH, "reasoning.effort", json!({"input":"Hi","reasoning":{"effort":requested},"store":false})),
+                ] {
+                    let request = body(with(&fields, json!({"stream":stream})));
+                    if !accepted {
+                        assert_eq!(rig.refusal(path, &request).await, (400, "invalid_value".into(), Some(param.into())));
+                        continue;
+                    }
+                    if path == PATH {
+                        let response = if stream { streamed(&rig, &fields).await.1 } else { rig.answer(PATH, &request).await };
+                        assert_eq!(response["reasoning"]["effort"], requested);
+                    } else if stream {
+                        rig.stream(&request).await;
+                    } else {
+                        rig.complete(&request).await;
+                    }
+                    assert_eq!(&json!(rig.source.last().prompt), ids, "{path} {requested}");
+                }
+            }
+        }
+        for bad in [json!("extreme"), json!(42)] {
+            for (path, param, fields) in [
+                (CHAT, "reasoning_effort", json!({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":bad})),
+                (PATH, "reasoning.effort", json!({"input":"Hi","reasoning":{"effort":bad}})),
+            ] {
+                assert_eq!(rig.refusal(path, &body(fields)).await, (400, "invalid_value".into(), Some(param.into())));
+            }
+        }
+    }
+}

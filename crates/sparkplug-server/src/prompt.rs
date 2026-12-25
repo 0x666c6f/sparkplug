@@ -261,9 +261,19 @@ impl Renderer {
     /// Lays a conversation out and tokenises it. A prompt that leaves no room in `max_context` for one
     /// generated token is refused, and one that cannot leave any is not tokenised.
     pub fn render(&self, tokenizer: &dyn Tokenizer, conversation: &mut Conversation, max_context: u32) -> Result<Prompt, ApiError> {
+        self.render_with_updates(tokenizer, conversation, max_context, false)
+    }
+
+    pub(crate) fn render_with_updates(
+        &self,
+        tokenizer: &dyn Tokenizer,
+        conversation: &mut Conversation,
+        max_context: u32,
+        updates: bool,
+    ) -> Result<Prompt, ApiError> {
         let prompt = match conversation {
             Conversation::Mistral { request, .. } if self.dialect == ChatDialect::Raw => self.raw(tokenizer, request, max_context)?,
-            Conversation::Mistral { request, effort } => self.conversation(tokenizer, request, *effort, max_context)?,
+            Conversation::Mistral { request, effort } => self.conversation(tokenizer, request, *effort, max_context, updates)?,
             Conversation::Native(request) => self.native(tokenizer, request, max_context)?,
         };
         check_length("messages", &prompt.tokens, max_context)?;
@@ -311,12 +321,13 @@ impl Renderer {
         request: &mut template::ChatRequest,
         effort: Option<ReasoningEffort>,
         max_context: u32,
+        updates: bool,
     ) -> Result<Prompt, ApiError> {
         // The template would give a request without an effort the tokenizer's default; the server's
         // default is the one that counts, so the effort is always spelled out.
         let effort = effort.or(self.default_effort).unwrap_or(ReasoningEffort::None);
         request.reasoning_effort = Some(effort.as_str().to_owned());
-        let rendered = self.template.render(request).map_err(render_error)?;
+        let rendered = self.template.render_with_updates(request, updates).map_err(render_error)?;
         self.can_fit("messages", tokenizer, max_context, |longest| rendered.at_least(longest))?;
         let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
         let pictures = rendered.pictures(tokenizer, &tokens);
@@ -465,7 +476,11 @@ pub(crate) mod tests {
 
     fn request(body: &str) -> ChatRequest {
         let served = vec!["m".to_string()];
-        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict: false, vocab_size: 1256, grammar: None, pictures: None }).unwrap()
+        ChatRequest::parse(
+            body.as_bytes(),
+            &Limits { served: &served, strict: false, vocab_size: 1256, grammar: None, pictures: None, openai_effort_aliases: false },
+        )
+        .unwrap()
     }
 
     /// Token ids as text, control tokens by name.

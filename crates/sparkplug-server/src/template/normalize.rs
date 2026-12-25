@@ -219,10 +219,10 @@ const LONG_NAME_RULE: &str = "Function name must be a-z, A-Z, 0-9, or contain un
 const ID_RULE: &str = "Tool call id must be a non-empty string other than 'null' for tokenizer version 13 or newer.";
 
 /// `validate_messages`: the structure of the conversation first, then each message.
-pub(super) fn validate(messages: &[Agg], own_answers: bool) -> Result<()> {
+pub(super) fn validate(messages: &[Agg], own_answers: bool, updates: bool) -> Result<()> {
     // The function of a call that was made: any the model can have named.
     let called = |name: &str| valid_name(name) || own_answers && !name.trim().is_empty();
-    structure(messages)?;
+    structure(messages, updates)?;
     for (at, m) in messages.iter().enumerate() {
         match m {
             Agg::User { .. } => {}
@@ -261,7 +261,7 @@ pub(super) fn validate(messages: &[Agg], own_answers: bool) -> Result<()> {
 }
 
 /// `_validate_message_list_structure`.
-fn structure(messages: &[Agg]) -> Result<()> {
+fn structure(messages: &[Agg], updates: bool) -> Result<()> {
     let Some(first) = messages.first() else { return fail(ErrorKind::InvalidMessageStructure, "Conversation must have at least one message") };
     let last = &messages[messages.len() - 1];
     let starts_wrong = if messages.len() == 1 { !matches!(first, Agg::User { .. } | Agg::System { .. }) } else { matches!(first, Agg::Tool { .. }) };
@@ -272,7 +272,7 @@ fn structure(messages: &[Agg]) -> Result<()> {
     if messages.len() > 1 && matches!(last, Agg::Assistant { prefix: false, .. }) {
         return fail(ErrorKind::InvalidMessageStructure, "Expected last role User or Tool (or Assistant with prefix) for serving but got assistant");
     }
-    for pair in messages.windows(2) {
+    for (at, pair) in messages.windows(2).enumerate() {
         let (previous, current) = (pair[0].role(), pair[1].role());
         let allowed: &[&str] = match previous {
             "system" => &["user", "assistant", "system"],
@@ -280,6 +280,14 @@ fn structure(messages: &[Agg]) -> Result<()> {
             _ => &["assistant", "user", "tool"], // after an assistant or a tool message
         };
         if !allowed.contains(&current) {
+            // Codex changes mode before the next question. A saved approval follows the last tool
+            // result directly, even when the assistant is to go on without another question.
+            if updates && current == "system" {
+                let mut rest = messages[at + 2..].iter();
+                if previous == "tool" || matches!(rest.find(|m| !matches!(m, Agg::System { .. })), Some(Agg::User { .. })) {
+                    continue;
+                }
+            }
             return fail(ErrorKind::InvalidMessageStructure, format!("Unexpected role '{current}' after role '{previous}'"));
         }
     }
@@ -287,8 +295,14 @@ fn structure(messages: &[Agg]) -> Result<()> {
     // may stay unanswered at the end of the conversation, but not before another assistant message.
     let mut expected: HashSet<&str> = HashSet::new();
     let mut observed: HashSet<Option<&str>> = HashSet::new();
-    for m in messages {
+    for (at, m) in messages.iter().enumerate() {
         match m {
+            // No instruction may separate a call from its result, even in a parallel group.
+            Agg::System { .. }
+                if updates && expected.len() != observed.len() && at > 0 && matches!(messages[at - 1], Agg::Assistant { .. } | Agg::Tool { .. }) =>
+            {
+                return fail(ErrorKind::InvalidMessageStructure, "All tool calls must have results before an instruction update");
+            }
             Agg::Tool { tool_call_id, .. } => {
                 let id = tool_call_id.as_deref();
                 if observed.contains(&id) {
@@ -386,7 +400,7 @@ mod tests {
         let call = |name: &str| Call { id: "abcdefghi".into(), name: name.into(), arguments: "{}".into() };
         let answer = |content: &str, tool_calls: Vec<Call>| Agg::Assistant { content: text(content), tool_calls, prefix: false };
         let result = |name: Option<&str>| Agg::Tool { content: text("r"), tool_call_id: Some("abcdefghi".into()), name: name.map(str::to_owned) };
-        let verdicts = |messages: &[Agg]| [false, true].map(|own_answers| validate(messages, own_answers).map_err(|e| e.kind));
+        let verdicts = |messages: &[Agg]| [false, true].map(|own_answers| validate(messages, own_answers, false).map_err(|e| e.kind));
         // Nothing, or nothing left of it: the client dropped the reasoning.
         assert_eq!(verdicts(&[user(), answer("", vec![]), user()]), [Err(ErrorKind::InvalidAssistantMessage), Ok(())]);
         for name in ["get weather", "ns.tool", "m\u{e9}t\u{e9}o", &"n".repeat(65)] {

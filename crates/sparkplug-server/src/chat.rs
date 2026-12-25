@@ -1604,7 +1604,7 @@ impl Shape for Chat {
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
-    let mut prompt = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
+    let mut prompt = s.renderer().render_with_updates(s.tokenizer().as_ref(), &mut req.prompt, info.max_context, s.config().instruction_updates)?;
     let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
     let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls, req.named_tool_only)?;
     let Prompt { tokens, pictures, start, markup } = prompt;

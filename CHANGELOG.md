@@ -418,6 +418,8 @@ All notable changes to this project are documented in this file. The format is b
   their bytes directly, saving a full copy of the pixels in floating point.
 - With a presence or frequency penalty alone, the host sampler skips counting the prompt before the first draw.
   A repetition penalty still counts both the prompt and the answer.
+- `serve --openai-effort-aliases` lets NemoChonk accept `minimal`, `medium` and `xhigh` from OpenAI clients as
+  `low`, `high` and `max`. The option is off by default ([API and CLI](docs/API_AND_CLI.md) §6.1).
 
 ### Fixed
 
@@ -783,6 +785,8 @@ All notable changes to this project are documented in this file. The format is b
 - `sparkplug-tp` labels the historical 2.25-bit study and reports the mapped file and registered window for
   both Nano recipes with `tp2_report --budget`. It flags windows beyond the wire limit. The tiny CPU decoder
   returns an error when asked for more drafts than it supports.
+- With `serve --instruction-updates`, Codex can change mode after a reply or save an approval after a tool
+  result without losing the conversation. The option is off by default ([API and CLI](docs/API_AND_CLI.md) §6.4).
 
 ## [0.1.0] - 2026-12-22
 

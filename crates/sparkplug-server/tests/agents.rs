@@ -723,3 +723,100 @@ async fn a_server_that_cannot_answer_now_says_when_to_come_again() {
         assert_eq!(after(send_for_headers(&rig, path, ask).await), (status, Some("5".into())), "{path}");
     }
 }
+
+/// Changing mode adds a developer message immediately after the answer. Keep it there, including on later turns.
+#[tokio::test]
+async fn codex_changed_instructions() {
+    let strict = rig();
+    let mut cfg = server_config();
+    cfg.instruction_updates = true;
+    let rig = scripted(cfg);
+    let user = json!({"role":"user","content":"Read the issue."});
+    let update = json!({"role":"developer","content":[{"type":"input_text","text":"Plan only."}]});
+    let next = json!({"role":"user","content":"Outline the fix."});
+    let text = json!({"role":"assistant","content":"Done."});
+    for tool in [false, true] {
+        let (mut input, mut messages, old) = if tool {
+            let call = json!({"type":"function_call","call_id":"c","name":"read","arguments":"{}"});
+            let result = json!({"type":"function_call_output","call_id":"c","output":"Issue text"});
+            let assistant = json!({"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}]});
+            let output = json!({"role":"tool","tool_call_id":"c","content":"Issue text"});
+            (vec![user.clone(), call, result], vec![user.clone(), assistant, output], "tool")
+        } else {
+            let answer = json!({"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done.","annotations":[]}]});
+            (vec![user.clone(), answer], vec![user.clone(), text.clone()], "assistant")
+        };
+        let tokenize = |history: &[Value]| body(json!({"messages": history, "reasoning_effort":"high"}));
+        let mut prefix = messages.clone();
+        prefix.push(next.clone());
+        let before = strict.answer("/tokenize", &tokenize(&prefix)).await;
+        let mut want: Vec<u32> = serde_json::from_value(before["tokens"].clone()).unwrap();
+        let after = rig.ids(&["[INST]", "Outline the fix.", "[/INST]"]);
+        assert!(want.ends_with(&after));
+        want.truncate(want.len() - after.len());
+        want.extend(rig.ids(&["[SYSTEM_PROMPT]", "Plan only.", "[/SYSTEM_PROMPT]", "[SYSTEM_PROMPT]", "No edits.", "[/SYSTEM_PROMPT]"]));
+        want.extend(after);
+        let another = json!({"role":"developer","content":"No edits."});
+        input.extend([update.clone(), another.clone(), next.clone()]);
+        messages.extend([json!({"role":"developer","content":"Plan only."}), another, next.clone()]);
+        assert_eq!(rig.answer("/tokenize", &tokenize(&messages)).await["tokens"], json!(want));
+        for (path, mut fields) in
+            [(RESPONSES, json!({"input":input,"reasoning":{"effort":"high"},"store":false})), (CHAT, json!({"messages":messages,"reasoning_effort":"high"}))]
+        {
+            let (status, err) = strict.post_to(path, &body(fields.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(err["error"]["message"], format!("Unexpected role 'system' after role '{old}'"));
+            for stream in [false, true] {
+                fields["stream"] = json!(stream);
+                let request = body(fields.clone());
+                if stream {
+                    rig.stream_of(path, &request).await;
+                } else {
+                    rig.answer(path, &request).await;
+                }
+                assert_eq!(rig.source.last().prompt, want);
+            }
+        }
+        input.extend([text.clone(), next.clone()]);
+        rig.answer(RESPONSES, &body(json!({"input":input}))).await;
+        assert!(rig.source.last().prompt.starts_with(&want));
+    }
+}
+
+#[tokio::test]
+async fn instructions_wait_for_all_parallel_results() {
+    let mut cfg = server_config();
+    cfg.instruction_updates = true;
+    let rig = scripted(cfg);
+    let user = json!({"role":"user","content":"Read."});
+    let update = json!({"role":"developer","content":"Read approved."});
+    let call = |id: &str| json!({"type":"function_call","call_id":id,"name":"read","arguments":"{}"});
+    let result = |id: &str| json!({"type":"function_call_output","call_id":id,"output":id});
+    let done = json!([user, call("a"), call("b"), result("b"), result("a"), update]);
+    rig.answer(RESPONSES, &body(json!({"input":done}))).await;
+    assert!(rig
+        .show(&rig.source.last().prompt)
+        .ends_with("[TOOL_RESULTS]a[/TOOL_RESULTS][TOOL_RESULTS]b[/TOOL_RESULTS][SYSTEM_PROMPT]Read approved.[/SYSTEM_PROMPT]"));
+    let prefix = rig.source.last().prompt;
+    let mut again = done.as_array().unwrap().clone();
+    again.extend([json!({"role":"assistant","content":"Done."}), user.clone()]);
+    rig.answer(RESPONSES, &body(json!({"input":again}))).await;
+    assert!(rig.source.last().prompt.starts_with(&prefix));
+
+    for input in [
+        json!([user, {"role":"assistant","content":"Half","status":"incomplete"}, update, user]),
+        json!([user, {"role":"assistant","content":"Done."}, update]),
+        json!([user, call("a"), update, user]),
+        json!([user, call("a"), call("b"), result("b"), update, result("a"), user]),
+        json!([user, call("a"), result("a"), result("a"), update, user]),
+        json!([user, call("a"), result("a"), result("b"), update, user]),
+        json!([user, call("a"), call("a"), result("a"), update, user]),
+    ] {
+        assert_eq!(rig.refusal(RESPONSES, &body(json!({"input":input}))).await, (400, "invalid_value".into(), Some("input".into())));
+    }
+    let pending = json!({"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]});
+    for previous in [pending, json!({"role":"assistant","prefix":true,"content":"Start"})] {
+        let request = body(json!({"messages":[user,previous,update,user]}));
+        assert_eq!(rig.refusal("/tokenize", &request).await.0, 400);
+    }
+}

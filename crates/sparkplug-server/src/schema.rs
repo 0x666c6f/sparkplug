@@ -29,6 +29,7 @@ pub struct Limits<'a> {
     pub served: &'a [String],
     /// `--strict-requests`: unknown fields are errors.
     pub strict: bool,
+    pub openai_effort_aliases: bool,
     pub vocab_size: u32,
     /// The model's chat format, if it has one of its own.
     pub grammar: Option<Grammar>,
@@ -641,7 +642,7 @@ pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Con
         None => return Err(ApiError::invalid_value("messages", "`messages` is required")),
     };
     match limits.grammar {
-        None => mistral(messages, format, body, limits.pictures),
+        None => mistral(messages, format, body, limits),
         Some(grammar) => native(grammar, messages, format, body),
     }
 }
@@ -736,15 +737,25 @@ fn tool_choice(body: &mut Fields, declared: &[&str]) -> Result<ToolChoice, ApiEr
 
 /// A conversation for the template of this crate, read by its request reader. That is given one field
 /// at a time, so that a refusal names its field; the values are moved out of the body, not copied.
-fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields, pictures: Option<&Pictures>) -> Result<Conversation, ApiError> {
-    let read = |members: Vec<(String, Value)>| template::ChatRequest::with_pictures(&Value::Object(members), pictures);
+fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
+    let read = |members: Vec<(String, Value)>| template::ChatRequest::with_pictures(&Value::Object(members), limits.pictures);
     let effort = match body.get("reasoning_effort") {
         None => None,
-        Some(e) => Some(
-            e.as_str()
-                .and_then(ReasoningEffort::parse)
-                .ok_or_else(|| ApiError::invalid_value("reasoning_effort", "`reasoning_effort` must be \"none\", \"low\", \"high\" or \"max\""))?,
-        ),
+        Some(e) => {
+            let (effort, choices) = if limits.openai_effort_aliases {
+                let effort = match e.as_str() {
+                    Some("minimal") => Some("low"),
+                    Some("medium") => Some("high"),
+                    Some("xhigh") => Some("max"),
+                    other => other,
+                };
+                (effort, r#""none", "minimal", "low", "medium", "high", "xhigh" or "max""#)
+            } else {
+                (e.as_str(), r#""none", "low", "high" or "max""#)
+            };
+            let invalid = || ApiError::invalid_value("reasoning_effort", format!("`reasoning_effort` must be {choices}"));
+            Some(effort.and_then(ReasoningEffort::parse).ok_or_else(invalid)?)
+        }
     };
     let mut members = vec![("messages".to_owned(), messages)];
     if let Some(goes_on) = body.boolean("continue_final_message")? {
@@ -826,7 +837,7 @@ mod tests {
 
     fn parse_with(body: &str, strict: bool) -> Result<ChatRequest, ApiError> {
         let served = served();
-        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict, vocab_size: 512, grammar: None, pictures: None })
+        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict, vocab_size: 512, grammar: None, pictures: None, openai_effort_aliases: false })
     }
 
     /// What the template of this crate is given.
@@ -912,7 +923,7 @@ mod tests {
         assert_eq!(rejected(parse("[1, 2]")), (400, "invalid_json", None));
         assert_eq!(rejected(parse("")), (400, "invalid_json", None));
         let served = served();
-        let limits = Limits { served: &served, strict: false, vocab_size: 512, grammar: None, pictures: None };
+        let limits = Limits { served: &served, strict: false, vocab_size: 512, grammar: None, pictures: None, openai_effort_aliases: false };
         assert_eq!(rejected(ChatRequest::parse(b"{\"model\": \"\xff\"}", &limits)), (400, "invalid_json", None));
         let deep = format!(r#"{{"model": "spark", "messages": {}{}}}"#, "[".repeat(300), "]".repeat(300));
         assert_eq!(rejected(parse(&deep)), (400, "invalid_json", None));
@@ -1091,7 +1102,7 @@ mod tests {
         }
         // In a format of the model's own the renderer gets it as it is, unless it is nothing to speak of.
         let served = served();
-        let limits = Limits { served: &served, strict: true, vocab_size: 512, grammar: Some(Grammar::Qwen4), pictures: None };
+        let limits = Limits { served: &served, strict: true, vocab_size: 512, grammar: Some(Grammar::Qwen4), pictures: None, openai_effort_aliases: false };
         let native = |format: &str| {
             let body = format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "response_format": {format}}}"#);
             ChatRequest::parse(body.as_bytes(), &limits)

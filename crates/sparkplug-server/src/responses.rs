@@ -523,8 +523,9 @@ impl Messages {
         self.done.push(Value::Object(message.into_iter().map(|(name, value)| (name.to_owned(), value)).collect()));
     }
 
-    fn item(&mut self, mut item: Fields) -> Result<(), ApiError> {
-        let joins = std::mem::take(&mut self.unfinished) && self.joins && self.turn.calls.is_empty();
+    fn item(&mut self, mut item: Fields, updates: bool) -> Result<(), ApiError> {
+        let interrupted = std::mem::take(&mut self.unfinished);
+        let joins = interrupted && self.joins && self.turn.calls.is_empty();
         let unfinished = matches!(item.string("status")?, Some("in_progress" | "incomplete"));
         let kind = item.string("type")?.map(str::to_owned);
         match kind.as_deref() {
@@ -532,6 +533,7 @@ impl Messages {
             None | Some("message") => {
                 let role = item.string("role")?.unwrap_or_default().to_owned();
                 match role.as_str() {
+                    "system" | "developer" if updates && interrupted => return invalid("An instruction update cannot interrupt an unfinished answer"),
                     "user" | "system" | "developer" => {
                         let pictures = self.pictures && role == "user";
                         self.push(&role, content(&mut item, "content", pictures)?);
@@ -592,7 +594,7 @@ impl Messages {
 }
 
 /// `instructions` and `input` as the messages of a chat.
-fn messages(body: &mut Fields, pictures: bool) -> Result<Messages, ApiError> {
+fn messages(body: &mut Fields, pictures: bool, updates: bool) -> Result<Messages, ApiError> {
     let mut messages = Messages { pictures, joins: body.boolean("x_resume_items")?.unwrap_or(false), ..Messages::default() };
     if let Some(text) = body.string("instructions")?.filter(|text| !text.is_empty()) {
         messages.push("system", string(text));
@@ -603,7 +605,7 @@ fn messages(body: &mut Fields, pictures: bool) -> Result<Messages, ApiError> {
             for (i, item) in items.into_iter().enumerate() {
                 let Value::Object(members) = item else { return invalid(format!("`input[{i}]` must be an object, not {}", article(&item))) };
                 let at = |e: ApiError| ApiError { param: Some("input".to_owned()), message: format!("`input[{i}]`: {}", e.message), ..e };
-                messages.item(Fields::of(members)).map_err(at)?;
+                messages.item(Fields::of(members), updates).map_err(at)?;
             }
         }
         Some(Value::Array(_)) => return invalid("`input` must not be empty"),
@@ -894,7 +896,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
 
     // The chat.
     let mut fields = vec![];
-    let mut messages = messages(&mut body, limits.pictures.is_some())?;
+    let mut messages = messages(&mut body, limits.pictures.is_some(), limits.grammar.is_none() && s.config().instruction_updates)?;
     if messages.unfinished && limits.grammar.is_some() {
         let message = "the last item is not complete, and the chat format of this model has no message that the model continues";
         return Err(ApiError::unsupported_parameter("input", message));
@@ -918,7 +920,10 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let mut chat = Fields::of(fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
     let mut prompt = conversation(&mut chat, &limits).map_err(renamed)?;
     let max_calls = max_tool_calls(&prompt, parallel);
-    let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
+    let mut rendered = s
+        .renderer()
+        .render_with_updates(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context, s.config().instruction_updates)
+        .map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls, named_only).map_err(renamed)?;
     let Prompt { tokens, pictures, start, markup } = rendered;
 

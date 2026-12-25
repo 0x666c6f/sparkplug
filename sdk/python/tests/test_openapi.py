@@ -304,6 +304,7 @@ EFFORTS = {
     model: re.findall(r"`(\w+)`", words)
     for model, words in re.findall(r"([\w-]+) ((?:`\w+`(?:, | and | or )?){4,})", SCHEMAS.at("#/components/schemas/Conversation/properties/reasoning_effort")["description"])
 }
+ALIASES = SCHEMAS.at("#/components/schemas/Conversation/properties/reasoning_effort").get("x-sparkplug-openai-effort-aliases", {})
 # Rules about several fields at once, which the file has in words only: what the server says to who breaks one.
 RULES = (
     "Duplicate tool call id",
@@ -371,6 +372,16 @@ class Requests(unittest.TestCase):
     def test_tokenize(self):
         self.compare("/tokenize")
 
+    def test_opt_in_efforts(self):
+        self.assertEqual(ALIASES, {"minimal": "low", "medium": "high", "xhigh": "max"})
+        self.assertTrue(set(ALIASES).isdisjoint(EFFORTS["NemoChonk"]))
+        with Server(tiny_fixture(), "--openai-effort-aliases") as server:
+            it = Asker(server)
+            for alias in ALIASES:
+                it.ask("/tokenize", {"messages": [USER], "reasoning_effort": alias})
+                it.ask(CHAT, {"messages": [USER], "reasoning_effort": alias, "max_tokens": 1})
+                it.ask(RESPONSES, {"input": "x", "reasoning": {"effort": alias}, "max_output_tokens": 1})
+
     def test_detokenize(self):
         self.compare("/detokenize")
 
@@ -379,7 +390,7 @@ class Requests(unittest.TestCase):
         """What the file says in words about Muse-Glimmer and Qwen4."""
         self.assertEqual(EFFORTS.keys(), {"NemoChonk", "Qwen4", "Muse-Glimmer"})
         listed = SCHEMAS.at("#/components/schemas/Conversation/properties/reasoning_effort")["enum"]
-        self.assertEqual({effort for efforts in EFFORTS.values() for effort in efforts}, set(listed) - {None})
+        self.assertEqual({effort for efforts in EFFORTS.values() for effort in efforts} | ALIASES.keys(), set(listed) - {None})
         tools = [{"type": "function", "function": {"name": name}} for name in ("f", "g")]
         begun = {"role": "assistant", "content": "x"}
         for kind, model, switches in [("muse", "Muse-Glimmer", {"current_date": "2026-12-22"}), ("qwen4-fp8", "Qwen4", {"enable_thinking": False, "preserve_thinking": False})]:
@@ -587,6 +598,10 @@ class Replies(unittest.TestCase):
             )),
         ]:
             tiny.ask(RESPONSES, {"input": "x", "max_output_tokens": 1, **SHORT, **body})
+        # With the aliases, a Response echoes the effort as the client asked for it, minimal included.
+        aliased = self.serve(tiny_fixture(), "--openai-effort-aliases")
+        for alias in ALIASES:
+            aliased.ask(RESPONSES, {"input": "x", "max_output_tokens": 1, **SHORT, "reasoning": {"effort": alias}})
         for kind, model in [("muse", "Muse-Glimmer"), ("qwen4-fp8", "Qwen4")]:
             other = self.serve(small_model(kind))
             for effort in EFFORTS[model]:

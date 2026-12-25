@@ -90,12 +90,12 @@ class Prompts(unittest.TestCase):
 
     maxDiff = None
 
-    def check(self, format: ChatFormat, refused_only_there: Set[str]) -> int:
+    def check(self, format: ChatFormat, refused_only_there: Set[str], **extra: Any) -> int:
         """Every recorded request, and how many of them have a prompt."""
         prompts, different = 0, {}
         for name, messages, options, want in cases(format):
             try:
-                got = list(format.render(messages, **options).pieces)
+                got = list(format.render(messages, **options, **extra).pieces)
             except ValueError as e:
                 got = e
             if want is None and not isinstance(got, ValueError):
@@ -109,14 +109,17 @@ class Prompts(unittest.TestCase):
         return prompts
 
     def test_nemochonk(self):
-        prompts = self.check(MISTRAL, {
+        exceptions = {
             # The server takes these requests, and lays them out in the same way.
             "single/effort-none-rejected", "multi/assistant-empty-rejected", "multi/assistant-null-rejected", "multi/assistant-missing-content-rejected",
             "toolcall/name-65-rejected", "toolcall/name-space-rejected", "toolcall/name-two-newlines-rejected", "toolresult/name-bad-rejected",
             # Nothing here looks at whether a schema is one.
             "tools/schema-invalid-rejected", "settings/json-schema-invalid-rejected",
-        })
+        }
+        prompts = self.check(MISTRAL, exceptions)
         self.assertGreater(prompts, 300)
+        updates = {"system/after-assistant-rejected", "system/after-tool-rejected"}
+        self.assertEqual(self.check(MISTRAL, exceptions | updates, instruction_updates=True), prompts)
 
     @needs_the_new_server
     def test_muse_glimmer(self):
@@ -137,6 +140,19 @@ class Prompts(unittest.TestCase):
         effort = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
         self.assertEqual(str(QWEN4.render("Hi")), f"{effort}<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>")
         self.assertTrue(str(QWEN4.render("Hi", reasoning_effort="none")).endswith("<|im_start|>assistant\n<think></think>"))
+
+    def test_instruction_updates(self):
+        update = {"role": "developer", "content": "Plan only."}
+        user = {"role": "user", "content": "Next."}
+        answer = {"role": "assistant", "content": "Done."}
+        for history in ([user, answer], calling("{}")):
+            with self.assertRaises(ValueError):
+                MISTRAL.render([*history, update, user])
+            prompt = MISTRAL.render([*history, update, user], instruction_updates=True)
+            self.assertTrue(str(prompt).endswith("[SYSTEM_PROMPT]Plan only.[/SYSTEM_PROMPT][INST]Next.[/INST]"))
+        self.assertTrue(str(MISTRAL.render([*calling("{}"), update], instruction_updates=True)).endswith("[/SYSTEM_PROMPT]"))
+        with self.assertRaises(ValueError):
+            MISTRAL.render([*calling("{}")[:-1], update, user], instruction_updates=True)
 
     def test_the_tokens_of_nemochonk(self):
         # This tokenizer is a small one, and has the control tokens of the released one.

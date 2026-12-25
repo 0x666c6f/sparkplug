@@ -2300,7 +2300,7 @@
               "$ref": "#/components/schemas/Message"
             },
             "minItems": 1,
-            "description": "The conversation, up to where the model is to speak: the last message is not the assistant's, unless the answer goes on with it (`prefix`). The results of tools follow the message with the calls, and all of them are there before the assistant speaks again. A system message does not follow one of the assistant or of a tool."
+            "description": "The conversation, up to where the model is to speak: the last message is not the assistant's, unless the answer goes on with it (`prefix`). The results of tools follow the message with the calls, and all of them are there before the assistant speaks again. By default a system or developer message cannot follow an assistant or tool. With `--instruction-updates`, NemoChonk accepts them after a reply before the next user, or after all tool results."
           },
           "tools": {
             "anyOf": [
@@ -2356,6 +2356,11 @@
             "description": "`auto`: the model decides (the default). `none`: it does not see the tools. `required` (or `any`): it has to call one. An object: it has to call this one."
           },
           "reasoning_effort": {
+            "x-sparkplug-openai-effort-aliases": {
+              "minimal": "low",
+              "medium": "high",
+              "xhigh": "max"
+            },
             "type": [
               "string",
               "null"
@@ -2363,6 +2368,7 @@
             "enum": [
               "none",
               "off",
+              "minimal",
               "low",
               "medium",
               "high",
@@ -3871,7 +3877,7 @@
                     "minItems": 1
                   }
                 ],
-                "description": "The conversation: what the user says, or a list of items."
+                "description": "What the user says, or a list of items. System and developer messages follow the same rules as in Chat, including `--instruction-updates`."
               },
               "instructions": {
                 "type": [
@@ -3978,6 +3984,7 @@
                     "enum": [
                       "none",
                       "off",
+                      "minimal",
                       "low",
                       "medium",
                       "high",
@@ -3985,7 +3992,7 @@
                       "max",
                       null
                     ],
-                    "description": "`reasoning_effort` of a chat."
+                    "description": "As for `reasoning_effort` of a chat. With `--openai-effort-aliases`, NemoChonk treats minimal as low, medium as high and xhigh as max. The response echoes the requested word."
                   },
                   "summary": {
                     "type": [
@@ -4607,6 +4614,7 @@
                 "enum": [
                   "none",
                   "off",
+                  "minimal",
                   "low",
                   "medium",
                   "high",

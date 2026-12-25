@@ -139,6 +139,8 @@ pub struct ServerConfig {
     pub tcp_nodelay: bool,
     /// `--max-concurrency` as configured (reported by `/healthz` and `/v1/models`).
     pub max_concurrency: u32,
+    /// `--openai-effort-aliases`: translate extra OpenAI efforts before rendering Mistral prompts.
+    pub openai_effort_aliases: bool,
     /// `--default-temperature`, `--default-top-p`, `--default-min-p`: applied when a request
     /// omits the field (the model card's values).
     pub default_temperature: f32,
@@ -149,6 +151,8 @@ pub struct ServerConfig {
     pub effort_none: EffortNone,
     pub reasoning_field: ReasoningField,
     pub stream_granularity: StreamGranularity,
+    /// `--instruction-updates`: accept changes of instructions between turns in Mistral chats.
+    pub instruction_updates: bool,
     /// `--strict-requests`: unknown request fields are errors.
     pub strict_requests: bool,
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling. Zero: none.
@@ -187,6 +191,7 @@ impl Default for ServerConfig {
             mtp_k: 0,
             tcp_nodelay: true,
             max_concurrency: sparkplug_core::engine::DEFAULT_MAX_CONCURRENCY,
+            openai_effort_aliases: false,
             default_temperature: 1.0,
             default_top_p: 1.0,
             default_min_p: 0.005,
@@ -194,6 +199,7 @@ impl Default for ServerConfig {
             effort_none: EffortNone::Ask,
             reasoning_field: ReasoningField::Reasoning,
             stream_granularity: StreamGranularity::Step,
+            instruction_updates: false,
             strict_requests: false,
             keep_alive: Duration::from_secs(15),
             client_timeout: Some(Duration::from_secs(30)),
@@ -409,7 +415,14 @@ impl AppState {
         let cfg = &self.0.cfg;
         let grammar = cfg.format.as_ref().map(|format| format.grammar);
         let (vocab_size, pictures) = (self.0.engine.info().vocab_size, self.0.pictures.as_ref());
-        schema::Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size, grammar, pictures }
+        schema::Limits {
+            served: &cfg.served_model_names,
+            strict: cfg.strict_requests,
+            openai_effort_aliases: cfg.openai_effort_aliases,
+            vocab_size,
+            grammar,
+            pictures,
+        }
     }
 
     /// The engine's part of a request: a prompt that leaves room for a token, and a budget cut to that room.
