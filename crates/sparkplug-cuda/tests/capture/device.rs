@@ -49,6 +49,61 @@ fn eager(d: &mut Device) {
     assert!(unsafe { clean_runtime(d.rt) });
 }
 
+thread_local! {
+    /// What the process holds, reading by reading, the last one first; then nobody knows.
+    static HELD: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// The host memory of the graphs is what the process grew by from the beginning of each capture to its end, and nothing
+/// of what it took before, between or behind them, or in a capture that came to nothing.
+#[test]
+fn the_memory_of_the_graphs_is_what_their_captures_took() {
+    let mut d = Device::create().unwrap();
+    d.anonymous = || HELD.with_borrow_mut(Vec::pop);
+    let holds = |readings: &[u64]| HELD.with_borrow_mut(|h| *h = readings.iter().rev().copied().collect());
+    let left = || HELD.with_borrow(Vec::len);
+    let capture = |d: &mut Device, calls: u32| {
+        d.begin_graph().unwrap();
+        (0..calls).for_each(|_| d.captured_call().unwrap());
+        d.end_graph()
+    };
+    assert_eq!(d.graph_host_bytes(), 0);
+    // The second one is cut into two parts, which are one graph.
+    holds(&[1_000, 8_000, 50_000, 56_000]);
+    assert_eq!((capture(&mut d, 1).unwrap(), d.graph_host_bytes()), (GraphId(0), 7_000));
+    assert_eq!((capture(&mut d, HEAD_PART_CALLS + 1).unwrap(), d.graph_host_bytes()), (GraphId(1), 13_000));
+    assert_eq!(left(), 0, "two readings for each");
+    // A replay takes nothing, and nobody looks.
+    holds(&[90_000]);
+    d.run_graph(GraphId(0)).unwrap();
+    assert_eq!((left(), d.graph_host_bytes()), (1, 13_000));
+    // One that fails, and one that is given up.
+    holds(&[60_000, 70_000]);
+    fail_next_end();
+    assert!(capture(&mut d, 1).is_err());
+    d.begin_graph().unwrap();
+    d.abort_graph();
+    assert_eq!((left(), d.graph_host_bytes()), (0, 13_000));
+    // Another thread gave back more than the graph took, or the system does not say what the process holds.
+    holds(&[80_000, 75_000]);
+    capture(&mut d, 1).unwrap();
+    capture(&mut d, 1).unwrap();
+    holds(&[80_000]);
+    capture(&mut d, 1).unwrap();
+    assert_eq!((d.graphs.len(), d.graph_host_bytes()), (5, 13_000));
+}
+
+/// On Linux the figures are there.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_process_knows_what_it_holds() {
+    let d = Device::create().unwrap();
+    let before = (d.anonymous)().unwrap();
+    let block = std::hint::black_box(vec![1u8; 256 << 20]);
+    let grown = (d.anonymous)().unwrap().saturating_sub(before);
+    assert!((200 << 20..).contains(&grown), "{grown} bytes for a block of {}", block.len());
+}
+
 #[test]
 fn failed_end_mid_fork_allows_immediate_eager_work_and_recapture() {
     let mut d = Device::create().unwrap();

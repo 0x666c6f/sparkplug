@@ -4,6 +4,7 @@ use std::ffi::{c_void, CStr};
 
 use sparkplug_core::backend::*;
 use sparkplug_core::error::BackendError;
+use sparkplug_core::telemetry::ProcessMemory;
 use sparkplug_core::weights::{HostRegion, TensorFormat};
 
 use crate::ffi::{self, SpkGraph, SpkRt, SpkStatus};
@@ -25,6 +26,11 @@ fn status(s: SpkStatus, what: &str) -> Result<(), BackendError> {
         SPK_E_CAPTURE => Err(BackendError::Capture(what.into())),
         _ => Err(BackendError::Device(format!("{what}: status {s}"))),
     }
+}
+
+/// Anonymous memory of this process, what was swapped out of it included.
+fn anonymous() -> Option<u64> {
+    ProcessMemory::read().map(|m| m.anonymous + m.swap)
 }
 
 /// Launcher calls in the first part of a captured graph (`Device::captured_call`). The trunk's
@@ -55,6 +61,12 @@ pub struct Device {
     /// The capture in progress: the parts it has finished and the launcher calls of the current
     /// part. `None` outside a capture.
     capture: Option<(Vec<*mut SpkGraph>, u32)>,
+    /// Anonymous memory of the process, which is where the driver keeps a graph. The tests put figures of their own here.
+    anonymous: fn() -> Option<u64>,
+    /// What that was when the last capture began.
+    before_capture: Option<u64>,
+    /// What it grew by from `begin_graph` to `end_graph`, over all of `graphs`.
+    graph_host_bytes: u64,
     /// Host addresses registered by `adopt` and not yet released: unregistered on drop, so a
     /// later registration of the same addresses (a new store in memory the allocator reuses)
     /// does not find them "already mapped".
@@ -103,6 +115,9 @@ impl Device {
             info,
             graphs: vec![],
             capture: None,
+            anonymous,
+            before_capture: None,
+            graph_host_bytes: 0,
             adopted: vec![],
             live: BTreeMap::new(),
             host_of: BTreeMap::new(),
@@ -339,6 +354,7 @@ impl Device {
         if self.forked {
             return Err(BackendError::Capture("cannot begin capture inside a fork".into()));
         }
+        self.before_capture = (self.anonymous)();
         self.begin_part(vec![])
     }
 
@@ -386,7 +402,17 @@ impl Device {
     pub fn end_graph(&mut self) -> Result<GraphId, BackendError> {
         let parts = self.end_part()?;
         self.graphs.push(parts);
+        if let (Some(before), Some(after)) = (self.before_capture, (self.anonymous)()) {
+            self.graph_host_bytes += after.saturating_sub(before);
+        }
         Ok(GraphId(self.graphs.len() as u32 - 1))
+    }
+
+    /// Host memory of all captured graphs. CUDA does not say what a graph takes, so this is what the process grew by
+    /// during the captures: memory that the driver found among what the process had already is not in it, and what another
+    /// thread took in the same milliseconds is.
+    pub fn graph_host_bytes(&self) -> u64 {
+        self.graph_host_bytes
     }
 
     pub fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {

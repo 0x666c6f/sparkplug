@@ -527,11 +527,11 @@ export function roomForSlots(engine, m, pool = null) {
   return { cost, more: cost > 0 ? Math.max(0, Math.floor((free - total / 20) / cost)) : null };
 }
 
-/** The server sets all it needs aside when it starts, so what is short later went to one of three others. This is the
+/** The server sets all it needs aside when it starts, so what is short later went to one of four others. This is the
  *  largest of them: [who, bytes]. Null if none is known to have anything. */
 export function tookMost(m) {
-  const host = m.rows.find(r => r.id === 'host_anon')?.used_bytes;
-  const all = [['other programs, CUDA and the driver', m.unexplained_bytes], ['the work of this process on the host', host], ['files that still have to be written to the disk', m.dirty_bytes]];
+  const [host, graphs] = ['host_anon', 'step_graphs'].map(id => m.rows.find(r => r.id === id)?.used_bytes);
+  const all = [['other programs, CUDA and the driver', m.unexplained_bytes], ['the work of this process on the host', host], ['captured step graphs', graphs], ['files that still have to be written to the disk', m.dirty_bytes]];
   return all.filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1])[0] ?? null;
 }
 
@@ -626,7 +626,7 @@ const FLAGS = {
 const SOURCES = { none: 'no drafts', mtp: 'draft model', lookup: 'text seen before', prediction: 'predicted answer', forced: 'fixed form' };
 const ROWS = {
   weights: 'Weights', kv: 'Conversations (KV)', rings: 'Recurrent state', checkpoints: 'Checkpoints of prompts', pass_records: 'Records of a prompt pass',
-  scratch: 'Working space', control: 'Control blocks', staging: 'Read-back buffer', shim: 'CUDA helper', host_anon: 'Host memory of this process',
+  scratch: 'Working space', control: 'Control blocks', staging: 'Read-back buffer', shim: 'CUDA helper', host_anon: 'Host memory of this process', step_graphs: 'Captured step graphs, in host memory',
   artifact_cache: 'Weights file, in the page cache', ngram_table: 'N-gram table, in the page cache', prefix_ram: 'Prefix cache in RAM',
   image_encoder: 'Image encoder', picture_rows: 'Kept rows of pictures, in host memory', picture_requests: 'Pictures of requests, in host memory',
 };
@@ -959,10 +959,12 @@ function memory(d, fresh) {
   }), ['p', { class: 'note' }, 'The page cache holds files that were read before. A program that needs the memory gets it.']);
   const rows = m.rows.filter(r => r.place !== 'ssd').map(r => ({ name: titled(ROWS, r.id), value: r.used_bytes, of: r.reserved_bytes }));
   rows.sort((a, b) => Math.max(b.of, b.value) - Math.max(a.of, a.value));
+  const [graphs, held] = ['sparkplug_step_graphs', 'sparkplug_step_graph_host_bytes'].map(key => d.series[key] ?? 0);
   const use = (value, of) => (!of ? `${value} used` : value === UNKNOWN ? `up to ${of}` : value === of ? `${of}, all used` : `${value} of ${of}`);
   put('m-rows', ['div', { class: 'bars' }, ...bars(rows.map(r => ({ ...r, text: use(bytes(r.value), r.of && bytes(r.of)) })))], known(m.unexplained_bytes) && ['p', { class: 'note' }, m.unexplained_bytes >= 0
     ? `Another ${bytes(m.unexplained_bytes)} went since the start: to CUDA, its graphs and the driver, and to whatever other programs took.`
-    : `Other programs have given back ${bytes(-m.unexplained_bytes)} since the start.`]);
+    : `Other programs have given back ${bytes(-m.unexplained_bytes)} since the start.`],
+  graphs > 0 && held > 0 && ['p', { class: 'note' }, `${many(graphs, 'step graph')} ${graphs === 1 ? 'takes' : 'take'} about ${bytes(held)}, by what the process grew while capturing. There is one for each shape of a step that ran, and all are kept until the end.`]);
   const pool = sharedPool(engine, d.series);
   const room = roomForSlots(engine, m, pool);
   const slot = (s, i) => {

@@ -343,6 +343,22 @@ test('the tokens that were drawn again are shown as soon as the server counts th
   assert.deepEqual(page.errors, []);
 });
 
+test('the captured step graphs are in the memory of the process, with their number', async () => {
+  const rows = [...frame.memory.rows, { id: 'step_graphs', place: 'host', reserved_bytes: 0, used_bytes: 318 * 2 ** 20 }];
+  const says = async (graphs, held) => {
+    const page = await open({ snapshot: snapshot({ frame: { ...frame, memory: { ...frame.memory, rows } }, series: { sparkplug_step_graphs: graphs, sparkplug_step_graph_host_bytes: held } }) });
+    await page.go('#memory');
+    assert.deepEqual(page.errors, []);
+    return page.text('#m-rows');
+  };
+  const many = await says(56, 318 * 2 ** 20);
+  assert.match(many, /Captured step graphs, in host memory318(\.0+)? MiB used/);
+  assert.match(many, /56 step graphs take about 318(\.0+)? MiB, by what the process grew while capturing\./);
+  assert.match(await says(1, 7 * 2 ** 20), /1 step graph takes about 7(\.\d+)? MiB/);
+  // One that captures nothing, or does not know what it takes, says nothing.
+  for (const [graphs, held] of [[0, 0], [56, 0], [undefined, undefined]]) assert.doesNotMatch(await says(graphs, held), /step graphs? takes?/);
+});
+
 test('a server that takes pictures shows its settings and the memory of its encoder', async () => {
   const row = (id, place, reserved_bytes, used_bytes) => ({ id, place, reserved_bytes, used_bytes });
   const rows = [
