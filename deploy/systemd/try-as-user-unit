@@ -17,6 +17,7 @@ The artifact is copied, and the copy is damaged. A tiny one:
     cargo run --release -p sparkplug-format --example loadprobe -- make TINY.splug --index-mib 1 --sections 0
 """
 import argparse
+import configparser
 import http.client
 import json
 import os
@@ -121,7 +122,7 @@ class Unit:
 
     count = 0
 
-    def __init__(self, o, name, **variables):
+    def __init__(self, o, name, slow=False, **variables):
         Unit.count += 1
         self.name = f"sparkplug-try-{os.getpid()}-{Unit.count}"
         self.dir = o.dir / name
@@ -142,7 +143,20 @@ class Unit:
         ended.chmod(0o755)
         _, *arguments = says("ExecStart")[0].split()
         _, *limit = says("ExecStartPost")[0].split()
-        properties = [f"{key}={value}" for key in TAKEN for value in says(key)] + [f"Environment={value}" for value in says("Environment")]
+        overrides = {}
+        if slow:
+            # Exercise the optional interval at reduced scale, with a main process stuck at open.
+            extra = configparser.ConfigParser()
+            extra.read(HERE / "slow-start-limit.conf", encoding="utf-8")
+            overrides = {"TimeoutStartSec": 4, "TimeoutStopSec": 1, "RestartSec": 1,
+                         "StartLimitIntervalSec": extra.getint("Unit", "StartLimitIntervalSec") // 50}
+            limit = ["3"]
+            self.artifact.unlink()
+            os.mkfifo(self.artifact)
+        properties = [f"{key}={overrides.get(key, value)}" for key in TAKEN for value in says(key)]
+        properties += [f"Environment={value}" for value in says("Environment")]
+        if slow:
+            properties.append(f"StandardError=append:{self.dir}/probe")
         # The path of a file stands as it is, that of a program in quotes: systemd splits a command into words.
         probe = " ".join([f'"{HERE}/sparkplug-wait-ready"', *limit])
         properties += [f"EnvironmentFile={self.dir}/sparkplug.env", f"ExecStartPost={probe}", f'ExecStopPost="{ended}"']
@@ -327,6 +341,19 @@ def fault_that_stays(o, unit):
     return f"{burst} servers ended with 9, then the unit stayed failed, {took:.1f} s after the first wrong answer; the journal names the prompt {named} times"
 
 
+def slow_probe(o, unit):
+    """The main process is alive but never ready, so every probe times out."""
+    assert not unit.start(), "the blocked server started"
+    wait("systemd refuses the next start", 25, lambda: unit.state() == "failed")
+    journal = unit.journal()
+    burst = seconds("StartLimitBurst")
+    probes = (unit.dir / "probe").read_text(encoding="utf-8")
+    assert len(unit.ends()) == burst and probes.count("not ready after 3 s") == burst, (unit.ends(), probes)
+    # Some managers keep the post-start program's exit-code as Result even at the limit.
+    assert "Start request repeated too quickly" in journal, journal
+    return f"{burst} readiness timeouts, then the unit stayed failed"
+
+
 def mistake(o, unit):
     """Exit code 2: a restart cannot help."""
     assert not unit.start(), "it started"
@@ -421,12 +448,14 @@ def options():
     p.add_argument("--sparkplug", required=True, metavar="BIN", help="the program, built for the CPU or not")
     p.add_argument("--artifact", required=True, type=Path, metavar="FILE", help="a tiny model")
     p.add_argument("--only", metavar="WORD", help="the cases whose names have this word")
+    p.add_argument("--slow-start-limit", action="store_true", help="also try the optional slow-start-limit.conf with scaled readiness timeouts")
     o = p.parse_args()
     if not __debug__:
         p.error("python -O leaves out the assertions, and they are what this looks at")
-    o.cases = [case for case in CASES if not o.only or o.only in case[0]]
+    cases = CASES + ([("a slow probe", slow_probe, {"slow": True})] if o.slow_start_limit else [])
+    o.cases = [case for case in cases if not o.only or o.only in case[0]]
     if not o.cases:
-        p.error(f"--only {o.only}: the cases are {', '.join(name for name, _, _ in CASES)}")
+        p.error(f"--only {o.only}: the cases are {', '.join(name for name, _, _ in cases)}")
     o.sparkplug = shutil.which(Path(o.sparkplug).resolve())
     if not o.sparkplug:
         p.error("--sparkplug: there is no such program")

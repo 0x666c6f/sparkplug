@@ -174,6 +174,13 @@ class Unit(unittest.TestCase):
         # Or it would never see the third failure within its time.
         self.assertLess(int(one("RestartSec")) * int(one("StartLimitBurst", "Unit")), int(one("StartLimitIntervalSec", "Unit")))
 
+    def test_slow_start_limit_covers_the_last_retry_after_full_timeouts(self):
+        extra = sections(read(SYSTEMD / "slow-start-limit.conf"))
+        (interval,) = extra["Unit"]["StartLimitIntervalSec"]
+        burst = int(one("StartLimitBurst", "Unit"))
+        seconds = sum(int(one(key)) for key in ("TimeoutStartSec", "TimeoutStopSec", "RestartSec"))
+        self.assertGreater(int(interval), burst * seconds)
+
     @unittest.skipUnless(shutil.which("systemd-analyze"), "no systemd-analyze")
     def test_systemd_knows_every_word(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -404,6 +411,16 @@ class Trial(TrialCase):
         self.assertEqual([m[1] for m in re.finditer(r"^SPARKPLUG_SHUTDOWN_GRACE=(\d+)$", env, re.M)], ["30", "5"])
         self.assertEqual(variables(env)["CUDA_VISIBLE_DEVICES"], "", "the trial leaves the GPU alone")
         self.assertEqual(variables(env)["SPARKPLUG_PORT"], str(tried.port))
+
+    def test_only_the_slow_trial_scales_the_optional_interval(self):
+        trial = load(self.SCRIPT, "try_slow")
+        o = types.SimpleNamespace(dir=self.directory, artifact=self.artifact, sparkplug="/bin/true")
+        short = trial.Unit(o, "ordinary")
+        slow = trial.Unit(o, "slow", slow=True)
+        self.assertIn("--property=StartLimitIntervalSec=300", short.command)
+        self.assertIn("--property=StartLimitIntervalSec=30", slow.command)
+        self.assertTrue(slow.artifact.is_fifo())
+        self.assertTrue(short.artifact.is_file())
 
     def test_wrong_arguments_try_nothing(self):
         good = ("--sparkplug", "/bin/true", "--artifact", self.artifact)

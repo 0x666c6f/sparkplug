@@ -482,11 +482,11 @@ fn the_grammar_drafts_after_other_drafts() {
     assert!(session.commit(&[8, 9, 10]) && session.state().fork().can_end());
 }
 
-#[test]
-fn what_requests_share_can_be_shared_between_threads() {
+// Requests share these across threads. Type checking this closure is enough.
+const _: fn() = || {
     fn shared<T: Send + Sync>() {}
     shared::<Grammar>();
     shared::<VocabMaskIndex>();
     shared::<GrammarState>();
     shared::<SpecGrammarSession>();
-}
+};

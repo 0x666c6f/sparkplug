@@ -338,7 +338,30 @@ fn sass_lint(nvcc: &Path, src: &Path, obj: &Path) -> Option<String> {
     Some(msg)
 }
 
-/// Compiles the shim and the kernels with nvcc (in parallel) and links them with cudart.
+/// Keep the compiler and its machine-code check in the same worker. Sources take very
+/// different times to compile, so each free worker takes the next one.
+pub(crate) fn run_jobs<T: Sync>(jobs: &[T], limit: usize, run: impl Fn(&T) -> Option<String> + Sync) -> Vec<String> {
+    use std::sync::Mutex;
+
+    let pending = Mutex::new(jobs.iter().enumerate());
+    let errors = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..limit.max(1).min(jobs.len()) {
+            scope.spawn(|| loop {
+                let next = pending.lock().unwrap().next();
+                let Some((index, job)) = next else { break };
+                if let Some(message) = run(job) {
+                    errors.lock().unwrap().push((index, message));
+                }
+            });
+        }
+    });
+    let mut errors = errors.into_inner().unwrap();
+    errors.sort_unstable_by_key(|e| e.0);
+    errors.into_iter().map(|(_, message)| message).collect()
+}
+
+/// Compiles the shim and the kernels with at most Cargo's `NUM_JOBS` concurrent nvcc calls and links them with cudart.
 fn build_kernels(out: &Path) {
     for v in ["NVCC", "CUDA_HOME", "CUDA_PATH", "SPARKPLUG_CUDA_ARCH", "SPARKPLUG_NVCC_FLAGS", "SPARKPLUG_SKIP_SASS_LINT"] {
         println!("cargo:rerun-if-env-changed={v}");
@@ -367,34 +390,26 @@ fn build_kernels(out: &Path) {
             (src.clone(), out.join(format!("spk_{stem}.o")))
         })
         .collect();
-    let failures: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(src, obj)| {
-                let (nvcc, arch, extra) = (&nvcc, &arch, &extra);
-                s.spawn(move || {
-                    let mut cmd = Command::new(nvcc);
-                    cmd.arg(format!("-arch={arch}")).args(["-O3", "-std=c++17", "-Xcompiler", "-fPIC", "-Iinclude", "-Ishim", "-Ikernels"]);
-                    cmd.args(extra).arg("-c").arg(src).arg("-o").arg(obj);
-                    match cmd.output() {
-                        Ok(o) if o.status.success() => {
-                            let warn = String::from_utf8_lossy(&o.stderr);
-                            for l in warn.lines().filter(|l| l.contains("warning")) {
-                                println!("cargo:warning={l}");
-                            }
-                            if src.extension().is_some_and(|x| x == "cu") {
-                                sass_lint(nvcc, src, obj)
-                            } else {
-                                None
-                            }
-                        }
-                        Ok(o) => Some(format!("{}:\n{}{}", src.display(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
-                        Err(e) => Some(format!("{}: cannot run {}: {e}", src.display(), nvcc.display())),
-                    }
-                })
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().expect("nvcc thread")).collect()
+    let limit = std::env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let failures = run_jobs(&jobs, limit, |(src, obj)| {
+        let mut cmd = Command::new(&nvcc);
+        cmd.arg(format!("-arch={arch}")).args(["-O3", "-std=c++17", "-Xcompiler", "-fPIC", "-Iinclude", "-Ishim", "-Ikernels"]);
+        cmd.args(&extra).arg("-c").arg(src).arg("-o").arg(obj);
+        match cmd.output() {
+            Ok(o) if o.status.success() => {
+                let warn = String::from_utf8_lossy(&o.stderr);
+                for l in warn.lines().filter(|l| l.contains("warning")) {
+                    println!("cargo:warning={l}");
+                }
+                if src.extension().is_some_and(|x| x == "cu") {
+                    sass_lint(&nvcc, src, obj)
+                } else {
+                    None
+                }
+            }
+            Ok(o) => Some(format!("{}:\n{}{}", src.display(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+            Err(e) => Some(format!("{}: cannot run {}: {e}", src.display(), nvcc.display())),
+        }
     });
     if !failures.is_empty() {
         panic!("sparkplug-cuda: nvcc failed\n{}", failures.join("\n"));

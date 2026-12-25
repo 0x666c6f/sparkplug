@@ -333,6 +333,23 @@ touch the engine's, and it is the first to wait when the CPUs are busy.
 | a full drive | Everybody is answered. The SSD prefix cache leaves 16 GiB of the drive to others: while less is free it gives up what it has and saves nothing. It tries again every 30 s, so there is nothing to do but make room. A restart meanwhile works too. Only if the drive does not have the few blocks that a start needs does the server go on without the cache: the log has an `ERROR` with `no room`, and it takes a restart with room to have it back. The alert for all of this is `SparkplugSsdCacheNotSaving`. |
 | exit that a restart can't fix | No restart for exits 2, 3, 4, 5, 6, 7 (below). |
 
+**Repeated readiness timeouts.** The default start limit catches fast failures. A probe that waits its full
+deadline on each attempt can outlast the counting window and keep the service retrying. To bound that case,
+install the optional drop-in and reload the unit definitions.
+
+```sh
+install -D -m 0644 deploy/systemd/slow-start-limit.conf /etc/systemd/system/sparkplug.service.d/slow-start-limit.conf
+systemctl daemon-reload
+```
+
+The drop-in counts starts over 25 minutes. Manual starts count too, so a fourth intentional start can need
+the recovery procedure in §10. With the shipped timeouts, three attempts including their pauses allow
+`3 × (300 + 75 + 5) = 1140` seconds. If you extend the probe deadline, raise the start timeout with it.
+Keep the interval longer than `StartLimitBurst × (TimeoutStartSec + TimeoutStopSec + RestartSec)` with
+room for pre-start hooks and scheduling delays. A longer stall can still outlast the window.
+The engine keeps its own numeric fault window. To try the drop-in at reduced scale, add
+`--slow-start-limit` to `try-as-user-unit`.
+
 **What a crash costs.** The engine saves conversations while it has nothing else to do, 20 ms after the last request
 at the earliest. A server that always has a request saves nothing until it is told to stop: then it saves what is in
 the slots, and what the slots have lost to other conversations by then is gone. `/metrics` says how many slots wait
@@ -515,7 +532,10 @@ its file. Anything derived from it is an estimate until measured.
 
 ## 10. Upgrade, rollback, troubleshooting
 
-**Upgrade** (`install` replaces a running binary safely; `cp` does not):
+**Before upgrading**, record the running version and `git_sha` from `sparkplug_build_info` on `/metrics`,
+the artifact path and its `artifact_uuid` from `/v1/models`. Keep that artifact and its known answers together.
+Save a private copy of any environment file, configuration, unit or drop-in you plan to change.
+Use `install` to replace the running binary safely.
 
 ```sh
 install -m 0755 /opt/sparkplug/bin/sparkplug /opt/sparkplug/bin/sparkplug.prev
@@ -527,12 +547,24 @@ systemctl restart sparkplug
 it and restart. `artifact_uuid` in `/v1/models` confirms which one is served. Keep the old artifact
 until the new one has passed its gates.
 
-**Rollback:**
+**Rollback.** Capture `systemctl status sparkplug` and `journalctl -u sparkplug -b` before stopping retries.
 
 ```sh
+systemctl stop sparkplug
 install -m 0755 /opt/sparkplug/bin/sparkplug.prev /opt/sparkplug/bin/sparkplug
-systemctl restart sparkplug
 ```
+
+Restore the matching artifact path, known answers and any changed settings. If you restored a unit or drop-in,
+run `systemctl daemon-reload`. A manual start also counts against the start limit. Once the cause is fixed,
+clear the counter once and start the restored release.
+
+```sh
+systemctl reset-failed sparkplug
+systemctl start sparkplug
+```
+
+Check that `/healthz` says `"status": "ready"`, then compare the running `git_sha` and `artifact_uuid`
+with the values you recorded. An automatic reset at every start would defeat the limit.
 
 To go back to the vLLM baseline, `systemctl disable --now sparkplug`, then start the baseline its
 usual way.

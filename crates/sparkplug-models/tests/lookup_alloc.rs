@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::KernelCall;
-use sparkplug_core::engine::{emitted_tokens, HostDrafter, HostDrafterFactory, KPolicy, Predicted, Proposal, MAX_PROPOSALS};
+use sparkplug_core::engine::{emitted_tokens, GenerateRequest, HostDrafter, HostDrafterFactory, KPolicy, Predicted, Proposal, MAX_PROPOSALS};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::{AfterLaunch, CallFilter};
 use sparkplug_spec::{LookupConfig, LookupDrafter};
@@ -178,22 +178,35 @@ fn hooks(log: Arc<Mutex<Log>>) -> (CallFilter, AfterLaunch) {
     (before, after)
 }
 
-/// Runs `n` requests side by side three times over on an engine whose host drafters are `of`'s: each has to emit
+/// Every batch asks the same first `n` questions in the same order. Decode their reference
+/// answers once, on a separate engine without drafts.
+fn examples(n: usize) -> Vec<(GenerateRequest, Vec<TokenId>)> {
+    let base = rig();
+    (0..n)
+        .map(|i| {
+            let q = fixed(&base.prompt(&format!("{i}: conversation number {i}")), TOKENS as u32);
+            let want = emitted_tokens(&base.run(q.clone()));
+            assert_eq!(want.len(), TOKENS, "reference answer {i}");
+            (q, want)
+        })
+        .collect()
+}
+
+/// Runs the requests side by side three times over on an engine whose host drafters are `of`'s: each has to emit
 /// its tokens, and no step to allocate more than its checkpoints and events do. Returns the programs that made
 /// drafts behind a step.
-fn a_warm_step_allocates_nothing(n: usize, of: &dyn Fn(&[TokenId]) -> HostDrafterFactory, o: RigOptions, at: &str) -> u64 {
-    let base = rig();
-    let requests: Vec<_> = (0..n).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), TOKENS as u32)).collect();
-    let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
-    let (log, of) = (Arc::new(Mutex::new(Log::default())), of(&want.concat()));
+fn a_warm_step_allocates_nothing(cases: &[(GenerateRequest, Vec<TokenId>)], of: &dyn Fn(&[TokenId]) -> HostDrafterFactory, o: RigOptions, at: &str) -> u64 {
+    let n = cases.len();
+    let want: Vec<_> = cases.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
+    let (log, of) = (Arc::new(Mutex::new(Log::default())), of(&want));
     let (before, after) = hooks(log.clone());
     let l = log.clone();
     let host: HostDrafterFactory = Arc::new(move || Box::new(Counted { inner: of(), given: 0, log: l.clone() }));
     let r = rig_with(RigOptions { slots: n as u32, pause_on: Some(before), after: Some(after), host: Some(host), ..o });
     let (mut checkpoints, mut blocks) = (0, 0);
     for _ in 0..3 {
-        let running: Vec<_> = requests.iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
-        for ((g, q), want) in running.into_iter().zip(&requests).zip(&want) {
+        let running: Vec<_> = cases.iter().map(|(q, _)| r.engine.submit(q.clone()).unwrap()).collect();
+        for (g, (q, want)) in running.into_iter().zip(cases) {
             let ev = g.collect_blocking();
             assert_eq!(emitted_tokens(&ev), *want, "{at}");
             checkpoints += ((q.prompt.len() + TOKENS) / 64 - q.prompt.len() / 64) as u64;
@@ -219,9 +232,11 @@ fn altered(answer: &[TokenId], every: usize) -> Vec<TokenId> {
 /// K and at the engine's.
 #[test]
 fn h14_a_warm_step_allocates_nothing() {
+    let cases = examples(4);
     for (default_k, n, k_policy) in [(0, 1, KPolicy::Fixed), (2, 1, KPolicy::Fixed), (2, 4, KPolicy::Fixed), (2, 4, KPolicy::default())] {
         let at = format!("K = {default_k}, {n} slots, a fixed K: {}", k_policy == KPolicy::Fixed);
-        a_warm_step_allocates_nothing(n, &|answers| Copying::factory(altered(answers, 11)), RigOptions { default_k, k_policy, ..Default::default() }, &at);
+        let o = RigOptions { default_k, k_policy, ..Default::default() };
+        a_warm_step_allocates_nothing(&cases[..n], &|answers| Copying::factory(altered(answers, 11)), o, &at);
     }
 }
 
@@ -234,6 +249,7 @@ fn hd10_nor_do_drafts_on_demand_and_the_drafters_that_ship() {
         answers.iter().enumerate().map(|(i, &t)| if i % 32 >= 24 { (t + 1 + i as u32 % 5) % 512 } else { t }).collect()
     };
     let lookup = LookupDrafter::new(LookupConfig { capacity: 1 << 12, ..Default::default() }, 7).unwrap();
+    let cases = examples(16);
     for name in ["lookup", "hybrid"] {
         let of = |answers: &[TokenId]| match name {
             "lookup" => quoting(quoted(answers), lookup.clone()),
@@ -250,7 +266,7 @@ fn hd10_nor_do_drafts_on_demand_and_the_drafters_that_ship() {
                 k_policy: KPolicy::default(),
                 ..Default::default()
             };
-            let behind = a_warm_step_allocates_nothing(n, &of, o, &format!("{name}, {n} slots"));
+            let behind = a_warm_step_allocates_nothing(&cases[..n], &of, o, &format!("{name}, {n} slots"));
             assert!(n > 1 || behind >= 5, "{name}: {behind} programs behind the steps of a lone slot");
             together += if n > 1 { behind } else { 0 };
         }

@@ -123,6 +123,8 @@ class Request:
     k: int = 2
     """How many tokens are drafted in each step."""
     cache: str = "use_and_store"
+    prompt_ids: list[int] = field(default_factory=list)
+    """The tokens already counted when checking the length of a chat prompt."""
     cached: int = 0
     """How many tokens of the prompt were found in the prefix cache."""
 
@@ -353,7 +355,7 @@ class MockServer(ThreadingHTTPServer):
         """
         if not self.items or (request.cache == "bypass" and "bypass_ignored" not in self.faults):
             return 0
-        prompt, found = self.tokenize(request.prompt), 0
+        prompt, found = request.prompt_ids, 0
         with self.lock:
             for history in self.histories:
                 kept = {len(history) - 1, len(history) // 64 * 64, *range(4096, len(history), 4096)}
@@ -704,11 +706,13 @@ class Handler(BaseHTTPRequestHandler):
         stops = body.get("stop") or []
         tools = [tool["function"] for tool in body.get("tools") or []]
         prompt = self.render(messages, tools)
-        self.fit(len(self.server.tokenize(prompt)), param)
+        prompt_ids = self.server.tokenize(prompt)
+        self.fit(len(prompt_ids), param)
         temperature = self.number(body, "temperature", 0, 2, 0.0, whole=False)
         return Request(
             messages=messages,
             prompt=prompt,
+            prompt_ids=prompt_ids,
             budget=budget,
             temperature=0.0 if self.bad("temperature_ignored") else temperature,
             seed=next(self.server.serial) if self.bad("seed_ignored") else body.get("seed"),
@@ -828,7 +832,7 @@ class Handler(BaseHTTPRequestHandler):
             head = {"id": self.new_id("chatcmpl-"), "created": int(time.time()), "model": body["model"]}
             times = request.n if self.bad("n_prompt_counted_each") else 1
             usage = self.usage(
-                len(server.tokenize(request.prompt)) * times, sum(len(choice.tokens) for choice in choices),
+                len(request.prompt_ids) * times, sum(len(choice.tokens) for choice in choices),
                 request.cached,
             )
             best = (body.get("top_logprobs") or 0) if body.get("logprobs") else None
@@ -1029,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.run_step(group)
             cut = len(choice.tokens) >= budget
             status = "incomplete" if cut and not self.bad("response_says_completed") else "completed"
-            used = self.usage(len(self.server.tokenize(request.prompt)), len(choice.tokens))
+            used = self.usage(len(request.prompt_ids), len(choice.tokens))
             response = {
                 "id": self.new_id("resp_"), "object": "response", "created_at": int(time.time()), "status": status,
                 "error": None, "model": body["model"], "output": self.items(choice, status),

@@ -71,10 +71,7 @@ class RunTest(PairedTest):
         self.assertEqual(len(lines), 36 + 24 + 36 + 36 + 36)
         self.assertTrue(all(line["message"] for line in lines), "every reply can be read again")
 
-    def test_what_the_arms_send(self):
-        with nemo() as server:
-            self.assertEqual(self.run_paired(server), kit.OK, self.err)
-            seen = server.seen
+        # Check what each arm sent on this run, including the requests that warm the cache.
         for item in QUESTIONS:
             asked = [body for body in seen if body["messages"] == item.messages]
             usual = {"model": "mock", **item.fields(), "max_tokens": 1024, "reasoning_effort": "low",

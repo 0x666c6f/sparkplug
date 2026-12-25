@@ -86,14 +86,14 @@ class Fork:
 
 class Measured(unittest.TestCase):
     def test_every_step_but_the_known_one_is_within_five_percent(self):
-        for case, ms, error in step_sim.checked():
+        found = step_sim.checked()
+        for case, ms, error in found:
             if case.within == 0.05:
                 with self.subTest(case.what, commit=case.commit, load=case.load):
                     self.assertLessEqual(abs(error), 0.05, f"{ms:.2f} ms for {case.ms}")
 
-    def test_one_step_is_known_to_be_further_off(self):
-        """If this fails, the README's list of what is wrong has to change."""
-        known = [(c.what, c.commit, error) for c, _, error in step_sim.checked() if c.within != 0.05]
+        # The README names the one exception.
+        known = [(c.what, c.commit, error) for c, _, error in found if c.within != 0.05]
         self.assertEqual([k[:2] for k in known], [("c4, one prompt", "eb5799b")])
         self.assertAlmostEqual(known[0][2], 0.08, delta=0.01)
 
@@ -194,12 +194,15 @@ class Model(unittest.TestCase):
 
     def test_no_step_beats_its_bytes_on_any_build(self):
         """Nothing is lost between the calls and the step, and neither a step nor a part of it outruns the memory."""
-        for (commit, build), n, w in itertools.product(BUILDS.items(), (1, 2, 5, 8, 16), (1, 2, 4, 8)):
-            if (n, w) not in shapes(build):
+        # Several commits can have the same kernels. Only the build enters this calculation.
+        builds = {build: commit for commit, build in BUILDS.items()}
+        cases = ((b, n, w) for b in builds for n, w in shapes(b))
+        for build, n, w in cases:
+            if n not in (1, 2, 5, 8, 16) or w not in (1, 2, 4, 8):
                 continue
             for drafts, same_text in ((-1, False), (step_sim.most_k(n) if w > 1 else 0, n > 1)):
                 drafts = min(drafts, step_sim.widest(build) - 1)
-                with self.subTest(commit, streams=n, window=w, drafts=drafts, same_text=same_text):
+                with self.subTest(builds[build], streams=n, window=w, drafts=drafts, same_text=same_text):
                     t = Timed(step_sim.planned(n, w, drafts, build, same_text))
                     for sums in ([ms for _, _, ms in t.by_call().values()], t.by_part().values(), [p.us / 1e3 for p in t.parts]):
                         self.assertAlmostEqual(sum(sums), t.ms)
@@ -325,10 +328,8 @@ class Costs(unittest.TestCase):
     table = costs()
 
     def test_the_file_is_what_the_model_gives(self):
-        self.assertEqual(TABLE.read_text(encoding="utf-8"), step_sim.written(self.table), "run: python3 -IB tools/step_sim/step_sim.py --json tools/step_sim/step_costs.json")
-
-    def test_it_is_json_with_one_step_a_line(self):
         text = step_sim.written(self.table)
+        self.assertEqual(TABLE.read_text(encoding="utf-8"), text, "run: python3 -IB tools/step_sim/step_sim.py --json tools/step_sim/step_costs.json")
         self.assertEqual(json.loads(text), self.table)
         self.assertEqual(sum(line.startswith('    {"streams": ') and '"off"' in line for line in text.splitlines()), len(shapes()))
 
@@ -377,7 +378,7 @@ class Builds(unittest.TestCase):
 
     def test_the_costs_are_of_the_build_they_are_asked_for(self):
         self.assertEqual([commit for commit in BUILDS if commit not in WHOLE], ["e9a437f", "eb5799b"])
-        self.assertEqual(costs(), costs_of(step_sim.KERNELS))
+        self.assertEqual(Costs.table, costs_of(step_sim.KERNELS))
         for commit in WHOLE:
             got = {(s["streams"], s["window"]): s for s in costs_of(commit)["steps"]}
             with self.subTest(commit):
@@ -526,6 +527,8 @@ class CommandLine(unittest.TestCase):
             (("--streams", 8, "--k", 1, "--if", "experts=once", "--if", " experts = 0.5"), "--if names a call twice"),
             # The first got a step of inf ms, whose calls had shares of nan%, and the last three another number than they say.
             (("--streams", 8, "--k", 1, "--if", "experts=1e300"), "invalid change value"),
+            (("--if", "gdp=1e300"), "invalid change value"),
+            (("--if", "gdp"), "invalid change value"),
             (("--streams", 8, "--k", 1, "--if", "experts=1000.1"), "invalid change value"),
             (("--streams", 8, "--k", 1, "--if", "experts=nan"), "invalid change value"),
             (("--streams", 8, "--k", 1, "--if", "=once"), "invalid change value"),
@@ -534,8 +537,8 @@ class CommandLine(unittest.TestCase):
             (("--streams", 1, "--k", 0, "--drafts", "0_1"), "invalid number value"),
         ):
             with self.subTest(args):
-                status, _, err = run(*args)
-                self.assertEqual(status, 2)
+                status, out, err = run(*args)
+                self.assertEqual((status, out), (2, ""))
                 self.assertIn(said, err)
 
     def test_an_option_given_twice(self):
@@ -555,7 +558,8 @@ class CommandLine(unittest.TestCase):
 
     def test_any_command_line_has_an_answer_or_a_reason(self):
         """Status 0 and an answer in numbers, or 2 and a line that says why. Never 1, by which --check finds an error."""
-        changes = None, "experts=once", "experts=0", "router=1000", "gdp=1e300", "draft head=2", "gdp"
+        # Malformed changes fail during parsing, before any step is chosen (test_what_it_refuses).
+        changes = None, "experts=once", "experts=0", "router=1000", "draft head=2"
         ran = set()
         for streams, k, drafts, change in itertools.product(("1", "8", "17", "1,16"), ("0", "1", "-1"), (None, -1, 0, 7), changes):
             args = "--streams", streams, "--k", k, *(() if drafts is None else ("--drafts", drafts)), *(("--if", change) if change else ())
