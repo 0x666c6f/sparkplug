@@ -54,7 +54,8 @@ NOT_IN_TOOLS = {
 }
 IN_TOOLS = [suite for suite in SUITES if not suite.startswith(tuple(NOT_IN_TOOLS))]
 
-# What the stages with Python tests start. The CPU suite is a toy too: no stage here needs Rust.
+PROGRAM = "#!/bin/sh\n"
+# What the stages with Python tests start. The CPU suite is a toy too, and so is cargo: no stage here needs Rust.
 TREE = {
     **dict.fromkeys(SUITES, GOOD),
     "tools/ci/cpu_suite.py": "import sys\nprint('the suite ran', *sys.argv[1:])\n",
@@ -64,11 +65,12 @@ TREE = {
     "tools/prod_bench/ledger.py": "print('the ledger was checked')\n",
     # Not an importable directory: discovery finds its tests by their files.
     "sdk/python/tests/test_client.py": GOOD,
+    "bin/cargo": PROGRAM + 'echo "cargo ran $*"\n',
 }
+HOST_TESTS = "cargo ran test --manifest-path crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml --locked"
 HYGIENE = "tools/ci/test_hygiene.py"  # a stage with one suite
 # For what `kernels` does around its suites, one of them is enough.
 ONE_KERNEL_SUITE = {suite: None for suite in SUITES if suite.startswith("tools/kernel_lab/") and not suite.endswith("/test_plan.py")}
-PROGRAM = "#!/bin/sh\n"
 # Lists the toolchains of $HAS, and fails a command that has $FAILS in it.
 RUSTUP = PROGRAM + """case $1 in
   toolchain) printf '%s\\n' $HAS ;;
@@ -89,7 +91,7 @@ class Stages(unittest.TestCase):
                     path.write_text(text)
                     path.chmod(0o755 if text.startswith("#!") else 0o644)
             shutil.copy(CI, Path(root) / "tools/ci")
-            env = {**os.environ, **dict.fromkeys(("CARGO_BUILD_JOBS", "CDPATH", "CUDA_HOME", "CUDA_PATH")), "NVCC": f"{root}/no-nvcc"}
+            env = {**os.environ, **dict.fromkeys(("CARGO_BUILD_JOBS", "CDPATH", "CUDA_HOME", "CUDA_PATH")), "NVCC": f"{root}/no-nvcc", "PATH": f"{root}/bin:{os.environ['PATH']}"}
             env |= {name: value and value.replace("{root}", root) for name, value in variables.items()}
             env = {name: value for name, value in env.items() if value is not None}
             command = ["bash", script.replace("{root}", root), *args]
@@ -101,8 +103,9 @@ class Stages(unittest.TestCase):
         status, out = self.ci("--no-model-files", *stages, files={HYGIENE: SKIPS})
         self.assertEqual((status, out.splitlines()[-1]), (0, "== ci: passed: test kernels sdk tools hygiene"), out)
         self.assertIn("skipped 'no recording'\nOK (skipped=1)\n", out)
-        for line in ("the suite ran --no-model-files", "no nvcc: the kernel budget was not checked", "the prototypes ran test --quick", "the ledger was checked", "hygiene ran"):
+        for line in ("the suite ran --no-model-files", "no nvcc: the kernel budget was not checked", "the prototypes ran test --quick", HOST_TESTS, "the ledger was checked", "hygiene ran"):
             self.assertIn(line, out)
+        self.assertTrue((ROOT / HOST_TESTS.split()[4]).is_file())
         # A new file of tests that no stage runs is one that nobody runs.
         ran = {}
         for part in out.split("== ci: ")[1:]:
@@ -171,6 +174,7 @@ class Stages(unittest.TestCase):
             (last, None, ("tools",)),
             ("tools/kernel_lab/report.py", "raise SystemExit(1)\n", ("kernels",)),
             ("tools/p4_p5_proto/proto.py", "raise SystemExit(1)\n", ("kernels",)),
+            ("bin/cargo", PROGRAM + "exit 101\n", ("kernels",)),
             ("tools/prod_bench/ledger.py", "raise SystemExit(1)\n", ("tools",)),
         ):
             with self.subTest(name):
@@ -180,6 +184,7 @@ class Stages(unittest.TestCase):
                     ("tools", "tools/prod_bench/ledger.py", "the ledger was checked"),
                     ("kernels", "tools/kernel_lab/report.py", "the budget was checked"),
                     ("kernels", "tools/p4_p5_proto/proto.py", "the prototypes ran"),
+                    ("kernels", "bin/cargo", HOST_TESTS),
                 ):
                     # The rest of the stage runs all the same.
                     self.assertEqual(check in out, stage in stages and script != name, out)

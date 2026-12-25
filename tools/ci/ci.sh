@@ -101,6 +101,8 @@ stage() {
       # Kernels of the crate and the prototypes of P4 and P5, run on the CPU. In this smaller form the tests notice every
       # bug of `proto.py mutants`.
       P4P5_JOBS=$jobs python3 -IB tools/p4_p5_proto/proto.py test --quick || code=1
+      # K03 and the prototypes of P1, run on the CPU against the reference backend. A workspace of its own.
+      cargo test --manifest-path crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml --locked || code=1
       return $code
       ;;
     sdk) python_tests sdk/python/tests ;;

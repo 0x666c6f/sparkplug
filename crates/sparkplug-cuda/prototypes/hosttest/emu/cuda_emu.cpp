@@ -87,6 +87,18 @@ void shared_region(void* base, size_t capacity) {
   B.sm_cap = capacity;
 }
 
+void weights(const void* base, size_t bytes) {
+  B.weights = (const uint8_t*)base;
+  B.weight_bytes = bytes;
+}
+
+/* The wait for the kernel before (spk_pdl_wait) does not order an `.nc` load: of what a kernel wrote it can bring what was
+ * there before (kernels/common.cuh, "launch plumbing"). */
+void check_weight(const void* p, size_t bytes) {
+  const uint8_t* q = (const uint8_t*)p;
+  if (q < B.weights || q + bytes > B.weights + B.weight_bytes) stop("an __ldg of what is no weight: a kernel may have written it, and takes a plain load");
+}
+
 void run_grid(dim3 grid, dim3 dims, size_t smem, std::function<void()> body) {
   const uint32_t threads = dims.x * dims.y * dims.z, warps = threads / 32u;
   B.cur = nullptr;
@@ -148,3 +160,13 @@ SpkStatus spk_launched(SpkRt*, const char*) { return SPK_OK; }
 
 extern "C" SpkRt* emu_runtime(int sms) { return emu::runtime(sms); }
 extern "C" const char* emu_last_error(const SpkRt* rt) { return rt->err; }
+
+/* The scalar instructions by the names the kernels call them by, FP32 as its bits (tests/arith.rs). */
+extern "C" {
+uint32_t emu_fma(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(__fmaf_rn(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c))); }
+uint32_t emu_fmaf(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(fmaf(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c))); }
+uint32_t emu_mul_add(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(__fadd_rn(__fmul_rn(__uint_as_float(a), __uint_as_float(b)), __uint_as_float(c))); }
+int32_t emu_float2int(uint32_t v) { return __float2int_rn(__uint_as_float(v)); }
+uint16_t emu_float2half(uint32_t v) { return f32_to_f16(__uint_as_float(v)); }
+uint32_t emu_half2float(uint16_t h) { return __float_as_uint(f16_to_f32(h)); }
+}

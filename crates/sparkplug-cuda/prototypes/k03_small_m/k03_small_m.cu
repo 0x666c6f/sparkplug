@@ -78,7 +78,7 @@ __global__ void __launch_bounds__(1024, 1) k_small_rows(SmallP p) {
 #pragma unroll
     for (uint32_t j = 0; j < kFlight; j++) {
 #pragma unroll
-      for (uint32_t i = 0; i < 4u; i++) xw[j][i] = j < q && mb < M ? __ldg(x + (gb + j) * 16u + 4u * i) : 0u;
+      for (uint32_t i = 0; i < 4u; i++) xw[j][i] = j < q && mb < M ? x[(gb + j) * 16u + 4u * i] : 0u;
     }
 #pragma unroll
     for (uint32_t j = 0; j < kFlight; j++) {
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(256) k_small_finish(SmallP p) {
     const uint32_t m = idx >> 6, n = n0 + (idx & 63u);
     float v = 0.0f;
     if (n < p.l.n)
-      for (uint32_t q = 0; q < p.parts; q++) v += __ldg(p.scratch + ((uint64_t)q * M + m) * p.l.n + n);
+      for (uint32_t q = 0; q < p.parts; q++) v += p.scratch[((uint64_t)q * M + m) * p.l.n + n];
     red[idx] = v;
   }
   __syncthreads();
