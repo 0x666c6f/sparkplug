@@ -1409,3 +1409,60 @@ fn a_text_that_made_way_for_a_kept_one_was_lost_from_its_slot_or_not_at_all() {
     let r = e.acquire(&a, UseAndStore).unwrap();
     assert_eq!((r.lease.from, r.restored, r.lease.known.and_then(|k| k.loss(r.restored, r.prompt_len))), (RestoreSource::Ssd, 999, None));
 }
+
+/// The slots of a shared pool have the same array bases, and only their page tables tell the rows apart (ADR-017). The
+/// copies of this cache go by position alone. An architecture that it has no use for passes through, as ever.
+#[test]
+fn a_pool_of_shared_pages_is_refused_before_the_directory_is_opened() {
+    use sparkplug_core::state::KvPoolConfig;
+    let setup = Setup::default();
+    let shared = |g| HostStatePool::shared(g, setup.pool, KvPoolConfig::of(16_384), &mut Device::new()).unwrap();
+    let ns = names(&setup.geometry);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("cache");
+    let stateless = StateGeometry { recurrent_bytes: 0, ..setup.geometry };
+    assert!(SsdStatePool::open(shared(stateless), &dir, &ns, setup.ssd.clone()).unwrap().0.cache().is_none());
+    let opened = SsdStatePool::open(shared(setup.geometry), &dir, &ns, setup.ssd.clone());
+    assert!(matches!(opened, Err(SsdCacheError::Config(_))));
+    assert!(!dir.exists());
+    let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(DIR), &ns, setup.ssd.clone()).unwrap();
+    assert!(matches!(SsdStatePool::new(shared(setup.geometry), cache, &setup.ssd), Err(SsdCacheError::Config(_))));
+}
+
+/// A wrapper may have tables and no pages in its statistics. Nothing is read from its slots by position, nor written.
+#[test]
+fn rows_behind_a_page_table_are_neither_saved_nor_restored() {
+    use sparkplug_core::testing::{PageOrder, PageTabledPool};
+    let setup = Setup::default();
+    let prompt = stream(1, 193);
+    for restore in [true, false] {
+        let fs = SimFs::new();
+        if restore {
+            let mut first = Engine::on(fs.clone(), setup.clone());
+            first.request(&prompt, &[42]);
+            first.idle();
+            assert!(first.restore_points().contains(&192));
+        }
+        let mut d = Device::new();
+        let (cache, _) = SsdPrefixCache::open_on(Arc::new(fs), Path::new(DIR), &names(&setup.geometry), setup.ssd.clone()).unwrap();
+        let inner = HostStatePool::new(setup.geometry, setup.pool, &mut d).unwrap();
+        let tabled = PageTabledPool::new(Box::new(inner), setup.pool.capacity_tokens, PageOrder::Shuffled(17), &mut d).unwrap();
+        assert_eq!(tabled.stats().pages.total, 0);
+        let mut pool = SsdStatePool::new(tabled, cache, &setup.ssd).unwrap();
+        let mut lease = pool.acquire(&prompt, UseAndStore, &mut d).unwrap();
+        let view = pool.slot_view(&lease);
+        assert_ne!(view.page_table, 0);
+        assert_eq!(lease.restored_to, 0);
+        assert!(d.peek(view.kv_rows[0], 192 * 72).iter().all(|&b| b == 0));
+        pool.commit(&mut lease, &prompt[..192], 192);
+        pool.store_checkpoint(&mut lease, 192, CheckpointKind::Turn, 0, &mut d).unwrap();
+        pool.release(lease, Outcome::Ok);
+        while let Some(wait) = pool.maintain(&mut d) {
+            std::thread::sleep(wait);
+        }
+        assert!(d.read.is_empty());
+        if !restore {
+            assert!(pool.cache().unwrap().entries().is_empty());
+        }
+    }
+}

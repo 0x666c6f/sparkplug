@@ -792,6 +792,9 @@ All notable changes to this project are documented in this file. The format is b
   returns an error when asked for more drafts than it supports.
 - With `serve --instruction-updates`, Codex can change mode after a reply or save an approval after a tool
   result without losing the conversation. The option is off by default ([API and CLI](docs/API_AND_CLI.md) §6.4).
+- The Rust SSD cache wrapper (`SsdStatePool`) refuses a pool whose slots share their KV pages, as `serve` already did for
+  `--kv-pool` with `--ssd-cache`. It copies rows by their position, and in a shared pool that is the place of another
+  conversation: a restore overwrote a live one, and a save wrote one conversation's rows under the name of another.
 
 ## [0.1.0] - 2026-12-22
 
