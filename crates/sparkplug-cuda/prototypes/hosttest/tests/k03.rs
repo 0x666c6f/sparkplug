@@ -2,7 +2,7 @@
 //! production's k_linear_decode, compiled from the same file the device runs, and neither the grid, the
 //! window, the stagger nor the split over blocks changes a bit.
 use sparkplug_core::backend::*;
-use sparkplug_core::numerics::{e4m3_to_f32, f16_to_f32};
+use sparkplug_core::numerics::{clamped_relu2_bf16, e4m3_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_bf16, wht64_rotate};
 use sparkplug_prototype_tests::*;
 
 const EPILOGUES: [u32; 5] = [SPK_EPI_NONE, SPK_EPI_CLAMPED_RELU2_BF16, SPK_EPI_ADD_BF16, SPK_EPI_F32, SPK_EPI_HALF];
@@ -35,6 +35,35 @@ fn both_match_the_reference() {
                 assert!(off < 1e-4, "{name} [{n}, {k}], row {r}: {off:e} of the largest");
             }
         }
+    }
+}
+
+/// What production stores is the reference's epilogue of its own sums, bit for bit. The sketch has the epilogues from
+/// the same file, so the two agree also where both are wrong. The rotation adds in another order than the reference's.
+#[test]
+fn an_epilogue_is_the_references_of_the_same_sums() {
+    let halves = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect() };
+    let (n, k, rows) = (192usize, 320usize, 3usize);
+    let with = |e: u32| Linear::new(n, k, rows, e, 13);
+    let sums: Vec<f32> = with(SPK_EPI_F32).production(8).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let add = with(SPK_EPI_ADD_BF16).addend();
+    let same = |e: u32, want: &dyn Fn(f32, f32) -> u16| {
+        let got = halves(&with(e).production(8));
+        let bad = (0..rows * n).filter(|&i| got[i] != want(sums[i], add[i])).count();
+        assert_eq!(bad, 0, "epilogue {e}: {bad} of {} outputs", rows * n);
+    };
+    same(SPK_EPI_NONE, &|v, _| f32_to_bf16(v));
+    same(SPK_EPI_CLAMPED_RELU2_BF16, &|v, _| f32_to_bf16(clamped_relu2_bf16(round_bf16(v), CLAMP)));
+    same(SPK_EPI_ADD_BF16, &|v, add| f32_to_bf16(v + add));
+    same(SPK_EPI_HALF, &|v, _| f32_to_f16(v));
+
+    let got = halves(&with(SPK_EPI_WHT64_HALF).production(8));
+    let mut want = sums;
+    wht64_rotate(&mut want, SIGNS);
+    let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    for (i, (&g, w)) in got.iter().zip(want).enumerate() {
+        // Half a step of an FP16, and the FP32 sums.
+        assert!((f16_to_f32(g) - w).abs() <= w.abs() * 2f32.powi(-11) + top * 1e-6, "output {i}: {} for {w}", f16_to_f32(g));
     }
 }
 

@@ -15,7 +15,7 @@ What the prototypes are worth, and what was measured, is in [docs/P1_P2_P3_PREP.
 | `p1_mxf8/mxf8.cuh` | A stored tile as the A operand of `mma…kind::mxf8f6f4.block_scale…m16n8k32`, with no copy of the matrix: MXFP8_T16 by two byte permutations a lane; INT4G32_T16 by a row's 16 values of code minus zero point, exact in E4M3, held in four registers and picked by byte permutations. BF16 activations as E4M3 with one UE8M0 scale a row |
 | `p1_mxf8/p1_linear.{h,cu}` | `spk_p1_mxf8_quant` and `spk_p1_mxf8_linear`: K04 (a dense matrix over a prefill window) on the FP8 tensor core, in four cuts and three diagnostic ones. An INT4 group scale is applied by four multiply-adds an MMA, as K04 does. **Not K04's bits**: the activations are rounded to E4M3; the weights are the stored ones |
 | `k03_small_m/` | `spk_small_linear`: K03 for few tiles and up to 8 rows, with column slices summed in the block, split K without atomics, stagger |
-| `hosttest/` | The CPU tests. They run the kernel sources above under an emulation of the instruction and compare with `sparkplug-core` |
+| `hosttest/` | The CPU tests of `p1_mxf4` and `k03_small_m`, and of K03's `k_linear_decode` beside the second. They run the kernel sources under an emulation of the instructions and compare with `sparkplug-core`. No toolkit needed; `tools/ci/ci.sh kernels` runs them |
 | `bench/bench.cu`, `bench/mxf8.cuh` | `proto_bench`, for the lane that owns the GPU |
 | `bench/splug_slice.py` | Cuts tiles or expert records out of an artifact, read-only, for `proto_bench accuracy` and `experts --slice` |
 | `run_gpu.sh` | Runs one command on the GPU under the lane's rules: the lock, 60 GiB of free memory, 60 seconds, and the SM clock it ran at |

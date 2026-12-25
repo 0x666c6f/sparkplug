@@ -3,7 +3,7 @@
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkExpertArgs, SpkLinearArgs, SpkStepCtl, SpkWeight, SPK_EPI_F32, SPK_ROWS_COMMIT};
 use sparkplug_core::geometry::GroupsLayout;
 use sparkplug_core::layouts::{mxfp8_stride, ExpertGeom};
-use sparkplug_core::numerics::{f32_to_bf16, f32_to_f16};
+use sparkplug_core::numerics::{f32_to_bf16, f32_to_f16, round_bf16};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::weights::{HostRegion, TensorFormat};
 use std::ffi::{c_char, c_int, CStr};
@@ -51,6 +51,12 @@ extern "C" {
     fn k03_emu_production(rt: *mut SpkRt, a: *const SpkLinearArgs) -> c_int;
     fn k03_emu_small(rt: *mut SpkRt, a: *const SpkLinearArgs, c: *const SpkSmallCut) -> c_int;
     pub fn k03_emu_code_pair(codes: u32) -> u32;
+    pub fn emu_fma(a: u32, b: u32, c: u32) -> u32;
+    pub fn emu_fmaf(a: u32, b: u32, c: u32) -> u32;
+    pub fn emu_mul_add(a: u32, b: u32, c: u32) -> u32;
+    pub fn emu_float2int(v: u32) -> i32;
+    pub fn emu_float2half(v: u32) -> u16;
+    pub fn emu_half2float(h: u16) -> u32;
 }
 
 /// # Safety
@@ -292,6 +298,10 @@ pub fn routes(experts: u32, rows: u32, top_k: u32, skew: bool, salt: u64) -> Vec
     out
 }
 
+/// The parameters of the epilogues SPK_EPI_WHT64_HALF and SPK_EPI_CLAMPED_RELU2_BF16.
+pub const SIGNS: u64 = 0x9A3C_51F0_77E2_0B6D;
+pub const CLAMP: f32 = 16.0;
+
 /// One call of K03 over an MXFP8 matrix [n, k].
 pub struct Linear {
     pub n: usize,
@@ -334,9 +344,14 @@ impl Linear {
         self.n * if self.epilogue == SPK_EPI_F32 { 4 } else { 2 }
     }
 
+    /// What SPK_EPI_ADD_BF16 adds, one for every output.
+    pub fn addend(&self) -> Vec<f32> {
+        Window::activations(self.rows as u32, self.n, 77).into_iter().map(round_bf16).collect()
+    }
+
     fn call(&self, ksplit: u32, run: impl FnOnce(&SpkLinearArgs, [&Buf; 5]) -> Result<(), String>) -> Result<Vec<u8>, String> {
         let bf16 = |v: &[f32]| Buf::of(&v.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect::<Vec<u8>>());
-        let (x, add) = (bf16(&self.x), bf16(&Window::activations(self.rows as u32, self.n, 77)));
+        let (x, add) = (bf16(&self.x), bf16(&self.addend()));
         let mut y = Buf::new(self.rows * self.row_bytes());
         y.bytes_mut().fill(0x11);
         let ctl = SpkStepCtl { commit_row: self.commit.unwrap_or(0), ..Default::default() };
@@ -356,8 +371,8 @@ impl Linear {
             y: y.dev(),
             add: add.dev(),
             ctl: ctl.dev(),
-            wht_sign_mask: 0x9A3C_51F0_77E2_0B6D,
-            clamp: 16.0,
+            wht_sign_mask: SIGNS,
+            clamp: CLAMP,
             epilogue: self.epilogue,
             rows: self.rows as u32,
             row_sel: if self.commit.is_some() { SPK_ROWS_COMMIT } else { 0 },

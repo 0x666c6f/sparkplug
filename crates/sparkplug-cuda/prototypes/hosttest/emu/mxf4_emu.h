@@ -62,7 +62,7 @@ void mxf4_warp(emu::Lane* const l[32]) {
           for (uint32_t k = 0; k < 32; k++) d[m][n] += (float)((int32_t)a[m][32 * h + k] * b[n][32 * h + k] * unit);
       }
       if (emu_rounding == 0) d[m][n] = (float)((double)d[m][n] + sum);
-      if (nan) d[m][n] = NAN;
+      if (nan) d[m][n] = emu::bits<float>(emu::kNan);
     }
   }
   for (uint32_t t = 0; t < 32; t++)

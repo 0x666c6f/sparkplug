@@ -14,7 +14,8 @@
  *
  * It stops the process, with a message, on: a warp instruction not all 32 lanes take part in, lanes at
  * different instructions, a barrier only some threads reach, shared addresses out of bounds or not
- * aligned as the instruction asks. It does not model time, L2 or the memory order of the device. */
+ * aligned as the instruction asks, an __ldg of anything but the call's weights. It does not model time, L2 or
+ * the memory order of the device. */
 #ifndef SPARKPLUG_CUDA_EMU_H
 #define SPARKPLUG_CUDA_EMU_H
 
@@ -30,25 +31,27 @@
 #include <memory>
 #include <vector>
 
-#include <cuda_runtime.h> /* dim3, uint2 and the like; under a host compiler the qualifiers are empty */
+#include <cuda_runtime.h> /* include/cuda_runtime.h, not the toolkit's: dim3, uint2 and the like, and the qualifiers */
+
+#include "arith.h"
 
 /* ---- what common.cuh needs declared ---------------------------------------------------------------- */
 
-static inline float __uint_as_float(uint32_t v) {
-  float f;
-  memcpy(&f, &v, 4);
-  return f;
-}
-static inline uint32_t __float_as_uint(float f) {
-  uint32_t v;
-  memcpy(&v, &f, 4);
-  return v;
-}
-static inline float __fmul_rn(float a, float b) { return a * b; }
-static inline float __fadd_rn(float a, float b) { return a + b; }
-static inline int __float2int_rn(float x) { return (int)rintf(x); }
+static inline float __uint_as_float(uint32_t v) { return emu::bits<float>(v); }
+static inline uint32_t __float_as_uint(float f) { return emu::bits<uint32_t>(f); }
+static inline float __fmul_rn(float a, float b) { return emu::mul_rn(a, b); }
+static inline float __fadd_rn(float a, float b) { return emu::add_rn(a, b); }
+static inline float __fmaf_rn(float a, float b, float c) { return emu::fma_rn(a, b, c); }
+#define fmaf __fmaf_rn /* the same instruction to nvcc, and whatever the C library has here */
+static inline int __float2int_rn(float x) { return emu::int_rn(x); }
+namespace emu {
+/* The call's weights, which no kernel writes: all that may be loaded with `.nc` (check_weight). */
+void weights(const void* base, size_t bytes);
+void check_weight(const void* p, size_t bytes);
+}  // namespace emu
 template <class T>
 static inline T __ldg(const T* p) {
+  emu::check_weight(p, sizeof(T));
   return *p;
 }
 static inline uint64_t __cvta_generic_to_shared(const void* p) { return (uint64_t)(uintptr_t)p; }
@@ -69,20 +72,20 @@ static inline T max(T a, T b) {
 static inline uint32_t min(uint32_t a, uint64_t b) { return b < a ? (uint32_t)b : a; }
 static inline int __popc(uint32_t v) { return __builtin_popcount(v); }
 
-#undef __launch_bounds__
-#define __launch_bounds__(...)
-#undef __global__
-#define __global__ static
-#undef __shared__
-#define __shared__ thread_local /* one block at a time per host thread, all its fibers on that thread */
+/* PTX that is not here: `asm(…)` and `asm volatile(…)`, in common.cuh and in the kernel files behind this one, stop the
+ * process where they run. The second stays one statement: an empty asm whose operand does it. */
+namespace emu {
+[[noreturn]] void stop(const char* what);
+[[noreturn]] inline void no_instruction() { stop("an instruction the emulator does not have"); }
+}  // namespace emu
+#define asm(...) emu::no_instruction()
+#define volatile(...) ("" : : "r"((emu::no_instruction(), 0)))
 
 #include "common.cuh"
 
 /* ---- the block ----------------------------------------------------------------------------------------- */
 
 namespace emu {
-
-[[noreturn]] void stop(const char* what);
 
 /* An instruction of a whole warp: each lane's operands, and room for its results. */
 struct Lane {
@@ -123,6 +126,8 @@ struct Block {
   /* The launch's shared memory. */
   uint8_t* sm = nullptr;
   size_t sm_cap = 0, sm_size = 0;
+  const uint8_t* weights = nullptr;
+  size_t weight_bytes = 0;
 };
 extern thread_local Block B;
 
@@ -230,7 +235,7 @@ inline void mma_fp16_warp(Lane* const l[32]) {
       memcpy(&c, &l[t]->in[e], 4);
       double s = c;
       for (uint32_t k = 0; k < 16; k++) s += a[t / 4 + 8 * (e / 2)][k] * b[2 * (t % 4) + e % 2][k];
-      c = (float)s;
+      c = result((float)s);
       memcpy(&l[t]->out[e], &c, 4);
     }
   }
@@ -242,9 +247,6 @@ inline void mma_fp16(float c[4], const uint32_t a[4], const uint32_t b[2]) {
   memcpy(in + 8, b, 8);
   memcpy(c, warp_op(mma_fp16_warp, in, 10).out, 16);
 }
-
-/* For a file whose other kernels use instructions that are not here (k03_emu.cpp). */
-[[noreturn]] inline void no_instruction() { stop("an instruction the emulator does not have"); }
 
 template <class... K, class... A>
 void launch(SpkRt*, void (*kernel)(K...), dim3 grid, dim3 block, size_t smem, A&&... args) {
