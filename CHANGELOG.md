@@ -264,6 +264,8 @@ All notable changes to this project are documented in this file. The format is b
   answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
   for requests to `/v1/messages` that do not turn `thinking` on. It is off by default (`ask`), since answers without
   reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
+- [Optional replica proxy](docs/OPS_DEPLOY.md#one-address-for-independent-replicas) for agent sessions. It
+  prefers the server that handled the conversation and skips unavailable or full servers before dispatch.
 
 ### Changed
 
@@ -773,6 +775,11 @@ All notable changes to this project are documented in this file. The format is b
   that is `/v1` is taken off.
 - `/v1/completions` with `echo`, `logprobs` and `ignore_eos` answers a prompt of a single token. It was refused with
   400, and as a later prompt of a request it ended the answers to the others with 500.
+- A request with several prompts hears 429 `memory_full` when a later one of them needs more memory than the machine
+  has left beside `--memory-reserve` (reference backend). It waited for as long as its client did, and was refused
+  again 20 times a second, each time in the log and in `memory_refused_total`. That metric now counts a refused
+  request once. A later prompt still waits for memory that running requests were promised. The answers to the other
+  prompts of that request are lost with it, as with any other failure of one prompt.
 - `sparkplug-tp` labels the historical 2.25-bit study and reports the mapped file and registered window for
   both Nano recipes with `tp2_report --budget`. It flags windows beyond the wire limit. The tiny CPU decoder
   returns an error when asked for more drafts than it supports.

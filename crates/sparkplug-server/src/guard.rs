@@ -207,8 +207,7 @@ impl Guard {
             Some(memory) => match memory.admit(req.prompt.len(), req.dictated, req.max_new_tokens.saturating_sub(req.dictated)) {
                 Ok(promise) => Some(promise),
                 Err(short) => {
-                    tracing::warn!(prompt_tokens = req.prompt.len() + req.dictated as usize, "a request is refused: {short}");
-                    why_no_place(Some(short));
+                    why_no_place(Some(Refusal { short, prompt_tokens: req.prompt.len() + req.dictated as usize, memory: memory.clone() }));
                     // The server's way to say no for now: 429, and Retry-After.
                     return Err(Rejected::QueueFull);
                 }
@@ -297,17 +296,47 @@ async fn pass_on(mut from: Receiver<Event>, to: Sender<Event>, end: impl Future<
 
 tokio::task_local! {
     /// Why the request at hand found no place, if it is not the queue that is full.
-    static NO_PLACE: RefCell<Option<Shortage>>;
+    static NO_PLACE: RefCell<Option<Refusal>>;
 }
 
-/// Notes it for [`no_place`]. Outside a request there is nobody to tell.
-fn why_no_place(short: Option<Shortage>) {
-    let _ = NO_PLACE.try_with(|why| why.replace(short));
+/// A request that the machine has no memory for, until somebody is told.
+struct Refusal {
+    short: Shortage,
+    prompt_tokens: usize,
+    memory: Arc<Memory>,
+}
+
+impl Refusal {
+    /// It ends the request: counts it.
+    fn told(self) -> Shortage {
+        let Refusal { short, prompt_tokens, memory } = self;
+        memory.refused.fetch_add(1, Relaxed);
+        tracing::warn!(prompt_tokens, "a request is refused: {short}");
+        short
+    }
+}
+
+/// Notes it for [`no_place`]. Outside a request there is nobody else to tell.
+fn why_no_place(refusal: Option<Refusal>) {
+    let mut refusal = refusal;
+    if NO_PLACE.try_with(|why| why.replace(refusal.take())).is_err() {
+        refusal.map(Refusal::told);
+    }
 }
 
 /// Why the request at hand found no place, if it is not the queue that is full.
 pub(crate) fn no_place() -> Option<Shortage> {
-    NO_PLACE.try_with(RefCell::take).ok().flatten()
+    NO_PLACE.try_with(RefCell::take).ok().flatten().map(Refusal::told)
+}
+
+/// Has `submit` ask for a further choice of a request, which may wait for a place. The shortage, if waiting for the
+/// requests that run does not end it: memory they were promised comes back, what they have written does not.
+pub(crate) fn further<T>(submit: impl FnOnce() -> T) -> (T, Option<Shortage>) {
+    NO_PLACE.sync_scope(RefCell::default(), || {
+        let submitted = submit();
+        let lasts = NO_PLACE.with(|why| why.borrow().as_ref().is_some_and(|refusal| refusal.short.lasts));
+        (submitted, if lasts { no_place() } else { None })
+    })
 }
 
 /// Runs the requests that need the engine: refuses them once the server is condemned, as the endpoints refuse
@@ -429,9 +458,10 @@ impl Memory {
         let mut promised = self.promised.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(room) = (self.room)() {
             let takes = (*promised + needs).min(room.untouched);
-            if takes > self.reserve / SMALL && takes + self.reserve > room.available {
-                self.refused.fetch_add(1, Relaxed);
-                return Err(Shortage { needs, takes, reserve: self.reserve, available: room.available });
+            let too_much = |takes: u64| takes > self.reserve / SMALL && takes + self.reserve > room.available;
+            if too_much(takes) {
+                let lasts = too_much(needs.min(room.untouched));
+                return Err(Shortage { needs, takes, reserve: self.reserve, available: room.available, lasts });
             }
         }
         *promised += needs;
@@ -483,6 +513,8 @@ pub(crate) struct Shortage {
     takes: u64,
     reserve: u64,
     available: u64,
+    /// The state of the request is too much by itself, also when no other has a promise any more.
+    lasts: bool,
 }
 
 impl std::fmt::Display for Shortage {
@@ -552,7 +584,9 @@ mod tests {
             refused.to_string(),
             "its state takes up to 1826 MiB; with it the server may grow by 1826 MiB, and 2048 MiB have to stay free, of 3072 MiB available"
         );
-        assert_eq!((m.refused(), m.promised()), (1, 0), "a refused request is promised nothing");
+        assert_eq!((m.refused(), m.promised()), (0, 0), "a refused request is promised nothing");
+        Refusal { short: refused, prompt_tokens: 131_000, memory: m.clone() }.told();
+        assert_eq!((m.refused(), m.promised()), (1, 0), "it counts when it ends the request");
         room.lock().unwrap().available = 4096 * MIB;
         assert!(m.admit(131_000, 0, 71).is_ok());
     }

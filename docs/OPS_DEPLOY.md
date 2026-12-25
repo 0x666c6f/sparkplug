@@ -318,6 +318,62 @@ somebody who sits at it: do not let one pass on `/dashboard`, `/v1/telemetry` an
 The page is off by default because nobody has measured yet what it costs beside steps on the GPU. Its thread does not
 touch the engine's, and it is the first to wait when the CPUs are busy.
 
+### One address for independent replicas
+
+For fixed clients, assigning each one a server also keeps its conversation local. For clients that share one
+address, [deploy/replicas.mjs](../deploy/replicas.mjs) is an optional loopback proxy. It runs separately with
+Node.js (tested with Node 26). It neither starts engines nor moves state between them. Keep one engine on
+each Spark. Route generation traffic through one proxy, keep the backends on a trusted network and put TLS
+and access control in front of the proxy if needed. All replicas must enforce the same authentication.
+
+Give it a trusted copy of one server's `GET /v1/models` response and the deployment manifest of **each**
+replica. Verify the binary build, tokenizer, chat template, features including serving flags and image support
+on each machine before filling in these labels. The proxy checks that the labels agree. The server cannot
+attest them over HTTP. Update the file and restart the proxy when changing deployments.
+
+```bash
+# With SPARKPLUG_API_KEY set as on the servers. Omit the curl header for a server without a key.
+curl -fsS -H "Authorization: Bearer $SPARKPLUG_API_KEY" http://first:8000/v1/models > models.json
+jq '{
+  port: 8080, models: .,
+  replicas: [
+    {url:"http://first:8000",  build:"release", tokenizer:"nano", template:"stock", features:"stock", images:false},
+    {url:"http://second:8000", build:"release", tokenizer:"nano", template:"stock", features:"stock", images:false}
+  ]
+}' models.json > replicas.json
+node deploy/replicas.mjs replicas.json
+```
+
+- Point clients at `http://localhost:8080`. The proxy forwards the four generation endpoints, Messages token
+  counting and model lookups. Probe health and metrics on the individual servers. The proxy uses its own key
+  only for model probes and forwards the caller's authentication unchanged.
+- For each generation it prefers `X-Sparkplug-Session`, then `thread-id` on Responses or
+  `x-claude-code-session-id` on Messages, then a string `prompt_cache_key`. Messages can also supply
+  `session_id` inside the JSON string `metadata.user_id`. Choose a stable **conversation** key. The proxy
+  separates model names, credentials and Claude children (`x-claude-code-agent-id`). It remembers at most
+  16,384 digests for an hour since last use. Without a key, or after expiry, the least busy eligible server
+  takes the call. Ties rotate. Always send the full history. A key gives no guarantee of a cache hit.
+- Before dispatch the proxy checks the model list (except creation times) and health over the same connection
+  it will use for the call. It skips failed, draining, incompatible, queued and fully occupied replicas and
+  counts its own outstanding requests. A failed check or detected restart invalidates old assignments. Each
+  round of probes has a one-second deadline. Moving to a different server can require a cold prefill.
+  A refusal or broken stream leaves the previous assignment in place if that server is still healthy.
+- JSON requests are buffered for routing. The default limit matches the server's 32 MiB. Set `maxBodyBytes`
+  in the configuration to match a different server limit. An oversized request gets 413. With twice the
+  limit already committed to requests or no eligible server, the proxy refuses before dispatch with 503 and
+  `Retry-After`. Replies stream as they arrive. Closing the client connection cancels the upstream call.
+- **No replay after dispatch.** Capacity can change after a check. A server refusal, including its
+  `Retry-After`, goes back to the client. A failure after submission can mean an ambiguous 502 or an
+  interrupted stream. Check the outcome before repeating a call that can trigger a tool.
+
+The fault tests and the reference test run on loopback.
+
+```bash
+node --test --test-timeout=10000 deploy/replicas.test.mjs
+cargo build --locked -p sparkplug-cli -p sparkplug-format --bin sparkplug --example loadprobe
+node deploy/replicas.reference.mjs "${CARGO_TARGET_DIR:-target}/debug"
+```
+
 ## 6. Lifecycle
 
 | event | what happens |
