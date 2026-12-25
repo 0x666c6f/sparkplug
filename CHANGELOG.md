@@ -754,6 +754,8 @@ All notable changes to this project are documented in this file. The format is b
 - `--otlp-endpoint` reads the number of refused spans from `partialSuccess` in the collector's answer. It took the
   first `rejectedSpans` anywhere in it, also one in a message or in another object, so `trace_export_spans_total`
   could be wrong.
+- `--backend shadow` reports outputs that differ beside an infinite value, compares every logit of a draft screen of several
+  rows, and leaves the state of sampled drafts (`--draft-rule residual`) as the GPU wrote it.
 
 ## [0.1.0] - 2026-12-22
 

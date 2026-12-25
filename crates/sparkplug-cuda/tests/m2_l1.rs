@@ -648,3 +648,64 @@ fn time_the_screen_at_the_draft_heads_shape() {
         }
     }
 }
+
+#[test]
+fn shadow_draft_screen_compares_only_the_logits_of_each_row() {
+    let (mut b, report) = sparkplug_cuda::shadow::ShadowBackend::new().unwrap();
+    let c = Case::new(512, 512, 2, 64, 2.0, 41);
+    let mut a = place(&mut b, &host(&c), &c);
+    a.reserved = SPK_M2_HEAD_DRAFT;
+    a.argmax_stride = 16;
+    a.argmax_out = put(&mut b, &[0xa5; 32]);
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    let stats = report.snapshot();
+    assert_eq!(stats.failed, 0, "{:?}", stats.failures);
+    let outputs = &stats.families["K13"].outputs;
+    assert_eq!(outputs["approx"].compared, 2);
+    assert_eq!(outputs["argmax"].compared, 2);
+}
+
+#[test]
+fn shadow_replays_a_draw_from_the_original_generation_even_on_redo() {
+    use sparkplug_core::sampled_drafts::{Records, GEN_BYTES, SLOT_BYTES};
+    let (mut b, report) = sparkplug_cuda::shadow::ShadowBackend::new().unwrap();
+    let c = Case::new(512, 512, 1, 64, 2.0, 41);
+    let mut a = place(&mut b, &host(&c), &c);
+    a.ctl = 0;
+    a.reserved = SPK_M2_HEAD_DRAFT;
+    a.ops |= SPK_HEAD_DRAW;
+    a.entry_rows = 1;
+    a.argmax_stride = SpkStepCtl::BYTES as u32;
+    let records = put(&mut b, &vec![0xa5; SLOT_BYTES as usize]);
+    let mut step = SpkStepCtl { draft_records: records, draft_temperature: 0.8, request_seed: 41, position: 100, ..Default::default() };
+    let ctl = put(&mut b, &step.to_bytes());
+    for gen in [0, 1] {
+        step.draft_gen = gen;
+        let old = records + gen as u64 * GEN_BYTES as u64;
+        let before = read(&mut b, old, GEN_BYTES);
+        let mut previous = None;
+        for _ in 0..2 {
+            // A redo reinstalls the step's control block, leaving the records in place.
+            b.write(ctl, &step.to_bytes()).unwrap();
+            for index in 1..=2 {
+                a.draft_index = index;
+                a.argmax_out = ctl + SpkStepCtl::window_id_offset(index as usize);
+                b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+            }
+            let after = SpkStepCtl::from_bytes(&read(&mut b, ctl, SpkStepCtl::BYTES));
+            assert_eq!(after.draft_gen, gen ^ 1);
+            assert!(read(&mut b, old, GEN_BYTES) == before);
+            let active = Records::read(Records::current(&after).unwrap(), 2, |at, bytes| b.read(at, bytes)).unwrap();
+            assert_eq!(active.position, step.position);
+            for (j, draft) in active.drafts.iter().enumerate() {
+                assert!(!draft.dist.is_empty());
+                assert_eq!(draft.token, after.window_ids[j + 1]);
+            }
+            if let Some(first) = previous.replace(active.clone()) {
+                assert_eq!(first, active);
+            }
+        }
+        step.position += 1;
+    }
+    assert_eq!(report.snapshot().failed, 0, "{:?}", report.snapshot().failures);
+}
