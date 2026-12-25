@@ -89,8 +89,12 @@ impl Page {
     /// For a server whose connections are closing: says goodbye to the viewers, and after a moment closes the
     /// connections of those who have not left. To be awaited beside the end of the server.
     pub async fn leave(&self) -> Infallible {
-        // The engine has ended, so this frame is the last one, and a `bye` comes behind it.
-        self.live.look_now();
+        // The next frame is the last one, and a `bye` comes behind it: the engine has ended, or it runs on and is not to be trusted.
+        if self.src.state.guard().health() == Health::Failed {
+            self.live.give_up();
+        } else {
+            self.live.look_now();
+        }
         tokio::time::sleep(GOODBYE).await;
         self.aside.break_off();
         std::future::pending().await

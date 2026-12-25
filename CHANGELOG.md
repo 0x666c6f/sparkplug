@@ -728,6 +728,9 @@ All notable changes to this project are documented in this file. The format is b
   read, the driver waited for memory that the file's pages held, the kernel took pages of the file just before they were
   copied, and the thread that copies also unlocked pages. `doctor` no longer calls small pages slow where the weights are copied into
   device memory.
+- The dashboard says that the server has failed when it was a self-check, or an engine that stands still, that ended
+  it. Its viewers only lost the connection, because the engine itself still said it was ready. A failure also stays on
+  the page while the server cannot be reached, and goes when a new one answers.
 
 ## [0.1.0] - 2026-12-22
 
