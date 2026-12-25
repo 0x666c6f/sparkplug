@@ -137,9 +137,8 @@ groups:
       # bytes a day are the 2 GiB of --memory-reserve in two days. An older server does not say what its graphs take.
       - alert: SparkplugMemoryGrows
         expr: |
-          sparkplug_process_memory_bytes{kind="anonymous"}
-            - min_over_time(sparkplug_process_memory_bytes{kind="anonymous"}[1d])
-            - ignoring (kind) (
+          sparkplug_process_memory_bytes{kind="anonymous"} -
+            min_over_time(sparkplug_process_memory_bytes{kind="anonymous"}[1d]) - ignoring (kind) (
               sparkplug_step_graph_host_bytes - min_over_time(sparkplug_step_graph_host_bytes[1d])
                 or ignoring (kind) 0 * sparkplug_process_memory_bytes{kind="anonymous"}
             ) > 1e9
