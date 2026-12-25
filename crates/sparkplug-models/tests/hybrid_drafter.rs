@@ -343,15 +343,6 @@ fn hd9_a_window_that_verifies_differently_the_second_time_fails_the_engine() {
     assert_eq!(r.engine.health(), Health::Failed);
 }
 
-/// Requests whose prompts share nothing, what each emits at K = 0, and both put together.
-fn conversations(n: usize, tokens: u32) -> (Vec<GenerateRequest>, Vec<Vec<TokenId>>, Vec<Vec<TokenId>>) {
-    let r = rig();
-    let requests: Vec<_> = (0..n).map(|i| fixed(&r.prompt(&format!("{i}: conversation number {i}")), tokens)).collect();
-    let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&r.run(q.clone()))).collect();
-    let whole = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
-    (requests, want, whole)
-}
-
 /// Runs `requests` side by side on an engine with both drafters; each has to emit `want`. Returns the rig
 /// and its script, from which every slot's state can be read.
 fn beside_one_another(requests: &[GenerateRequest], want: &[Vec<TokenId>], host: HostDrafterFactory, mtp: &[[Draft; 2]], o: RigOptions) -> (Rig, DraftScript) {
@@ -580,7 +571,7 @@ mod shipped {
             }
             _ => {}
         });
-        // A capacity of 16 tokens and orders no suffix of the answer reaches: MTP windows only.
+        // An order that no suffix of the answer reaches: MTP windows only.
         let lookup = LookupConfig { capacity: 64, orders: [32, 0, 0, 0], ..Default::default() };
         let host = sparkplug_spec::engine::factory(HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap());
         let r = both_rig(host, RigOptions { k_policy: KPolicy::default(), after: Some(after), ..Default::default() });

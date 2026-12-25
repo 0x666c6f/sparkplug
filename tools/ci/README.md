@@ -104,8 +104,8 @@ for the `cuda` feature are exempt from the third rule: they need the device.
 - **No test ends the process.** `std::process::exit(0)` takes the rest of the binary's tests with it, and cargo is
   content. clap's `parse_from` does that on `--help` and `--version`; `try_parse_from` returns.
 - **A Python test file has a test in it and ends in `unittest.main()`.** Without that call Python defines the tests,
-  runs none and exits with 0, so `ci.sh` fails a file that does not print `Ran N tests` and `OK`. That goes for the files
-  of the `sdk` stage too.
+  runs none and exits with 0, so `ci.sh` fails a file that does not print `Ran N tests` and `OK`. The `sdk` stage runs
+  its directory as one, and only the total is checked.
 - **A crate with opt-in features is tested twice**: with the workspace, then by itself with all its features
   but `cuda`. A file or a test that needs one of them may be left out of the first run, and is judged in the
   second. `rdma` of `sparkplug-tp` needs a C compiler and the header `<infiniband/verbs.h>`
@@ -114,8 +114,8 @@ for the `cuda` feature are exempt from the third rule: they need the device.
   `SPARKPLUG_NEMOCHONK_DIR` names the checkpoint's directory, `SPARKPLUG_TEKKEN_JSON` its `tekken.json` and
   `SPARKPLUG_W25_BIN` the 2.25-bit expert file; the others look in the Hugging Face cache. A machine without them
   passes `--no-model-files`; those tests may then skip, and are listed.
-- Twenty tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
-  run by hand ([below](#waived-tests)).
+- The tests that need what no CI machine is given are in `WAIVED` in `cpu_suite.py`. A run lists those it meets, and
+  they are run by hand ([below](#waived-tests)).
 - No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
 - The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
 - The Python tests may skip, and `ci.sh` lists what they do. In `kernels` some need nvcc, and some a recording of a step

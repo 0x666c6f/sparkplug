@@ -358,8 +358,6 @@ fn a_nan_row_alone_on_the_integer_path() {
 /// its records where it has any.
 struct Drawn {
     ctls: Vec<SpkStepCtl>,
-    /// Per entry, the two generations of its records.
-    records: Vec<Vec<u8>>,
     ids: Vec<Vec<u32>>,
     logits: Vec<Vec<f32>>,
 }
@@ -396,7 +394,7 @@ fn check_drawn<B: M2Backend>(b: &mut B, c: &Case, drafts: usize, td: f32, min_p:
         })
         .collect();
     let ctls = put(b, &before.iter().flat_map(|c| c.to_bytes()).collect::<Vec<u8>>());
-    let mut out = Drawn { ctls: vec![], records: vec![], ids: vec![], logits: vec![] };
+    let mut out = Drawn { ctls: vec![], ids: vec![], logits: vec![] };
     for j in 0..drafts {
         (a.ctl, a.entry_rows, a.argmax_stride, a.draft_index) = (0, 1, stride as u32, 1 + j as u32);
         a.argmax_out = ctls + SpkStepCtl::window_id_offset(1 + j);
@@ -454,7 +452,6 @@ fn check_drawn<B: M2Backend>(b: &mut B, c: &Case, drafts: usize, td: f32, min_p:
         }
     }
     out.ctls = (0..entries).map(|e| SpkStepCtl::from_bytes(&read(b, ctls + e as u64 * stride, stride as usize))).collect();
-    out.records = (0..entries).map(|e| read(b, records + e as u64 * SLOT_BYTES, SLOT_BYTES as usize)).collect();
     out
 }
 

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use common::*;
 use sparkplug_core::arch::{BoundArch, Drafter, HeadMode, Limits, ScratchMap, StepPart, StepShape};
 use sparkplug_core::backend::{Backend, Buf, GraphId, MemClass};
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, HeadConfig, KPolicy, Precapture, RouterConfig};
+use sparkplug_core::engine::{emitted_tokens, GenerateRequest, HeadConfig, KPolicy, Precapture, RouterConfig};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::{InterposedBackend, LaneLog};
@@ -23,10 +23,6 @@ use sparkplug_core::SamplingParams;
 use sparkplug_format::fixture::{self, parts::Parts, wide};
 use sparkplug_format::MemStore;
 use sparkplug_models::model_from_store;
-
-fn steps_of(ev: &[Event]) -> Vec<usize> {
-    ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
-}
 
 fn rig_of(precapture: Precapture, k: u8, head: HeadConfig) -> Rig {
     rig_with(RigOptions { precapture, default_k: k, head, slots: 2, ..Default::default() })
@@ -65,9 +61,9 @@ fn g1_replayed_graphs_emit_the_tokens_of_fresh_launches() {
                 let want = eager.run(req.clone());
                 let got = graphs.run(req);
                 assert_eq!(emitted_tokens(&got), emitted_tokens(&want), "K = {k}, {head:?}, prompt of {len}, request {i}");
-                assert_eq!(steps_of(&got), steps_of(&want), "K = {k}, {head:?}, prompt of {len}, request {i}");
+                assert_eq!(token_events(&got), token_events(&want), "K = {k}, {head:?}, prompt of {len}, request {i}");
                 // Every program but the first token's, which belongs to the prefill.
-                programs += steps_of(&got).len() as u64 - 1;
+                programs += token_events(&got).len() as u64 - 1;
             }
         }
         let (e, g) = (eager.engine.stats(), graphs.engine.stats());

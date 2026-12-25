@@ -22,15 +22,6 @@ use unions::*;
 /// Whatever JSON allows, but for names that are not declared.
 const CLOSED: GrammarOptions = GrammarOptions { undeclared: Undeclared::Forbidden, ..GrammarOptions::complete() };
 
-/// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn seed(of: u64) -> Rng {
-    Rng(of + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 /// The place of the `oneOf` that stays undecided, if there is one.
 fn undecided(schema: &str, options: &GrammarOptions) -> Option<String> {
     let grammar = Grammar::json_schema(schema, options).unwrap_or_else(|e| panic!("{e}: {schema}"));
@@ -320,9 +311,9 @@ fn open_union(rng: &mut Rng) -> (Schema, GrammarOptions, Arc<Grammar>) {
 
 #[test]
 fn whatever_is_taken_for_a_union_conforms_and_what_is_told_apart_can_be_ended() {
-    let mut rng = seed(41);
+    let mut rng = Rng::seed(41);
     let (mut told, mut taken, mut walks) = (0, 0, 0);
-    let count = 6000 * setting("GRAMMAR_FUZZ", 1);
+    let count = 6000 * Rng::setting("GRAMMAR_FUZZ", 1);
     for _ in 0..count {
         let (schema, options, grammar) = open_union(&mut rng);
         let start = GrammarState::new(&grammar);
@@ -389,9 +380,9 @@ fn constant_of(schemas: [&Schema; 2], name: &str) -> Option<Doc> {
 /// its constants, and no names that its branch does not have.
 #[test]
 fn whatever_a_branch_can_say_can_be_written() {
-    let mut rng = seed(43);
+    let mut rng = Rng::seed(43);
     let (mut told, mut written) = (0, 0);
-    let count = 20_000 * setting("GRAMMAR_FUZZ", 1);
+    let count = 20_000 * Rng::setting("GRAMMAR_FUZZ", 1);
     for _ in 0..count {
         let schema = union(&mut rng, 0);
         let Some(branches) = schema.get("oneOf").and_then(Schema::as_array) else { continue };

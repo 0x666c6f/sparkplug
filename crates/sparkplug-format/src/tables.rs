@@ -1,6 +1,7 @@
 //! `SectionEntry` (64 B) and `TensorDesc` (128 B) records — WEIGHT_FORMAT.md §3.2, §3.3.
 use sparkplug_core::weights::TensorDesc;
 
+use crate::header::{u32_at, u64_at};
 use crate::FormatError;
 
 /// Section kinds.
@@ -64,12 +65,6 @@ pub struct SectionEntry {
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
-}
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 impl SectionEntry {

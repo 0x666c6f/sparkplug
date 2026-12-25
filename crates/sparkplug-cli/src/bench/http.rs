@@ -397,8 +397,8 @@ impl Endpoint {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! A one-thread HTTP server for tests: each accepted connection is handed, with its request,
-    //! to a closure that writes whatever bytes the test wants on the wire.
+    //! An HTTP server for tests, with a thread for each connection: a closure gets the request and writes whatever
+    //! bytes the test wants on the wire.
     use std::io::{BufRead, BufReader, Read};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;

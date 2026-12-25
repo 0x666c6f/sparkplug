@@ -190,18 +190,8 @@ mod replayed {
 }
 
 #[cfg(not(feature = "engine"))]
-mod replayed {
-    pub fn run(_: impl Iterator<Item = String>) -> Result<(), String> {
-        Err("the engine picks the windows: run it with `--features engine`".into())
-    }
-}
+use corpus as replayed;
 
 fn main() -> ExitCode {
-    match replayed::run(std::env::args().skip(1)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
-        }
-    }
+    corpus::finish(replayed::run(std::env::args().skip(1)))
 }

@@ -1,7 +1,7 @@
 //! Helpers shared by the reference kernels.
 use std::cmp::Ordering;
 
-use crate::backend::{Dev, SpkStepCtl, SpkWeight, SPK_ROWS_COMMIT};
+use crate::backend::{Dev, SpkSlotView, SpkStepCtl, SpkWeight, SPK_ROWS_COMMIT};
 use crate::error::BackendError;
 use crate::layouts::{self, packed_int4, GroupMatrix};
 use crate::numerics::{e4m3_to_f32, f32_to_e4m3};
@@ -11,6 +11,13 @@ use super::Mem;
 
 pub fn invalid<T>(msg: impl Into<String>) -> Result<T, BackendError> {
     Err(BackendError::Invalid(msg.into()))
+}
+
+pub(super) fn slot(m: &Mem, at: Dev, what: &str) -> Result<SpkSlotView, BackendError> {
+    if at == 0 {
+        return invalid(format!("{what} needs the active-slot record"));
+    }
+    Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
 }
 
 /// A decoded dense-linear weight.

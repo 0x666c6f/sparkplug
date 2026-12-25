@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use common::rig as k0;
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
@@ -27,10 +28,6 @@ use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
 const MIXED: &[[Draft; 2]] = &[[Right, Right], [Right, Wrong], [Wrong, Right], [Right, Right], [Wrong, Wrong], [Right, Natural], [Natural, Natural]];
 const ALL_RIGHT: &[[Draft; 2]] = &[[Right, Right]];
 const ALL_WRONG: &[[Draft; 2]] = &[[Wrong, Wrong]];
-
-fn k0() -> Rig {
-    rig()
-}
 
 /// X-1 (the logic of G-X1): at temperature 0, K = 1 and K = 2 emit the tokens K = 0 emits, with
 /// the drafter's own drafts, for both recipes and prompts on either side of the checkpoint grid.
@@ -372,13 +369,6 @@ fn x12_seeded_sampling_is_the_same_at_every_k() {
     }
 }
 
-fn timings(ev: &[Event]) -> sparkplug_core::engine::Timings {
-    match ev.last() {
-        Some(Event::Finished { timings, .. }) => *timings,
-        other => panic!("{other:?}"),
-    }
-}
-
 /// X-13: two requests speculate side by side in two slots, in one program; each emits what it
 /// emits alone at K = 0, with its own drafts and windows.
 #[test]
@@ -399,7 +389,7 @@ fn x13_two_slots_speculate_side_by_side() {
     assert_eq!(emitted_tokens(&ea), ta);
     assert_eq!(emitted_tokens(&eb), tb);
     for ev in [&ea, &eb] {
-        assert_eq!((timings(ev).mode, timings(ev).max_batch), (Mode::Speculative, 2));
+        assert_eq!((timings_of(ev).mode, timings_of(ev).max_batch), (Mode::Speculative, 2));
     }
     // The second request's drafts were all right: after its first token, nine windows of three.
     assert_eq!(token_events(&eb), [vec![1], vec![3; 9]].concat());
@@ -438,7 +428,7 @@ fn x14_three_slots(reuse_draft_selection: bool) {
     let evs = [ga.collect_blocking(), gb.collect_blocking(), gc.collect_blocking()];
     for i in 0..3 {
         assert_eq!(emitted_tokens(&evs[i]), truths[i], "request {i}");
-        assert_eq!(timings(&evs[i]).max_batch, 3);
+        assert_eq!(timings_of(&evs[i]).max_batch, 3);
     }
     // Their drafts are all right: after the first token, windows of three up to the last token.
     for ev in &evs[..2] {

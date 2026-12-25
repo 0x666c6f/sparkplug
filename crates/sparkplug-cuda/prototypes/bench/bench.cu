@@ -402,21 +402,6 @@ double once(bool warm, F&& f) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-/* As time_ms, each pass after a flush: the weights and activations of a prefill's matrix come from DRAM. */
-template <class F>
-double time_cold(int passes, F&& f) {
-  std::vector<double> t;
-  for (int i = 0; i <= passes; i++) {
-    flush();
-    ok(spk_rt_sync(rt));
-    const auto t0 = std::chrono::steady_clock::now();
-    f();
-    ok(spk_rt_sync(rt));
-    if (i) t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-  }
-  return median(t);
-}
-
 #include "mxf8.cuh"
 
 /* ---- check ------------------------------------------------------------------------------------------- */

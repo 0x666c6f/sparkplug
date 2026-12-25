@@ -14,15 +14,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tagged::*;
 
-/// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn seed(of: u64) -> Rng {
-    Rng(of + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 /// Control tokens of the vocabulary that end a text.
 const TERMINATORS: [u32; 2] = [2, 9];
 /// More time than any step takes.
@@ -86,12 +77,12 @@ impl Stream {
 
 #[test]
 fn a_row_of_a_step_has_the_mask_of_a_decoder_that_went_there() {
-    let mut rng = seed(51);
+    let mut rng = Rng::seed(51);
     let index = Arc::new(VocabMaskIndex::new(&bpe::vocabulary(6000)));
     let rows = 8;
     let mut masks = StepMasks::new(&index, MAX_STREAMS, rows);
     let (mut there, mut not_there, mut whole, mut part) = (0, 0, 0, 0);
-    for _ in 0..200 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..200 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let mut streams: Vec<Stream> = (0..1 + rng.below(MAX_STREAMS)).map(|_| Stream::new(&mut rng, &index)).collect();
         // Which row of the memory a stream has does not matter, as long as it is its own.
         let mut place: Vec<usize> = (0..MAX_STREAMS).collect();
@@ -197,12 +188,12 @@ fn plainly(model: &Model, stream: &mut Stream, p: Params, most: usize) {
 
 #[test]
 fn an_engine_writes_the_same_whatever_its_windows_and_batches_are() {
-    let mut rng = seed(52);
+    let mut rng = Rng::seed(52);
     let vocab = bpe::vocabulary(3000);
     let index = Arc::new(VocabMaskIndex::new(&vocab));
     let model = Model::new(&vocab);
     let (mut ended, mut accepted, mut steps) = (0, 0, 0);
-    for _ in 0..80 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..80 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let n = 1 + rng.below(MAX_STREAMS);
         let params: Vec<Params> = (0..n)
             .map(|_| {

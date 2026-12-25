@@ -87,10 +87,6 @@ fn zero(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)
 }
 
-fn bad(m: String) -> FormatError {
-    FormatError::Checksum(m)
-}
-
 /// Deterministic sample of row indices: first, last, and a stride walk.
 fn sample_rows(n: usize, k: usize, salt: u64) -> Vec<usize> {
     let want = (4096 / k.max(1)).clamp(1, n);
@@ -292,7 +288,7 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
                 both(b.len(), || blake3_update(&mut hasher, b), sums);
             })?;
             if crc != t.crc32c {
-                return Err(bad(format!("tensor {} CRC32C", t.name)));
+                return Err(FormatError::Checksum(format!("tensor {} CRC32C", t.name)));
             }
             if let Some(what) = scan.found() {
                 return Err(FormatError::Invalid(format!("{}: {what}", t.name)));
@@ -310,12 +306,12 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
             return Err(FormatError::Invalid(format!("non-zero padding after the last tensor of section {i}")));
         }
         if *hasher.finalize().as_bytes() != s.blake3 {
-            return Err(bad(format!("section {i} ({}) BLAKE3", s.kind().map(|k| k.name()).unwrap_or("?"))));
+            return Err(FormatError::Checksum(format!("section {i} ({}) BLAKE3", s.kind().map(|k| k.name()).unwrap_or("?"))));
         }
     }
     r.zeros(prev_end, h.footer_offset - prev_end, "the padding before the footer")?;
     if !art.payload_digest_agrees() {
-        return Err(bad("payload_blake3".into()));
+        return Err(FormatError::Checksum("payload_blake3".into()));
     }
     // A tensor in any other section has a role that this version does not know: `contents` refuses the others.
     // The report names it and says that its checksum agrees.
@@ -323,7 +319,7 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
         let mut crc = 0u32;
         r.stream(t.offset, t.bytes, &mut |b| crc = crc32c_append(crc, b))?;
         if crc != t.crc32c {
-            return Err(bad(format!("tensor {} CRC32C", t.name)));
+            return Err(FormatError::Checksum(format!("tensor {} CRC32C", t.name)));
         }
     }
 

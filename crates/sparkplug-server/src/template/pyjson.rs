@@ -61,6 +61,14 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+pub(crate) fn object<const N: usize>(members: [(&str, Value); N]) -> Value {
+    Value::Object(members.into_iter().map(|(name, value)| (name.to_owned(), value)).collect())
+}
+
+pub(crate) fn string(text: &str) -> Value {
+    Value::Str(text.to_owned())
+}
+
 impl Value {
     /// Member `key` of an object; `None` for a missing key and for anything that is not an object.
     pub fn get(&self, key: &str) -> Option<&Value> {

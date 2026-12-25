@@ -10,12 +10,12 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::errors::ApiError;
-use crate::{header_name, App};
+use crate::App;
 
 /// What the page may do: run its own two scripts, use its own style sheet and talk to its own server.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; \
@@ -29,7 +29,7 @@ pub(crate) async fn confine(mut answer: Response) -> Response {
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     // A browser says where a request comes from only to a server that it trusts, at `localhost` or over TLS. Elsewhere this
     // makes it hang up on what another website has asked for.
-    headers.insert(header_name("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
+    headers.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
     answer
 }
 
@@ -52,7 +52,7 @@ fn comes_from_this_machine(req: &Request) -> bool {
 
 /// Refuses what another website had the browser send, and without a key what was sent to a foreign name.
 pub(crate) async fn keep_out_other_sites(State(App(d)): State<App>, req: Request, next: Next) -> Response {
-    let from = req.headers().get(header_name("sec-fetch-site"));
+    let from = req.headers().get(HeaderName::from_static("sec-fetch-site"));
     if from.is_some_and(|site| site == "cross-site") || !is_of_this_site(req.headers()) {
         return ApiError::cross_site().into_response();
     }

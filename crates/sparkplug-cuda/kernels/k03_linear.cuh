@@ -270,16 +270,6 @@ LinP linear_params(const SpkLinearArgs* a) {
   return p;
 }
 
-/* Rows [r, r + m) of a call's. */
-SpkLinearArgs linear_rows(const SpkLinearArgs& a, uint32_t r, uint32_t m) {
-  SpkLinearArgs q = a;
-  q.rows = m;
-  q.x = (const uint8_t*)a.x + (uint64_t)r * a.w.k * 2u;
-  q.y = (uint8_t*)a.y + (uint64_t)r * a.w.n * (a.epilogue == SPK_EPI_F32 ? 4u : 2u);
-  q.add = a.add ? (const uint8_t*)a.add + (uint64_t)r * a.w.n * 2u : nullptr;
-  return q;
-}
-
 }  // namespace
 
 /* ---- the rows of a step program over several slots (k03_batch.cu) --------------------------------- */

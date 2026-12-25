@@ -19,18 +19,13 @@ use tagged::*;
 use unions::union;
 use wide::wide;
 
-/// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
 /// The parameters of a tool for one of the forms, with their grammar.
 type Tool = (&'static Form, Schema, Arc<Grammar>, Rng);
 
 /// Random parameters of tools for each of the forms.
 fn tools(seed: u64, count: usize, parameters: impl Fn(&mut Rng) -> Schema, options: impl Fn(&mut Rng) -> GrammarOptions) -> impl Iterator<Item = Tool> {
-    let count = count * setting("GRAMMAR_FUZZ", 1);
-    let mut rng = Rng(seed + 1000 * setting("GRAMMAR_SEED", 0) as u64);
+    let count = count * Rng::setting("GRAMMAR_FUZZ", 1);
+    let mut rng = Rng::seed(seed);
     let (mut refused, mut unwritable, mut n) = (0, 0, 0);
     std::iter::from_fn(move || loop {
         let schema = parameters(&mut rng);

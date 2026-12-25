@@ -1,11 +1,12 @@
 //! Seam S3 — artifact bytes. Converter tests CV-1…CV-6 on the tiny fixture (SPEC.md §9).
+mod common;
+use common::reseal;
 use std::path::Path;
 
 use sparkplug_core::layouts::{int4_decode, mxfp4_expert_decode, mxfp8_decode, q2_decode, ExpertGeom, W25_SIGN_MASK};
 use sparkplug_core::numerics::{bf16_slice_to_f32, e2m1_to_f32, e8m0_to_f32};
 use sparkplug_core::weights::{MetaKind, Residency, TensorFormat, TensorRole, WeightStore};
 use sparkplug_core::{ArchId, RecipeId, Tokenizer};
-use sparkplug_format::checksum::{blake3, crc32c};
 use sparkplug_format::convert::safetensors::Checkpoint;
 use sparkplug_format::fixture::{self, TinyPaths};
 use sparkplug_format::formats::w25::W25File;
@@ -250,20 +251,6 @@ fn cv6_determinism_and_interrupted_write() {
     let mut o = ConvertOptions::new(&paths.checkpoint, &pb);
     (o.recipe, o.w25) = (RecipeId::W25_INT4_MXFP8, Some(paths.w25.clone()));
     assert!(convert(&o).is_err());
-}
-
-/// Re-seals a modified index region (index_blake3, header CRC, footer copy) so that a corruption
-/// reaches the rule under test instead of failing rule 1 or 2.
-fn reseal(b: &mut [u8]) {
-    let payload = u64::from_le_bytes(b[96..104].try_into().unwrap()) as usize;
-    let footer = u64::from_le_bytes(b[216..224].try_into().unwrap()) as usize;
-    let d = blake3(&b[4096..payload]);
-    b[128..160].copy_from_slice(&d);
-    let crc = crc32c(&b[..252]);
-    b[252..256].copy_from_slice(&crc.to_le_bytes());
-    b[footer + 16..footer + 20].copy_from_slice(&crc.to_le_bytes());
-    let fcrc = crc32c(&b[footer..footer + 20]);
-    b[footer + 20..footer + 24].copy_from_slice(&fcrc.to_le_bytes());
 }
 
 fn tensor_desc_offset(b: &[u8], name: &str) -> usize {

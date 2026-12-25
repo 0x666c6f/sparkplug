@@ -300,15 +300,14 @@ impl ShadowBackend {
         Ok(runs)
     }
 
-    /// Every range `call` writes, with its requirement (CUDA_KERNELS.md §6.1). `None`: the
-    /// family has no parity description yet, which is an error once its kernel exists.
-    fn outputs(&self, call: &KernelCall<'_>) -> Result<Option<Vec<Out>>, BackendError> {
+    /// Every range `call` writes, with its requirement (CUDA_KERNELS.md §6.1).
+    fn outputs(&self, call: &KernelCall<'_>) -> Result<Vec<Out>, BackendError> {
         let mut o = vec![];
         if let Some(entries) = call.split_entries()? {
             for e in &entries {
-                o.extend(self.outputs(&e.as_call())?.unwrap_or_default());
+                o.extend(self.outputs(&e.as_call())?);
             }
-            return Ok(Some(o));
+            return Ok(o);
         }
         match *call {
             KernelCall::EmbedGather(a) => {
@@ -504,7 +503,7 @@ impl ShadowBackend {
                 o.push(Out { label: "ctl", dev: a.ctl, bytes: SpkStepCtl::BYTES as u64, check: Check::Exact });
             }
         }
-        Ok(Some(o))
+        Ok(o)
     }
 
     fn compare(&self, fam: &'static str, out: &Out, got: &[u8], want: &[u8]) -> (OutStats, Option<String>) {
@@ -844,10 +843,7 @@ impl Backend for ShadowBackend {
         let outs = self.outputs(call)?;
         let read =
             |b: &ShadowBackend, outs: &[Out]| -> Result<Vec<Vec<u8>>, BackendError> { outs.iter().map(|o| b.mem().read(o.dev, o.bytes as usize)).collect() };
-        let before = match &outs {
-            Some(o) => Some(read(self, o)?),
-            None => None,
-        };
+        let before = read(self, &outs)?;
         match self.cuda.launch(call) {
             Err(BackendError::Unsupported(_)) => {
                 self.refb.launch(call)?;
@@ -857,9 +853,6 @@ impl Backend for ShadowBackend {
             other => other?,
         }
         self.cuda.sync()?;
-        let (Some(outs), Some(before)) = (outs, before) else {
-            return Err(BackendError::Invalid(format!("{fam}: the CUDA kernel exists but the shadow backend has no parity description for it")));
-        };
         let n = self.report.0.lock().unwrap().families.get(fam).map_or(0, |f| f.launches);
         if self.every > 1 && n % self.every != 0 {
             self.record(fam, false, vec![]);

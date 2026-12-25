@@ -738,10 +738,6 @@ pub(crate) fn target_line(e: &Value) -> String {
     s
 }
 
-fn dist(v: &Value) -> Option<Dist> {
-    Dist::from_json(v)
-}
-
 /// The Markdown of one decode result.
 pub fn decode_markdown(e: &Value) -> String {
     let cfg = &e["config"];
@@ -776,7 +772,7 @@ pub fn decode_markdown(e: &Value) -> String {
     let mut notes = vec![];
     for s in settings(e) {
         let sm = &s["summary"];
-        let (ttft, itl, tpot) = (dist(&sm["ttft_ms"]), dist(&sm["itl_ms"]), dist(&sm["tpot_ms"]));
+        let (ttft, itl, tpot) = (Dist::from_json(&sm["ttft_ms"]), Dist::from_json(&sm["itl_ms"]), Dist::from_json(&sm["tpot_ms"]));
         let conf = &sm["conformance"];
         let key = s["key"].as_str().unwrap_or("?");
         for n in conf["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -1137,7 +1133,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
             let di = stats::difference(&values(&ma["tok_s_incl_ttft"]), &values(&mb["tok_s_incl_ttft"]));
             let (d_rel, d_se, d_v) = diff_cells(&dd);
             let (i_rel, _, i_v) = diff_cells(&di);
-            let q = |s: &Value, k: &str, f: fn(&Dist) -> f64| num(dist(&s[k]).as_ref().map(f), 2);
+            let q = |s: &Value, k: &str, f: fn(&Dist) -> f64| num(Dist::from_json(&s[k]).as_ref().map(f), 2);
             let _ = writeln!(
                 md,
                 "| {key} | {} | {} | {d_rel} | {d_se} | {d_v} | {} | {} | {i_rel} | {i_v} | {} / {} | {} / {} | {} / {} |",

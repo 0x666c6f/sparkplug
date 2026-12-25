@@ -183,11 +183,3 @@ impl Slot {
         assert_eq!(self.checkpoints, grid, "one checkpoint per grid position, each the state of the tokens before it");
     }
 }
-
-/// The logits behind `tokens`, at least one, by their definition: of a model that has read them one
-/// by one, with no window, arena or ring.
-pub fn logits_after(tokens: &[TokenId], lean: Lean) -> [f32; V] {
-    let context = tokens.iter().enumerate().fold(0, |context, (i, &t)| mix(context, kv_row(t, i as u64)));
-    let state = tokens.iter().fold(STATE_0, |state, &t| next_state(state, t));
-    logits(mix(context, state), tokens[tokens.len() - 1], lean)
-}

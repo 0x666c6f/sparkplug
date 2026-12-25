@@ -1037,8 +1037,7 @@ def judge_all(
 # --- The report ---------------------------------------------------------------------------------
 
 
-def join(words: list[str]) -> str:
-    return suites.join(words)
+join = suites.join
 
 
 def answer(compared: dict, gates: list[kit.Gate], saved: bool, stopped: str | None) -> str:

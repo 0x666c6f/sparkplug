@@ -1,6 +1,8 @@
 //! Seam S3 — the load sequence of WEIGHT_FORMAT.md §7.4 on the CPU: what the serving path checks
 //! and what it leaves to `--verify`, the stages it times, populate, lock, payload verification,
 //! and the scaled fixture the cold-start measurements use.
+mod common;
+use common::reseal;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::backend::{Backend, Buf, BufSlice, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkDeviceInfo, StreamRead};
@@ -8,7 +10,7 @@ use sparkplug_core::error::BackendError;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorRole, WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{RecipeId, Tokenizer};
-use sparkplug_format::checksum::{blake3, crc32c};
+use sparkplug_format::checksum::crc32c;
 use sparkplug_format::fixture::{self, Scale};
 use sparkplug_format::reader::{MlockPolicy, OpenOptions, Validation, ROOM_BESIDE};
 use sparkplug_format::tables::SectionKind;
@@ -16,19 +18,6 @@ use sparkplug_format::{verify, Artifact, FormatError, MemStore, MmapStore, Resid
 
 fn tiny(dir: &Path) -> PathBuf {
     fixture::build_artifact(dir, 7, RecipeId::W25_INT4_MXFP8).unwrap().1.output
-}
-
-/// Re-seals a modified index region (index_blake3, header CRC, footer copy).
-fn reseal(b: &mut [u8]) {
-    let payload = u64::from_le_bytes(b[96..104].try_into().unwrap()) as usize;
-    let footer = u64::from_le_bytes(b[216..224].try_into().unwrap()) as usize;
-    let d = blake3(&b[4096..payload]);
-    b[128..160].copy_from_slice(&d);
-    let crc = crc32c(&b[..252]);
-    b[252..256].copy_from_slice(&crc.to_le_bytes());
-    b[footer + 16..footer + 20].copy_from_slice(&crc.to_le_bytes());
-    let fcrc = crc32c(&b[footer..footer + 20]);
-    b[footer + 20..footer + 24].copy_from_slice(&fcrc.to_le_bytes());
 }
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {

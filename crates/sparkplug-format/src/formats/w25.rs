@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use sparkplug_core::layouts::{ExpertGeom, W25_SIGN_MASK};
 use sparkplug_core::numerics::f16_to_f32;
 
+use crate::header::{u32_at, u64_at};
 use crate::FormatError;
 
 pub const MAGIC: [u8; 8] = *b"CHW25V01";
@@ -38,12 +39,6 @@ pub struct W25Entry {
     pub w2_mean_cos: f32,
 }
 
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
 fn f32_at(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }

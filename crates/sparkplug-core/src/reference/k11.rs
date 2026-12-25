@@ -1,5 +1,5 @@
 //! K11 `dsa_index`: KV-row and indexer-key append; indexer scoring and top-k (CUDA_KERNELS.md K11).
-use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, Matrix};
+use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, slot, Matrix};
 use super::Mem;
 use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_EXTEND, SPK_DSA_EXTRA, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
 use crate::error::BackendError;
@@ -37,13 +37,6 @@ pub fn decode_kv_row(row: &[u8], hd: usize) -> (Vec<f32>, Vec<f32>) {
     (k, v)
 }
 
-fn slot(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
-    if at == 0 {
-        return invalid("DSA needs the active-slot record");
-    }
-    Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
-}
-
 /// `SPK_DSA_EXTEND` for one entry: the KV row of draft pass `start_position + 1`, and the commit row's
 /// selection with the drafts' positions behind it.
 fn extend(m: &mut Mem, a: &SpkDsaIndexArgs, sv: &SpkSlotView) -> Result<(), BackendError> {
@@ -77,7 +70,7 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
 /// K11 with, for a draft tree, the window rows each row sees: bit `j` of `attend[r]` stands for the
 /// position window row `j` was appended at. Without it row `r` sees every position up to its own.
 pub(super) fn dsa_rows(m: &mut Mem, a: &SpkDsaIndexArgs, attend: Option<&[u64]>) -> Result<(), BackendError> {
-    let sv = slot(m, a.slot)?;
+    let sv = slot(m, a.slot, "DSA")?;
     if a.ops & SPK_DSA_EXTEND != 0 {
         return extend(m, a, &sv);
     }

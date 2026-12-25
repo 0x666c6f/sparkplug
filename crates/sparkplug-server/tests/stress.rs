@@ -7,7 +7,6 @@
 //! and the process around it, from the signal to the exit code, that of sparkplug-cli/tests/drain.rs.
 mod common;
 
-use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -204,18 +203,6 @@ fn unchunked(mut body: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&body[..n]);
         assert_eq!(&body[n..n + 2], b"\r\n");
         body = &body[n + 2..];
-    }
-}
-
-/// Starts all of these at once, and resolves when they are done.
-fn together<T: Send + 'static>(tasks: impl IntoIterator<Item = impl Future<Output = T> + Send + 'static>) -> impl Future<Output = Vec<T>> {
-    let running: Vec<_> = tasks.into_iter().map(tokio::spawn).collect();
-    async move {
-        let mut done = vec![];
-        for task in running {
-            done.push(task.await.unwrap());
-        }
-        done
     }
 }
 

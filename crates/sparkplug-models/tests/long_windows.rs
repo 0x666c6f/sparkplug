@@ -11,7 +11,7 @@ use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{KernelCall, EXACT_WINDOW_ROWS, SPK_STEP_ROWS};
-use sparkplug_core::engine::{emitted_tokens, EngineConfig, EngineParts, Event, GenerateRequest};
+use sparkplug_core::engine::{emitted_tokens, EngineConfig, EngineParts, GenerateRequest};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::{Engine, HostStatePool, ModelArch, PoolConfig, SamplingParams};
 use sparkplug_format::MemStore;
@@ -25,11 +25,6 @@ fn ladder(k: u8) -> Vec<Vec<Draft>> {
 
 fn windows(k: u8) -> RigOptions {
     RigOptions { window: WindowLimits::for_k(k).unwrap(), ..Default::default() }
-}
-
-/// Tokens of each program: the first token, then the steps.
-fn token_events(ev: &[Event]) -> Vec<usize> {
-    ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
 }
 
 /// Y-1: at every K up to 7, windows that commit any number of their rows emit the tokens of K = 0,

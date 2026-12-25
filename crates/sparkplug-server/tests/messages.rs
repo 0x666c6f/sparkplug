@@ -31,13 +31,6 @@ fn sent(path: &str, headers: &[(&str, &str)], body: &str) -> Request<Body> {
     request.body(Body::from(body.to_owned())).unwrap()
 }
 
-/// `fields` with more of them.
-fn with(fields: &Value, more: Value) -> Value {
-    let mut all = fields.clone();
-    all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-    all
-}
-
 /// The body of a request for an answer: the model, a budget unless `fields` have one, and `fields`.
 fn message(fields: Value) -> String {
     body(with(&json!({"max_tokens": 64}), fields))

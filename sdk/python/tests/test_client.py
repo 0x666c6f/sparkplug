@@ -38,6 +38,7 @@ from sparkplug_client import (
 )
 from sparkplug_client._core import Core
 from test_openapi import CHAT, COMPLETIONS, RESPONSES, WEATHER, body_of, fields
+from test_retries import chunk
 
 SCHEMAS = Schemas(json.loads(DESCRIPTION.read_text()))
 # The letter `a`, up to the end of the budget or the context.
@@ -47,12 +48,6 @@ LONG = {"temperature": 0, "logit_bias": {113: 100}}
 def get_weather(city: str) -> str:
     """The weather in a city."""
     return f"18 °C in {city}"
-
-
-def chunk(text: str, finish_reason: Any = None) -> Any:
-    """An event of a streamed chat."""
-    head = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "system_fingerprint": "spk-1"}
-    return {**head, "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish_reason}]}
 
 
 def without_ids(value: Any) -> Any:

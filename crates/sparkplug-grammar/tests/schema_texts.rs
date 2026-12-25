@@ -12,14 +12,6 @@ use sparkplug_grammar::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn rng(seed: u64) -> Rng {
-    Rng(seed + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 fn spelled(rng: &mut Rng, doc: &Doc) -> String {
     let mut text = vec![];
     write(rng, doc, &mut text);
@@ -192,9 +184,9 @@ fn judge(rng: &mut Rng, doc: &Doc, bad: bool, tally: &mut Tally) {
 
 #[test]
 fn a_schema_as_text_is_refused_for_a_reason_or_held_exactly() {
-    let mut maker = Maker::new(rng(71), 6);
+    let mut maker = Maker::new(Rng::seed(71), 6);
     let mut tally = Tally { compiled: 0, refused: 0, accepted: 0, rejected: 0, plain: 0 };
-    for _ in 0..2500 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..2500 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let doc = maker.document();
         let mut rng = Rng(maker.rng.next());
         judge(&mut rng, &doc, maker.bad, &mut tally);
@@ -231,9 +223,9 @@ fn odd_vocabulary(rng: &mut Rng, doc: &Doc) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_mask_under_a_schema_as_text_has_the_tokens_that_can_follow_and_no_others() {
-    let mut maker = Maker::new(rng(72), 0);
+    let mut maker = Maker::new(Rng::seed(72), 0);
     let (mut masks, mut tokens, mut ends) = (0, 0, 0);
-    for _ in 0..400 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..400 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let doc = maker.document();
         let rng = &mut Rng(maker.rng.next());
         let (text, options) = (spelled(rng, &doc), some_options(rng));

@@ -20,7 +20,7 @@ use crate::prompt::Prompt;
 use crate::response_format::{hold, is_held};
 use crate::schema::{article, conversation, unanswered, Common, Fields, NATIVE_FIELDS};
 use crate::template::is_media;
-use crate::template::pyjson::Value;
+use crate::template::pyjson::{object, string, Value};
 use crate::AppState;
 
 /// What the endpoint has besides the fields of all of them.
@@ -347,14 +347,6 @@ impl Shape for Responses {
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
     Err(ApiError::invalid_value("input", message))
-}
-
-fn object<const N: usize>(members: [(&str, Value); N]) -> Value {
-    Value::Object(members.into_iter().map(|(name, value)| (name.to_owned(), value)).collect())
-}
-
-fn string(text: &str) -> Value {
-    Value::Str(text.to_owned())
 }
 
 /// The text of a part of a content.

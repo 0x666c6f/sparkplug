@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use sparkplug_core::layouts::W25_SIGN_MASK;
-use sparkplug_core::numerics::{e4m3_to_f32, f32_to_bf16, f32_to_e4m3, f32_to_f16};
+use sparkplug_core::numerics::{e4m3_to_f32, f32_to_bf16_bytes as bf16_bytes, f32_to_e4m3, f32_to_f16};
 use sparkplug_core::weights::TensorDesc;
 use sparkplug_core::RecipeId;
 
@@ -107,10 +107,6 @@ impl Rng {
         let s: f32 = (0..4).map(|_| self.uniform()).sum();
         (s - 2.0) * 1.732_050_8
     }
-}
-
-fn bf16_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect()
 }
 
 struct Tensors {

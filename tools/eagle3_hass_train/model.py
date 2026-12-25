@@ -804,7 +804,6 @@ if HAS_TORCH:
                     qscale = compute_mxfp8_qscale_f32(arr_f32, group_size=QSCALE_GROUP_SIZE)
                     out[q_name] = ("F32", tuple(qscale.shape), qscale.astype("<f4").tobytes())
 
-            # Validate against expected_inventory before writing
             expected = {s.name: (s.dtype, s.shape) for s in expected_inventory(self.arch, include_3tap=self.use_3tap)}
             actual = {k: (v[0], v[1]) for k, v in out.items()}
             if actual != expected:

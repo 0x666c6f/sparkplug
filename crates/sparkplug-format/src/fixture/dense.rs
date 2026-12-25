@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use sparkplug_core::numerics::f32_to_bf16;
+pub(super) use sparkplug_core::numerics::f32_to_bf16_bytes as bf16_bytes;
 use sparkplug_core::RecipeId;
 
 use super::{tekken_json, Rng, D, HIDDEN, VOCAB};
@@ -152,10 +152,6 @@ pub(super) fn grid_matrix(rng: &mut Rng, n: usize, k: usize, gain: f32) -> Vec<f
 
 fn norm_weight(rng: &mut Rng, n: usize) -> Vec<f32> {
     (0..n).map(|_| sparkplug_core::numerics::round_bf16(1.0 + 0.1 * rng.normal())).collect()
-}
-
-pub(super) fn bf16_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect()
 }
 
 /// One block's weights in the artifact's convention (rotate-half q and k rows).
