@@ -353,8 +353,9 @@ fn sample_huge_pages(m: &Model) -> (u64, u64) {
 
 /// Whether the loader gets the 2 MiB pages it asks for (`MADV_HUGEPAGE`), and whether the cached
 /// artifact sits in such pages: one that was copied or read with `read()` does not until its cache is
-/// dropped once (OPS_DEPLOY.md §3). `sample` is that of [`sample_huge_pages`], with the file's path.
-fn huge_pages(machine: &Machine, sample: Option<(&Path, u64, u64)>) -> Check {
+/// dropped once (OPS_DEPLOY.md §3). `sample` is that of [`sample_huge_pages`], with the file's path. If the weights are
+/// `copied` into device memory, small pages cost a start nothing.
+fn huge_pages(machine: &Machine, sample: Option<(&Path, u64, u64)>, copied: bool) -> Check {
     const NAME: &str = "huge_pages";
     // "always [madvise] never"
     let modes = machine.read("sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
@@ -364,7 +365,7 @@ fn huge_pages(machine: &Machine, sample: Option<(&Path, u64, u64)>) -> Check {
     match sample {
         _ if !on => Check::new(NAME, Status::Warn, format!("transparent huge pages: {mode}; the weights are mapped in small pages and load slower"))
             .advise("echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"),
-        Some((path, sampled, huge)) if huge < sampled / 2 => {
+        Some((path, sampled, huge)) if huge < sampled / 2 && !copied => {
             let share = 100 * huge / sampled;
             let file = path.display();
             Check::new(NAME, Status::Warn, format!("{mode}, but {share} % of the cached weights sit in 2 MiB pages: every start is slower for it"))
@@ -671,9 +672,10 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
         checks.push(Check::new("page_cache", Status::Skipped, "there is no artifact to look at"));
     }
     let sample = seen.map(|m| (m.path.as_path(), sample_huge_pages(m)));
-    checks.push(huge_pages(machine, sample.map(|(path, (sampled, huge))| (path, sampled, huge))));
+    let in_place = m.map(|m| m.read_in_place(&a.engine));
+    checks.push(huge_pages(machine, sample.map(|(path, (sampled, huge))| (path, sampled, huge)), in_place == Some(0)));
     let on_device = m.is_none_or(|m| model::choose_backend(&a.engine, m.id) != BackendChoice::Reference);
-    checks.push(memlock(machine, a.engine.mlock, on_device, m.map(|m| m.read_in_place(&a.engine))));
+    checks.push(memlock(machine, a.engine.mlock, on_device, in_place));
     checks.push(memory(machine, a, m));
     checks.extend(ssd_cache(&a.engine, m));
     checks.extend(last);
@@ -1086,15 +1088,16 @@ mod tests {
         let machine = spark(dir.path());
         let file = Path::new("/models/m.splug");
         let set = |text: &str| std::fs::write(dir.path().join("sys/kernel/mm/transparent_hugepage/enabled"), text).unwrap();
-        assert_eq!(huge_pages(&machine, None).status, Status::Ok);
-        assert_eq!(huge_pages(&machine, Some((file, 0, 0))).status, Status::Ok, "nothing is cached");
-        assert_eq!(huge_pages(&machine, Some((file, 100, 99))).status, Status::Ok);
-        let c = huge_pages(&machine, Some((file, 100, 3)));
+        assert_eq!(huge_pages(&machine, None, false).status, Status::Ok);
+        assert_eq!(huge_pages(&machine, Some((file, 0, 0)), false).status, Status::Ok, "nothing is cached");
+        assert_eq!(huge_pages(&machine, Some((file, 100, 99)), false).status, Status::Ok);
+        assert_eq!(huge_pages(&machine, Some((file, 100, 3)), true).status, Status::Ok, "the pages are copied");
+        let c = huge_pages(&machine, Some((file, 100, 3)), false);
         assert!(c.status == Status::Warn && c.detail.contains("3 %") && advised(&c).contains("dd if=/models/m.splug"), "{c:?}");
         set("[always] madvise never\n");
-        assert_eq!(huge_pages(&machine, None).status, Status::Ok);
+        assert_eq!(huge_pages(&machine, None, false).status, Status::Ok);
         set("always madvise [never]\n");
-        let c = huge_pages(&machine, Some((file, 100, 0)));
+        let c = huge_pages(&machine, Some((file, 100, 0)), false);
         assert!(c.status == Status::Warn && advised(&c).contains("echo madvise"), "{c:?}");
 
         assert_eq!(page_cache(Some(1000), 1000).status, Status::Ok);

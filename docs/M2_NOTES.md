@@ -743,6 +743,11 @@ and 110.23, 224.06 and 290.51 on the suite's, while other workers compiled (load
 calm host makes 112.11, 283.05 and 376.49, and 116.63, 240.99 and 315.85 (eb5799b, in turn with the c1, c4 and c8 rows
 at temperature 0 above). So a busy host cost it 5–13%.
 
+**The 119.02 at c1 is a figure of its day.** Three days later the same commit made 117.85 decode tok/s on the same prompt
+(117.15 to 118.10), and the program of that day, in turn with it, 117.70 (117.35 to 117.98): 0.12 ± 0.16 % less over ten
+pairs, five with 8 slots and five with 16, with the same steps and the same drafts accepted `[MEASURED: 2026-12-25,
+prod-bench decode, artifact of 2.25 bits, K = 2, 5 warm passes a run]`. So a difference of 1 % between two days is no loss.
+
 Before batched steps, 2762403 made 105.32 ± 0.16 decode tok/s at c1, 67.31 at c4 and 67.18 at c8 on a quiet
 host (load 1–2; 103.99, 67.31 and 67.24 including TTFT). It ran one step per slot and tick, at K = 0
 above two slots.

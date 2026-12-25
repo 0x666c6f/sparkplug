@@ -302,8 +302,8 @@ fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolAr
 
 /// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
 /// is known to be good and its bytes are not on the device yet: what it starts on another thread has
-/// as long as the weights take.
-fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, checked: &mut dyn FnMut(&MmapStore, &dyn Backend) -> Result<()>) -> Result<Opened> {
+/// as long as the weights take. It returns what the start will allocate beside the weights.
+fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, checked: &mut dyn FnMut(&MmapStore, &dyn Backend) -> Result<u64>) -> Result<Opened> {
     let policy = residency_policy(e);
     let mlock = match e.mlock {
         Mlock::Auto => MlockPolicy::Auto,
@@ -337,8 +337,8 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
             }
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || Ok(ReferenceBackend::new()))?;
             e.vision.check(&prep.store, &prep.tokenizer)?;
-            checked(&prep.store, &backend)?;
-            let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            let beside = checked(&prep.store, &backend)?;
+            let (store, load) = prep.store.place_on(room_for(opts, beside), &mut backend, prep.load)?;
             e.vision.open_reference(&store, &mut backend)?;
             Ok(Opened {
                 backend: Box::new(backend),
@@ -366,8 +366,8 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
                 tracing::warn!("--on-demand-kv: this device gives no memory on demand ({why}), so the state is allocated whole");
             }
             e.vision.check(&prep.store, &prep.tokenizer)?;
-            checked(&prep.store, &backend)?;
-            let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            let beside = checked(&prep.store, &backend)?;
+            let (store, load) = prep.store.place_on(room_for(opts, beside), &mut backend, prep.load)?;
             e.vision.open_on(&store, |cfg, max_patches, read| backend.open_pictures(cfg, max_patches, read))?;
             let handle = p.profile.then(|| backend.profile());
             let tier_reason = if policy == ResidencyPolicy::Auto { "auto: device memory streams fastest on this device" } else { "requested" };
@@ -399,8 +399,8 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
             }
             let (made, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::shadow::ShadowBackend::new().map_err(no_device))?;
             let (mut backend, handle) = made;
-            checked(&prep.store, &backend)?;
-            let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
+            let beside = checked(&prep.store, &backend)?;
+            let (store, load) = prep.store.place_on(room_for(opts, beside), &mut backend, prep.load)?;
             Ok(Opened {
                 backend: Box::new(backend),
                 store,
@@ -416,6 +416,12 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
         #[cfg(not(feature = "cuda"))]
         BackendChoice::Shadow => Err(Fail::new(DEVICE_UNSUPPORTED, "--backend shadow needs a build with --features cuda")),
     }
+}
+
+/// The loader's options, with room for what a start allocates after the weights: `beside` bytes, and what the driver,
+/// the kernels and the program itself take.
+fn room_for(opts: OpenOptions, beside: u64) -> OpenOptions {
+    OpenOptions { beside: opts.beside.max(beside.saturating_add(4 << 30)), ..opts }
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -457,9 +463,10 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let mut checked = |store: &MmapStore, backend: &dyn Backend| {
         let needed = plan_for(store, backend, e, p)?;
         fits(&needed.0)?;
+        let beside = needed.0.committed().saturating_sub(needed.0.weights);
         plan = Some(needed);
         ssd = wire::cache::open_ssd(e, store, backend.caps(), &router)?;
-        Ok(())
+        Ok(beside)
     };
     let Opened { backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
     let mut backend = wrap(backend, &store)?;
@@ -737,6 +744,13 @@ mod tests {
             Command::Run(a) => a.engine,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The loader leaves room for what the plan takes beside the weights, and never less than it does by itself.
+    #[test]
+    fn the_loader_leaves_room_for_the_rest_of_the_plan() {
+        let room = |gib: u64| room_for(OpenOptions::default(), gib << 30).beside >> 30;
+        assert_eq!([0, 12, 13, 24].map(room), [16, 16, 17, 28]);
     }
 
     /// Only what the file holds makes it an invalid artifact. One that cannot be read is said to be that.

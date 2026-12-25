@@ -716,6 +716,11 @@ All notable changes to this project are documented in this file. The format is b
 - With `--on-demand-kv` and `--ssd-cache` together, one request that got 429 `memory_full` because its cached prefix found no
   memory stopped all saving to the SSD until the restart, without a word in the log. It was taken for a fault of the device.
   Now only a call that the device fails stops the saving.
+- A server with the 54 GB artifact of the 4-bit experts that is started again takes 6.0 s and not 14.5 (medians of six starts
+  each, with 30 GB of another file in the page cache). The GPU faulted on each small page of the file that the CPU had not
+  read, the driver waited for memory that the file's pages held, the kernel took pages of the file just before they were
+  copied, and the thread that copies also unlocked pages. `doctor` no longer calls small pages slow where the weights are copied into
+  device memory.
 
 ## [0.1.0] - 2026-12-22
 

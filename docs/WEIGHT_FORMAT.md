@@ -1215,12 +1215,16 @@ cold-start win.
    whether ext4 on this kernel (7.0.0-1027-nvidia) maps *this* file with 2 MiB entries was `[UNVERIFIED]` when this
    was written (it does, §7.6) and is reported at start-up from `/proc/self/smaps` (`FilePmdMapped`).
 5. Populate page tables: `madvise(MADV_POPULATE_READ)` from at most 8 threads, which take the sections in chunks of
-   64 MiB from one queue. Unlike `MAP_POPULATE` it reports errors and can run in parallel. What is copied into device
+   64 MiB from one queue. Unlike `MAP_POPULATE` it reports errors and can run in parallel. The thread then reads a byte
+   of each page: only that marks it as accessed (§7.6, "Small folios"). What is copied into device
    memory (tier C) is read in beside its copy, never more than 2 GiB ahead of it (`OpenOptions::populate_ahead`; §7.6).
-   Where the machine has no room for the file, its copy and 16 GiB more (`MemAvailable`; `ROOM_BESIDE`), these pages are
-   locked until they are copied (`mlock2`, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it), and the sections copied
-   first are given back, as much as is missing. Otherwise the kernel takes the pages that were used longest ago: of a
-   file that an earlier start has read, those that are copied next.
+   Where the machine has no room for the file, its copy and what the start allocates after them (`MemAvailable`;
+   `OpenOptions::beside`: 16 GiB, or the state, the caches and the scratch memory of the plan and 4 GiB more), these pages
+   are locked until they are copied (`mlock2`, unless `--mlock off` or `RLIMIT_MEMLOCK` forbids it), and a section that was
+   copied is given back while less is *free* than the start has yet to allocate, by blocks of 64 KiB and more
+   (`/proc/buddyinfo`), but of all sections no more than is missing and half of what is allocated after them. Otherwise the kernel takes the pages that were used longest ago: of a file that an earlier start has
+   read, those that are copied next. And the driver, which has no use for single pages, waits while the kernel makes blocks
+   out of the pages of files (§7.6).
 6. Register the payload, one range up to the end of the last section served:
    `spk_rt_register(rt, host_ptr, bytes, SPK_REG_MAPPED | SPK_REG_READ_ONLY, &dev_ptr)`. A device pointer that differs
    from the host pointer fails the load (exit 4). Tiers B and C allocate and copy instead (§7.3).
@@ -1307,8 +1311,54 @@ changes in this section:
   folios 1 ms each `[MEASURED-CPU]`.
 - **Huge pages (§7.4 step 4)**: ext4 on this kernel does map the file with 2 MiB entries when it was
   read in through the `MADV_HUGEPAGE` mapping (31.70 GB of `FilePmdMapped`); a file read or written
-  through `read()`/`write()` sits in small folios and loads several times slower until its cache is
-  dropped once.
+  through `read()`/`write()` sits in small folios. So does much of one that was read in while memory was short: of the
+  50.6 GiB of an `mxfp4` artifact 0.2 to 46 GiB were in 2 MiB pages, from start to start `[MEASURED]`.
+- **Small folios are slow only until the CPU has read them.** A page that is populated with its neighbours is in the page
+  table and not marked as accessed: of 64 MiB, mapped by touching every 16th page, `smaps` calls 4 MiB `Referenced`
+  `[MEASURED-CPU]`. The GPU goes by the same page table and faults on each of the others. One byte read of every page
+  ends that. 6 GiB of an artifact in folios of 4 KiB, twice each `[MEASURED]`:
+
+  | Before the kernel reads them | The CPU's part | The kernel |
+  |---|---:|---:|
+  | `MADV_POPULATE_READ`, as up to 0.1.0 | 0.16–0.17 s | 0.48–0.49 s, 13 GB/s |
+  | that, then a byte of every page | 0.15–0.16 s | 0.06 s, 100 GB/s |
+  | the same with `mlock2`, and `munlock` after it | 0.25–0.26 s, then 0.20–0.21 s | 0.06 s, 100 GB/s |
+  | the file in 2 MiB folios, for comparison | 0.02–0.03 s | 0.06–0.08 s, 83–102 GB/s |
+
+  The time to unlock is 30 ms a GiB, 1.6 s of an `mxfp4` artifact `[ESTIMATE: from the 6 GiB]`. A thread of its own does
+  that since.
+- **Starts of the 54 GB artifact, one after the other**, with the loader before the last three changes and as built: a
+  byte of every page, room by what is free (§7.4 step 5), unlocking on a thread of its own. The page cache begins with
+  the 30 GB of another artifact and nothing of this one, and 112 to 114 GiB are available. `exec` to the first 200
+  from `/healthz`, two rounds in opposite order `[MEASURED: 2026-12-25]`:
+
+  | `serve` | Before | As built | Faster in |
+  |---|---:|---:|---:|
+  | default flags, first start | 16.0, 15.2 s | 14.4, 13.9 s | 2 of 2 pairs |
+  | the three after it, median | 14.5 s (7.9–16.6) | 6.0 s (5.6–7.0) | 6 of 6 |
+  | `--max-context 524288`, first start | 16.1, 15.1 s | 15.1, 15.0 s | 2 of 2 |
+  | the two after it | 15.3, 15.3, 15.1, 11.4 s | 12.5, 12.3, 12.6, 12.9 s | 3 of 4 |
+  | `--max-concurrency 16 --mtp-k 2`, first start | 15.6, 14.8 s | 14.7, 14.3 s | 2 of 2 |
+  | the two after it | 14.9, 15.9, 16.7, 9.1 s | 9.2, 7.1, 9.1, 7.1 s | 4 of 4 |
+
+  `sparkplug bench --suite cold-start` starts the program as built six times in a row: 5.8 s, the median of the last five
+  (5.6 to 7.1), and 11.7 s with nothing of the file in memory.
+
+  Before, the kernel took pages of the file just before they were copied: four of the six later starts read 44 to 54 GB
+  from the drive although 79 to 88 % of the file was in memory. Whether it does that depends on little: with 3 GiB more
+  available the same starts took 6.1 to 8.5 s.
+
+  **How much to give back** decides about the next start. Without the limit in §7.4 the loader never made the kernel
+  take the other file's pages: 7 to 21 % of the artifact stayed, and every start took 9.4 to 11.8 s. When it gives
+  back only what is missing, the driver has to wait again: 5.9 to 16.5 s in nine starts. As built 67 to 75 % stay.
+
+  Without the wait for the drive a start with default flags takes 4.1 s, where it took 5.7: 0.2 s for the context,
+  1.9 s in `cudaMalloc`, 0.6 s for the copies, 0.3 s to check them, 0.4 s for the state, and 0.7 s for the scratch memory
+  and the experts' W2, which is put into the order its kernels read (medians). **So 3 s are out of reach for this
+  file**: a cold drive alone needs 7 to 10 s for it, and a warm start has 4 s of work that is not reading, half of it
+  calls to the driver for memory. It does not stay in memory as a whole either, because the weights, the state and the
+  file do not fit beside each other. The artifact of 2.25 bits, which has room beside its copy, starts as before: 2.4
+  to 2.8 s with all of the file in memory, 2.50 s in that suite, which passes gate G-C3 with it.
 - **Budget (§7.5)**, measured and re-planned: context creation and probe 0.29 s (budget 0.60 s);
   weights 1.35–1.45 s for tier C (budget 1.20 s; `cudaMalloc` alone is 1.0–1.1 s and does not
   parallelise); state pool 0.07 s; tokenizer and engine 0.10 s; no graphs yet. `ready in 1.80–1.91 s`
@@ -1433,6 +1483,15 @@ changes in this section:
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.
+
+**What a conversion takes.** The released checkpoint (63.3 GB in 4 shards) became an `mxfp4` artifact in 85.0 s, step 5
+included, with 9.8 GiB of its own memory at most. It reads the checkpoint twice, 121 GB from the drive in this run.
+The artifact went to a file system in memory: to a drive that also has to write 54.3 GB it takes longer
+`[MEASURED-CPU: DGX Spark, sparkplug convert --from-safetensors DIR --shortlist FILE -o OUT, one run]`.
+
+**Two conversions of the same sources** differ in 114 bytes at most without `--reproducible`: the UUID and the time of the
+header, the converter's commit in `META_PROVENANCE`, and the checksums that cover those three. The payload is the same byte
+for byte `[MEASURED-CPU: the artifact of this run against one that an older build had made of the same files]`.
 
 ### 8.3 Determinism
 

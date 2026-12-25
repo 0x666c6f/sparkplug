@@ -476,14 +476,16 @@ fn what_is_about_to_be_copied_is_locked_until_it_is() {
     }
 }
 
-/// Where memory has no room for the file beside its copy, the loader gives back what it has copied, and no more than is
-/// missing. The kernel would take the pages that were used longest ago, and those are copied next.
+/// Where memory has no room for the file beside its copy, the loader gives back what it has copied until as much is free as the
+/// start has yet to allocate, and no more. Else the driver has to wait until the kernel has made blocks it can use out of the
+/// pages of files, and the kernel takes those that were used longest ago, which are copied next.
 #[test]
 fn what_was_copied_makes_room_for_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let path = with_holes(dir.path());
-    let load = |available: u64, drop_page_cache: bool| {
-        let opts = OpenOptions { residency: ResidencyPolicy::Device, available: Some(available), drop_page_cache, ..OpenOptions::default() };
+    let load = |available: u64, free: u64, beside: u64, drop_page_cache: bool| {
+        let opts =
+            OpenOptions { residency: ResidencyPolicy::Device, available: Some(available), free: Some(free), beside, drop_page_cache, ..OpenOptions::default() };
         let (store, rep) = MmapStore::open_on(&path, opts, &mut FlakyDevice::new(0)).unwrap();
         let base = store.bytes().as_ptr() as u64;
         let sections = store.artifact().sections.iter().filter(|s| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta()));
@@ -492,17 +494,37 @@ fn what_was_copied_makes_room_for_the_rest() {
     };
     // The kernel gives a piece of 2 MiB back as a whole or not at all, so only the two sections of 70 MiB say something.
     let large = |bytes: u64| bytes > 64 << 20;
-    let (all, bytes) = load(u64::MAX, false);
-    assert_eq!(all.iter().filter(|s| large(s.0)).count(), 2);
-    let small: u64 = all.iter().take_while(|s| !large(s.0)).map(|s| s.0).sum();
-    for (missing, drop_page_cache) in [(0, false), (small, false), (small + 1, false), (bytes, false), (0, true)] {
-        let (there, _) = load(2 * bytes + ROOM_BESIDE - missing, drop_page_cache);
-        let mut to_go = if drop_page_cache { bytes } else { missing };
-        for (k, &(bytes, (pages, of))) in there.iter().enumerate() {
-            let as_it_should = if to_go > 0 { pages < of / 10 } else { pages == of };
-            assert!(as_it_should || !large(bytes), "{missing} bytes are missing, {to_go} of them before section {k}: {pages} of its {of} pages are there");
-            to_go = to_go.saturating_sub(bytes);
+    let (all, bytes) = load(u64::MAX, 0, ROOM_BESIDE, false);
+    let at: Vec<usize> = (0..all.len()).filter(|&k| large(all[k].0)).collect();
+    assert_eq!(at.len(), 2);
+    let after = |k: usize| all[k + 1..].iter().map(|s| s.0).sum::<u64>();
+    for beside in [ROOM_BESIDE, 3 << 30] {
+        let enough = 2 * bytes + beside;
+        for (available, free, drop_page_cache, gone) in [
+            (enough, 0, false, [false, false]),
+            (enough - 1, u64::MAX, false, [false, false]),
+            (enough - 1, after(at[0]) + beside, false, [false, false]),
+            (enough - 1, after(at[0]) + beside - 1, false, [true, false]),
+            (enough - 1, after(at[1]) + beside - 1, false, [true, true]),
+            (enough - 1, 0, false, [true, true]),
+            (enough, u64::MAX, true, [true, true]),
+        ] {
+            let (there, _) = load(available, free, beside, drop_page_cache);
+            for (&k, gone) in at.iter().zip(gone) {
+                let (pages, of) = there[k].1;
+                let as_it_should = if gone { pages < of / 10 } else { pages == of };
+                assert!(as_it_should, "{available} bytes available, {free} free, {beside} beside, section {k}: {pages} of its {of} pages are there");
+            }
         }
+    }
+    // Not much more than is missing, or the next start has to read it all from the drive again: what is missing, and half of
+    // what the start has yet to allocate.
+    let until = |k: usize| all[..k].iter().map(|s| s.0).sum::<u64>();
+    for (may_go, gone) in [(until(at[0]), [false, false]), (until(at[0]) + 1, [true, false]), (until(at[1]), [true, false]), (until(at[1]) + 1, [true, true])] {
+        let (beside, missing) = (2, may_go - 1);
+        let (there, _) = load(2 * bytes + beside - missing, 0, beside, false);
+        let left: Vec<bool> = at.iter().map(|&k| there[k].1 .0 == there[k].1 .1).collect();
+        assert_eq!(left, gone.map(|gone| !gone), "{may_go} bytes may go");
     }
 }
 

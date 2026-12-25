@@ -75,10 +75,11 @@ install -d -o sparkplug -g sparkplug -m 0750               /var/lib/sparkplug
 install -o sparkplug -g sparkplug -m 0640 nemochonk-nano.splug /var/lib/sparkplug/nemochonk-nano.splug
 ```
 
-**Then drop the new copy from the page cache, once.** A file that was written or read with
-`write()`/`read()`, as `install` and `cp` do, sits in small page-cache folios. It loads several
-times slower than one the loader read in through its `MADV_HUGEPAGE` mapping, which sits in 2 MiB
-folios:
+**With another residency than `device`, drop the new copy from the page cache, once.** A file that was written or read
+with `write()`/`read()`, as `install` and `cp` do, sits in small page-cache folios. In tier `device`, the default on the
+GPU, that no longer matters: the copies of the 54 GB artifact took 0.6 s with 5.5 GiB of it in 2 MiB pages, and 0.6 to
+0.8 s with 28 to 39 GiB `[MEASURED]`. The other tiers load such a file several times slower than one
+the loader read in through its `MADV_HUGEPAGE` mapping, which sits in 2 MiB folios:
 
 | tier | small folios | 2 MiB folios |
 |---|---:|---:|
@@ -412,8 +413,9 @@ From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
   with `an illegal memory access` and Xid 109 in the kernel log (WEIGHT_FORMAT.md §7.6).
 - **Page cache.** The cold-start gate (< 3 s, SPEC G-C3) is defined with an artifact of recipe
   `w25-int4-mxfp8` in the page cache. No start with the default recipe, whose file is 1.7
-  times as large, has met it. Large file copies, other big models and `drop_caches` evict it. The next start then reads
-  from disk.
+  times as large, has met it, and none will on this machine: about 4.1 s of such a start are not reading. Expect 6 to 7 s
+  when the server ran before and 12 to 15 s with nothing of the file in memory (WEIGHT_FORMAT.md §7.6). Large file copies, other big
+  models and `drop_caches` evict it. The next start then reads from disk.
 - **Transparent huge pages.** The loader's mapping asks for huge pages (`MADV_HUGEPAGE`), which
   needs THP mode `madvise` or `always`. Check with `cat /sys/kernel/mm/transparent_hugepage/enabled`.
   Spark A runs `madvise` `[MEASURED: SPEC.md §3]`.
@@ -517,7 +519,7 @@ install -m 0755 target/release/sparkplug /opt/sparkplug/bin/sparkplug
 systemctl restart sparkplug
 ```
 
-**New artifact.** Install it under a new name, drop its page cache (§3), point `SPARKPLUG_MODEL` at
+**New artifact.** Install it under a new name (§3), point `SPARKPLUG_MODEL` at
 it and restart. `artifact_uuid` in `/v1/models` confirms which one is served. Keep the old artifact
 until the new one has passed its gates.
 
@@ -541,7 +543,7 @@ usual way.
 | CUDA works from a shell, not under systemd | run it as the service user: `sudo -u sparkplug /opt/sparkplug/bin/sparkplug serve /var/lib/sparkplug/nemochonk-nano.splug --port 8001`. If that works, the sandbox is the cause: turn its options off one at a time in a drop-in (`NoNewPrivileges=no`, `ProtectKernelTunables=no`, …) |
 | `/dev/nvidia-uvm` is missing | the unit's `ExecStartPre` runs `nvidia-modprobe -u -c=0`; check that `/usr/bin/nvidia-modprobe` exists |
 | mlock warnings | `LimitMEMLOCK=infinity` must be in effect: `systemctl show sparkplug -p LimitMEMLOCK` |
-| slow starts after copying the artifact | the copy left small folios: drop its page cache once (§3) |
+| slow starts after copying the artifact, with another residency than `device` | the copy left small folios: drop its page cache once (§3) |
 | `/healthz` says `draining` | a stop or restart is in progress |
 | conversations start over after a restart | the log says what the stop did not save and why; `SparkplugSsdCacheNotSaving`: is there room on the drive and in the budget (§6, "a full drive")? |
 | prod-bench: *not comparable* | the report's protocol notes: an early EOS, or a prompt-token count that isn't 5,633 |
@@ -593,5 +595,13 @@ and none of 190,642 invariants broken. All 13 self-checks passed. The server's a
 in the first half: over the second it was 32 MiB less. A full disk cost nobody an answer. After the restart and after the
 kill the four conversations that had an answer got the same again, and all eight had their prompts from the SSD but for the
 last token. In a run of 24 s with `--disk`, on a file system of 20 GiB, the server refused six saves while that was full to
-the last byte, answered all the same, and had saved everything 30 s after there was room. **The 30 minutes on a device,
-which gate G-S1 asks for, are still to be done**, and with them the only word on speed.
+the last byte, answered all the same, and had saved everything 30 s after there was room. **This script's 30 minutes on
+a device are still to be done.**
+
+**What the clients alone gave in 30 minutes on a device** `[MEASURED: 2026-12-25, sparkplug bench --suite soak --duration 1800
+--gate, recipe mxfp4, default flags; other programs compiled from minute 6 to 14]`: no error in 19,446 requests with 224,123 tokens,
+none of 568,687 invariants broken, and none of 18,646 repeated answers different. Anonymous memory grew by 129 MiB, 119 of them for
+step graphs (§7), and by 38 MiB over the second half. **Gate G-S1 failed all the same, on its clause on speed**: the last five minutes
+had 130.9 tok/s and the first 119.1, 9.9 % more. The engine did not become faster: it made 24.3 steps a second at first and 24.2 at
+last. The clients ask as fast as they are answered, so no two windows hold the same work, and from the third on they went from 125.6
+to 130.9 tok/s. A limit of 2 % does not tell a slower engine from other work.
