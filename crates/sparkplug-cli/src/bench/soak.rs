@@ -1037,6 +1037,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration, room: &mut Room) ->
         queue_capacity: QUEUE_CAPACITY,
         max_prefill_rows: 8192,
         interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
+        layered_prefill_rows: 0,
         k_policy: KPolicyArg::Fixed,
         profile: false,
         verify_payload: false,

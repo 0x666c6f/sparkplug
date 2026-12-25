@@ -10,6 +10,7 @@ use common::*;
 use sparkplug_core::backend::{KernelCall, SPK_DSA_APPEND, SPK_EXPERT_PREFILL};
 use sparkplug_core::engine::{emitted_tokens, GenerateRequest};
 use sparkplug_core::ids::{RecipeId, TokenId};
+use sparkplug_core::state::KvPoolConfig;
 use sparkplug_core::weights::TensorFormat;
 use sparkplug_core::StatePool;
 use sparkplug_format::fixture::{self, dense::Variant, parts::Parts, wide};
@@ -139,6 +140,80 @@ fn compare_hybrid(artifact: Option<Vec<u8>>, ks: [u8; 4], mtp: &[u32]) {
     assert_eq!(rows("experts"), [284]);
     assert_eq!(rows("kv"), [72, 65, 67, 80]);
     assert_eq!(rows("mtp"), mtp);
+}
+
+/// A pass that is cut between the blocks, with a step of three streams after each part, leaves what a whole one leaves:
+/// the rows and keys of every KV layer, the state at each checkpoint, and the tokens. The steps write over the first
+/// rows of what the blocks hand on, of the update that waits for the next block, and of the drafter's taps.
+#[test]
+fn a_pass_in_parts_leaves_the_bits_of_a_whole_one() {
+    let three_taps = || {
+        let graft = Parts::of(&six_blocks(RecipeId::W25_INT4_MXFP8)).unwrap().with_three_taps(TensorFormat::Int4G32T16, [0, 2, 5]);
+        graft.seal().unwrap()
+    };
+    let pool = Some(KvPoolConfig { quantum: 1, ..KvPoolConfig::of(20 * KvPoolConfig::PAGE) });
+    for (artifact, k, kv_pool) in [
+        (six_blocks(RecipeId::W25_INT4_MXFP8), 2, None),
+        (six_blocks(RecipeId::MXFP4), 0, None),
+        (six_blocks(RecipeId::MXFP4), 2, pool),
+        (three_taps(), 2, None),
+    ] {
+        let options = || RigOptions { artifact: Some(artifact.clone()), default_k: k, ..Default::default() };
+        let on = Arc::new(AtomicBool::new(true));
+        let script = DraftScript::default();
+        let mut watch = script.hook();
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let log = launches.clone();
+        let after = Box::new(move |call: &KernelCall<'_>, backend: &mut dyn sparkplug_core::backend::Backend| {
+            watch(call, backend);
+            match call {
+                KernelCall::EmbedGather(a) if a.ids == 0 => log.lock().unwrap().push(("step", a.rows)),
+                KernelCall::GdpPrefill(a) => log.lock().unwrap().push(("gdp", a.rows)),
+                _ => {}
+            }
+        });
+        let r = rig_with(RigOptions {
+            slots: 5,
+            interleaved_prefill_rows: Some(32),
+            layered_prefill_rows: 512,
+            pause_on: Some(armed(&on, decode_start())),
+            after: Some(after),
+            kv_pool,
+            ..options()
+        });
+        // One token each: they decode from the first round on.
+        let streams: Vec<_> = [3, 5, 7].map(|t| fixed(&[t], 24)).into();
+        let mut running = vec![r.engine.submit(streams[0].clone()).unwrap()];
+        r.gate.wait_paused();
+        let prompts: Vec<_> = [73, 130].into_iter().enumerate().map(|(i, n)| fixed(&prompt(i, n), 4)).collect();
+        running.extend(streams[1..].iter().chain(&prompts).map(|q| r.engine.submit(q.clone()).unwrap()));
+        on.store(false, Ordering::SeqCst);
+        r.gate.release();
+        let got: Vec<_> = running.into_iter().map(|g| emitted_tokens(&g.collect_blocking())).collect();
+        for (q, got) in streams.iter().chain(&prompts).zip(&got) {
+            let (single, own) = scripted_rig(k, options());
+            assert_eq!(*got, emitted_tokens(&single.run(q.clone())), "K = {k}");
+            if q.prompt.len() == 1 {
+                continue;
+            }
+            let slot = (0..5).find(|&s| r.pool.history(s).starts_with(&q.prompt)).unwrap();
+            let end = q.prompt.len() as u64 - 1;
+            for layer in 0..2 + usize::from(k > 0) {
+                assert_eq!(r.kv(&script.view_of(slot), layer, end), single.kv(&own.view_of(0), layer, end), "K = {k}, layer {layer}");
+            }
+            for at in [64, end] {
+                let (_, _, addr) = r.pool.checkpoints(slot).into_iter().find(|c| c.0 == at).unwrap();
+                assert_eq!(r.backend.read_bytes(addr, r.recurrent_bytes as usize), checkpoint_bytes(&single, at), "K = {k}, state at {at}");
+            }
+        }
+        // One pass over both prompts; its four mixers with a state, a launch for each prompt, have steps between them.
+        assert_eq!(r.engine.stats().prefill_passes, 1);
+        let launches = launches.lock().unwrap();
+        let mixers: Vec<_> = (0..launches.len()).filter(|&i| launches[i].0 == "gdp").collect();
+        assert_eq!((mixers.len(), mixers.iter().map(|&i| launches[i].1).sum::<u32>()), (8, 4 * 201));
+        let between = launches[mixers[0]..mixers[7]].iter().filter(|l| l.0 == "step").count();
+        assert!(between >= 3, "{between} steps between the first and the last: {launches:?}");
+    }
 }
 
 #[test]

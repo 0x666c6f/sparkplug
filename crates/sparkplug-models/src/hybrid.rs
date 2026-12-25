@@ -12,6 +12,7 @@
 //! (`SPK_MAX_ENTRIES`).
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -435,6 +436,11 @@ const SCORE_ROWS: u32 = 256;
 const PART_ROWS: u32 = WindowLimits::MAX_ROWS;
 /// Rows per entry of `mtp_row`.
 const MTP_ROWS: u32 = 5;
+
+/// What a cut between two blocks of a prefill pass has to keep of each row that a step program overwrites, in rows of
+/// `d_model`: the three residual streams, the update that the next block adds to them, and the three taps of a drafter
+/// that has them. It lies in `fin`, behind the rows of a step: nothing else is there before the pass has its readout.
+const KEPT_ROWS: u32 = 7;
 const BF16: u64 = 2;
 const F32: u64 = 4;
 
@@ -1439,6 +1445,12 @@ impl BoundHybrid {
 
     /// The trunk over `pass.rows()` rows, ending with the final readout in `fin`.
     fn trunk(&self, pass: Pass, track_mtp: bool, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        self.embed(pass, sink)?;
+        self.run_blocks(pass, 0..self.blocks.len(), track_mtp, sink)
+    }
+
+    /// The input of the trunk: the embeddings of the rows of `pass` in `streams`.
+    fn embed(&self, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let rows = pass.rows();
         if rows > b.pass_rows {
@@ -1462,9 +1474,19 @@ impl BoundHybrid {
                 self.picture_rows(sink, prefill.pictures().counting, p, (b.streams + bf16_rows(3 * p.first, dm.d_model), 0))?;
             }
         }
-        let mut pending: Option<Update> = None;
+        Ok(())
+    }
+
+    /// The blocks `run` of the trunk, and the readout behind the last one. `streams` and `upd` are as the block
+    /// before them left them.
+    fn run_blocks(&self, pass: Pass, run: Range<usize>, track_mtp: bool, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+        let rows = pass.rows();
+        // The update that the block before left. (Only a step forks, and only a prefill pass begins behind a block.)
+        let left = |blk: &BoundBlock| Update::Whole(blk.ffn_rn.map_or(blk.mixer_gains, |(_, g)| g));
+        let mut pending: Option<Update> = run.start.checked_sub(1).map(|before| left(&self.blocks[before]));
         let fusion = self.mtp.as_ref().filter(|_| track_mtp).and_then(|m| m.fusion.as_ref());
-        for (index, blk) in self.blocks.iter().enumerate() {
+        for (index, blk) in self.blocks.iter().enumerate().take(run.end).skip(run.start) {
             let shortcut = match &blk.ffn {
                 FfnW::Moe(m) => Some((m.shortcut_read, m.shortcut_norm, b.xb)),
                 _ => None,
@@ -1512,7 +1534,47 @@ impl BoundHybrid {
             }
             pending = Some(Update::Whole(g));
         }
+        if run.end < self.blocks.len() {
+            return Ok(());
+        }
         self.resid(sink, rows, pending, (self.readout, self.final_norm, b.fin), None)
+    }
+
+    /// The blocks before cut `cut` of `of` in a prefill pass, so that the parts take about the same time.
+    fn blocks_before(&self, pass: PrefillPass<'_>, cut: u32, of: u32) -> usize {
+        // Tenths of the time that a mixer or an FFN takes a row of the served model, in proportion to each other
+        // (kernel times of 8,191 rows). K11 scans the keys of all positions before a row: as much again for every
+        // 32,768 of them.
+        let behind = pass.prompts().iter().map(|p| p.len as u64 * (p.start + p.len as u64 / 2)).sum::<u64>() / pass.rows() as u64;
+        let time = |blk: &BoundBlock| {
+            let mixer = if matches!(blk.mixer, MixerW::Dsa { .. }) { 40 + behind * 40 / 32_768 } else { 22 };
+            mixer + [0, 17, 30][matches!(blk.ffn, FfnW::Dense { .. }) as usize + 2 * matches!(blk.ffn, FfnW::Moe(_)) as usize]
+        };
+        let whole: u64 = self.blocks.iter().map(time).sum();
+        let (mut sum, mut n) = (0, 0);
+        // A block belongs to the part that has the middle of it. Every part has one.
+        while n < self.blocks.len() && (2 * sum + time(&self.blocks[n])) * (of as u64) < 2 * whole * cut as u64 {
+            sum += time(&self.blocks[n]);
+            n += 1;
+        }
+        n.max(cut as usize).min(self.blocks.len().saturating_sub((of - cut) as usize))
+    }
+
+    /// Copies what a step program overwrites of a prefill pass that is cut to where it leaves it alone, or back.
+    fn keep(&self, pass: PrefillPass<'_>, taps: bool, back: bool, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let (b, d) = (&self.bufs, self.dims.d_model);
+        let rows = pass.rows().min(b.step_rows);
+        let hcat = self.mtp.as_ref().filter(|_| taps).and_then(|m| m.fusion.as_ref()).map(|f| f.hcat);
+        let mut at = b.fin + bf16_rows(b.step_rows, d);
+        for (from, width) in [(Some(b.streams), 3), (Some(b.upd), 1), (hcat, 3)] {
+            let Some(from) = from else { continue };
+            let bytes = bf16_rows(width * rows, d);
+            let (live, kept) = (BufSlice { dev: from, bytes }, BufSlice { dev: at, bytes });
+            let (dst, src) = if back { (live, kept) } else { (kept, live) };
+            sink.copy(dst, src)?;
+            at += bytes;
+        }
+        Ok(())
     }
 
     fn mixer(&self, blk: &BoundBlock, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
@@ -2108,9 +2170,34 @@ impl BoundArch for BoundHybrid {
     }
 
     fn emit_prefill_pass(&self, prefill: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        self.emit_prefill_parts(prefill, PassParts { first: 0, end: 1, of: 1 }, sink)
+    }
+
+    fn prefill_parts(&self) -> u32 {
+        let fits = self.bufs.pass_rows >= self.bufs.step_rows * (1 + KEPT_ROWS);
+        if fits {
+            self.blocks.len().max(1) as u32
+        } else {
+            1
+        }
+    }
+
+    fn emit_prefill_parts(&self, prefill: PrefillPass<'_>, parts: PassParts, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        let PassParts { first, end, of } = parts;
+        if first >= end || end > of || of > self.prefill_parts().max(1) {
+            return Err(ArchError::Unsupported(format!("parts {first}..{end} of {of} of a prefill pass")));
+        }
         // One prompt that feeds the drafter is enough for the trunk to capture the taps, of all rows at once.
         let track_mtp = prefill.prompts().iter().any(|p| p.mtp);
-        self.trunk(Pass::Prefill(prefill), track_mtp, sink)?;
+        let pass = Pass::Prefill(prefill);
+        match first {
+            0 => self.embed(pass, sink)?,
+            _ => self.keep(prefill, track_mtp, true, sink)?,
+        }
+        self.run_blocks(pass, self.blocks_before(prefill, first, of)..self.blocks_before(prefill, end, of), track_mtp, sink)?;
+        if end < of {
+            return self.keep(prefill, track_mtp, false, sink);
+        }
         // Row r pairs with the token after it in its own prompt.
         let successors = self.control.ids + if prefill.prompts().len() == 1 { 4 } else { prefill.rows() as u64 * 4 };
         for (first, run) in prefill.mtp_runs() {

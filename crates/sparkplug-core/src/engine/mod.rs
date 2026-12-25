@@ -163,6 +163,13 @@ pub struct EngineConfig {
     /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
     /// `max_prefill_rows`, shared by all segments of the pass.
     pub interleaved_prefill_rows: u32,
+    /// Rows of a prefill pass that is cut between the blocks of the trunk while anything decodes, 0 (off) ..= 8,192
+    /// and never more than `max_prefill_rows` (`--layered-prefill-rows`). The streams have a step after each part, and
+    /// there are as many parts as there would be passes of `interleaved_prefill_rows`. So the streams wait no longer at
+    /// a time, and what a pass costs whatever its length is paid once for all of them. Without effect up to
+    /// `interleaved_prefill_rows`, with an image encoder, and for a program that cannot be cut
+    /// ([`BoundArch::prefill_parts`](crate::arch::BoundArch::prefill_parts)). The tokens are the same either way.
+    pub layered_prefill_rows: u32,
     /// K07 through a ring (`--expert-ring`; off): a prefill pass keeps the hidden activations of a few
     /// chunks of routes instead of those of every route, in 19 MB of scratch that stay in the device's
     /// L2 instead of 640 MiB that do not (`Backend::expert_ring`). The tokens are the same either way.
@@ -229,6 +236,7 @@ impl Default for EngineConfig {
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
+            layered_prefill_rows: 0,
             expert_ring: false,
             prefill_fp8: PrefillFp8::NONE,
             precapture: Precapture::Default,
@@ -482,6 +490,9 @@ impl Engine {
         if cfg.queue_capacity == 0 || !pass.contains(&cfg.max_prefill_rows) || !pass.contains(&cfg.interleaved_prefill_rows) {
             return Err(EngineError::Config("queue_capacity ≥ 1, max_prefill_rows and interleaved_prefill_rows in 1..=8192".into()));
         }
+        if cfg.layered_prefill_rows > *pass.end() {
+            return Err(EngineError::Config("layered_prefill_rows must be in 0..=8192".into()));
+        }
         if cfg.max_concurrency == 0 || cfg.max_concurrency > MAX_CONCURRENCY {
             return Err(EngineError::Config(format!("max_concurrency must be in 1..={MAX_CONCURRENCY}")));
         }
@@ -729,7 +740,7 @@ mod tests {
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {
         let c = EngineConfig::default();
-        assert_eq!((c.max_concurrency, c.max_prefill_rows, c.interleaved_prefill_rows), (8, 8_192, 1_024));
+        assert_eq!((c.max_concurrency, c.max_prefill_rows, c.interleaved_prefill_rows, c.layered_prefill_rows), (8, 8_192, 1_024, 0));
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
     }
