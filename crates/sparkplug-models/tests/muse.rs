@@ -338,7 +338,7 @@ fn with_every_gate(dir: &Path, sign: f32) -> PathBuf {
 /// The bytes of the artifact of `ck`, converted with its default recipe and verified against it.
 fn converted(ck: &Path, out: &Path) -> Vec<u8> {
     let mut o = ConvertOptions::new(ck, out);
-    o.recipe = sparkplug_format::convert::default_recipe(ck).unwrap();
+    o.recipe = sparkplug_format::convert::default_recipe(ck, false).unwrap();
     (o.reproducible, o.threads) = (true, Some(2));
     sparkplug_format::convert(&o).unwrap();
     let r = verify(out, Some(&VerifySources { checkpoint: Some(ck.to_path_buf()), w25: None })).unwrap();

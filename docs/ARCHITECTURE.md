@@ -960,7 +960,7 @@ There is one physical pool; the design decides *who owns which pages*, not where
 
 | Class | What | Size (defaults: 131,072-token context, 8 slots = `--max-concurrency`) | Allocation |
 |---|---|---:|---|
-| Weights | the `.splug` file | 31,794,925,568 B `[TOOL]` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7); tier A/A′: page cache, no private copy |
+| Weights | the `.splug` file | 54,343,503,872 B in the default recipe `mxfp4`, 31,794,925,568 B in `w25-int4-mxfp8` `[TOOL]` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7); tier A/A′: page cache, no private copy |
 | KV arenas | per slot: 9 layers × (528 + 132) B × capacity | 778,567,680 B per slot `[TOOL]`; 6,228,541,440 B for 8 | whole at the start on a GPU; on the reference backend pages appear as positions are written |
 | GDP checkpoints | 28,409,856 B each | budget 4 GiB → 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]`, and 5 records beside it: four that a prefill pass writes, and the state of the empty prefix | pool of fixed-size records |
 | State rings | per slot: 4 entries × 28,409,856 B (K + 2 entries for windows of K > 2 drafts: `--mtp-k`, `--host-drafts`, `--drafter hybrid`) | 113,639,424 B per slot; 909,115,392 B for 8 | once |
@@ -968,7 +968,7 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | Decode scratch, control | for 24 rows at these defaults (8 slots × 3 rows, up to `SPK_STEP_ROWS` = 32 with other settings): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
 | Staging | pinned host buffer (§5.3); as built the engine allocates none | 16,777,216 B | once |
 
-Total ≈ 29.6 GiB of weights + ≈ 13.6 GiB of state and scratch `[ESTIMATE: 5.80 + 4.13 + 0.85 + 2.72 + 0.07 GiB]`, against 51.1 GiB of GPU memory
+Total ≈ 50.6 GiB of weights (29.6 GiB in `w25-int4-mxfp8`) + ≈ 13.6 GiB of state and scratch `[ESTIMATE: 5.80 + 4.13 + 0.85 + 2.72 + 0.07 GiB]`, against 51.1 GiB of GPU memory
 held by the baseline's engine process `[STUDY §4.1]`. At the 524,288-token maximum a slot's arena is
 3,114,270,720 B (2.90 GiB) `[TOOL]`, so a long-context deployment lowers `--slots` (four 524,288-token
 slots are 11.6 GiB of arenas); `--max-concurrency` is then capped by the slot count.
@@ -1163,7 +1163,11 @@ from nothing nearer. The tails go only with the slot. Slots themselves are evict
 new slot is needed. A request can change that order for a time after it has ended (`CacheRetention`, API_AND_CLI.md
 §6.1): what it calls `low` goes before everything else, what it asks to keep goes after what nobody asked to keep.
 The hint changes the order only, for slots, checkpoints and the RAM tier alike, and no request ever waits for it to
-run out. For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
+run out. Of a slot's checkpoints it keeps those the next turn goes on from, which are the deepest one before the end
+of the last prompt and all after it; the others go as if there were no hint. And unless its priority is `high`, it does
+not outlast a conversation that came back to find its slot given up and is at work again: one that had a request within
+the last minute.
+For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
 
 How checkpoints are produced:
 

@@ -55,7 +55,8 @@ a previous one.
   eviction begins with the least recently used slot, and there with turn checkpoints, then anchors, the finest
   spacing first. The turn checkpoints where prompts have parted from a cached history (branch) go after those, and
   the deepest checkpoint before the end of the slot's last prompt goes last. Both are what the next prompt with the
-  same beginning resumes from: without them it falls back to a coarse anchor.
+  same beginning resumes from: without them it falls back to a coarse anchor. (2026-12-24: a request can ask to keep
+  its state longer than that of others. That changes this order within bounds, [ARCHITECTURE.md](../ARCHITECTURE.md) §8.2.)
 - **Production.** In prefill the GDP scan writes exactly the grid positions the pool asks for. In decode,
   the state ring already holds the state after each row of the window, so a checkpoint at a crossed grid
   position is one copy of a ring entry (28.4 MB once per 64 tokens).

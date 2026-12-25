@@ -150,7 +150,7 @@ fn dry_run_predicts_the_written_file() {
     let dir = tempfile::tempdir().unwrap();
     let (paths, out) = build(dir.path(), RecipeId::W25_INT4_MXFP8);
     let mut o = ConvertOptions::new(&paths.checkpoint, dir.path().join("unused.splug"));
-    o.w25 = Some(paths.w25.clone());
+    (o.recipe, o.w25) = (RecipeId::W25_INT4_MXFP8, Some(paths.w25.clone()));
     o.shortlist = Some(paths.shortlist.clone());
     let plan = dry_run(&o).unwrap();
     let (art, _) = Artifact::open(&out).unwrap();
@@ -240,7 +240,7 @@ fn cv6_determinism_and_interrupted_write() {
 
     let out = b.path().join("crash.splug");
     let mut o = ConvertOptions::new(&paths.checkpoint, &out);
-    o.w25 = Some(paths.w25.clone());
+    (o.recipe, o.w25) = (RecipeId::W25_INT4_MXFP8, Some(paths.w25.clone()));
     o.crash_before_seal = true;
     assert!(convert(&o).is_err());
     assert!(!out.exists(), "no artifact under the final name");
@@ -248,7 +248,7 @@ fn cv6_determinism_and_interrupted_write() {
     assert!(matches!(Artifact::open(&tmp.path()), Err(FormatError::BadMagic)), "the unsealed file has no header");
     // An existing output is not overwritten without --force.
     let mut o = ConvertOptions::new(&paths.checkpoint, &pb);
-    o.w25 = Some(paths.w25.clone());
+    (o.recipe, o.w25) = (RecipeId::W25_INT4_MXFP8, Some(paths.w25.clone()));
     assert!(convert(&o).is_err());
 }
 
@@ -403,7 +403,7 @@ fn cv1_real_checkpoint_dry_run_if_present() {
         return;
     }
     let mut o = ConvertOptions::new(ck, "/nonexistent/never-written.splug");
-    o.w25 = Some(w25.to_path_buf());
+    (o.recipe, o.w25) = (RecipeId::W25_INT4_MXFP8, Some(w25.to_path_buf()));
     let plan = dry_run(&o).unwrap();
     assert_eq!(plan.file_bytes, 31_794_925_568);
     assert_eq!(plan.tensors.len(), 666);

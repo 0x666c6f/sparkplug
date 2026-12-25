@@ -45,6 +45,7 @@ pub struct ConvertOptions {
     pub shortlist: Option<PathBuf>,
     /// Plan-only stand-in for `--shortlist` (dry run); ignored when `shortlist` is given.
     pub shortlist_rows: Option<u64>,
+    /// The hybrid's default if nobody sets it; [`default_recipe`] has that of a checkpoint.
     pub recipe: RecipeId,
     pub output: PathBuf,
     pub threads: Option<usize>,
@@ -74,7 +75,7 @@ impl ConvertOptions {
             w25: None,
             shortlist: None,
             shortlist_rows: None,
-            recipe: RecipeId::W25_INT4_MXFP8,
+            recipe: RecipeId::MXFP4,
             output: output.into(),
             threads: None,
             reproducible: false,
@@ -197,8 +198,9 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
 
 /// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
 /// routed experts); `packed-int4` for Muse-Glimmer and `fp8` or `nvfp4` for Qwen4 MoE, which are the
-/// releases as they are; `w25-int4-mxfp8` for the hybrid.
-pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
+/// releases as they are; for the hybrid `mxfp4`, whose routed experts are the checkpoint's own, or
+/// `w25-int4-mxfp8` where there is a W25 file (`w25`), which holds the experts of that recipe and of no other (ADR-018).
+pub fn default_recipe(checkpoint: &Path, w25: bool) -> Result<RecipeId, FormatError> {
     let ckpt = Checkpoint::open(checkpoint)?;
     let (_, dims) = read_params(&ckpt)?;
     Ok(match (&dims.dense, &dims.qwen4) {
@@ -209,7 +211,8 @@ pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
         }
         (_, Some(_)) if qwen4::Form::of(&ckpt) == qwen4::Form::Nvfp4 => RecipeId::NVFP4,
         (_, Some(_)) => RecipeId::FP8,
-        _ => RecipeId::W25_INT4_MXFP8,
+        _ if w25 => RecipeId::W25_INT4_MXFP8,
+        _ => RecipeId::MXFP4,
     })
 }
 

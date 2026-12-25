@@ -389,7 +389,7 @@ fn a_quantized_release_becomes_an_artifact() {
     for recipe in RECIPES {
         let dir = tempfile::tempdir().unwrap();
         let (ck, r) = fx::build_artifact(dir.path(), SEED, recipe).unwrap();
-        assert_eq!(default_recipe(&ck).unwrap(), if recipe == RecipeId::NVFP4 { RecipeId::NVFP4 } else { RecipeId::FP8 });
+        assert_eq!(default_recipe(&ck, false).unwrap(), if recipe == RecipeId::NVFP4 { RecipeId::NVFP4 } else { RecipeId::FP8 });
         let v = r.verify.unwrap();
         assert_eq!((v.tensors, v.sampled_tensors), (r.tensors, r.tensors));
         let (art, _) = Artifact::open(&r.output).unwrap();
@@ -727,7 +727,7 @@ fn conversions_that_would_make_another_model_are_refused() {
     let bf16 = fx::write_checkpoint(dir.path(), SEED, Form::Bf16).unwrap();
     let m = refused(&options(&bf16, &out, RecipeId::FP8));
     assert!(m.contains("the checkpoint is complete") && [FP8, NVFP4].iter().all(|repo| m.contains(repo)), "{m}");
-    assert_eq!(default_recipe(&bf16).unwrap_err().to_string(), m);
+    assert_eq!(default_recipe(&bf16, false).unwrap_err().to_string(), m);
     // One that is not even complete says that first.
     let broken = rewritten(&dir.path().join("broken"), Form::Bf16, |t| t.retain(|t| t.0 != "lm_head.weight"));
     assert!(refused(&options(&broken, &out, RecipeId::FP8)).contains("no tensor lm_head.weight"));

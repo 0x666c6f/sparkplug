@@ -72,7 +72,7 @@ fn the_oracle_is_the_reference_implementation() {
 fn the_text_model_converts_and_the_vision_tower_is_left_out_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let (ck_dir, r) = fx::build_artifact(dir.path(), SEED, Variant::default()).unwrap();
-    assert_eq!(default_recipe(&ck_dir).unwrap(), RecipeId::INT4);
+    assert_eq!(default_recipe(&ck_dir, false).unwrap(), RecipeId::INT4);
     let v = r.verify.as_ref().unwrap();
     assert_eq!((r.tensors, v.sampled_tensors), (fx::LAYERS * 7 + 6, fx::LAYERS * 7 + 6), "every tensor checked against its source: {v:?}");
     let s = MemStore::open(&r.output).unwrap();

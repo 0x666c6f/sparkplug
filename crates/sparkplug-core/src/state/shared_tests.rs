@@ -66,6 +66,10 @@ struct Talk {
     used: u64,
     /// Rank and end of its hint, by the clock; `None` without one.
     hint: Option<(CachePriority, u64)>,
+    /// It came back once and all of it was gone.
+    displaced: bool,
+    /// When its last request ended.
+    ended: u64,
 }
 
 /// A request of the model that runs, with the pages it has and those it was promised.
@@ -74,6 +78,8 @@ struct Run {
     talk: Talk,
     has: u32,
     promised: u32,
+    /// Its hint keeps something from others.
+    holds: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +99,8 @@ struct Model {
     slots: Vec<Place>,
     behind: Vec<Talk>,
     now: u64,
+    /// A request has given a hint: from then on the pool looks at the clock.
+    hinted: bool,
 }
 
 fn pages(len: Position) -> u32 {
@@ -102,11 +110,16 @@ fn pages(len: Position) -> u32 {
 impl Model {
     /// The smaller goes first.
     fn order(&self, t: &Talk) -> (u8, u64, u64) {
-        match t.hint.filter(|h| self.now < h.1) {
-            None => (1, 0, t.used),
+        let lives = |t: &Talk| t.hint.filter(|h| self.now < h.1);
+        let holds = |t: &Talk| lives(t).is_some_and(|h| h.0 != CachePriority::Low);
+        let hints = || self.idle().iter().any(holds) || self.slots.iter().any(|p| matches!(p, Place::Runs(r) if r.holds));
+        let at_work = || t.displaced && self.now < t.ended + 60 && hints();
+        match lives(t) {
             Some((CachePriority::Low, until)) => (0, until, t.used),
+            Some((CachePriority::High, until)) => (4, until, t.used),
+            _ if at_work() => (3, 0, t.used),
             Some((CachePriority::Normal, until)) => (2, until, t.used),
-            Some((CachePriority::High, until)) => (3, until, t.used),
+            None => (1, 0, t.used),
         }
     }
 
@@ -129,22 +142,21 @@ impl Model {
 
     /// Gives up idle conversations until `wanted` pages are left, but for `spare`; none if that is not enough.
     fn make_room(&mut self, wanted: u32, spare: Option<u32>) -> bool {
-        let mut idle: Vec<Talk> = self.idle().into_iter().filter(|t| Some(t.id) != spare).collect();
-        if self.left() + idle.iter().map(|t| pages(t.len)).sum::<u32>() < wanted {
+        let idle = |m: &Model| m.idle().into_iter().filter(|t| Some(t.id) != spare).collect::<Vec<_>>();
+        if self.left() + idle(self).iter().map(|t| pages(t.len)).sum::<u32>() < wanted {
             return false;
         }
-        idle.sort_by_key(|t| self.order(t));
-        for t in idle {
-            if self.left() >= wanted {
-                break;
-            }
-            self.drop(t);
+        while self.left() < wanted {
+            // One at a time: with the last hint goes the reason to look at who is at work.
+            let Some(first) = idle(self).into_iter().min_by_key(|t| self.order(t)) else { return false };
+            self.drop(first);
         }
         true
     }
 
-    /// A prompt of `len` tokens that goes on from all of conversation `id`, if that is still there. Says in which slot.
-    fn open(&mut self, id: u32, len: Position, used: u64) -> Option<usize> {
+    /// A prompt of `len` tokens that goes on from all of conversation `id`, which had got to `had`, if that is still
+    /// there. Says in which slot.
+    fn open(&mut self, id: u32, had: Position, len: Position, used: u64) -> Option<usize> {
         let known = self.idle().into_iter().find(|t| t.id == id);
         let least = pages(len + 1);
         let wanted = least.max((least + self.quantum).min(self.total).min(pages(self.capacity)));
@@ -164,7 +176,9 @@ impl Model {
             self.behind.push(t);
         }
         self.behind.retain(|t| t.id != id);
-        self.slots[slot] = Place::Runs(Run { talk: Talk { id, len: known.map_or(0, |t| t.len), used, hint: None }, has, promised: wanted.saturating_sub(has) });
+        let displaced = known.map_or(2 * had > len, |t| t.displaced);
+        let talk = Talk { id, len: known.map_or(0, |t| t.len), used, hint: None, displaced, ended: 0 };
+        self.slots[slot] = Place::Runs(Run { talk, has, promised: wanted.saturating_sub(has), holds: false });
         if self.behind.len() > self.published {
             let first = self.behind.iter().min_by_key(|t| self.order(t)).copied()?;
             self.behind.retain(|t| t.id != first.id);
@@ -193,6 +207,7 @@ impl Model {
 fn who_starts_and_who_goes_is_what_the_model_says() {
     const CAPACITY: Position = 2_048;
     let (mut refused, mut starved, mut gone, mut resumed, mut taken_up) = (0, 0, 0, 0, 0);
+    let (mut came_back, mut forgotten) = (0, 0);
     for seed in 0..400u64 {
         let mut rng = Rng(mix(seed));
         let (slots, total) = (1 + rng.below(4) as u32, 2 + rng.below(30) as u32);
@@ -202,7 +217,16 @@ fn who_starts_and_who_goes_is_what_the_model_says() {
         let p = HostStatePool::shared(geom(), cfg(slots, CAPACITY), pool, &mut b).unwrap();
         let mut p = p.with_retention_clock(RetentionClock::from_fn(move || Duration::from_secs(clock.load(Relaxed))));
         let published = pool.published.min(total) as usize;
-        let mut m = Model { total, capacity: CAPACITY, quantum: pool.quantum, published, slots: vec![Place::Empty; slots as usize], behind: vec![], now: 1 };
+        let mut m = Model {
+            total,
+            capacity: CAPACITY,
+            quantum: pool.quantum,
+            published,
+            slots: vec![Place::Empty; slots as usize],
+            behind: vec![],
+            now: 1,
+            hinted: false,
+        };
         type Hint = Option<(CachePriority, u64)>;
         let mut running: Vec<(SlotLease, u32, Hint)> = vec![];
         // As far as each conversation got, whether anything of it is there or not.
@@ -223,7 +247,7 @@ fn who_starts_and_who_goes_is_what_the_model_says() {
                     continue;
                 }
                 let before = m.idle();
-                let want = m.open(id, len, 1_000_000 + step);
+                let want = m.open(id, said[id as usize], len, 1_000_000 + step);
                 let got = p.acquire(&tokens(id, 0, len), CachePolicy::UseAndStore, &mut b);
                 let (Some(slot), Ok(mut lease)) = (want, got.clone()) else {
                     assert!(want.is_none() && matches!(got, Err(StateError::NoPages { .. })), "{what}: {want:?}, {got:?}");
@@ -235,9 +259,19 @@ fn who_starts_and_who_goes_is_what_the_model_says() {
                 assert_eq!((lease.slot as usize, lease.restored_to), (slot, known), "{what}");
                 resumed += (known > 0) as u32;
                 gone += before.len().saturating_sub(m.idle().len() + (known > 0) as usize);
+                // The table of what was lost may have forgotten this one, and never says of one that it was here if it was not.
+                let Place::Runs(run) = &mut m.slots[slot] else { panic!("{what}") };
+                let remembered = p.slots[slot].displaced;
+                assert!(run.talk.displaced || !remembered, "{what}: nothing of it was lost");
+                came_back += run.talk.displaced as u32;
+                forgotten += (run.talk.displaced != remembered) as u32;
+                run.talk.displaced = remembered;
                 let hint = rng.one_in(3).then(|| (rng.pick(&[CachePriority::Low, CachePriority::Normal, CachePriority::High]), 1 + rng.below(40)));
                 if let Some((priority, ttl)) = hint {
                     p.retain(&lease, &CacheRetention { key: Some(CacheKey(id as u64)), priority, ttl: Some(Duration::from_secs(ttl)) });
+                    m.hinted = true;
+                    let Place::Runs(run) = &mut m.slots[slot] else { panic!("{what}") };
+                    run.holds = priority != CachePriority::Low && run.has <= total / 2;
                 }
                 assert!(m.grow(slot, len), "{what}: a request that started lacks a page of its prompt");
                 p.ensure_kv(&lease, len, &mut b).unwrap();
@@ -266,7 +300,7 @@ fn who_starts_and_who_goes_is_what_the_model_says() {
                     let (len, Place::Runs(run)) = (said[id as usize], m.slots[slot]) else { panic!("{what}") };
                     // One that has more than half of the pool to itself keeps no hint.
                     let hint = hint.filter(|h| h.0 == CachePriority::Low || pages(len) <= total / 2).map(|(rank, ttl)| (rank, m.now + ttl));
-                    m.slots[slot] = Place::Idle(Talk { len, hint, ..run.talk });
+                    m.slots[slot] = Place::Idle(Talk { len, hint, ended: if m.hinted { m.now } else { 0 }, ..run.talk });
                 }
             }
             // The same conversations, in the same places, and the same pages left.
@@ -287,8 +321,9 @@ fn who_starts_and_who_goes_is_what_the_model_says() {
             assert_eq!((s.free - s.reserved, s.published as usize), (m.left(), want.len()), "{what}: {s:?}");
         }
     }
-    println!("model: {refused} waited, {starved} ended for want of a page, {gone} given up, {resumed} resumed");
+    println!("model: {refused} waited, {starved} ended for want of a page, {gone} given up, {resumed} resumed, {came_back} came back to nothing, {forgotten} of them not known");
     assert!([refused, starved, resumed].iter().all(|&n| n > 200) && gone > 200 && taken_up > 200, "{refused} {starved} {gone} {resumed} {taken_up}");
+    assert!(came_back > 200 && forgotten * 20 < came_back, "{came_back} {forgotten}");
 }
 
 /// One group keeps no more than half of the pages by its hints: the one used longest ago gives way.

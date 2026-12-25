@@ -337,7 +337,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
-| `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
+| `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it: those with a speed or a time in them are judged in recipe `w25-int4-mxfp8` only, G-X1 and G-S1 in the default `mxfp4` too, [SPEC.md](SPEC.md) §10); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-max-new-pictures`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
@@ -503,10 +503,10 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 |---|---|---|
 | `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer the INT4 release, whose tokenizer is its `tokenizer.json`, §4.5; for Qwen4 MoE a quantized release, Qwen's FP8 or NVIDIA's NVFP4, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--drafter DIR` | none | checkpoint directory of Muse-Glimmer's DFlash-2 drafter, which then is a part of the artifact; with `--verify` and `--from-safetensors`, what the artifact's drafter is compared with ([MUSE_W7.md](MUSE_W7.md)) |
-| `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
+| `--w25 FILE` | none | CHW25V01 file with the routed experts at 2.25 bits per weight. `--recipe auto` then picks `w25-int4-mxfp8`, which needs it; with `--recipe mxfp4` it is refused |
 | `--shortlist FILE.json` | none | the tokens that are drafted. Without it a hybrid's artifact supports only K = 0, and Qwen4's draft layer drafts from the whole vocabulary |
 | `--vision` | off | also write the image encoder of the checkpoint, for `serve --vision`: 3.3 GB behind everything else in the file ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7). Without it the artifact is byte for byte what it was before there was the option |
-| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|packed-int4\|fp8\|nvfp4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `packed-int4` for Muse-Glimmer's INT4 release, the release's own type for Qwen4 MoE (`fp8` or `nvfp4`), `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused, and Qwen4's `int4-fp8` is converted but not run ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6) |
+| `--recipe auto\|mxfp4\|w25-int4-mxfp8\|int4\|packed-int4\|fp8\|nvfp4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `packed-int4` for Muse-Glimmer's INT4 release, the release's own type for Qwen4 MoE (`fp8` or `nvfp4`), and for the hybrid `mxfp4`, with the checkpoint's own routed experts at 4 bits ([ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)), or `w25-int4-mxfp8` where `--w25` names a file with others; a name wins over all of that. A line on stderr says which recipe it is and why. A recipe of another model is refused, and Qwen4's `int4-fp8` is converted but not run ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6) |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
@@ -521,8 +521,10 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 
 ```
 sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
+    --shortlist shortlist_union_fr_44800.json -o nemochonk-nano.splug          # mxfp4, 54 GB
+sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
     --w25 ~/spark-cu/moe_wht64_ldlq_225.bin --shortlist shortlist_union_fr_44800.json \
-    -o nemochonk-nano.splug
+    -o nemochonk-nano-w25.splug                                                # w25-int4-mxfp8, 32 GB
 sparkplug convert --from-safetensors ~/hf/Muse-Glimmer-1.5-30B-INT4 \
     --drafter ~/hf/Muse-Glimmer-1.5-30B-INT4-assistant -o muse-glimmer.splug
 ```
@@ -686,7 +688,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` the
 | `prompt_cache_key` | string | yes | names the requests that belong together, such as the turns of one conversation. It asks for nothing by itself; it bounds what one key can keep (below). It does not decide what a prompt finds in the cache: that is a matter of its tokens |
 | `prompt_cache_retention` | `"in_memory"` \| `"24h"` \| `"30m"` \| `"90s"` … | yes | how long after its end the state of the request is kept in preference to that of others; `"in_memory"` is five minutes. Cut to `--cache-retention-max` |
 | `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention`. 0 asks for nothing, whatever the priority |
-| `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else. Without a time it holds for five minutes |
+| `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else, agents at work included. Without a time it holds for five minutes |
 
 **Keeping the state of a conversation that waits.** While an agent waits for a tool, the sub-agents it started use
 the slots more recently than it did, so it would be the first to lose its own. A request that names a time or a
@@ -694,7 +696,18 @@ priority changes that order: idle state is given up `low` first, then what no re
 with a time that has not run out, then `high`; what runs out first goes first, and otherwise the least recently used.
 This holds for slots, their GDP checkpoints, `--ram-tier` and the conversations of `--kv-pool`; what is on `--ssd-cache` goes by its last use. The time
 begins when the request ends, and the next request that uses the slot replaces what the last one said. It is a
-preference and no reservation: a request gets its slot also when everything idle is kept. All requests of one
+preference and no reservation: a request gets its slot also when everything idle is kept.
+
+What is kept costs the agents that run as little as possible. Of the GDP checkpoints, which share `--checkpoint-budget`,
+a kept conversation keeps those that its next turn goes on from, at the end of its last prompt and of its answer; its
+others, one every `--anchor-interval` tokens, go as if nobody had asked. An earlier point of it, where a message was
+edited, may then have to be read again from a point further back. And a conversation at work loses its slot to one that
+waits once at most: if it comes back and its state is gone, it goes after `normal` from then on, until it has been silent
+for a minute. So with more conversations at work than there are slots, those that wait give way, as they do without
+these fields. Give `--slots` for every conversation that is open at a time, the sub-agents counted, and all are kept.
+`high` does not give way to agents at work.
+
+All requests of one
 `prompt_cache_key` keep half of the slots, half of the pages of `--kv-pool` (one that several conversations have
 counts once) and half of the RAM tier at most, and so do all requests without a key
 together; of more, the lowest priority loses its preference, and of one priority what was used longest ago. What is
@@ -1002,7 +1015,7 @@ other requests.
 {"object": "list", "data": [{
   "id": "nemochonk-nano", "object": "model", "created": 1797724800, "owned_by": "sparkplug",
   "max_model_len": 131072,
-  "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
+  "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "mxfp4",
                   "artifact_uuid": "3f9a1c2e-…", "mtp_k": "auto", "residency": "device",
                   "max_concurrency": 8,
                   "runtime_profile": "moe", "runtime_profile_requested": "auto"}

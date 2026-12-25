@@ -115,7 +115,7 @@ def signals_wait():
 
 # ---- the server ------------------------------------------------------------------------------
 
-# All that was started, so that none of it outlives the soak: a server of a real model holds some 44 GB.
+# All that was started, so that none of it outlives the soak: a server of a real model holds 44 GB or more.
 CHILDREN = []
 
 

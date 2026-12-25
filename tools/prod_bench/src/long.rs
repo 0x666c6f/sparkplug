@@ -125,7 +125,7 @@ pub fn gates(e: &Value) -> Vec<Gate> {
         why.push(format!("max_tokens {} and temperature {}, not {MAX_TOKENS} and 0", cfg["max_tokens"], cfg["temperature"]));
     }
     why.extend(report::off_fields(e, 0.0, false));
-    why.extend(report::off_model(e));
+    why.extend(report::off_model_in_either_recipe(e));
     let error = cases(e).iter().chain([&e["results"]["decode"]]).find_map(|c| c["error"].as_str());
     let (verdict, reason) = match error {
         _ if !why.is_empty() => (Verdict::NotJudged, Some(why.join("; "))),
@@ -237,6 +237,7 @@ mod tests {
             (g.id, g.verdict, g.reason.unwrap_or_default())
         };
         assert_eq!(judge(&|_| ()), ("G-L512", Verdict::Pass, String::new()));
+        assert_eq!(judge(&|e| e["target"]["x_sparkplug"]["recipe"] = json!(report::DEFAULT_RECIPE)).1, Verdict::Pass, "what it finds has no speed");
         assert_eq!(judge(&|e| e["results"]["cases"][1]["passed"] = json!(false)).1, Verdict::Fail);
         let broken = judge(&|e| {
             e["results"]["cases"].as_array_mut().unwrap().truncate(1);

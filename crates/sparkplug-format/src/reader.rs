@@ -412,7 +412,7 @@ pub struct OpenOptions {
     pub prefault: bool,
     /// `posix_fadvise(DONTNEED)` the file ranges copied into device or pinned memory. Off by
     /// default: the page-cache copy is reclaimable, and keeping it makes the next start a copy
-    /// from memory instead of a 31.8 GB read from disk. Where memory has no room for both, the ranges
+    /// from memory instead of a read of 32 or 54 GB from disk. Where memory has no room for both, the ranges
     /// copied first are given back all the same ([`ROOM_BESIDE`]).
     pub drop_page_cache: bool,
     /// The memory that the machine can still give, in bytes. `None`: what `/proc/meminfo` says.

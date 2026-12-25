@@ -214,7 +214,7 @@ The property that the model uses no positional encoding of any kind.
 Stored bits per weight, scales and zero points included.
 
 **Recipe**:
-A named assignment of one tensor format to every weight of a model. Version 1 defines `w25-int4-mxfp8` (default) and `mxfp4`; `int4`, `packed-int4`, `fp8`, `nvfp4` and `int4-fp8` came with later architectures.
+A named assignment of one tensor format to every weight of a model. Version 1 defines `mxfp4` (the default since [ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)) and `w25-int4-mxfp8` (the default before, on which the gates of speed are defined); `int4`, `packed-int4`, `fp8`, `nvfp4` and `int4-fp8` came with later architectures.
 _Avoid_: quantization config, scheme, profile
 
 **W25**:

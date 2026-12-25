@@ -85,7 +85,7 @@ fn source(ck: &Checkpoint, names: &[String]) -> Vec<f32> {
 fn every_module_keeps_its_codes_and_stands_for_the_weights_of_the_formula() {
     let dir = tempfile::tempdir().unwrap();
     let (ck, r) = fx::build_artifact(dir.path(), SEED, Favourites::Four, false).unwrap();
-    assert_eq!(default_recipe(&ck).unwrap(), RecipeId::PACKED_INT4);
+    assert_eq!(default_recipe(&ck, false).unwrap(), RecipeId::PACKED_INT4);
     // The bytes of every module were compared with the release's: `verify` says it looked at each of them.
     let v = r.verify.as_ref().unwrap();
     assert_eq!((r.tensors, v.sampled_tensors), (7 * fx::LAYERS + 4, 7 * fx::LAYERS + 4), "{v:?}");
@@ -350,7 +350,7 @@ fn a_released_model_is_not_quantized_again() {
     let config = std::fs::read_to_string(twin.join("config.json")).unwrap();
     std::fs::write(twin.join("config.json"), config.replace("\"sparkplug_arch\": \"tiny_dense\",", "")).unwrap();
     refused(&twin, None, RecipeId::INT4, "convert the INT4 release (meta-models/Muse-Glimmer-1.5-30B-INT4)");
-    assert!(default_recipe(&twin).unwrap_err().to_string().contains("would make another model"));
+    assert!(default_recipe(&twin, false).unwrap_err().to_string().contains("would make another model"));
     // A fixture may be quantized, but its drafter goes with the release.
     let tiny = bf16::write_checkpoint(&path("c"), SEED, bf16::Variant::default()).unwrap();
     dry_run(&options(&tiny, None, RecipeId::INT4)).unwrap();

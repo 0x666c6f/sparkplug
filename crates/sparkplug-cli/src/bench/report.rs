@@ -21,9 +21,11 @@ pub const SCHEMA: &str = "sparkplug.bench/1";
 /// two lengths of one answer with reasoning for two answers.
 const FIGURES: u64 = 2;
 
-/// What the gates of SPEC.md §10 are measured on: every number is this artifact's.
+/// What the gates of SPEC.md §10 are measured on: every speed and every size in them is this artifact's.
 const GATE_ARCH: &str = "nemochonk_nano";
 const GATE_RECIPE: &str = "w25-int4-mxfp8";
+/// What `convert` makes by default (ADR-018). A gate without a speed or a size in it, such as G-X1, is judged on it too.
+const DEFAULT_RECIPE: &str = "mxfp4";
 
 /// Why a criterion was not judged.
 #[derive(Debug, Clone, PartialEq)]
@@ -344,13 +346,17 @@ impl TargetInfo {
     /// sparkplug number, a protocol reason for another model than the gates', or for one that does
     /// not say what it is.
     pub fn unjudged(&self) -> Option<Why> {
+        self.unjudged_but_in(&[GATE_RECIPE])
+    }
+
+    fn unjudged_but_in(&self, recipes: &[&str]) -> Option<Why> {
         if !self.judged {
             return Some(Why::Backend);
         }
         match (self.arch.as_deref(), self.recipe.as_deref()) {
-            (Some(GATE_ARCH), Some(GATE_RECIPE)) => None,
+            (Some(GATE_ARCH), Some(recipe)) if recipes.contains(&recipe) => None,
             (Some(arch), Some(recipe)) => {
-                Some(Why::Protocol(format!("the gates are measured on {GATE_ARCH} in recipe {GATE_RECIPE}, this is {arch} in {recipe}")))
+                Some(Why::Protocol(format!("the gate is measured on {GATE_ARCH} in recipe {}, this is {arch} in {recipe}", recipes.join(" or "))))
             }
             _ => Some(Why::Protocol("the server does not say which model and recipe it runs".into())),
         }
@@ -359,7 +365,16 @@ impl TargetInfo {
     /// Why a verdict is withheld: the target, and every way the run left the gate's protocol — so
     /// that one more run is enough to be judged.
     pub fn withheld(&self, off: Vec<String>) -> Option<Why> {
-        match self.unjudged() {
+        Self::with_the_protocol(self.unjudged(), off)
+    }
+
+    /// The same for a gate that names no speed and no size: it holds for the default recipe as for that of the gates.
+    pub fn withheld_in_either_recipe(&self, off: Vec<String>) -> Option<Why> {
+        Self::with_the_protocol(self.unjudged_but_in(&[GATE_RECIPE, DEFAULT_RECIPE]), off)
+    }
+
+    fn with_the_protocol(unjudged: Option<Why>, off: Vec<String>) -> Option<Why> {
+        match unjudged {
             Some(Why::Protocol(first)) => Some(Why::Protocol(std::iter::once(first).chain(off).collect::<Vec<_>>().join("; "))),
             Some(Why::Backend) => Some(Why::Backend),
             None => (!off.is_empty()).then(|| Why::Protocol(off.join("; "))),
@@ -870,6 +885,30 @@ mod tests {
         assert_eq!(j["verdict"], "fail");
         assert_eq!(j["criteria"][0]["held"], false);
         assert_eq!(j["criteria"][0]["cmp"], "<=");
+    }
+
+    /// ADR-018: the thresholds of speed and size were set on the 2.25-bit recipe and are no measure of another. That the
+    /// tokens are the same at every K, or that a soak has no error, is promised in the default recipe as well.
+    #[test]
+    fn a_speed_is_judged_in_the_recipe_of_the_gates_and_the_rest_in_the_default_too() {
+        let gates = TargetInfo::of_the_gates();
+        let of = |recipe: &str| TargetInfo { recipe: Some(recipe.into()), ..gates.clone() };
+        assert_eq!((gates.withheld(vec![]), gates.withheld_in_either_recipe(vec![])), (None, None));
+        let says = |w: Option<Why>| w.map(|w| w.text()).unwrap_or_default();
+        let speed = says(of("mxfp4").withheld(vec!["too short".into()]));
+        assert_eq!(speed, "the gate is measured on nemochonk_nano in recipe w25-int4-mxfp8, this is nemochonk_nano in mxfp4; too short");
+        assert_eq!(of("mxfp4").withheld_in_either_recipe(vec![]), None);
+        assert_eq!(says(of("mxfp4").withheld_in_either_recipe(vec!["too short".into()])), "too short");
+        let other = says(of("int4").withheld_in_either_recipe(vec![]));
+        assert_eq!(other, "the gate is measured on nemochonk_nano in recipe w25-int4-mxfp8 or mxfp4, this is nemochonk_nano in int4");
+        // What makes no verdict in the one makes none in the other.
+        for off in [
+            TargetInfo { judged: false, ..of("mxfp4") },
+            TargetInfo { arch: Some("tiny_fixture".into()), ..of("mxfp4") },
+            TargetInfo { recipe: None, ..of("mxfp4") },
+        ] {
+            assert!(off.withheld(vec![]).is_some() && off.withheld_in_either_recipe(vec![]).is_some(), "{off:?}");
+        }
     }
 
     #[test]
