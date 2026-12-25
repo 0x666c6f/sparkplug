@@ -249,6 +249,9 @@ All notable changes to this project are documented in this file. The format is b
   before. The streams have a step after each part, so they pause no longer at a time, and the prompts are read in less
   time altogether, because each layer's weights are read once for all of these rows. The answers do not change
   ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7.3).
+- `x_named_tool_only` for chats, `/v1/responses` and `/v1/messages`, off by default: with a function named in
+  `tool_choice`, every call of the answer is of that function. Without it only the first one is, and those behind it
+  can be of any tool of the request.
 - `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
   reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
   answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes

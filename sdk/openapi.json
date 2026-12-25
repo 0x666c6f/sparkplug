@@ -2540,6 +2540,14 @@
                 ],
                 "description": "Whether one answer may have several calls. Default: true."
               },
+              "x_named_tool_only": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether every call is of the tool that `tool_choice` names, not just the first one. Default: false.",
+                "x-sparkplug-extension": true
+              },
               "logprobs": {
                 "type": [
                   "boolean",
@@ -3931,6 +3939,14 @@
                   "null"
                 ],
                 "description": "Whether one answer may have several calls. Default: true."
+              },
+              "x_named_tool_only": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether every call is of the tool that `tool_choice` names, not just the first one. Default: false.",
+                "x-sparkplug-extension": true
               },
               "reasoning": {
                 "type": [
@@ -6466,6 +6482,14 @@
                   "null"
                 ],
                 "description": "Keep the original decimal values for structured output and strict tool argument constraints. The prompt still uses ordinary float formatting."
+              },
+              "x_named_tool_only": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether every call is of the tool that `tool_choice` names, not just the first one. Default: false.",
+                "x-sparkplug-extension": true
               },
               "max_tokens": {
                 "type": "integer",

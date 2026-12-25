@@ -73,6 +73,7 @@ pub(crate) const CHAT_FIELDS: &[&str] = &[
     "tools",
     "tool_choice",
     "parallel_tool_calls",
+    "x_named_tool_only",
     "reasoning_effort",
     "logprobs",
     "top_logprobs",
@@ -415,6 +416,8 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     pub include_usage: bool,
     pub parallel_tool_calls: bool,
+    /// `x_named_tool_only`: every call is of the function that `tool_choice` names, not just the first.
+    pub named_tool_only: bool,
     /// `Some(n)`: return log-probabilities with the `n` most likely alternatives per token.
     pub logprobs: Option<u8>,
     /// `prediction`: what the answer probably is, for the most part. A hint for the drafter, which
@@ -440,12 +443,13 @@ impl ChatRequest {
         };
         let include_usage = body.include_usage()?;
         let parallel_tool_calls = body.boolean("parallel_tool_calls")?.unwrap_or(true);
+        let named_tool_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
         let prediction = prediction(body.get("prediction"))?;
         if limits.grammar.is_none() {
             answered(body.get("messages").and_then(Value::as_array).unwrap_or_default())?;
         }
         let prompt = conversation(&mut body, limits)?;
-        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, logprobs, prediction })
+        Ok(ChatRequest { common, prompt, n, max_tokens, include_usage, parallel_tool_calls, named_tool_only, logprobs, prediction })
     }
 }
 
@@ -998,6 +1002,7 @@ mod tests {
             (r#""stream_options": true"#, "stream_options"),
             (r#""stream_options": {"include_usage": 1}"#, "stream_options.include_usage"),
             (r#""parallel_tool_calls": 1"#, "parallel_tool_calls"),
+            (r#""x_named_tool_only": "yes""#, "x_named_tool_only"),
             (r#""reasoning_effort": "medium""#, "reasoning_effort"),
             (r#""reasoning_effort": 3"#, "reasoning_effort"),
             (r#""logprobs": 1"#, "logprobs"),
