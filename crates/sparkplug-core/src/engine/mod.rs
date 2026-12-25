@@ -571,7 +571,7 @@ impl Engine {
         }
         req.sampling.validate().map_err(Rejected::Invalid)?;
         // Behind a text that is dictated anything may come, an end token as well, so no token has to end the answer.
-        if req.constraint.is_some() && req.ignore_eos && req.dictated == 0 {
+        if req.constraint.as_ref().is_some_and(|c| c.has_an_end()) && req.ignore_eos && req.dictated == 0 {
             return Err(Rejected::Invalid("a text under a constraint ends with a stop token: `ignore_eos` does not go with it".into()));
         }
         if req.prompt.len() as u64 + 1 > self.info.max_context as u64 {

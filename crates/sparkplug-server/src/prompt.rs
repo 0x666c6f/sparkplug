@@ -230,13 +230,19 @@ impl Renderer {
         let settings = if has_settings { SettingsBuilder::nemochonk() } else { SettingsBuilder::none() };
         // `reasoning_effort: "none"` is part of the API (§6.1): it leaves the effort out. So are the
         // server's own answers in the history.
-        let template = MistralV15 { settings, effort_none: true, own_answers: true };
+        let template = MistralV15 { settings, effort_none: true, own_answers: true, empty_reasoning: false };
         Renderer { dialect, template, format: None, bos, default_effort, longest_token: OnceLock::new() }
     }
 
     /// The renderer of a model with a chat format of its own, if it has one.
     pub fn with_format(self, format: Option<ChatFormat>) -> Renderer {
         Renderer { format, ..self }
+    }
+
+    /// Whether an answer to the effort `none` begins behind an empty reasoning section ([`crate::no_reasoning`]).
+    pub fn with_empty_reasoning(mut self, empty_reasoning: bool) -> Renderer {
+        self.template.empty_reasoning = empty_reasoning;
+        self
     }
 
     /// Lays a conversation out and tokenises it. A prompt that leaves no room in `max_context` for one

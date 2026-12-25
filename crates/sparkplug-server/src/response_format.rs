@@ -17,6 +17,7 @@ use sparkplug_core::{ChatDialect, Tokenizer};
 use sparkplug_grammar::{AnswerRules, AnswerStart, Grammar, GrammarOptions, Layout, Marks, Reason, SchemaError, VocabMaskIndex, Whitespace};
 
 use crate::errors::ApiError;
+use crate::no_reasoning;
 use crate::parser::Markup;
 use crate::prompt::{text_of, Conversation, Prompt, Specials, Start};
 use crate::schema::{template_error, Common};
@@ -158,8 +159,9 @@ fn names_a_call(start: &Start, max_calls: usize) -> bool {
 
 /// What the answer to a conversation is held to: the format it is asked for, the parameters of the
 /// strict tools the model is shown, and the names of all of them if one is strict or if `tool_choice` asks for a
-/// call. `None`: it may say anything. Whoever reads the answer reads the
-/// arguments of a strict tool by what they are held to: that goes into the `markup` of the prompt. `named_only`: behind
+/// call. Besides, to no reasoning where that is asked for ([`crate::no_reasoning`]). `None`: it may say
+/// anything. Whoever reads the answer reads the arguments of a strict tool by what they are held to: that
+/// goes into the `markup` of the prompt. `named_only`: behind
 /// the call that `tool_choice` names, the answer may have others of that tool, and of no other (`x_named_tool_only`).
 pub(crate) fn hold(
     s: &AppState,
@@ -171,7 +173,7 @@ pub(crate) fn hold(
 ) -> Result<Option<Box<dyn Constraint>>, ApiError> {
     let wanted = Wanted::of(conversation, &prompt.start);
     if wanted.is_nothing() && !names_a_call(&prompt.start, max_calls) {
-        return Ok(None);
+        return Ok(no_reasoning::hold(s, conversation, &prompt.start, None));
     }
     if common.ignore_eos {
         let message = "`ignore_eos` does not go with `response_format`, a strict tool or a call that is required: such an answer is over when it is complete";
@@ -203,7 +205,7 @@ pub(crate) fn hold(
             if let Markup::Native(_, signatures) = &mut prompt.markup {
                 *signatures = Arc::new(signatures.held(strict));
             }
-            return Ok(Some(Box::new(answer)));
+            return Ok(no_reasoning::hold(s, conversation, &prompt.start, Some(Box::new(answer))));
         }
     }
     Err(ApiError::invalid_value("messages", "the message to be continued is no beginning of what `response_format` asks for"))

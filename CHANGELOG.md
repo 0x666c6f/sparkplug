@@ -256,6 +256,11 @@ All notable changes to this project are documented in this file. The format is b
   cannot all be listed, because other requests have the pages of `--kv-pool`, fails the request with 429
   `memory_full`. Without it the list ends early with `finish_reason: "length"`, and `best_of` can choose such an
   answer.
+- `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
+  reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
+  answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
+  for requests to `/v1/messages` that do not turn `thinking` on. It is off by default (`ask`), since answers without
+  reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
 
 ### Changed
 
