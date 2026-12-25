@@ -47,8 +47,10 @@ pub fn load(path: &Path) -> Result<Value, String> {
 /// Leaves in a reference what a run of `cfg` measures: for a run that is not meant to cover the rest.
 pub fn narrow(reference: &mut Value, cfg: &DecodeConfig) {
     let keys = cfg.keys();
-    if let Some(all) = reference["results"]["settings"].as_array_mut() {
-        all.retain(|s| keys.iter().any(|k| s["key"] == k.as_str()));
+    for field in ["settings", "again"] {
+        if let Some(all) = reference["results"].get_mut(field).and_then(Value::as_array_mut) {
+            all.retain(|s| keys.iter().any(|k| s["key"] == k.as_str()));
+        }
     }
 }
 
@@ -72,7 +74,7 @@ pub fn check(t: &Target, cfg: &DecodeConfig, reference: &Value) -> Result<(), St
 /// request of one that is to be kept: afterwards the answer would cost a quarter of an hour.
 pub fn check_kept(t: &Target, cfg: &DecodeConfig) -> Result<(), String> {
     let e = json!({"target": t.describe(), "config": cfg.json()});
-    let mut why = report::off_plan(&e, &e["config"]["warm_passes"], 0.0);
+    let mut why = report::off_plan(&e, &e["config"]["warm_passes"], 0.0, report::off_model_in_either_recipe);
     why.extend(report::off_suite(cfg.concurrency.iter().copied().max().unwrap_or(0)));
     if !cfg.scrape_metrics {
         why.push("with --no-metrics nothing says in which mode the server decoded".into());
@@ -115,14 +117,31 @@ pub fn reference_of(e: &Value) -> Result<Value, String> {
     let settings = report::settings(e);
     // Each reason once, with the settings it holds for.
     let mut why: Vec<(String, Vec<&str>)> = vec![];
-    for s in &settings {
-        let mut off = report::off_batch_protocol(e, s, s["concurrency"].as_u64().unwrap_or(0) as usize);
-        off.extend(s["summary"]["as_solo"]["first"].as_str().map(str::to_string));
-        for reason in off {
-            let key = s["key"].as_str().unwrap_or("?");
-            match why.iter_mut().find(|(r, _)| *r == reason) {
-                Some((_, keys)) => keys.push(key),
-                None => why.push((reason, vec![key])),
+    if settings.is_empty() {
+        return Err("the matrix has no settings".into());
+    }
+    let solo = settings.iter().any(|s| s["concurrency"].as_u64().unwrap_or(0) > 1) || e["results"]["solo"].as_array().is_some_and(|a| !a.is_empty());
+    for first in &settings {
+        let repeat = report::repeat(e, first).map_err(|why| format!("{}: {why}", first["key"]))?;
+        for s in std::iter::once(*first).chain(repeat) {
+            let c = s["concurrency"].as_u64().unwrap_or(0);
+            let mut off = report::off_batch_protocol(e, s, c as usize, report::off_model_in_either_recipe);
+            if s["temperature"].as_f64() != Some(0.0) {
+                off.push("the matrix needs temperature zero".into());
+            }
+            let a = &s["summary"]["as_solo"];
+            let passes = e["config"]["warmup_passes"].as_u64().unwrap_or(0).saturating_add(s["summary"]["warm_passes"].as_u64().unwrap_or(0));
+            if let Some(text) = a["first"].as_str() {
+                off.push(text.to_string());
+            } else if (solo || !a.is_null()) && (a["streams"].as_u64() != Some(passes.saturating_mul(c)) || a["differing"] != 0) {
+                off.push("not every stream matched its prompt alone".into());
+            }
+            for reason in off {
+                let key = s["key"].as_str().unwrap_or("?");
+                match why.iter_mut().find(|(r, _)| *r == reason) {
+                    Some((_, keys)) => keys.push(key),
+                    None => why.push((reason, vec![key])),
+                }
             }
         }
     }
@@ -337,12 +356,21 @@ mod tests {
     fn a_run_off_the_protocol_or_with_a_wrong_text_is_no_reference() {
         let short = measure(&sweep(&[1, 2], &[K::Fixed(2)]), MockConfig::default());
         assert_eq!(reference_of(&short).unwrap_err(), "this run: 1 warm-up and 2 warm passes, max_tokens 12", "once for both settings");
-        let mut full = short.clone();
-        full["config"]["max_tokens"] = json!(256);
-        for s in full["results"]["settings"].as_array_mut().unwrap() {
-            s["summary"]["warm_passes"] = json!(5);
-        }
+        let cfg = DecodeConfig { concurrency: vec![1, 2], k: vec![K::Fixed(2)], prompts: PromptSet::Suite, ..DecodeConfig::protocol() };
+        let mut full = measure(&cfg, MockConfig { chunk_ms: 0, tokens_per_chunk: 3, ..MockConfig::default() });
         assert!(reference_of(&full).is_ok(), "{:?}", reference_of(&full));
+        let mut twice = full.clone();
+        twice["results"]["again"] = full["results"]["settings"].clone();
+        assert!(reference_of(&twice).is_ok());
+        for solo in [Value::Null, json!({"streams": 11, "differing": 0}), json!({"streams": 12, "differing": 1})] {
+            for field in ["settings", "again"] {
+                let mut bad = twice.clone();
+                bad["results"][field][1]["summary"]["as_solo"] = solo.clone();
+                assert!(reference_of(&bad).is_err(), "{field} {solo}");
+            }
+        }
+        twice["results"]["again"][0]["summary"]["conformance"]["ok"] = json!(false);
+        assert!(reference_of(&twice).is_err());
         full["results"]["settings"][1]["summary"]["as_solo"] = json!({"streams": 12, "differing": 1, "first": "pass 2 stream 0 leaves the text"});
         assert_eq!(reference_of(&full).unwrap_err(), "pass 2 stream 0 leaves the text (c2_t0_suite_k2)");
     }

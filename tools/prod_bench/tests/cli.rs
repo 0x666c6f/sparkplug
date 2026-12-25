@@ -484,9 +484,13 @@ fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse(
             assert_eq!(kept.0, 0, "{}", kept.2);
             // Slower: measured once more, and slower again.
             let out = file("slower.json");
-            let (code, md, err, requests) =
-                matrix(&slow(), &[&some[..], &["--reference", path(&quick_ref), "--out", path(&out), "--out-md", path(&file("slower.md"))]].concat());
+            let refresh = file("refresh.json");
+            let report = file("slower.md");
+            let save = ["--reference", path(&quick_ref), "--out", path(&out), "--out-md", path(&report), "--write-reference", path(&refresh)];
+            let (code, md, err, requests) = matrix(&slow(), &[&some[..], &save[..]].concat());
             assert_eq!(code, 8, "{err}");
+            let (faster, _, reason, _) = matrix(&fast(), &[&some[..], &["--reference", path(&refresh)]].concat());
+            assert_eq!(faster, 0, "{reason}");
             assert_eq!(requests, 2 * 2 + 2 * 6 * 3, "two prompts alone, then two measurements of 3 streams a pass");
             assert!(err.contains("slower than the reference, so measured once more: c1_t0_suite_k2, c2_t0_suite_k2"), "{err}");
             assert!(md.contains("### Worse") && md.contains("measured once more: "), "{md}");
@@ -515,6 +519,10 @@ fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse(
             // A wrong text shows only when it is there.
             let (code, _, err, _) = matrix(&mock(MockConfig { chunk_ms: 0, mixes_streams: true, ..quick() }), &keep);
             assert!(code == 4 && err.contains("no.json not written, this run is no reference: ") && !file("no.json").exists(), "{err}");
+            std::fs::write(file("no.json"), "previous").unwrap();
+            let (code, _, err, _) = matrix(&mock(MockConfig { chunk_ms: 1, mixes_streams: true, ..quick() }), &keep);
+            assert_eq!(code, 4, "{err}");
+            assert_eq!(std::fs::read_to_string(file("no.json")).unwrap(), "previous");
             // A server that cannot run it, or runs something else, is told so before the first request.
             let eight = MockServer::start(quick(), 0).unwrap();
             let other = mock(MockConfig { arch: "mock".into(), ..quick() });
@@ -1536,4 +1544,38 @@ fn a_batch_larger_than_the_prompts_is_measured_and_never_kept() {
     assert!(code(&o) == 4 && stdout(&o).contains("c17_t0_suite_k2"), "{} {}", code(&o), stderr(&o));
     // Whoever watches the run is told as well: the setting's name still says "suite".
     assert!(stderr(&o).contains("c17_t0_suite_k2: 17 streams on 16 suite prompts: some of them share one"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_matrix_reference_can_be_kept_for_mxfp4() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matrix.json");
+    let raw = dir.path().join("result.json");
+    let server = |recipe: &str, delay| {
+        MockServer::start(MockConfig { recipe: recipe.into(), first_token_ms: 10 * delay, chunk_ms: delay, tokens_per_chunk: 3, ..quick() }, 0).unwrap()
+    };
+    let other = server(GATE_RECIPE, 0);
+    for streams in ["1", "1,2"] {
+        let save = server("mxfp4", 2);
+        let args = ["--concurrency", streams, "--k", "2"];
+        let matrix = |m: &MockServer, extra: &[&str]| run(&[&["matrix", "--url", &m.url()], &args[..], extra].concat());
+        let o = matrix(&save, &["--write-reference", path(&file), "--out", path(&raw)]);
+        assert_eq!(code(&o), 0, "{} requests: {}", save.requests(), stderr(&o));
+        let with = ["--reference", path(&file)];
+        let o = matrix(&server("mxfp4", 0), &with);
+        assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), stdout(&o));
+        let o = matrix(&other, &with);
+        assert_eq!((code(&o), other.requests()), (2, 0), "{}", stderr(&o));
+    }
+
+    let mut result = read_json(&raw);
+    result["results"]["again"] = json!([result["results"]["settings"][1]]);
+    result["results"]["again"][0]["summary"]["conformance"]["ok"] = json!(false);
+    let diff = |e: &Value| {
+        std::fs::write(&raw, e.to_string()).unwrap();
+        code(&run(&["diff", "--gate", "--before", path(&file), "--after", path(&raw)]))
+    };
+    assert_eq!(diff(&result), 4);
+    result["results"]["again"][0]["summary"]["as_solo"]["differing"] = json!(1);
+    assert_eq!(diff(&result), 8, "wrong text still counts when the timings do not");
 }

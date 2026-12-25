@@ -18,6 +18,8 @@ use crate::report::{self, Gate};
 use crate::stats::{self, Difference};
 use crate::{gsm8k, long, real_bench};
 
+const SOLO: &str = "streams that leave the text of their prompt alone";
+
 /// A latency is worse or better beyond this, and beyond two standard errors of the difference. The
 /// rates have the study's margins ([`stats::REGRESSION_REL`] and [`stats::WIN_REL`]).
 pub const LATENCY_REL: f64 = 0.05;
@@ -297,7 +299,17 @@ impl Rows {
         for (side, (e, s)) in [("before", x), ("after", y)] {
             off.extend(report::off_asked_k(e, s).filter(|_| !s["k"].is_null()).map(|why| format!("{side}: {why}")));
         }
-        let again = y.0["results"]["again"].as_array().into_iter().flatten().find(|s| s["key"] == y.1["key"]).unwrap_or(&Value::Null);
+        // The reference can also be the complete result of an earlier matrix.
+        if let Err(why) = report::repeat(x.0, x.1) {
+            off.push(format!("before: {why}"));
+        }
+        let again = match report::repeat(y.0, y.1) {
+            Ok(again) => again.unwrap_or(&Value::Null),
+            Err(why) => {
+                off.push(why);
+                &Value::Null
+            }
+        };
         self.rates(of, a, b, &again["summary"]);
         for (metric, field, percentile) in [("TTFT p50, ms", "ttft_ms", "p50"), ("ITL p50, ms", "itl_ms", "p50"), ("ITL p99, ms", "itl_ms", "p99")] {
             let of_passes = |s: &Value| per_pass(s, field, percentile);
@@ -306,8 +318,9 @@ impl Rows {
         // Greedy streams are held to the text their prompt gets alone. Only sparkplug promises it, and a
         // wrong text is no noise: once is enough.
         let share = |s: &Value| s["differing"].as_f64().unwrap_or(0.0) / s["streams"].as_f64().unwrap_or(1.0).max(1.0);
-        let (alone_a, alone_b) = (&a["as_solo"], [&again["summary"]["as_solo"], &b["as_solo"]].into_iter().max_by(|a, b| share(a).total_cmp(&share(b))));
-        let alone_b = alone_b.filter(|_| b["as_solo"].is_object()).unwrap_or(&Value::Null);
+        let alone_a = &a["as_solo"];
+        let repeated = y.0["results"]["again"].as_array().into_iter().flatten().filter(|s| s["key"] == y.1["key"]);
+        let alone_b = repeated.map(|s| &s["summary"]["as_solo"]).chain([&b["as_solo"]]).max_by(|a, b| share(a).total_cmp(&share(b))).unwrap();
         if alone_a.is_object() && alone_b.is_object() && [x.0, y.0].iter().all(|e| e["target"]["server"] == "sparkplug") {
             let verdict = match share(alone_b).total_cmp(&share(alone_a)) {
                 std::cmp::Ordering::Greater => Verdict::Worse,
@@ -315,7 +328,7 @@ impl Rows {
                 std::cmp::Ordering::Equal => Verdict::Same,
             };
             let show = |s: &Value| format!("{} of {}", s["differing"], s["streams"]);
-            let row = self.push(of, "streams that leave the text of their prompt alone", (show(alone_a), show(alone_b)), "—".into(), verdict);
+            let row = self.push(of, SOLO, (show(alone_a), show(alone_b)), "—".into(), verdict);
             row.note = alone_b["first"].as_str().unwrap_or_default().into();
         }
         self.decoding(of, a, b);
@@ -530,7 +543,9 @@ pub fn diff(before: &[Value], after: &[Value]) -> Diff {
                 t.not_compared(name, "", String::new());
             }
             for r in &mut t.rows[from..] {
-                (r.verdict, r.note) = (Verdict::NotCompared, off.join("; "));
+                if r.metric != SOLO || r.verdict != Verdict::Worse {
+                    (r.verdict, r.note) = (Verdict::NotCompared, off.join("; "));
+                }
             }
         }
     }
@@ -690,6 +705,36 @@ mod tests {
         assert_eq!(judge(97.0, 96.0), (("worse".into(), "-3.00 %".into(), "measured once more: 96.00 ± 0.10 (-4.00 %)".into()), one.to_vec()));
         assert_eq!(judge(97.0, 99.5), (("the same".into(), "-3.00 %".into(), "measured once more: 99.50 ± 0.10 (-0.50 %)".into()), vec![]));
         assert_eq!(judge(99.5, 90.0).0 .0, "the same", "what was not slower is not looked at again");
+        for (field, value) in [
+            ("/summary/conformance/ok", json!(false)),
+            ("/summary/conformance/usage_reported", json!(false)),
+            ("/summary/conformance/prompt_tokens", json!([1])),
+            ("/summary/warm_passes", json!(4)),
+            ("/summary/decode_tok_s/values", json!([99.4, 99.6])),
+            ("/summary/modes", json!([])),
+            ("/summary/drafts_per_step", json!(0)),
+            ("/prompts_blake3_16", json!(["other"])),
+            ("/passes", json!([])),
+            ("/k", json!(1)),
+            ("/concurrency", json!(2)),
+            ("/temperature", json!(0.6)),
+            ("/key", json!("orphan")),
+        ] {
+            let mut bad = after(97.0, 99.5);
+            let repeat = &mut bad["results"]["again"][0];
+            if field == "/k" {
+                repeat["k"] = value;
+            } else {
+                *repeat.pointer_mut(field).unwrap() = value;
+            }
+            let d = diff(&[decode(FLAT, FLAT)], &[bad]);
+            assert_eq!(row(&d, "decode c1_t0", "decode tok/s").0, "not compared", "{field}: {}", d.markdown);
+        }
+        let mut bad = after(97.0, 99.5);
+        let repeat = &bad["results"]["again"][0];
+        bad["results"]["again"] = json!([repeat, repeat]);
+        assert!(diff(std::slice::from_ref(&bad), &[decode(FLAT, FLAT)]).not_compared > 0);
+        assert!(diff(&[decode(FLAT, FLAT)], &[bad]).not_compared > 0);
         // A wrong text is no noise.
         let solo = |differing: u64| json!({"streams": 6, "differing": differing, "first": null});
         let mut e = with(after(100.0, 100.0), "/results/settings/0/summary/as_solo", solo(0));
