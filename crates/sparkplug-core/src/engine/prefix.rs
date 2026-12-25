@@ -47,6 +47,8 @@ struct Held {
     /// know how its conversation goes on. The drafter's KV row of position `shared − 1` was made
     /// with that token, and is of no use to the prompt.
     parts: bool,
+    /// A request has the slot.
+    taken: bool,
     checkpoints: Vec<Position>,
 }
 
@@ -63,35 +65,38 @@ pub(super) struct Offer {
 impl Offer {
     /// `next[slot]` is the token after the last one of the slot's history, where the engine knows it:
     /// the one the drafter's last KV row there was made with. To a request that `drafts`, a slot offers what
-    /// it has the drafter's KV rows of.
-    pub fn of(pool: &dyn StatePool, next: &[Option<TokenId>], prompt: &[TokenId], drafts: bool) -> Offer {
-        let held = |(slot, next): (usize, &Option<TokenId>)| {
+    /// it has the drafter's KV rows of. `taken[slot]` says whether a request has the slot.
+    pub fn of(pool: &dyn StatePool, next: &[Option<TokenId>], taken: &[bool], prompt: &[TokenId], drafts: bool) -> Offer {
+        let held = |((slot, next), &taken): ((usize, &Option<TokenId>), &bool)| {
             let history = pool.history(slot as SlotId);
             let usable = if drafts { pool.drafted(slot as SlotId) as usize } else { history.len() };
             let shared = common_prefix(&history[..usable], prompt);
             let parts = history.get(shared).or(next.as_ref()) != prompt.get(shared);
             let checkpoints = if shared == 0 { vec![] } else { pool.checkpoints(slot as SlotId).iter().map(|c| c.0).collect() };
-            Held { shared: shared as Position, parts, checkpoints }
+            Held { shared: shared as Position, parts, taken, checkpoints }
         };
-        Offer { slots: next.iter().enumerate().map(held).collect(), last: prompt.len() as Position - 1, grid: pool.geometry().recurrent_bytes > 0 }
+        Offer { slots: next.iter().enumerate().zip(taken).map(held).collect(), last: prompt.len() as Position - 1, grid: pool.geometry().recurrent_bytes > 0 }
     }
 
     /// Where a request resumes that shows the pool the first `shown` tokens of its prompt; and
     /// whether the drafter's KV row before that position may be another conversation's.
     fn resume(&self, shown: Position) -> (Position, bool) {
-        let mut best = (0, false);
+        let mut best = ((0, false, 0), false);
         for s in &self.slots {
             let limit = s.shared.min(self.last).min(shown);
             let at = if self.grid { s.checkpoints.iter().copied().filter(|&p| p <= limit).max().unwrap_or(0) } else { limit };
             let foreign = at > 0 && at == s.shared && s.parts;
-            // Of two slots that offer as much, either may be the pool's choice.
-            best = match at.cmp(&best.0) {
-                std::cmp::Ordering::Greater => (at, foreign),
-                std::cmp::Ordering::Equal => (at, best.1 | foreign),
+            // The pool's order: of two slots that offer as much one that nobody has, and then the one that shares more.
+            // Of two that are alike in that too, either may be its choice, and of two at work as well: it passes over one
+            // whose rows are in doubt.
+            let rank = (at, !s.taken, if s.taken { 0 } else { s.shared.min(shown) });
+            best = match rank.cmp(&best.0) {
+                std::cmp::Ordering::Greater => (rank, foreign),
+                std::cmp::Ordering::Equal => (rank, best.1 | foreign),
                 std::cmp::Ordering::Less => best,
             };
         }
-        best
+        (best.0 .0, best.1)
     }
 
     /// The most tokens of the prompt that any slot has.
@@ -142,7 +147,7 @@ mod tests {
     }
 
     fn held(shared: Position, parts: bool, checkpoints: &[Position]) -> Held {
-        Held { shared, parts, checkpoints: checkpoints.to_vec() }
+        Held { shared, parts, taken: false, checkpoints: checkpoints.to_vec() }
     }
 
     #[test]
@@ -157,8 +162,15 @@ mod tests {
         assert_eq!(offer(&[held(192, true, &[192])]).best(true), (0, 191));
         // The conversation goes on as the prompt does, as far as the slot knows.
         assert_eq!(offer(&[held(192, false, &[64, 192])]).best(true), (192, 1_000));
-        // Another slot offers as much, or the next best is no better.
-        let o = offer(&[held(300, false, &[192]), held(192, true, &[128, 192])]);
+        // Another slot offers as much and shares more: that one is the pool's choice, unless a request has it.
+        let (longer, parted) = (held(300, false, &[192]), held(192, true, &[128, 192]));
+        for slots in [[longer.clone(), parted.clone()], [parted.clone(), longer.clone()]] {
+            assert_eq!(offer(&slots).best(true), (192, 1_000));
+        }
+        assert_eq!(offer(&[Held { taken: true, ..longer.clone() }, parted.clone()]).best(true), (128, 191));
+        assert_eq!(offer(&[Held { taken: true, ..longer }, Held { taken: true, ..parted }]).best(true), (128, 191));
+        // Two that share as much, and the next best is no better.
+        let o = offer(&[held(192, false, &[192]), held(192, true, &[128, 192])]);
         assert_eq!(o.best(true), (128, 191), "the pool may choose either");
         let o = offer(&[held(192, true, &[192]), held(128, true, &[64, 128]), held(70, true, &[64])]);
         assert_eq!(o.best(true), (64, 127));

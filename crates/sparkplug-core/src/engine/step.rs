@@ -77,6 +77,8 @@ pub(super) struct Runner {
     /// For each slot, the token after the last one of its history: what the drafter's last KV row
     /// there was made with.
     pub(super) next_token: Vec<Option<TokenId>>,
+    /// For each slot, whether a request has it.
+    pub(super) taken: Vec<bool>,
     /// Whether the slots share a pool of KV pages.
     pub(super) paged: bool,
     /// The request whose turn it is, if there were too few free pages for it to begin. Until another request ends
@@ -631,6 +633,7 @@ impl Runner {
             turns: Turns::default(),
             cut: None,
             next_token: vec![None; held.slots as usize],
+            taken: vec![false; held.slots as usize],
             paged,
             pageless: None,
             lossy: cfg.is_lossy(),
@@ -1515,6 +1518,7 @@ impl Runner {
         self.displace(a.q.id);
         self.drafters.extend(a.drafting.host.take());
         if let Some(lease) = a.lease.take() {
+            self.taken[lease.slot as usize] = false;
             self.pool.release_with_backend(lease, outcome, self.backend.as_mut());
         }
         self.pageless = None;
