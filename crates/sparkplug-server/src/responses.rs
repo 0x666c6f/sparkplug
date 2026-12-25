@@ -904,7 +904,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let shape = Responses { echo, spaced, ids: vec![], seed: fresh_seed(), events: 0 };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: logprobs.map(|_| Listing::Texts) };
-    Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })
+    Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading, whole_listing: false })
 }
 
 pub(crate) async fn responses(received: Received) -> Response {

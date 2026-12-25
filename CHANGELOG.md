@@ -252,6 +252,10 @@ All notable changes to this project are documented in this file. The format is b
 - `x_named_tool_only` for chats, `/v1/responses` and `/v1/messages`, off by default: with a function named in
   `tool_choice`, every call of the answer is of that function. Without it only the first one is, and those behind it
   can be of any tool of the request.
+- `x_require_prompt_scores` for `/v1/completions` with `echo` and `logprobs`, off by default: a prompt whose tokens
+  cannot all be listed, because other requests have the pages of `--kv-pool`, fails the request with 429
+  `memory_full`. Without it the list ends early with `finish_reason: "length"`, and `best_of` can choose such an
+  answer.
 - `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
   reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
   answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes

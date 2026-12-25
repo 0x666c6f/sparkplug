@@ -74,6 +74,7 @@ pub struct EngineOptions {
     pub slots: u32,
     /// The positions of the KV pool that the slots share; 0 where each has an arena.
     pub kv_pool: u64,
+    pub quantum: u32,
     pub max_context: u32,
     pub max_concurrency: u32,
     pub queue_capacity: usize,
@@ -99,6 +100,7 @@ impl Default for EngineOptions {
             checkpoints: 8 << 20,
             slots: 2,
             kv_pool: 0,
+            quantum: KvPoolConfig::of(0).quantum,
             max_context: 1024,
             max_concurrency: 2,
             queue_capacity: 8,
@@ -153,7 +155,7 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoints, turn_keep: 4 };
     let pool = match o.kv_pool {
         0 => HostStatePool::new(arch.state_geometry(), pool_cfg, &mut reference),
-        positions => HostStatePool::shared(arch.state_geometry(), pool_cfg, KvPoolConfig::of(positions), &mut reference),
+        positions => HostStatePool::shared(arch.state_geometry(), pool_cfg, KvPoolConfig { quantum: o.quantum, ..KvPoolConfig::of(positions) }, &mut reference),
     };
     let pool = pool.unwrap().with_retention(o.retention);
     let mut backend = InterposedBackend::new(reference);
