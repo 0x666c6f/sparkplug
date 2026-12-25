@@ -150,15 +150,25 @@ class FakeSparkplug:
             self.requests.append(body)
             self.active += 1
             self.peak = max(self.peak, self.active)
-        try:
-            self.complete(h, body)
-        finally:
-            with self.lock:
-                self.active -= 1
+        left = []
 
-    def complete(self, h, body):
+        def leave():
+            """The request is no longer active. Called before its last bytes are sent: a client that has read them may
+            send its next request before this thread runs again, and the two would count as side by side."""
+            if not left:
+                left.append(True)
+                with self.lock:
+                    self.active -= 1
+
+        try:
+            self.complete(h, body, leave)
+        finally:
+            leave()
+
+    def complete(self, h, body, leave):
         last = body["messages"][-1]["content"]
         if "FAIL" in last:
+            leave()
             self.send(h, 500, json.dumps({"error": {"message": "the engine failed", "type": "server_error"}}))
             return
         tokens = answer_tokens(body["messages"], body.get("temperature", 0), body.get("seed"))
@@ -172,6 +182,7 @@ class FakeSparkplug:
             answer = {"object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(tokens)}, "finish_reason": finish}]}
             if self.usage:
                 answer["usage"] = usage
+            leave()
             self.send(h, 200, json.dumps(answer))
             return
         h.send_response(200)
@@ -196,4 +207,5 @@ class FakeSparkplug:
         event({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
         if self.usage and (body.get("stream_options") or {}).get("include_usage"):
             event({"object": "chat.completion.chunk", "choices": [], "usage": usage})
+        leave()
         h.wfile.write(b"data: [DONE]\n\n")
