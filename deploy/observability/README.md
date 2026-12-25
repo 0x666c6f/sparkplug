@@ -92,7 +92,7 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | `SparkplugStepSlower` | warning | Look at the shape it names in "Steps by shape". Longer contexts, other load on the machine and a lower clock come before a slower build. |
 | `SparkplugDraftsRejected` | warning | Try the same prompts with `x_mtp_k` 0 and 2. If the text is not to blame, the drafter is broken. |
 | `SparkplugLowMemory` | warning | Find what else uses the unified memory; `--max-context` and `--max-concurrency` set the KV space. |
-| `SparkplugMemoryGrows` | warning | Restart it before the machine runs out, and keep the metrics: a server on a GPU takes all its memory at the start. |
+| `SparkplugMemoryGrows` | warning | Restart it before the machine runs out, and keep the metrics: a server on a GPU takes all its memory at the start, but for its step graphs, which the alert leaves out. |
 | `SparkplugSelfCheckOverdue` | warning | `curl -X POST` its `/selfcheck`, with `-H "Authorization: Bearer KEY"` if it has an API key. If the answer comes, the server was busy; if it does not, the engine hangs. |
 | `SparkplugNoKnownAnswers` | info | Record them once ([OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md) §6). Without them a server that computes nonsense goes on. |
 | `SparkplugSsdCacheNotSaving` | info | Make room on the drive (16 GiB have to stay free) or raise `--ssd-cache-budget`: saving goes on by itself within 30 s. If `writes_disabled` is 1, a write failed or the start found no room at all, and it takes a restart. |

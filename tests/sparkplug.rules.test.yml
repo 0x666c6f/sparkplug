@@ -256,18 +256,23 @@ tests:
         exp_samples: [{labels: '{alertname="SparkplugLowMemory",instance="a"}', value: 1}]
 
   # a takes 20 MB more each minute. b fills its slots, 900 MB in half an hour, and stops; c holds 2 GB more for half an hour.
-  - name: a server that takes more and more memory, one that fills its slots, and one that gives it back
+  # d takes as much as a, all of it for the graphs of its steps. e takes that much for graphs and as much again for nothing.
+  - name: a server that takes more and more memory, one that fills its slots, one that gives it back, and two that capture graphs
     interval: 1m
     input_series:
       - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="a",kind="anonymous"}', values: '2000000000+20000000x200'}
       - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="b",kind="anonymous"}', values: '2000000000+30000000x30 2900000000x169'}
       - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="c",kind="anonymous"}', values: '2000000000x60 4000000000x29 2000000000x109'}
+      - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="d",kind="anonymous"}', values: '2000000000+20000000x200'}
+      - {series: 'sparkplug_step_graph_host_bytes{job="sparkplug",instance="d"}', values: '0+20000000x200'}
+      - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="e",kind="anonymous"}', values: '2000000000+40000000x200'}
+      - {series: 'sparkplug_step_graph_host_bytes{job="sparkplug",instance="e"}', values: '0+20000000x200'}
     promql_expr_test:
       - {eval_time: 1h, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
       - {eval_time: 1h50m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
       - eval_time: 1h51m
         expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
-        exp_samples: [{labels: '{alertname="SparkplugMemoryGrows",instance="a"}', value: 1}]
+        exp_samples: [{labels: '{alertname="SparkplugMemoryGrows",instance="a"}', value: 1}, {labels: '{alertname="SparkplugMemoryGrows",instance="e"}', value: 1}]
 
   # ---------------------------------------------------------------------------- is it right
   # The clock of a scenario begins in 1970. a has passed its last check then, b has no known answers and never passed one,

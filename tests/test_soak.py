@@ -531,14 +531,17 @@ class Surroundings(Case):
 class Judging(Case):
     """What a check says to figures that are good or bad."""
 
-    def memory(self, reference=True, minutes=30, committed=0, anonymous=0, late=0, available=0, without=None):
-        """The verdicts on a server whose memory grew by so many MiB: to the peak, since the middle, and the machine's."""
+    def memory(self, reference=True, minutes=30, committed=0, anonymous=0, late=0, available=0, without=None, graphs=None):
+        """The verdicts on a server whose memory grew by so many MiB: to the peak, since the middle, and the machine's.
+        `graphs`: what the step graphs take on each of the three pages."""
         plan = {"weights": 1000, "slots": 100, "checkpoints": 50, "ram_tier": 20, "ssd_cache": 10, "scratch": 20}
 
         def page(now, committed, anonymous, available):
             lines = {f'memory_plan_bytes{{part="{part}"}}': n for part, n in plan.items()}
             lines.update({'process_memory_bytes{kind="committed"}': 4000 + committed, 'process_memory_bytes{kind="anonymous"}': 1000 + anonymous})
             lines['unified_memory_bytes{kind="available"}'] = 60000 + available
+            if graphs:
+                lines["step_graph_host_bytes"] = graphs[now]
             return now, {f"sparkplug_{name}": n * soak.MIB for name, n in lines.items() if name != without}
 
         samples = [page(0, 0, 0, 0), page(1, committed, anonymous - late, 0), page(2, committed, anonymous, available)]
@@ -563,6 +566,20 @@ class Judging(Case):
         # A leak on the device shows in the machine's memory alone.
         self.assertEqual(self.memory(available=-513, reference=False)["the machine"], "FAIL")
         self.assertEqual(self.memory(available=-511, reference=False)["the machine"], "note")
+
+    def test_the_step_graphs_are_no_growth(self):
+        grown = {"committed": 600, "anonymous": 600, "late": 200, "reference": False}
+        judged = ("committed memory", "anonymous memory", "anonymous memory, second half")
+        verdicts = lambda **more: [self.memory(**grown, **more)[check] for check in judged]  # noqa: E731
+        # All of it is theirs; a server that does not say so is judged as before.
+        self.assertEqual(verdicts(graphs=(0, 400, 600)), ["ok"] * 3)
+        self.assertEqual(verdicts(), ["FAIL"] * 3)
+        # What they took before the first request is no growth either way, and what they do not explain is.
+        self.assertEqual(verdicts(graphs=(300, 400, 600)), ["FAIL", "FAIL", "ok"])
+        self.assertEqual(verdicts(graphs=(0, 500, 600)), ["ok", "ok", "FAIL"])
+        # They come out of the machine's memory as well.
+        self.assertEqual(self.memory(available=-600, reference=False, graphs=(0, 100, 200))["the machine"], "note")
+        self.assertEqual(self.memory(available=-600, reference=False, graphs=(0, 100, 180))["the machine"], "FAIL")
 
     def test_memory_that_nobody_can_see_is_not_good(self):
         for without in ('memory_plan_bytes{part="slots"}', 'process_memory_bytes{kind="anonymous"}', 'unified_memory_bytes{kind="available"}'):

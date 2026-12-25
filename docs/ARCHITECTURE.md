@@ -1340,15 +1340,15 @@ control block, slot records, batch views, staging buffer, weights), and everythi
 | fewer drafts | `k = 0 / 1, Screen, Whole` at B = 1 | on first use, or at start-up with `--precapture all` |
 | host sampler | `k = 0…2, Full, TargetOnly` + `DraftOnly` | on first use (host-sampler requests) |
 
-**As built (M2).** The engine keeps one graph per `StepShape` it has run, in a map on the engine
-thread (`Runner::run_step`). A shape is captured the **first time it runs**, not at start-up: `begin_graph`,
+**As built (M2).** The engine keeps one graph per step program it has run, in a map on the engine
+thread (`Runner::run_step`). A program is captured the **first time it runs**, not at start-up: `begin_graph`,
 the same `emit_step`, `end_graph`, then the replay of the new graph as that step. Nothing is captured before
-the first request, so the cold start pays nothing; the first step of a shape is 2.2–2.5 ms longer (the
-capture, measured: [M2_NOTES.md](M2_NOTES.md) §5). The table above is therefore, for now, "on first use" in every
-row, and `--precapture all` means the same as `default`. The shapes are those of the table plus what the
-host-sampler and redo paths need (`TargetOnly`, `DraftOnly`, `HeadOnly`), each per `k` and per state of the
-drafter — 17 graphs over the device tests' generations. `--precapture none` launches every step kernel by
-kernel, as M1 did. A backend that cannot capture runs launch by launch without a warning, because it is
+the first request, so the cold start pays nothing; the first step of a program with the trunk is 3 to 5 ms
+longer, one of a program without it under 0.5 ms `[MEASURED: GB10, 1 to 8 streams, medians]`. The table above
+is therefore, for now, "on first use" in every row, and `--precapture all` means the same as `default`. The
+shapes are those of the table plus what the host-sampler and redo paths need (`TargetOnly`, `DraftOnly`,
+`HeadOnly`), each per `k` and, where its part reads it, per state of the drafter — 23 graphs over the
+generations of the device test. `--precapture none` launches every step kernel by kernel, as M1 did. A backend that cannot capture runs launch by launch without a warning, because it is
 asked to on purpose: the shadow backend (it compares after every launch), the profiling backend of
 `bench --suite kernels` (it synchronises after every launch) and a test backend with hooks installed. A
 capture that fails for any other reason degrades that shape the same way; there is no fatal start-up
@@ -1356,18 +1356,35 @@ capture and no `--allow-eager`. `EngineStats::step_graphs`, `graph_capture_us` a
 the graphs captured, the time their captures took and the step programs that were replays; `bench --suite
 decode` prints them.
 
+**Shapes that share a graph.** A part of a step does not read every field of its shape, so several shapes can have the
+same program. The key of the map is `StepShape::program`, the shape with one value for what its part does not read:
+
+| Part | Entries, k | Head | Drafter |
+|---|---|---|---|
+| `Whole` | in the key | in the key | in the key |
+| `TargetOnly`, the trunk and the head | in the key | in the key | off or not: a fused drafter takes taps from the trunk |
+| `HeadOnly`, the head behind a screen that overflowed | in the key | in the key | left out |
+| `DraftOnly`, what follows the host's samples | in the key | left out: the tokens are there | in the key |
+
+Everything else goes by the shape as before: the step costs, the plan, the telemetry. A field that a part comes to read
+has to go into the key, or two programs would share the graph of the first. `sparkplug-models`, tests/step_graphs.rs,
+records the programs of all shapes, and compares those of every two that differ in one field.
+
 **How many there can be.** A graph is kept until the engine ends; nothing evicts one. Their number is bounded by the
-number of shapes. A shape is the entries B (1 to `--max-concurrency`), the drafts k of a window (0 to K, with
+number of programs. A shape is the entries B (1 to `--max-concurrency`), the drafts k of a window (0 to K, with
 B × (1 + k) ≤ 32 rows), the head, the part, and what the drafter does (off, track, or 1 to K drafts). Prefill passes and
 the image encoder are launched kernel by kernel, so prompt lengths and pictures add none; neither do positions, slots,
-sampling parameters or constraints, which are data. With the defaults of `serve` (8 slots, K = 2) that makes 536 shapes at
-most, 240 of them with the trunk; with 16 slots and K = 7 it is 2,801, 1,221 of them with the trunk. A graph with the
+sampling parameters or constraints, which are data. With the defaults of `serve` (8 slots, K = 2) that makes 288 programs at
+most, 192 of them with the trunk; with 16 slots and K = 7 it is 1,359, 899 of them with the trunk. A graph with the
 trunk takes about 7 MiB of host memory and one without it under 1 MiB `[MEASURED: recipe mxfp4, --max-concurrency 8]`, so
-the bound is 1.8 GiB with the defaults and 9.3 GiB with the largest flags `[ESTIMATE: 7.0 and 0.6 MiB a graph]`. Five
-minutes of mixed requests against the fixture model, with drafts of every kind, captured 337 and 597 of them
-`[MEASURED-CPU: 4,999 and 4,872 requests]`. `EngineStats::step_graph_host_bytes` is what they take, by what the process
+the bound is 1.4 GiB with the defaults and 6.4 GiB with the largest flags `[ESTIMATE: 7.0 and 0.6 MiB a graph]`. Five
+minutes of mixed requests against the fixture model ran 326 shapes with the defaults, which have 203 programs, and 635
+with 16 slots, K = 7 and drafts of every kind, which have 451 `[MEASURED-CPU: 6,107 and 6,202 requests]`.
+`EngineStats::step_graph_host_bytes` is what they take, by what the process
 grew while each was captured (`sparkplug_step_graph_host_bytes`): 641 MiB for 213 graphs of the default recipe, whose
 server held 636 MiB more than one with `--precapture none` after the same requests `[MEASURED: GB10, 1 to 8 streams]`.
+That was with a graph for each shape. For another set of requests such a server captured 272 and, in a second run, 266 graphs
+of 832 and 815 MiB, and one that shares them 185 of 639 MiB `[MEASURED: GB10, 1 to 8 streams]`.
 
 **Per-batch-size graphs.** `StepShape::entries` is part of the shape, so every number of decoding slots
 from 1 to 16 that share a program has its own graphs, captured on first use. A program of B entries

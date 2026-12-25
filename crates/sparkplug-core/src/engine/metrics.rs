@@ -67,9 +67,9 @@ pub struct EngineStats {
     /// Programs that made MTP drafts behind a step whose windows were all copies, for the slots that then
     /// had nothing better for the next one.
     pub mtp_on_demand: u64,
-    /// Step programs captured as graphs (one per shape that ran), and step programs run as the
+    /// Step programs captured as graphs, of which several shapes can share one, and step programs run as the
     /// replay of one; the others ran launch by launch. `graph_capture_us` is the time the captures
-    /// took, failed ones included: what the first step of each shape paid on top of its launches.
+    /// took, failed ones included: what the first step of each program paid on top of its launches.
     pub step_graphs: u64,
     pub graph_programs: u64,
     pub graph_capture_us: u64,

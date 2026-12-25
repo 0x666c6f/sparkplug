@@ -964,7 +964,7 @@ function memory(d, fresh) {
   put('m-rows', ['div', { class: 'bars' }, ...bars(rows.map(r => ({ ...r, text: use(bytes(r.value), r.of && bytes(r.of)) })))], known(m.unexplained_bytes) && ['p', { class: 'note' }, m.unexplained_bytes >= 0
     ? `Another ${bytes(m.unexplained_bytes)} went since the start: to CUDA, its graphs and the driver, and to whatever other programs took.`
     : `Other programs have given back ${bytes(-m.unexplained_bytes)} since the start.`],
-  graphs > 0 && held > 0 && ['p', { class: 'note' }, `${many(graphs, 'step graph')} ${graphs === 1 ? 'takes' : 'take'} about ${bytes(held)}, by what the process grew while capturing. There is one for each shape of a step that ran, and all are kept until the end.`]);
+  graphs > 0 && held > 0 && ['p', { class: 'note' }, `${many(graphs, 'step graph')} ${graphs === 1 ? 'takes' : 'take'} about ${bytes(held)}, by what the process grew while capturing. There is at most one for each shape of a step that ran, and all are kept until the end.`]);
   const pool = sharedPool(engine, d.series);
   const room = roomForSlots(engine, m, pool);
   const slot = (s, i) => {

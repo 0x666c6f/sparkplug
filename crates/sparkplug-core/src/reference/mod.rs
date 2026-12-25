@@ -130,6 +130,11 @@ impl ReferenceBackend {
         &mut self.mem
     }
 
+    /// What graph `g` recorded: its launches in order, each with all its arguments.
+    pub fn recorded(&self, g: GraphId) -> Option<Vec<String>> {
+        Some(self.graphs.get(g.0 as usize)?.iter().map(|op| format!("{op:?}")).collect())
+    }
+
     /// Launch counts since creation, per kernel family; those of `backend_v3` per operation.
     pub fn launch_counts(&self) -> &BTreeMap<&'static str, u64> {
         &self.launches

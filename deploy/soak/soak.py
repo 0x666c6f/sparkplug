@@ -583,7 +583,7 @@ class Result:
 class Sampler(threading.Thread):
     """Reads /healthz and /metrics as Prometheus would, and keeps the pages."""
 
-    KEPT = re.compile(r"sparkplug_((process_memory|unified_memory|state|memory_plan)_bytes|self_check|ssd_prefix_cache|trace_export|requests_total)")
+    KEPT = re.compile(r"sparkplug_((process_memory|unified_memory|state|memory_plan|step_graph_host)_bytes|self_check|ssd_prefix_cache|trace_export|requests_total)")
 
     def __init__(self, server, out, every):
         super().__init__(daemon=True)
@@ -728,14 +728,18 @@ def steady(o, result, server, collector):
 
 def memory(o, result, server, samples, first):
     """G-S1: "no growth of committed memory beyond the start-up plan"."""
-    of = lambda page, kind: value(page, f'process_memory_bytes{{kind="{kind}"}}')  # noqa: E731
+    # The graphs of the step programs come as batches take new shapes. There are only so many, so what they take is no
+    # leak. A server that does not have the series yet is judged with them.
+    graphs = lambda page: page.get("sparkplug_step_graph_host_bytes", 0)  # noqa: E731
+    of = lambda page, kind: value(page, f'process_memory_bytes{{kind="{kind}"}}') - graphs(page)  # noqa: E731
     plan = {part: value(first, f'memory_plan_bytes{{part="{part}"}}') for part in ("weights", "slots", "checkpoints", "ram_tier", "ssd_cache", "scratch")}
     half = samples[len(samples) // 2][1]
     last = samples[-1][1]
     peak = {kind: max(of(page, kind) for _, page in samples) - of(first, kind) for kind in ("committed", "anonymous")}
     late = of(last, "anonymous") - of(half, "anonymous")
-    available = value(half, 'unified_memory_bytes{kind="available"}') - value(last, 'unified_memory_bytes{kind="available"}')
-    result.facts["memory"] = {"plan": plan, "growth": peak, "anonymous_second_half": late, "available_second_half": -available}
+    free = lambda page: value(page, 'unified_memory_bytes{kind="available"}') + graphs(page)  # noqa: E731
+    available = free(half) - free(last)
+    result.facts["memory"] = {"plan": plan, "growth": peak, "anonymous_second_half": late, "available_second_half": -available, "step_graphs": graphs(last)}
     # Everything is allocated before the first request. The pages of host memory come when they are first written to: on
     # a device those of the SSD prefix cache's buffers, and with the reference backend all but the weights.
     grown = f"{mib(peak['committed'])} since the first request, {mib(COMMITTED_SLACK)} at most"

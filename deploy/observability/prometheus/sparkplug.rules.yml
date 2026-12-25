@@ -132,18 +132,22 @@ groups:
           summary: "{{ $labels.instance }} runs out of memory"
           description: "{{ $value | humanizePercentage }} of the unified memory is available. CPU and GPU share it: the kernel drops the weights' page cache next, and then kills processes."
 
-      # Everything a server needs for its requests it takes at the start. What it takes later is lost: 1e9
-      # bytes a day are the 2 GiB of --memory-reserve in two days.
+      # Everything a server needs for its requests it takes at the start, but for the graphs of its step programs: one
+      # comes with each new shape of a batch, and there are only so many. What else it takes later is lost: 1e9
+      # bytes a day are the 2 GiB of --memory-reserve in two days. An older server does not say what its graphs take.
       - alert: SparkplugMemoryGrows
         expr: |
           sparkplug_process_memory_bytes{kind="anonymous"} -
-            min_over_time(sparkplug_process_memory_bytes{kind="anonymous"}[1d]) > 1e9
+            min_over_time(sparkplug_process_memory_bytes{kind="anonymous"}[1d]) - ignoring (kind) (
+              sparkplug_step_graph_host_bytes - min_over_time(sparkplug_step_graph_host_bytes[1d])
+                or ignoring (kind) 0 * sparkplug_process_memory_bytes{kind="anonymous"}
+            ) > 1e9
         for: 1h
         labels:
           severity: warning
         annotations:
           summary: "sparkplug on {{ $labels.instance }} takes more and more memory"
-          description: "It holds {{ $value | humanize1024 }}B more than at its lowest within a day. A server of the reference backend takes memory as its slots fill, and then stops; on a device nothing should grow. Restart it before the machine runs out, and keep the metrics."
+          description: "It holds {{ $value | humanize1024 }}B more than at its lowest within a day, its step graphs left out. A server of the reference backend takes memory as its slots fill, and then stops; on a device nothing else should grow. Restart it before the machine runs out, and keep the metrics."
 
       # ------------------------------------------------------------------------------ is it right
       # The interval is --self-check-interval, an hour unless it was changed: twice that. A server with the

@@ -378,6 +378,9 @@ All notable changes to this project are documented in this file. The format is b
   `convert` says on stderr which recipe it took and why. `bench` and `prod-bench` judge the gates of speed, time and size on
   `w25-int4-mxfp8` only, and G-X1, G-S1, G-I1, G-A2 and the long contexts on both
   ([ADR-018](docs/ADRs/ADR-018-mxfp4-experts-by-default.md)).
+- Shapes of a step whose programs are the same launch for launch share one CUDA graph. The engine captures fewer of them, so
+  it holds less host memory and fewer steps wait for a capture. The step costs and the telemetry still go by the shape
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3).
 
 ### Fixed
 
@@ -686,6 +689,8 @@ All notable changes to this project are documented in this file. The format is b
   two engines in one process, one could lower it just before the other's launch, which was then refused. A server has one.
 - The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
   `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
+- `deploy/soak/soak.py` and the alert `SparkplugMemoryGrows` leave out what the captured step graphs take of the host's
+  memory (`step_graph_host_bytes`): a new shape of a batch is no leak. A server without that series is judged as before.
 - The live page of a DGX Spark with a remote desktop said for as long as the server ran that it had "started while other
   programs used the GPU". A program that holds a little memory and computes nothing is no load, and no longer counts. The
   warning (`started_under_pressure`) now goes by the share of the GPU that the driver reports for each process: it opens
