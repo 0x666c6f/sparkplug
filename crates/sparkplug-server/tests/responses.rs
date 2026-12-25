@@ -397,13 +397,13 @@ async fn an_answer_that_was_cut_short_is_incomplete_and_can_be_gone_on_with() {
     let budget = rig.steps(&cut).concat().len();
     let v = rig.answer(PATH, &body(json!({"input": "q", "max_output_tokens": budget}))).await;
     assert_eq!((&v["status"], &v["incomplete_details"]), (&json!("incomplete"), &json!({"reason": "max_output_tokens"})));
-    assert_eq!((&v["completed_at"], &v["error"], &v["usage"]["output_tokens"]), (&Value::Null, &Value::Null, &json!(budget)));
+    assert_eq!((v.get("completed_at"), v.get("error"), &v["usage"]["output_tokens"]), (Some(&Value::Null), Some(&Value::Null), &json!(budget)));
     assert_eq!(statuses(&v), ["completed", "incomplete"]);
     rig.say(&[&[" four.", "</s>"]]);
     let rest = rig.answer(PATH, &body(go_on(&v))).await;
     assert_eq!(prompt(&rig), "<s>[INST]q[/INST][THINK]Hm[/THINK]It is", "the message is open");
     assert_eq!(rest["output"][0]["content"][0]["text"], " four.");
-    assert_eq!((statuses(&rest), &rest["incomplete_details"]), (vec!["completed".to_owned()], &Value::Null));
+    assert_eq!((statuses(&rest), rest.get("incomplete_details")), (vec!["completed".to_owned()], Some(&Value::Null)));
 
     // In the reasoning: what comes next is reasoning too.
     rig.say(&[&["[THINK]", "Hm"]]);
@@ -776,7 +776,9 @@ async fn the_engine_can_refuse_and_fail() {
     let response = &last["response"];
     assert_eq!((&last["type"], &response["status"]), (&json!("response.failed"), &json!("failed")));
     assert_eq!(error(response), json!({"code": "server_error", "message": "lost"}));
-    assert_eq!((&response["usage"], &response["completed_at"], &response["incomplete_details"]), (&Value::Null, &Value::Null, &Value::Null));
+    for key in ["usage", "completed_at", "incomplete_details"] {
+        assert_eq!(response.get(key), Some(&Value::Null), "{key}");
+    }
     let mut items = assembled_items(&got);
     assert_eq!(items[1]["status"], "in_progress", "nothing said that it was over");
     items[1]["status"] = json!("incomplete");

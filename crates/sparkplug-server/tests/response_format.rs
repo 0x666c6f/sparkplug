@@ -822,7 +822,7 @@ async fn an_answer_that_cannot_go_on_is_an_error_of_its_request_alone() {
             let held = |more: &str| ask(&format!(r#""seed": 1, "max_tokens": 300, {held}, {}{more}"#, briefly(&model)));
             let body = held("");
             let ((status, v), other) = tokio::join!(model.post(&body), model.complete(&beside));
-            assert_eq!((status.as_u16(), &v["error"]["code"], &v["error"]["param"]), (400, &json!("invalid_value"), &Value::Null), "{v}");
+            assert_eq!((status.as_u16(), &v["error"]["code"], v["error"].get("param")), (400, &json!("invalid_value"), Some(&Value::Null)), "{v}");
             assert!(v["error"]["message"].as_str().unwrap().contains("the model has no token for"), "{v}");
             assert_eq!(other["choices"], alone["choices"]);
             // In a stream that has begun it is the last event.

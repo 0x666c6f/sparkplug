@@ -756,6 +756,13 @@ All notable changes to this project are documented in this file. The format is b
   could be wrong.
 - `--backend shadow` reports outputs that differ beside an infinite value, compares every logit of a draft screen of several
   rows, and leaves the state of sampled drafts (`--draft-rule residual`) as the GPU wrote it.
+- An `AsyncClient` of the Python client sends nothing once the deadline of its request has passed. It could still send it
+  after looking whether a kept connection was open. A connection whose last answer did not come to its end is not used
+  again: the next request on it failed with a `TransportError`.
+- The loader of SPEED-Bench refuses a damaged local Parquet file. Where bytes of a page were missing it made up values, so
+  questions could change their category.
+- `sparkplug bench --url` keeps the path of a proxy that ends in the letters `v1`: `/dev1` became `/de`. Only a last part
+  that is `/v1` is taken off.
 
 ## [0.1.0] - 2026-12-22
 
