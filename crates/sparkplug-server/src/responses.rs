@@ -32,6 +32,7 @@ const RESPONSE_FIELDS: &[&str] = &[
     "tools",
     "tool_choice",
     "parallel_tool_calls",
+    "x_named_tool_only",
     "reasoning",
     "text",
     "x_exact_schema_numbers",
@@ -861,6 +862,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let logprobs = logprobs(&body)?;
     let budget = body.budget("max_output_tokens")?;
     let parallel = body.boolean("parallel_tool_calls")?.unwrap_or(true);
+    let named_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
 
     // The chat.
     let mut fields = vec![];
@@ -889,7 +891,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let mut prompt = conversation(&mut chat, &limits).map_err(renamed)?;
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
-    let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
+    let constraint = hold(s, &common, &prompt, &mut rendered, max_calls, named_only).map_err(renamed)?;
     let Prompt { tokens, pictures, start, markup } = rendered;
 
     let generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, budget, logprobs, &common) };

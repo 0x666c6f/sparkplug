@@ -244,6 +244,9 @@ All notable changes to this project are documented in this file. The format is b
 - `--mtp-reuse-selection`, off by default: the drafter's passes after the first attend to what the first pass selected
   and to the drafts since, instead of scoring the whole context again. The drafts may differ, the emitted tokens do not
   ([docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §4).
+- `x_named_tool_only` for chats, `/v1/responses` and `/v1/messages`, off by default: with a function named in
+  `tool_choice`, every call of the answer is of that function. Without it only the first one is, and those behind it
+  can be of any tool of the request.
 
 ### Changed
 

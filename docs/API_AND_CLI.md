@@ -983,6 +983,10 @@ tool is `strict`; else not even their JSON is certain. With `"auto"` nothing is 
 is a `response_format`, and the model may make up a name. With `parallel_tool_calls: false`, generation stops when a
 second `[TOOL_CALLS]` is emitted.
 
+With `x_named_tool_only: true` beside a named function, on chats, Responses and Messages, the calls behind the first
+are of that function too: any number of them, and no other tool. By default only the first one is, and the others are of
+any tool of the request. The option can change the answer.
+
 **Models with a chat format of their own.** The answers of Qwen4 and Muse-Glimmer are read by parsers of
 their own, over token ids as well, into the same reasoning, content and calls. Both write a call in tags and
 its values bare; the arguments are made a JSON object as they are generated, and the schema of the tool says

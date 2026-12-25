@@ -1545,7 +1545,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let mut req = ChatRequest::parse(body, &s.limits())?;
     let mut prompt = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
     let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
-    let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls)?;
+    let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls, req.named_tool_only)?;
     let Prompt { tokens, pictures, start, markup } = prompt;
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
     let prompts = vec![GenerateRequest { constraint, pictures, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];

@@ -45,6 +45,7 @@ const MESSAGE_FIELDS: &[&str] = &[
     "stop_sequences",
     "tools",
     "tool_choice",
+    "x_named_tool_only",
     "thinking",
     "cache_control",
     "output_config",
@@ -1186,6 +1187,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let budget = body.budget("max_tokens")?.ok_or_else(|| ApiError::invalid_value("max_tokens", "`max_tokens` is required"))?;
     common.stop = stop_sequences(&body)?;
     let user_id = metadata(&body)?;
+    let named_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
     let mut chat = chat(&mut body, Some(budget), &limits)?;
 
     // The chat.
@@ -1193,7 +1195,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let Chat { parallel, cache, .. } = chat;
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
-    let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
+    let constraint = hold(s, &common, &prompt, &mut rendered, max_calls, named_only).map_err(renamed)?;
     let Prompt { tokens, pictures, start, markup } = rendered;
 
     let to_the_end = budget > s.engine().info().max_context - tokens.len() as u32;

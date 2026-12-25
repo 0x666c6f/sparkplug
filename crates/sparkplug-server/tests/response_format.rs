@@ -959,3 +959,102 @@ async fn exact_bounds_survive_schema_aliases_and_strict_tools() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_named_tool_can_hold_for_every_call() {
+    let rig = scripted(server_config());
+    let named = json!({"type": "function", "function": {"name": "lookup"}});
+    for strict in [[false, false], [true, true], [true, false], [false, true]] {
+        let tool = |name, strict| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}, "strict": strict}});
+        let tools = [tool("lookup", strict[0]), tool("modify", strict[1]), tool("lookup_all", strict[1])];
+        let mut fields = json!({"messages": [{"role": "user", "content": "q"}], "tool_choice": named, "tools": tools, "parallel_tool_calls": true});
+        rig.complete(&body(fields.clone())).await;
+        let plain = rig.source.last();
+        fields["x_named_tool_only"] = json!(true);
+        rig.complete(&body(fields)).await;
+        let held = rig.source.last();
+        assert_eq!(held.prompt, plain.prompt);
+        let first = rig.ids(&["{}", "[TOOL_CALLS]"]);
+        for (request, only) in [(plain, false), (held, true)] {
+            let mut answer = request.constraint.unwrap();
+            assert_eq!(answer.allowed(&first), first.len());
+            answer.commit(&first);
+            let mut mask = vec![0; (rig.engine.info().vocab_size as usize).div_ceil(64)];
+            answer.masks(&[], &mut mask);
+            let allows = |b| {
+                let t = rig.byte(b) as usize;
+                mask[t / 64] & (1 << (t % 64)) != 0
+            };
+            assert!(allows(b'l'));
+            let mut names = vec![];
+            for name in ["lookup", "modify", "lookup_all"] {
+                let ids = rig.ids(&[name, "[ARGS]", "{}", "</s>"]);
+                let mut fork = answer.clone();
+                if fork.allowed(&ids) == ids.len() {
+                    fork.commit(&ids);
+                    names.push(name);
+                }
+            }
+            assert_eq!((allows(b'm'), names), if only { (false, vec!["lookup"]) } else { (true, vec!["lookup", "modify", "lookup_all"]) });
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_calls_keep_the_selected_function_across_endpoints() {
+    let rig = scripted(server_config());
+    let function = |name| json!({"type":"function","name":name,"parameters":{"type":"object"}});
+    let namespace = json!({"type":"namespace","name":"files","tools":[function("read"),function("write")]});
+    let selected = json!({"type":"function","name":"files__read"});
+    let tool = |name| json!({"name":name,"input_schema":{"type":"object"}});
+    for (path, fields, name, other) in [
+        ("/v1/responses", json!({"input":"q","tools":[namespace],"tool_choice":selected}), "files__read", "files__write"),
+        (
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"q"}],"tools":[tool("read"),tool("write")],"tool_choice":{"type":"tool","name":"read"},"max_tokens":64}),
+            "read",
+            "write",
+        ),
+    ] {
+        for stream in [false, true] {
+            let mut fields = fields.clone();
+            fields["stream"] = json!(stream);
+            fields["x_named_tool_only"] = json!(true);
+            let mut req = to(path, &body(fields));
+            req.headers_mut().insert("anthropic-version", "2023-06-01".parse().unwrap());
+            let script = |name: &str| rig.ids(&["{}", "[TOOL_CALLS]", name, "[ARGS]", "{}", "</s>"]);
+            rig.source.script(vec![script(name)]);
+            let (status, _, reply) = call(&rig.app, req).await;
+            assert_eq!(status.as_u16(), 200, "{reply}");
+            let mut held = rig.source.last().constraint.unwrap();
+            assert_eq!(held.allowed(&script(name)), script(name).len());
+            assert!(held.allowed(&script(other)) < script(other).len());
+            assert!(reply.matches(r#""name":"read""#).count() >= 2, "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_repeats_keep_distinct_call_ids_and_the_chosen_name() {
+    let (engine, tokenizer, _) = engine(EngineOptions::default());
+    let model = Model::new(&engine, Arc::new(tokenizer), None, server_config());
+    let eager = inclined(&model, [6, 14, 0, 0]);
+    let (tools, _) = alike([true; 4]);
+    let choice = &choices()[2].0;
+    for parallel in [false, true] {
+        let fields = format!(r#""tools":{tools},"tool_choice":{choice},"parallel_tool_calls":{parallel},"x_named_tool_only":true,"max_tokens":96,{eager}"#);
+        let v = model.complete(&ask_with(1, &fields)).await;
+        let calls = message(&v).0["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len() > 1, parallel, "{v}");
+        assert!(calls.iter().all(|c| c["function"]["name"] == "get_weather"));
+        assert_eq!(calls.iter().map(|c| c["id"].as_str().unwrap()).collect::<HashSet<_>>().len(), calls.len());
+        let stream = assemble(&model.stream(&ask_with(1, &format!(r#"{fields}, "stream":true"#))).await);
+        assert_eq!(stream.tool_calls.len(), calls.len());
+        assert!(stream.tool_calls.iter().all(|(_, name, _)| name == "get_weather"));
+    }
+    let mut invalid = tools;
+    invalid[0]["function"]["parameters"] = json!({"type": "string", "pattern": "x"});
+    let fields = format!(r#""tools":{invalid},"tool_choice":{choice},"x_named_tool_only":true"#);
+    let (status, _, reply) = call(&model.app, to(CHAT, &ask(&fields))).await;
+    assert_eq!(status.as_u16(), 400, "{reply}");
+}

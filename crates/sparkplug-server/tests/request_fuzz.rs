@@ -315,6 +315,7 @@ fn chat_body(rng: &mut Rng) -> J {
         ("logprobs", raw(json!(true))),
         ("reasoning_effort", raw(json!(rng.pick(&["none", "high"])))),
         ("parallel_tool_calls", raw(json!(rng.one_in(2)))),
+        ("x_named_tool_only", raw(json!(rng.one_in(2)))),
         ("stream_options", raw(json!({"include_usage": true}))),
         ("prediction", object(vec![("type", raw(json!("content"))), ("content", text(rng))])),
         ("continue_final_message", raw(json!(rng.one_in(2)))),
@@ -416,6 +417,7 @@ fn message_body(rng: &mut Rng) -> J {
         ("thinking", raw(rng.pick(&thinking).clone())),
         ("metadata", raw(json!({"user_id": "u"}))),
         ("service_tier", raw(json!("auto"))),
+        ("x_named_tool_only", raw(json!(rng.one_in(2)))),
         ("output_config", raw(json!({"effort": rng.pick(&["low", "high", "max"])}))),
     ]);
     let most = 1 + rng.below(4000);

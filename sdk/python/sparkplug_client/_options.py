@@ -50,6 +50,7 @@ class ChatOptions(SamplingOptions, total=False):
     tools: Iterable[Tool]
     tool_choice: ToolChoice
     parallel_tool_calls: bool
+    x_named_tool_only: bool
     reasoning_effort: Literal["none", "off", "low", "medium", "high", "xhigh", "max"]
     logprobs: bool
     top_logprobs: int
@@ -80,6 +81,7 @@ class ResponseOptions(SamplingOptions, total=False):
     tools: Iterable[Tool]
     tool_choice: ToolChoice
     parallel_tool_calls: bool
+    x_named_tool_only: bool
     reasoning: Mapping[str, Any]
     text: Mapping[str, Any]
     include: Sequence[str]
