@@ -167,7 +167,9 @@ fn what_the_hybrid_may_leave_out_has_its_default() {
     let context = |params: &Value| made_of(params, HYBRID, &RouterConfig::default()).unwrap().spec().max_context;
     assert_eq!(context(&good), 4096);
     assert_eq!(context(&with(&good, "/max_position_embeddings", &json!(4096.0))), 4096);
-    assert_eq!(context(&with(&good, "/max_position_embeddings", &json!(1u64 << 40))), 524_288);
+    assert_eq!(context(&with(&good, "/max_position_embeddings", &Value::Null)), 524_288);
+    assert_eq!(context(&with(&good, "/max_position_embeddings", &json!(524_352))), 524_352);
+    assert_eq!(context(&with(&good, "/max_position_embeddings", &json!(1u64 << 40))), 1_048_576);
     let mut bare = good.clone();
     for key in ["norm_eps", "squared_relu_tanh_clamp_scale", "max_position_embeddings"] {
         bare.as_object_mut().unwrap().remove(key);
@@ -187,6 +189,20 @@ fn a_part_the_hybrid_does_not_have_may_be_of_no_size() {
         params[part].as_object_mut().unwrap().values_mut().for_each(|size| *size = json!(0));
     }
     assert_eq!(made_of(&params, HYBRID, &RouterConfig::default()).unwrap().spec().n_blocks, 2);
+}
+
+#[test]
+fn the_last_score_of_a_full_group_fits_the_native_window() {
+    let params = with(&hybrid(), "/max_position_embeddings", &json!(1_048_576));
+    let arch = made_of(&params, HYBRID, &RouterConfig::default()).unwrap();
+    assert_eq!(arch.spec().max_context, 1_048_576);
+    for max_context in [524_288, 524_352, 1_048_576] {
+        let limits = Limits { max_prefill_rows: 8192, max_step_rows: 8, max_step_entries: 16, max_program_rows: 32, max_context };
+        let bytes = arch.scratch_plan(&limits).buffers.into_iter().find(|b| b.0 == "idx_scores").unwrap().1;
+        let last = 255u32.checked_mul(max_context).unwrap().checked_add(max_context - 1).unwrap();
+        assert_eq!(bytes, u64::from(last + 1) * 4);
+        assert_eq!(u32::try_from(bytes / (256 * 4)), Ok(max_context));
+    }
 }
 
 /// A selection has no more positions than there are, and the scratch for it no more room.
@@ -215,6 +231,9 @@ fn partial_sums_that_32_bits_do_not_count_are_refused() {
         let parts = arch.scratch_plan(&limits).buffers.into_iter().find(|b| b.0 == "attn_parts").unwrap().1;
         assert!(parts / 4 <= u64::from(u32::MAX), "{heads} heads, {topk} positions: {parts} bytes");
     }
+    let native = with(&params(32, 1_048_576), "/max_position_embeddings", &json!(1_048_576));
+    let said = made_of(&native, HYBRID, &RouterConfig::default()).map(|a| a.spec().clone());
+    assert!(matches!(&said, Err(e) if e.contains("[32, 128, 1048576]") && e.contains("more than this runtime counts")), "{said:?}");
     let said = made_of(&params(64, 524_288), HYBRID, &RouterConfig::default()).map(|a| a.spec().clone());
     assert!(
         matches!(&said, Err(e) if e.contains("n_heads, head_dim and dsa.topk [64, 128, 524288]") && e.contains("more than this runtime counts")),

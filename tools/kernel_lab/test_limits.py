@@ -720,7 +720,7 @@ class Constants(unittest.TestCase):
         (limits.SCREEN_BLOCKS, "sparkplug-cuda/shim/rt_internal.h", r"define SPK_SCREEN_MAX_BLOCKS (\d+)"),
         (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/l1_draft_screen.cu", r" kDraftSmem = (\d+)"),
         (limits.SCORE_ROWS, "sparkplug-models/src/hybrid.rs", r"const SCORE_ROWS: u32 = (\d+)"),
-        (limits.MAX_CONTEXT, "sparkplug-models/src/hybrid.rs", r"const MAX_CONTEXT_CAP: u32 = ([\d_]+)"),
+        (limits.MAX_CONTEXT, "sparkplug-core/src/engine/mod.rs", r"const MAX_PAGED_CONTEXT: u32 = ([\d_]+)"),
         (plan.HEAD_PART_CALLS, "sparkplug-cuda/src/device.rs", r"const HEAD_PART_CALLS: u32 = (\d+)"),
         (plan.DEFAULT_K, "sparkplug-core/src/engine/mod.rs", r"\bdefault_k: (\d+),"),
     ]

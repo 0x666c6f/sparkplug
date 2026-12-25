@@ -261,9 +261,9 @@ fn router_config(e: &EngineArgs) -> RouterConfig {
 }
 
 /// The architecture of an artifact with the router as the flags set it, the runtime profile it runs
-/// under, and the tokens a slot holds: what the flag asks for, as far as the architecture goes, on
+/// under, and the tokens a slot holds, bounded by the model and the KV storage, on
 /// the 64-token grid.
-pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelArch>, RouterConfig, RuntimeProfile, u32)> {
+pub fn architecture(store: &MmapStore, e: &EngineArgs, kv_pool: u64) -> Result<(Arc<dyn ModelArch>, RouterConfig, RuntimeProfile, u32)> {
     let router = router_config(e);
     // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
     // artifact cannot run under is a usage error before the architecture is bound and before the
@@ -272,7 +272,7 @@ pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelA
     let runtime_profile = RuntimeProfile::from(e.runtime_profile);
     resolve_runtime_profile(runtime_profile, &router, store.tensors()).map_err(|err| Fail::usage(format!("--profile {}: {err}", e.runtime_profile.name())))?;
     let arch = sparkplug_models::model_with_window(store, &router, e.drafts.window(e.mtp_k)?)?;
-    let max_context = e.max_context.min(arch.spec().max_context);
+    let max_context = e.max_context.min(arch.spec().max_context).min(sparkplug_core::engine::context_limit(kv_pool));
     Ok((arch, router, runtime_profile, max_context - max_context % 64))
 }
 
@@ -290,8 +290,19 @@ pub fn warn_of_forced(profile: &ProfileResolution) {
 /// What a start takes of the machine's memory. `architecture` is built for it once more, because a program
 /// is bound to its weights where they are, and here they have no place yet: that costs a millisecond.
 fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolArgs) -> Result<(Plan, Limits, StateGeometry)> {
-    let (arch, router, profile, max_context) = architecture(store, e)?;
+    let (arch, router, profile, max_context) = architecture(store, e, p.kv_pool)?;
     wire::cache::kv_pool(p.kv_pool, e, arch.as_ref())?;
+    if max_context != e.max_context || max_context > sparkplug_core::engine::MAX_ARENA_CONTEXT {
+        let pages = KvPoolConfig::of(p.kv_pool).pages();
+        let model = arch.spec().max_context;
+        let requested = e.max_context;
+        let pool = pages * KvPoolConfig::PAGE;
+        if max_context < requested {
+            tracing::warn!("--max-context {requested} reduced to {max_context} (model limit {model}, {pool} pooled positions, 64-token grid)");
+        } else {
+            tracing::info!("--max-context {requested} (model limit {model}, {pool} pooled positions)");
+        }
+    }
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
     let step = memory::step_size(arch.as_ref(), profile, backend.caps().step_entries, backend.max_program_rows());
     // What the backend says, not the flag: a device without such memory allocates the state whole.
@@ -499,7 +510,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         "artifact loaded"
     );
     let t = Instant::now();
-    let (arch, router, runtime_profile, max_context) = architecture(&store, e)?;
+    let (arch, router, runtime_profile, max_context) = architecture(&store, e, p.kv_pool)?;
     let bind_s = t.elapsed().as_secs_f64();
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let geometry = arch.state_geometry();

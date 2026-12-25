@@ -355,7 +355,7 @@ mod tests {
             crate::cli::Command::Run(a) => a.engine,
             other => panic!("{other:?}"),
         };
-        let (arch, .., max_context) = crate::model::architecture(&store, &engine(&[])).unwrap();
+        let (arch, .., max_context) = crate::model::architecture(&store, &engine(&[]), 0).unwrap();
         let experts = store.tensors().iter().find(|t| t.role() == Some(TensorRole::MoeExperts) && t.format() == Some(TensorFormat::W25Q2)).unwrap();
         // A ring for the experts of this artifact, with room for the routes of 16 rows, which is more than a step has;
         // and one for other experts.

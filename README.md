@@ -262,7 +262,7 @@ Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`).
 | `--served-model-name` | `SPARKPLUG_SERVED_MODEL_NAME` | `nemochonk-nano` | Model ID(s) advertised on `/v1/models` |
 | `--api-key` | `SPARKPLUG_API_KEY` | — | Require Bearer authentication |
 | `--backend` | `SPARKPLUG_BACKEND` | `auto` | Execution backend: `auto`, `cuda`, `reference`, or `shadow`, which runs both and compares them |
-| `--max-context` | `SPARKPLUG_MAX_CONTEXT` | `131072` | Context window of each slot in tokens, 64 or more; taken down to the model's (524,288 at most) and to a multiple of 64 |
+| `--max-context` | `SPARKPLUG_MAX_CONTEXT` | `131072` | Tokens per slot, at least 64. Rounded down to a multiple of 64 within the model and storage limits. Up to 524,288 with private slots or 1,048,576 with `--kv-pool` |
 | `--max-concurrency` | `SPARKPLUG_MAX_CONCURRENCY` | `8` | Concurrent active requests (`1..=16`) |
 | `--mtp-k` | `SPARKPLUG_MTP_K` | `2` | MTP draft depth (`0..=7`; `0` disables speculative decoding) |
 | `--k-policy` | `SPARKPLUG_K_POLICY` | `auto` (`serve`) / `fixed` (`run`, `bench`) | Adaptive (`auto`) or fixed draft count per step |

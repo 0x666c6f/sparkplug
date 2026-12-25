@@ -284,6 +284,10 @@ All notable changes to this project are documented in this file. The format is b
 - NemoChonk-Nano can use the effort Pi selects for each turn on `/v1/messages` and `/v1/messages/count_tokens`.
   This requires adaptive thinking, the per-message effort beta and `x-sparkplug-turn-effort: true`. It is off by default.
 
+- `serve --max-context 1048576 --kv-pool 2097152` opens the native window on artifacts that declare it.
+  The default stays at 131,072 tokens with private slots. `prod-bench long --context 1048576` checks recall
+  and decode there, and reports cold latency only when the server confirms zero cached tokens.
+
 ### Changed
 
 - A conversion of a hybrid checkpoint names the vision encoder that it leaves out, in the plan and in the notes of

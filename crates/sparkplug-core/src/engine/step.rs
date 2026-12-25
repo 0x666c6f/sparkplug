@@ -564,7 +564,7 @@ impl Runner {
             max_step_rows: 1 + k_max.max(host_k_max) as u32,
             max_step_entries: entries,
             max_program_rows: step_rows,
-            max_context: cfg.max_context,
+            max_context: capacity as u32,
         };
         let mut scratch = ScratchMap { control, ..Default::default() };
         let mut plan = arch.scratch_plan(&limits);

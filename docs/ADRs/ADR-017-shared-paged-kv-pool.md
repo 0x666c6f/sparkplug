@@ -1,7 +1,7 @@
 # ADR-017: One pool of KV pages for all slots — pages of 256 positions, a page table per slot, prefixes shared and copied on write
 
 **Status:** accepted. Stage 1 (2026-12-23, §13) and Stage 2 (2026-12-24, §14) are built: `serve --kv-pool POSITIONS`, off by
-default. Stage 3 is open.
+default. The native window of Stage 3 is available with the pool (§14.6). The tier changes and defaults remain open.
 With the flag it supersedes two sentences: "Arenas, not pages" of
 [ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md), and rule 2 of
 [ARCHITECTURE.md](../ARCHITECTURE.md) §6. Both say what the engine does without it.
@@ -71,8 +71,8 @@ So **the lookup is shared already, and the bytes are not.** What is doubled, and
   2.3% of its 778.6 MB. Eight slots at 524,288 are 23.20 GiB whether they hold eight long documents or eight
   greetings; at 1,048,576 they would be 46.41 GiB. This is why ARCHITECTURE.md §6 tells a long-context
   deployment to lower `--slots`.
-- **The context has a hard limit of 524,288** (`engine/mod.rs:430`, `MAX_CONTEXT_CAP` in
-  `sparkplug-models/src/hybrid.rs:33`), because every slot pays for it.
+- **Private slots have a limit of 524,288** (`MAX_ARENA_CONTEXT` in `sparkplug-core/src/engine/mod.rs`),
+  because every slot pays for it.
 
 ADR-006 looked at pages and said no: "Every kernel reads KV rows by position from one contiguous arena ... Sharing
 would put a page table into the step to save copies outside it." Its other objection was to a slot that reads a
@@ -526,7 +526,7 @@ million tokens is paid for in the scan, not in the table.
 | **0** (this change) | The allocator and the paged K11 and K12 on the CPU, used by nothing | On the CPU: paged equals contiguous bit for bit over every table shape; pages are conserved and counts exact over 150,000 random operations; no operation allocates. **Met** `[MEASURED-CPU]`, §12 | — |
 | **1** | §10: the kernels read through a table. The engine still gives every slot an arena and no table. A test backend gives tables: in order, and shuffled | On the GPU, three things. **Flat:** every existing suite passes unchanged, and the step time at c1 and c8 and the prefill rate are within the run-to-run spread of the ledger. **Paged equals flat:** with a table in order and with a shuffled one, the stored rows, `sel` and K12's output equal the flat run's bit for bit, at lengths below and above the top-k and over a page boundary. **Cost:** a step through a table in order is at most 0.5% slower at c1 and c8, and prefill at most 1% slower; `build.rs` finds no `ULEA` hazard; `k_dsa_scan` keeps its blocks per SM. **Met** `[MEASURED]`, §13 | Keep arenas. Time 64 against 256 only if the scan is what costs. If K12's dependent load is what costs, try the translation one chunk ahead, once |
 | **2** | The pool takes the arenas' place behind a flag that is off: `--kv-pool POSITIONS`. Slots are tables, a fork shares, a recycled slot publishes, admission reserves (§6) | Every test of `state.rs` and its oracle passes with the pool on. G-X1 passes with it. The guard sees no write into a page with a count above 1, with drafts on. A fork of `n` positions copies at most one page, counted. Eight slots at a limit of 524,288 start in 11.6 GiB of KV with a pool of 2,097,152. A soak of 30 minutes ends with free + used = total and no page that no table names. The step time is that of Stage 1 | The flag stays off. The cause decides whether it is the rule of §5 or the admission of §6 that is wrong |
-| **3** | The limit goes to 1,048,576 (`engine/mod.rs:430`, `MAX_CONTEXT_CAP`). The RAM tier's rows become published prefixes, the SSD tier reads and writes through tables (§8). The pool becomes the default, with a default limit of 524,288 | A prompt of 1,048,576 tokens prefills and decodes, and sampled positions equal the reference's. A log written before restores after, and the other way round. `acquire` with the tier on copies no rows: bytes copied a request fall to the GDP states and at most one page. The decode rate at 524,288 and 1,048,576 is reported, as SPEC.md §4.6 reports it today | The pool stays opt-in at 524,288 |
+| **3** | The paged limit goes to 1,048,576 (`MAX_PAGED_CONTEXT`). The RAM tier's rows become published prefixes, the SSD tier reads and writes through tables (§8). The pool becomes the default, with a default limit of 524,288 | A prompt of 1,048,575 tokens leaves room for one answer token, a prompt of 1,048,576 is refused, and sampled positions equal the reference's. A log written before restores after, and the other way round. `acquire` with the tier on copies no rows: bytes copied a request fall to the GDP states and at most one page. The decode rate at 524,288 and 1,048,576 is reported, as SPEC.md §4.6 reports it today | The pool stays opt-in at 524,288 |
 
 Stage 1 is the one that decides. If a table costs the step more than the gate allows, the answer to this ADR
 is ADR-006's, with a number where it had an argument.
@@ -1052,8 +1052,11 @@ which the memory plan has too and which arenas need as well.
 - **The RAM tier still copies.** With a pool, a conversation that lost its slot already is what §8 wants a published prefix
   to be, so what is left for the tier is the prefix whose pages were given up. Its rows can go once that order is
   settled.
-- **The limit of a context is still 524,288** (`MAX_CONTEXT_CAP`). The pool does not know a limit; the table of a slot has
-  one entry for each page of `--max-context`, 16,384 B at 1,048,576.
+- **The native window is opt-in.** For a hybrid artifact that declares it, `--max-context 1048576 --kv-pool 2097152`
+  allows one conversation to use up to 1,048,576 positions. A smaller pool bounds the window by its whole pages.
+  Private slots and artifacts with no declared limit retain the 524,288 cap. At fixed pool size, going from 524,288
+  to 1,048,576 leaves KV bytes unchanged. The extra device tables cost 8 × (4,096 − 2,048) × 4 = 65,536 B for
+  eight slots and score scratch grows by 256 × 524,288 × 4 = 512 MiB [ESTIMATE].
 - **The quantum of 16 pages is a guess that no measurement has touched.** It decides how many requests start in a small
   pool, and how many answers end early in it.
 - **Draft trees refuse a table** (`reference/tree.rs`); the engine starts none.

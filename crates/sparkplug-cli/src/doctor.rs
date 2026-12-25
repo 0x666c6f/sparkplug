@@ -133,7 +133,7 @@ impl Model {
         if a.engine.vision.vision {
             a.engine.vision.check(&store, &Tekken::from_store(&store)?)?;
         }
-        let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
+        let (arch, router, profile, max_context) = model::architecture(&store, &a.engine, a.kv_pool)?;
         let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?;
         model::warn_of_forced(&profile);
         let (entries, rows, ring) = match model::choose_backend(&a.engine, id) {
@@ -417,6 +417,7 @@ fn memlock(machine: &Machine, policy: Mlock, on_device: bool, wanted: Option<u64
 /// not taken: nothing here asks the device whether it has such memory, and `serve` says so at its start if it has
 /// not.
 fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, kv_pool: u64, chunk: u64) -> Plan {
+    let max_context = max_context.min(sparkplug_core::engine::context_limit(kv_pool));
     let pool = PoolArgs { slots, kv_pool, ..crate::serve::pool_args(a) };
     let backend = model::choose_backend(&a.engine, m.id);
     let on_demand = match a.engine.on_demand_kv && backend == BackendChoice::Cuda {
@@ -816,6 +817,31 @@ mod tests {
         c.advice.as_deref().unwrap_or("")
     }
 
+    #[test]
+    fn the_native_window_needs_a_pool_and_only_grows_tables_and_scores() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.splug");
+        let mut params: Value = serde_json::from_str(&fixture::params_json()).unwrap();
+        params["max_position_embeddings"] = json!(1_048_576);
+        let bytes = fixture::wide::artifact(&params, sparkplug_core::RecipeId::W25_INT4_MXFP8, 7).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let plan = |flags: &[&str], expected| {
+            let a = serve(&[&[path.to_str().unwrap()], flags].concat());
+            let m = Model::open(&path, &a).unwrap();
+            assert_eq!(m.max_context, expected, "{flags:?}");
+            plan_in(&m, &a, 8, m.max_context, a.kv_pool, memory::DEMAND_CHUNK)
+        };
+        assert_eq!(plan(&[], 131_072), plan(&["--max-context", "131072", "--kv-pool", "0"], 131_072));
+        plan(&["--kv-pool", "2097152"], 131_072);
+        plan(&["--max-context", "1048576"], 524_288);
+        plan(&["--max-context", "1048576", "--kv-pool", "524289"], 524_544);
+        plan(&["--max-context", "524415", "--kv-pool", "2097152"], 524_352);
+        let half = plan(&["--max-context", "524288", "--kv-pool", "2097152"], 524_288);
+        let full = plan(&["--max-context", "1048576", "--kv-pool", "2097152"], 1_048_576);
+        assert_eq!(plan(&["--max-context", "1048640", "--kv-pool", "2097152"], 1_048_576), full);
+        assert_eq!(full, Plan { slots: half.slots + 65_536, scratch: half.scratch + (512 << 20), ..half });
+    }
+
     /// The plan against the allocations of the real pool and the real engine, to the byte: whoever
     /// changes what they allocate finds out here that doctor has to follow.
     #[test]
@@ -836,7 +862,7 @@ mod tests {
             let (a, m) = tiny(dir.path(), flags);
             let slots = a.slots.unwrap_or(a.max_concurrency);
             let plan = plan_in(&m, &a, slots, m.max_context, a.kv_pool, memory::DEMAND_CHUNK);
-            let (arch, router, _, max_context) = model::architecture(&m.store, &a.engine).unwrap();
+            let (arch, router, _, max_context) = model::architecture(&m.store, &a.engine, a.kv_pool).unwrap();
             let shared = SharedBackend::new();
             let mut backend: Box<dyn sparkplug_core::Backend> = Box::new(shared.clone());
             let pool = PoolConfig { slots, capacity_tokens: max_context as u64, checkpoint_budget: a.checkpoint_budget, turn_keep: a.turn_keep };

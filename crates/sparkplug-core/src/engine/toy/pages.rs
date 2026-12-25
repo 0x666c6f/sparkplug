@@ -213,6 +213,41 @@ fn a_prompt_longer_than_the_pool_is_refused() {
     settled(&e);
 }
 
+/// No large model or full KV rows needed. Exercise real request validation, pass boundaries, page
+/// growth and the last decode step on the same positions a long conversation reaches.
+#[test]
+fn the_native_window_needs_pages_and_reserves_the_last_token() {
+    const N: u32 = 1_048_576;
+    let open = |max_context: u32, positions: u64| {
+        let mut backend = SharedBackend::new();
+        let arch = Arc::new(Counting::new(N));
+        let cfg = PoolConfig { slots: 1, capacity_tokens: N as Position, checkpoint_budget: 0, turn_keep: 0 };
+        let pool = match positions {
+            0 => HostStatePool::new(arch.state_geometry(), cfg, &mut backend),
+            n => HostStatePool::shared(arch.state_geometry(), cfg, KvPoolConfig::of(n), &mut backend),
+        };
+        let cfg = EngineConfig { max_context, max_prefill_rows: 8192, ..config() };
+        Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool: Box::new(pool.unwrap()) })
+    };
+    for (limit, positions) in [(524_352, 0), (N, 0), (524_289, N as u64), (N + 64, N as u64)] {
+        assert!(matches!(open(limit, positions), Err(EngineError::Config(_))), "{limit}, {positions}");
+    }
+    for (limit, positions, effective) in [(524_288, 0, 524_288), (524_352, N as u64, 524_352), (N, 524_289, 524_544)] {
+        assert_eq!(open(limit, positions).unwrap().info().max_context, effective);
+    }
+    let engine = open(N, N as u64).unwrap();
+    assert_eq!(engine.info().max_context, N);
+    for len in [600_000, N as usize - 1] {
+        let prompt = text(1, len);
+        let expected = counted(&prompt, 1);
+        let events = engine.submit(ask(prompt, 1)).unwrap().collect_blocking();
+        assert_eq!((emitted_tokens(&events), finish_reason(&events)), (expected, Some(FinishReason::Length)));
+    }
+    let refused = engine.submit(ask(text(1, N as usize), 1)).map(|_| ());
+    assert_eq!(refused, Err(Rejected::TooLong { prompt: N as usize, max_context: N }));
+    settled(&engine);
+}
+
 struct Flat(Counting);
 
 impl ModelArch for Flat {

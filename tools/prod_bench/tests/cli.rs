@@ -793,7 +793,7 @@ fn needle_passes_on_the_bare_identifier_only() {
 #[test]
 fn a_long_context_is_prefilled_once_and_asked_three_times() {
     let long = |cfg: MockConfig, more: &[&str]| {
-        let m = MockServer::start(MockConfig { max_model_len: 524_288, tokens_per_chunk: 3, ..cfg }, 0).unwrap();
+        let m = MockServer::start(MockConfig { max_model_len: cfg.max_model_len.max(524_288), tokens_per_chunk: 3, ..cfg }, 0).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("long.json");
         let o = run(&[&["long", "--url", &m.url(), "--out", path(&out), "--gate"], more].concat());
@@ -819,6 +819,29 @@ fn a_long_context_is_prefilled_once_and_asked_three_times() {
             let sent: Vec<_> =
                 bodies.iter().map(|b| (b["max_tokens"].as_u64().unwrap(), b["ignore_eos"].is_null(), b["temperature"].as_f64().unwrap())).collect();
             assert_eq!(sent, [vec![(1024, true, 0.0); 3], vec![(256, false, 0.0); 3]].concat());
+        });
+        s.spawn(|| {
+            let cfg = MockConfig { max_model_len: 1_048_576, ..quick() };
+            let (code, e, err, _, bodies) = long(cfg, &["--context", "1048576", "--request-timeout", "1800", "--decode-passes", "1"]);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!((&e["gates"][0]["id"], &e["gates"][0]["verdict"]), (&json!("G-L1024"), &json!("pass")));
+            let cases = &e["results"]["cases"];
+            assert_eq!([0, 1, 2].map(|i| cases[i]["prompt_tokens"].as_u64().unwrap()), [1_047_512, 1_047_512, 1_047_511]);
+            assert_eq!(e["results"]["decode"]["summary"]["conformance"]["prompt_tokens"], json!([1_047_525]));
+            assert_eq!(bodies.len(), 4);
+            assert_eq!(bodies[3]["max_tokens"], 256);
+            let mut short = e;
+            short["results"]["decode"]["summary"]["conformance"]["ok"] = json!(false);
+            assert_eq!(prod_bench::long::gates(&short)[0].verdict, prod_bench::report::Verdict::Fail);
+            short["results"]["decode"] = Value::Null;
+            assert_eq!(prod_bench::long::gates(&short)[0].verdict, prod_bench::report::Verdict::Fail);
+        });
+        s.spawn(|| {
+            let cfg = MockConfig { max_model_len: 1_048_576, chatty_needle: true, ..quick() };
+            let (code, e, err, _, bodies) = long(cfg, &["--context", "1048576"]);
+            assert_eq!(code, 8, "{err}");
+            assert_eq!(e["gates"][0]["verdict"], "fail");
+            assert_eq!(bodies.len(), 1, "stop at the first wrong identifier");
         });
         s.spawn(|| {
             let (code, e, err, ..) = long(MockConfig { chatty_needle: true, ..quick() }, &["--context", "131072", "--decode-passes", "0"]);

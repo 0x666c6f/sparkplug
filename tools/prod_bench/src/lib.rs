@@ -9,7 +9,7 @@
 //! - [`matrix`]: c1 to c16 at every K, held against a result kept in the repository.
 //! - [`gsm8k`]: GSM8K-300 with the baseline harness's prompt, extraction and paired McNemar (G-Q1).
 //! - [`needle`]: Needle at 32K, three depths (G-A2).
-//! - [`long`]: Needle and decode in a context of 131,072 or 524,288 tokens (G-L128, G-L512).
+//! - [`long`]: Needle and decode in a context of 131,072, 524,288 or 1,048,576 tokens (G-L128, G-L512, G-L1024).
 //! - [`load`]: requests that arrive at random, and the highest rate that keeps two limits.
 //! - [`real_bench`]: `spark-real-bench` run by its own harness, against three baseline runs (G-Q2).
 //! - [`report`]: JSON envelopes, Markdown, gates, and the comparison of a candidate with a control.

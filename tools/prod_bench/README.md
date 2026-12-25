@@ -17,8 +17,8 @@ results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't
 - **GSM8K-300**: the baseline harness's prompt and answer extraction, per-item rows in its schema,
   exact McNemar test against the baseline's per-item results (gate G-Q1).
 - **Needle at 32K**: three depths, exact-match answers (gate G-A2).
-- **Long contexts**: Needle, cold prefill and decode in 131,072 or 524,288 tokens (gates G-L128 and
-  G-L512).
+- **Long contexts** cover Needle, prefill and decode in 131,072, 524,288 or 1,048,576 tokens
+  (G-L128, G-L512 and G-L1024).
 - **Load**: requests that arrive at random, so many a second, whether the server keeps up or not:
   TTFT, time between tokens, refusals, and the highest rate that keeps two limits.
 - **spark-real-bench**: its own harness, run against the server and paired by task with three runs
@@ -90,7 +90,7 @@ prod-bench diff --before results/sparkplug-old --after results/sparkplug --gate
 | `matrix` | [c1, c2, c4, c8 and c16 at every K](#the-matrix) against a reference; `--reference FILE`, `--write-reference FILE` |
 | `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
 | `needle` | Needle at 32K |
-| `long` | [Needle and decode in a long context](#long-contexts): `--context 524288` (the default) or `131072`, `--decode-passes` |
+| `long` | [Needle and decode in a long context](#long-contexts): `--context 524288` (the default), `131072` or `1048576`, `--decode-passes` |
 | `load` | [requests that arrive at random](#load): `--rate 0.5,1,2`; with `--limit-ttft-ms` and `--limit-itl-ms`, the highest rate that keeps both |
 | `real-bench` | [spark-real-bench](#spark-real-bench): `--harness DIR`, `--runs`, `--baseline PATHS…`, `--out-dir` |
 | `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long`, `load` and `real-bench` aren't part of it: one needs a server with a larger context, one your limits, the last half an hour a run |
@@ -439,15 +439,22 @@ The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
 `prod-bench long` fills a context of 524,288 tokens but for 1,024, against a server that takes one
 (`sparkplug serve --max-context 524288`); `--context 131072` does the same at sparkplug's default.
 
-- **Archives.** 9,610 delivery rows (2,387 for 131,072 tokens) that no other prompt contains, with
+For the native window, start the server with `--max-context 1048576 --kv-pool 2097152` and run
+`prod-bench long --url "$PROD_BENCH_URL" --context 1048576 --request-timeout 1800 --decode-passes 1 --gate`.
+Set `PROD_BENCH_URL` to the server's base URL. Allow a longer timeout because the first prefill
+can keep the stream quiet. G-L1024 stops at the first wrong identifier and also requires a
+complete 256-token decode on the pinned archive.
+
+- **Archives.** 9,610 delivery rows (2,387 for 131,072 tokens, 19,075 for 1,048,576) with
   the identifiers of projects Willow, Aspen and Linden after 10 %, 50 % and 90 % of them.
 - **Questions.** "Return only the archival identifier for project …", once for each project:
   streamed, temperature 0, `max_tokens 1024`. The stripped content must equal the code.
 - **Decode.** Then 3 passes of 256 tokens on the same archives, with the bench prompt's task as the
   last line. Decode tok/s, acceptance and TTFT are measured as in the decode protocol.
-- **One text, not three.** A cold prefill of 524,288 tokens takes minutes. The first question pays
-  for it: its TTFT is the cold prefill. The later requests find the archives in the prefix cache, if
-  the server keeps one that long, and the report shows how many tokens it found.
+- **Prefix reuse.** All questions use the same archives. The report gives the first question's TTFT
+  separately. It reports cold TTFT only when the server reports zero cached tokens on that question.
+  The native archive gives 1,047,512 tokens for Willow and Aspen, 1,047,511 for Linden and 1,047,525
+  for decode with the NemoChonk tokenizer and chat template [MEASURED-CPU].
 
 The prompts are pinned by fingerprint and by token count (523,208 for the first question). The counts
 come from the checkpoint's own tokenizer and template, which also reproduce every count the study
@@ -493,7 +500,7 @@ prod-bench real-bench --url http://127.0.0.1:8000 --label sparkplug --out-dir re
 | G-Q1@c8 | the same | the same at concurrency 8: the path of batched steps, where G-Q1 runs on that of one stream |
 | G-Q2 | spark-real-bench: passes ≥ the median of the baseline's three runs − 2, and exact McNemar p ≥ 0.05 against the tasks most of them pass | the 30 tasks at temperature 0, concurrency 1 and `max_tokens 4096`, paired with three different runs of the same task set by a server that isn't sparkplug, none with a failed request. A request the candidate fails fails the gate. |
 | G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
-| G-L128, G-L512 | a context of 131,072 or 524,288 tokens: the three identifiers, 3 / 3, and no failed request. Provisional: the baseline was never asked at these lengths. TTFT and decode tok/s are reported, not gated (SPEC §4.6) | the pinned prompts, each counted as its own number of tokens |
+| G-L128, G-L512, G-L1024 | a context of 131,072, 524,288 or 1,048,576 tokens: the three identifiers, 3 / 3, and no failed request. G-L1024 also requires a complete decode pass. Provisional: the baseline was never asked at these lengths. TTFT and decode tok/s are reported, not gated (SPEC §4.6) | the pinned prompts, each counted as its own number of tokens |
 
 G-D1, G-D2, G-Q1, G-Q2 and G-A2 are SPEC §10's. The others are this harness's own: the specification has no
 gate yet above one stream or above 32K tokens. Older results call G-I1 G-X2, which is the name of a gate
@@ -519,7 +526,7 @@ A gate never passes on something else than what it is defined on. A decode gate 
   `top_k`. A field of the protocol itself (`temperature`, `max_tokens`, …) is refused outright.
 
 The quality gates ask the same of the server's model and of `--extra-body` (where `min_tokens` counts
-as a change). G-I1, G-A2, G-L128 and G-L512 hold no speed and no answers of the baseline against the server, so they
+as a change). G-I1, G-A2, G-L128, G-L512 and G-L1024 hold no speed and no answers of the baseline against the server, so they
 are judged on `mxfp4` too, the recipe that `sparkplug convert` makes by default. The mock server says it runs the model `mock`, so a dry run is never judged.
 
 ## Comparing two servers

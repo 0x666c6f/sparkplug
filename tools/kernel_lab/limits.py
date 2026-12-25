@@ -737,7 +737,7 @@ def k10(g, rows):
 # ---- K11, K12: k11_dsa.cu -----------------------------------------------------------------------------
 
 SCORE_ROWS = 256  # hybrid.rs: the rows of scores the scratch holds
-MAX_CONTEXT = 524288  # hybrid.rs MAX_CONTEXT_CAP; the engine may serve less
+MAX_CONTEXT = 1048576  # engine MAX_PAGED_CONTEXT; the engine may serve less
 SMQA_DECODE_ROWS, SMQA_CHUNK, SMQA_HEADS = 8, 32, 16
 MAX_HEAD_DIM, MAX_IDX, MAX_IDX_HEADS = 256, 256, 8  # of attention; an indexer's key and head weights together; its heads
 

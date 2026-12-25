@@ -201,8 +201,10 @@ pub struct Long {
     pub prompts: [(&'static str, u64); 4],
 }
 
-/// sparkplug's default context, and the longest one either server takes.
-pub const LONG: [Long; 2] = [
+pub const NATIVE_WINDOW: u64 = 1_048_576;
+
+/// The default context, the largest private slot and the native paged window.
+pub const LONG: [Long; 3] = [
     Long {
         gate: "G-L128",
         window: 131_072,
@@ -214,6 +216,12 @@ pub const LONG: [Long; 2] = [
         window: 524_288,
         rows: 9610,
         prompts: [("377b06cba0c3bf1d", 523_208), ("e0c1b3afcba549cf", 523_208), ("986eef16fe914b00", 523_207), ("d27d584e6710cd9f", 523_221)],
+    },
+    Long {
+        gate: "G-L1024",
+        window: NATIVE_WINDOW,
+        rows: 19_075,
+        prompts: [("4f6f6bc3f187dfb5", 1_047_512), ("39f5cb6bf4f25e97", 1_047_512), ("7177b036a56a26bd", 1_047_511), ("58b249a0b9e9f84f", 1_047_525)],
     },
 ];
 
@@ -402,7 +410,8 @@ mod tests {
     #[test]
     fn long_contexts_are_pinned() {
         // Bytes, characters and FNV of the archives, computed by Python's `json.dumps` over the same formulas.
-        let pins = [(326_720, 321_354, 0xb65c_7b62_3922_ca3d), (1_317_774, 1_296_177, 0x526c_56e0_c2e4_be5a)];
+        let pins = [(326_720, 321_354, 0xb65c_7b62_3922_ca3d), (1_317_774, 1_296_177, 0x526c_56e0_c2e4_be5a), (2_625_503, 2_582_630, 0x7d4d_929e_225e_3061)];
+        assert_eq!(pins.len(), LONG.len());
         for (l, (bytes, chars, fnv)) in LONG.iter().zip(pins) {
             let archives = long_context(l.rows);
             assert_eq!((archives.len(), archives.chars().count(), fnv1a64(archives.as_bytes())), (bytes, chars, fnv), "{}", l.gate);

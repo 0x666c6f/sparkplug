@@ -5599,7 +5599,7 @@
           "max_model_len": {
             "type": "integer",
             "minimum": 0,
-            "description": "The most tokens a prompt and its answer can have together."
+            "description": "The most tokens a prompt and its answer can have together, after applying the model, --max-context and KV storage limits. A prompt must leave room for one answer token."
           },
           "tokens": {
             "type": "array",
@@ -5687,7 +5687,7 @@
           "max_model_len": {
             "type": "integer",
             "minimum": 0,
-            "description": "The most tokens a prompt and its answer can have together.",
+            "description": "The most tokens a prompt and its answer can have together, after applying the model, --max-context and KV storage limits. A prompt must leave room for one answer token.",
             "x-sparkplug-extension": true
           },
           "x_sparkplug": {

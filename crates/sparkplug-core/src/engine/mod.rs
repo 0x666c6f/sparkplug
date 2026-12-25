@@ -271,12 +271,23 @@ pub fn resolve_runtime_profile(requested: RuntimeProfile, router: &RouterConfig,
     Ok(resolution)
 }
 
-/// The longest context there can be: the one asked for, as far as the model goes, and no longer than a shared pool
-/// of KV pages, which one conversation can fill.
+/// Limit per conversation with a private KV arena. Also the fallback for a hybrid without a declared length.
+pub const MAX_ARENA_CONTEXT: u32 = 524_288;
+/// The native limit of NemoChonk-Nano, available with a shared pool of KV pages.
+pub const MAX_PAGED_CONTEXT: u32 = 1_048_576;
+
+/// The longest conversation the storage permits, before the model and the requested limit. A nonzero
+/// pool is rounded up to whole pages, and one conversation can fill all of them.
+pub fn context_limit(kv_pool: u64) -> u32 {
+    if kv_pool == 0 {
+        return MAX_ARENA_CONTEXT;
+    }
+    let positions = kv_pool.min(MAX_PAGED_CONTEXT as u64);
+    (KvPoolConfig::of(positions).pages() * KvPoolConfig::PAGE) as u32
+}
+
 fn context(cfg: &EngineConfig, spec: &ArchSpec, held: &PoolStats) -> u32 {
-    let pages = held.pages.total as u64 * KvPoolConfig::PAGE;
-    let pool = if pages == 0 { u32::MAX } else { pages.min(u32::MAX as u64) as u32 };
-    cfg.max_context.min(spec.max_context).min(pool)
+    cfg.max_context.min(spec.max_context).min(context_limit(held.pages.total as u64 * KvPoolConfig::PAGE))
 }
 
 /// The four adapters an engine is wired from.
@@ -487,8 +498,10 @@ impl Engine {
     /// can be active, at start-up, and the engine lends one to each it admits. Its drafts fill windows of
     /// up to [`ModelInfo::max_host_k`] drafts, as many as pay; the tokens emitted are those of K = 0.
     pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>) -> Result<Engine, EngineError> {
-        if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
-            return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
+        let held = parts.pool.stats();
+        let limit = if held.pages.total == 0 { MAX_ARENA_CONTEXT } else { MAX_PAGED_CONTEXT };
+        if cfg.max_context < 64 || cfg.max_context > limit || cfg.max_context % 64 != 0 {
+            return Err(EngineError::Config(format!("max_context must be a multiple of 64 in [64, {limit}]")));
         }
         let pass = 1..=DEFAULT_PREFILL_CHUNK_ROWS;
         if cfg.queue_capacity == 0 || !pass.contains(&cfg.max_prefill_rows) || !pass.contains(&cfg.interleaved_prefill_rows) {
@@ -515,7 +528,7 @@ impl Engine {
             arch: parts.arch.id(),
             recipe: parts.weights.recipe(),
             vocab_size: spec.vocab_size,
-            max_context: context(&cfg, &spec, &parts.pool.stats()),
+            max_context: context(&cfg, &spec, &held),
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
@@ -525,7 +538,7 @@ impl Engine {
             runtime_profile,
             pictures: parts.backend.pictures(),
         };
-        let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
+        let slots = cfg.max_concurrency.min(held.slots).max(1) as usize;
         let tel = Telemetry::new(cfg.telemetry).with_runtime_profile(runtime_profile);
         let shared = Arc::new(Shared::new(slots, cfg.queue_capacity, tel, cfg.is_lossy()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
