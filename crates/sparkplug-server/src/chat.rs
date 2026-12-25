@@ -1111,8 +1111,17 @@ impl FromRequest<AppState> for Received {
 
     async fn from_request(req: Request, s: &AppState) -> Result<Received, Response> {
         let conn = conn::of(&req);
+        // The size limit applies before any JSON is read. A client can retry with a shorter history.
+        let compact = req.headers().get_all("x-sparkplug-size-errors").iter().eq(["compact"])
+            && matches!(req.uri().path(), "/v1/chat/completions" | "/v1/responses" | "/v1/messages");
         let body = s.inbox().receive(req.into_body(), left(conn.as_ref())).await.map_err(|lost| match lost {
-            Lost::TooLarge => ApiError::request_too_large(s.config().max_body_bytes).into_response(),
+            Lost::TooLarge => {
+                let mut error = ApiError::request_too_large(s.config().max_body_bytes);
+                if compact {
+                    error.message.insert_str(0, "Input too large. ");
+                }
+                error.into_response()
+            }
             Lost::Late => ApiError::request_timeout().into_response(),
             Lost::Broken(_) if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout().into_response(),
             // Where it ends nobody knows, nor where another request would begin.

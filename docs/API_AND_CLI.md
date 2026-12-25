@@ -1353,6 +1353,12 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining`; `Retry-After: 5` |
 | 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than `--queue-timeout` allows; `Retry-After: 5` |
 
+On `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, the optional request header
+`x-sparkplug-size-errors: compact` adds `Input too large. ` at the start of the error message when the body exceeds
+`--max-body-bytes`. Send the header once. Other values and repeated headers have no effect. The server still refuses
+the whole request with 413 and closes the connection. The byte limit, error type and any error code stay the same.
+Only the client can shorten the conversation and retry. Counting tokens and all other errors are unaffected.
+
 ### 6.10 `POST /v1/completions`
 
 A text goes on. Sampling, `stop`, `ignore_eos`, `seed`, `stream`, `stream_options`, `logit_bias`, the penalties,

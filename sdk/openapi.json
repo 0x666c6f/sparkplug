@@ -60,6 +60,9 @@
               "default": false
             },
             "description": "Send true once to report finish_reason length when a token limit cuts short a choice with multiple automatic tool calls. The whole reply and final stream chunk agree. Call IDs and arguments are unchanged."
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-size-errors"
           }
         ],
         "requestBody": {
@@ -248,6 +251,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/traceparent"
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-size-errors"
           }
         ],
         "requestBody": {
@@ -352,6 +358,9 @@
           },
           {
             "$ref": "#/components/parameters/traceparent"
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-size-errors"
           }
         ],
         "requestBody": {
@@ -962,6 +971,17 @@
       }
     },
     "parameters": {
+      "x-sparkplug-size-errors": {
+        "name": "x-sparkplug-size-errors",
+        "in": "header",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "compact"
+          ]
+        },
+        "description": "Send compact once to start the 413 message for an oversized body with `Input too large.` so the client can try a shorter history. The server still rejects the entire request and closes the connection. Off by default."
+      },
       "traceparent": {
         "name": "traceparent",
         "in": "header",
