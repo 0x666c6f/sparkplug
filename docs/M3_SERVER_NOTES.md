@@ -361,7 +361,8 @@ test fails if one more appears or one disappears. Behind them are these decision
 39. **The items of an answer** come in the order they were generated, each with its status. Reasoning is
     returned in the open, as `reasoning_text`; `reasoning.summary` is accepted, and there is no summary. An
     answer that ran out of budget is `incomplete`, and so is its last item. Sent back as the last item of
-    the next request, an unfinished text or reasoning is continued (Mistral's format only).
+    the next request, an unfinished text or reasoning is continued (Mistral's format only). With
+    `x_resume_items` a closed thought is `completed` there, and the pieces of one text are joined.
 40. **Log-probabilities of a response** are those of the tokens of its texts. A control token has
     `bytes: []`, since the field cannot be null there.
 41. **The events of a response** have no `[DONE]` after them, as at OpenAI. A failure is `response.failed`

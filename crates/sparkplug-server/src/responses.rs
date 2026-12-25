@@ -36,6 +36,7 @@ const RESPONSE_FIELDS: &[&str] = &[
     "reasoning",
     "text",
     "x_exact_schema_numbers",
+    "x_resume_items",
     "include",
     "top_logprobs",
     "truncation",
@@ -175,6 +176,8 @@ struct Responses {
     echo: Vec<(&'static str, Json)>,
     /// The functions that the client has in namespaces.
     spaced: Vec<Spaced>,
+    /// `x_resume_items`: the items are sent back to go on from where the answer was cut.
+    resumable: bool,
     /// The ids of the items that have begun, in the order of the answer.
     ids: Vec<String>,
     /// What the next id is drawn from.
@@ -207,6 +210,15 @@ impl Responses {
         ]);
         self.echo.iter().for_each(|(name, value)| response.insert(name, value.clone()));
         response
+    }
+
+    /// What the last item of an answer that is over has become.
+    fn last_status(&self, choice: &Choice) -> Status {
+        if self.resumable && choice.turn.ends_in_a_closed_thought() {
+            Status::Completed
+        } else {
+            Status::of(choice)
+        }
     }
 
     /// The items that have begun. All but the last are complete; that has `status`.
@@ -288,7 +300,7 @@ impl Shape for Responses {
         let choice = &run.choices[0];
         choice.turn.items.iter().for_each(|item| self.begin_item(item));
         let status = Status::of(choice);
-        self.response(run, status, self.output(&choice.turn, status), None)
+        self.response(run, status, self.output(&choice.turn, self.last_status(choice)), None)
     }
 
     fn open(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
@@ -325,13 +337,13 @@ impl Shape for Responses {
 
     fn end(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
         let choice = &run.choices[i];
-        self.close_item(&choice.turn, Status::of(choice), out);
+        self.close_item(&choice.turn, self.last_status(choice), out);
     }
 
     fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
         let choice = &run.choices[0];
         let status = Status::of(choice);
-        let response = self.response(run, status, self.output(&choice.turn, status), None);
+        let response = self.response(run, status, self.output(&choice.turn, self.last_status(choice)), None);
         self.event(&format!("response.{}", status.name()), [("response", response)], out);
     }
 
@@ -441,6 +453,17 @@ fn reasoning(item: &mut Fields) -> Result<String, ApiError> {
     Ok(String::new())
 }
 
+/// Two contents of a message as one, with nothing between their texts.
+fn joined(before: Value, behind: Value) -> Value {
+    let parts = |content| match content {
+        Value::Array(parts) => parts,
+        text => vec![object([("type", string("text")), ("text", text)])],
+    };
+    let mut all = parts(before);
+    all.extend(parts(behind));
+    Value::Array(all)
+}
+
 /// What the assistant did in one go: it thought, it spoke, it called functions. In a chat that is one
 /// message, here an item for each.
 #[derive(Default)]
@@ -460,6 +483,8 @@ struct Messages {
     unfinished: bool,
     /// The model is served with its image encoder.
     pictures: bool,
+    /// `x_resume_items`: behind an item the assistant did not get to the end of, the next one of its kind is the rest of it.
+    joins: bool,
 }
 
 impl Messages {
@@ -501,7 +526,7 @@ impl Messages {
     }
 
     fn item(&mut self, mut item: Fields) -> Result<(), ApiError> {
-        self.unfinished = false;
+        let joins = std::mem::take(&mut self.unfinished) && self.joins && self.turn.calls.is_empty();
         let unfinished = matches!(item.string("status")?, Some("in_progress" | "incomplete"));
         let kind = item.string("type")?.map(str::to_owned);
         match kind.as_deref() {
@@ -514,19 +539,25 @@ impl Messages {
                         self.push(&role, content(&mut item, "content", pictures)?);
                     }
                     "assistant" => {
-                        if self.turn.content.is_some() || !self.turn.calls.is_empty() {
-                            self.end_turn(false);
+                        let mut said = content(&mut item, "content", false)?;
+                        match self.turn.content.take_if(|_| joins) {
+                            Some(before) => said = joined(before, said),
+                            None if self.turn.content.is_some() || !self.turn.calls.is_empty() => self.end_turn(false),
+                            None => {}
                         }
-                        self.turn.content = Some(content(&mut item, "content", false)?);
+                        self.turn.content = Some(said);
                         self.unfinished = unfinished;
                     }
                     _ => return invalid("the `role` of a message must be \"user\", \"assistant\", \"system\" or \"developer\""),
                 }
             }
             Some("reasoning") => {
-                let text = reasoning(&mut item)?;
+                let mut text = reasoning(&mut item)?;
                 // One that only its author can read (`encrypted_content`) says nothing here.
                 if !text.is_empty() {
+                    if let Some(before) = self.turn.reasoning.take_if(|_| joins && self.turn.content.is_none()) {
+                        text.insert_str(0, &before);
+                    }
                     // Whatever the assistant has said and called, it did before it thought again.
                     self.end_turn(false);
                     (self.turn.reasoning, self.unfinished) = (Some(text), unfinished);
@@ -564,7 +595,7 @@ impl Messages {
 
 /// `instructions` and `input` as the messages of a chat.
 fn messages(body: &mut Fields, pictures: bool) -> Result<Messages, ApiError> {
-    let mut messages = Messages { pictures, ..Messages::default() };
+    let mut messages = Messages { pictures, joins: body.boolean("x_resume_items")?.unwrap_or(false), ..Messages::default() };
     if let Some(text) = body.string("instructions")?.filter(|text| !text.is_empty()) {
         messages.push("system", string(text));
     }
@@ -863,6 +894,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let budget = body.budget("max_output_tokens")?;
     let parallel = body.boolean("parallel_tool_calls")?.unwrap_or(true);
     let named_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
+    let resumable = body.boolean("x_resume_items")?.unwrap_or(false);
 
     // The chat.
     let mut fields = vec![];
@@ -901,7 +933,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     {
         echo.push((name, shortest(value)));
     }
-    let shape = Responses { echo, spaced, ids: vec![], seed: fresh_seed(), events: 0 };
+    let shape = Responses { echo, spaced, resumable, ids: vec![], seed: fresh_seed(), events: 0 };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: logprobs.map(|_| Listing::Texts) };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })

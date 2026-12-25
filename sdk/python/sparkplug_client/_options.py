@@ -75,6 +75,7 @@ class CompletionOptions(SamplingOptions, total=False):
 
 class ResponseOptions(SamplingOptions, total=False):
     x_exact_schema_numbers: bool
+    x_resume_items: bool
     instructions: str
     max_output_tokens: int
     max_tool_calls: int

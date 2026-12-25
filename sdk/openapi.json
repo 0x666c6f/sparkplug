@@ -3842,6 +3842,14 @@
                 ],
                 "description": "Keep the original decimal values for structured output and strict tool argument constraints. The prompt still uses ordinary float formatting."
               },
+              "x_resume_items": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether the items of an answer that was cut go on exactly where it was. A thought that the model had closed is then `completed` although the response is `incomplete`, and in `input` a text or a reasoning behind an unfinished one of its kind is the rest of it. Default: false.",
+                "x-sparkplug-extension": true
+              },
               "input": {
                 "anyOf": [
                   {
