@@ -748,3 +748,37 @@ async fn prompt_scoring_needs_pages_for_the_whole_prompt() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_single_prompt_token_needs_no_dictation() {
+    let rig = real(server_config(), EngineOptions { slots: 1, max_concurrency: 1, ..Default::default() });
+    let mut refused = vec![];
+    for prompt in [json!([300]), json!([[300, 301], [302]]), json!([[302], [300, 301]])] {
+        let n = if prompt[0].is_array() { 2 } else { 1 };
+        let mut fields = json!({"prompt": prompt, "max_tokens": 40, "seed": 1, "logprobs": 1, "ignore_eos": true});
+        let plain = rig.answer(PATH, &body(fields.clone())).await;
+        fields["echo"] = json!(true);
+        let (status, whole) = rig.post_to(PATH, &body(fields.clone())).await;
+        if status != StatusCode::OK {
+            refused.push((prompt, status, error_code(&whole)));
+            continue;
+        }
+        assert_eq!(whole["usage"]["prompt_tokens"], if n == 1 { 1 } else { 3 });
+        assert_eq!(whole["usage"]["completion_tokens"], 40 * n);
+        fields["stream"] = json!(true);
+        let stream = chunks(&rig, fields).await;
+        for i in 0..n {
+            let size = prompt[i].as_array().map_or(1, Vec::len);
+            let rows = &whole["choices"][i]["logprobs"];
+            assert!(rows["token_logprobs"][0].is_null());
+            assert_eq!(rows["tokens"].as_array().unwrap()[size..], *plain["choices"][i]["logprobs"]["tokens"].as_array().unwrap());
+            for key in ["text_offset", "token_logprobs", "tokens", "top_logprobs"] {
+                let mine = stream.iter().map(|c| &c["choices"][0]).filter(|c| c["index"] == i);
+                let joined: Vec<_> = mine.filter_map(|c| c["logprobs"][key].as_array()).flatten().collect();
+                assert_eq!(joined.len(), size + 40);
+                assert_eq!(json!(joined), rows[key]);
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{refused:?}");
+}
