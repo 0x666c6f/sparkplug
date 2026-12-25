@@ -1551,6 +1551,8 @@ pub(crate) fn usage_chunk(run: &Run, object: &str) -> Bytes {
 
 /// The answers of chat completions (§6.2, §6.3).
 pub(crate) struct Chat {
+    /// The next index to introduce, when the client needs a contiguous list of choices.
+    next_role: Option<usize>,
     field: ReasoningField,
     /// `stream_options.include_usage`.
     include_usage: bool,
@@ -1568,10 +1570,16 @@ impl Shape for Chat {
         body
     }
 
-    /// The role chunk: the first token is there, from the first step behind the prompt.
+    /// The OpenAI Python stream helper appends each new choice to a list, then looks it up by index.
+    /// Introduce any missing roles before this choice, without delaying its first token.
     fn begin(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
-        let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
-        out.push(sse(&chunk_json(&run.meta, i, role, None, None)));
+        for index in self.next_role.unwrap_or(i)..=i {
+            let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
+            out.push(sse(&chunk_json(&run.meta, index, role, None, None)));
+        }
+        if let Some(next) = &mut self.next_role {
+            *next = (*next).max(i + 1);
+        }
     }
 
     fn pieces(&mut self, run: &mut Run, i: usize, pieces: &[Piece], out: &mut Vec<Bytes>) {
@@ -1608,7 +1616,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
     let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls, req.named_tool_only)?;
     let Prompt { tokens, pictures, start, markup } = prompt;
-    let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
+    let shape = Chat { next_role: cfg.ordered_choice_roles.then_some(0), field: cfg.reasoning_field, include_usage: req.include_usage };
     let prompts = vec![GenerateRequest { constraint, pictures, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);

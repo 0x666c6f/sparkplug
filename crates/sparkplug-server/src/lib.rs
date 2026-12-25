@@ -135,6 +135,8 @@ pub struct ServerConfig {
     /// The K of a request that names none (`/v1/models`), unless the engine picks it for every step
     /// (`ModelInfo::auto_k`).
     pub mtp_k: u8,
+    /// `--ordered-choice-roles`: introduce the choices of a Chat stream in order.
+    pub ordered_choice_roles: bool,
     /// `TCP_NODELAY` on every accepted connection (default on; `--no-tcp-nodelay` turns it off).
     pub tcp_nodelay: bool,
     /// `--max-concurrency` as configured (reported by `/healthz` and `/v1/models`).
@@ -189,6 +191,7 @@ impl Default for ServerConfig {
             git_sha: "unknown".into(),
             residency: "host".into(),
             mtp_k: 0,
+            ordered_choice_roles: false,
             tcp_nodelay: true,
             max_concurrency: sparkplug_core::engine::DEFAULT_MAX_CONCURRENCY,
             openai_effort_aliases: false,

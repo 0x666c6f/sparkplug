@@ -1856,3 +1856,123 @@ async fn a75_stop_strings_and_log_probabilities_of_a_native_format() {
         assert_eq!(ends, ["stop", "tool_calls"], "{grammar:?}");
     }
 }
+
+/// Introduce every index before a client has to use it. A later choice need not wait for an earlier one's text.
+#[tokio::test]
+async fn chat_choices_can_begin_out_of_order() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    for (policy, order) in
+        [("use_and_store", [0, 2, 1]), ("bypass", [0, 1, 2]), ("bypass", [1, 0, 2]), ("bypass", [1, 2, 0]), ("use_only", [2, 0, 1]), ("use_only", [2, 1, 0])]
+    {
+        let cfg = ServerConfig { ordered_choice_roles: true, ..server_config() };
+        let places = if policy == "use_and_store" { 2 } else { 3 };
+        let rig = scripted_over(cfg, EngineOptions { slots: places, max_concurrency: places, ..Default::default() });
+        rig.source.manual();
+        let ask = body(&format!(r#""n": 3, "stream": true, "x_cache": "{policy}", "stream_options": {{"include_usage": true}}"#));
+        let mut stream = rig.app.clone().oneshot(chat(&ask)).await.unwrap().into_body();
+        let mut events = vec![];
+        for i in order {
+            let feed = rig.source.feed(i).await;
+            feed.send(started(5)).await.unwrap();
+            let text = ["A", "B", "C"][i];
+            feed.send(tokens(&rig.ids(&[text]))).await.unwrap();
+            // Read all the way to this choice's text before starting another.
+            loop {
+                let frame = tokio::time::timeout(STUCK, stream.frame()).await.unwrap().unwrap().unwrap().into_data().unwrap();
+                events.extend(sse_events(std::str::from_utf8(&frame).unwrap()));
+                if let Some(SseEvent::Data(chunk)) = events.last() {
+                    let choice = &chunk["choices"][0];
+                    if choice["delta"]["content"] == text {
+                        assert_eq!(choice["index"], i);
+                        break;
+                    }
+                }
+            }
+            feed.send(ended(FinishReason::Stop)).await.unwrap();
+        }
+        let rest = stream.collect().await.unwrap().to_bytes();
+        events.extend(sse_events(std::str::from_utf8(&rest).unwrap()));
+        let chunks = chunks_of(&events);
+        let choices = chunks.iter().filter_map(|c| c["choices"].as_array().unwrap().first());
+        let roles: Vec<_> = choices.clone().filter(|c| c["delta"]["role"] == "assistant").map(|c| &c["index"]).collect();
+        assert_eq!(json!(roles), json!([0, 1, 2]), "{order:?}");
+        assert_eq!(choices.filter(|c| !c["finish_reason"].is_null()).count(), 3);
+        assert_eq!(chunks.iter().filter(|c| c.get("usage").is_some()).count(), 1);
+        for (c, expected) in assemble_choices(&chunks, 3).iter().zip(["A", "B", "C"]) {
+            assert_eq!(c.content, expected);
+            assert_eq!(c.finish_reason.as_deref(), Some("stop"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_early_role_means_no_text_or_success_on_cancellation() {
+    let rig = scripted(ServerConfig { ordered_choice_roles: true, ..server_config() });
+    rig.source.manual();
+    let app = rig.app.clone();
+    let request = body(r#""n": 2, "stream": true, "x_cache": "bypass""#);
+    let response = tokio::spawn(async move { call(&app, chat(&request)).await });
+    let second = rig.source.feed(1).await;
+    second.send(started(5)).await.unwrap();
+    second.send(ended(FinishReason::Cancelled)).await.unwrap();
+    let events = sse_events(&response.await.unwrap().2);
+    let [SseEvent::Data(first), SseEvent::Data(second), SseEvent::Data(error)] = &events[..] else { panic!("{events:?}") };
+    for (i, chunk) in [first, second].iter().enumerate() {
+        let c = &chunk["choices"][0];
+        assert_eq!(c["index"], i);
+        assert_eq!(c["delta"], json!({"role":"assistant","content":""}));
+        assert!(c["finish_reason"].is_null());
+    }
+    assert_eq!(error_code(error), "shutting_down");
+    assert!(rig.source.cancelled(0).await);
+}
+
+#[tokio::test]
+async fn ordered_roles_leave_per_choice_chunks_alone() {
+    use sparkplug_core::engine::request::TokenLogprobs;
+    async fn run(ordered_choice_roles: bool, order: &[usize], policy: &str) -> Vec<Value> {
+        let n = order.len();
+        let rig = scripted(ServerConfig { ordered_choice_roles, ..server_config() });
+        rig.source.manual();
+        let app = rig.app.clone();
+        let request =
+            body(&format!(r#"{WEATHER}, "n": {n}, "stream": true, "x_cache": "{policy}", "logprobs": true, "stream_options": {{"include_usage": true}}"#));
+        let response = tokio::spawn(async move { call(&app, chat(&request)).await });
+        for &i in order {
+            let feed = rig.source.feed(i).await;
+            feed.send(started(5)).await.unwrap();
+            let ids = if i == 0 { rig.ids(&["ok", "</s>"]) } else { rig.ids(&["[TOOL_CALLS]", "get_weather", "[ARGS]", r#"{"city":"Rome"}"#, "</s>"]) };
+            let logprobs =
+                ids.iter().enumerate().map(|(j, &token)| TokenLogprobs { token, logprob: Scripted::logprob(j as u32), top: Default::default() }).collect();
+            let usage = Usage { prompt_tokens: 5, completion_tokens: ids.len() as u32, ..Usage::default() };
+            feed.send(Event::Tokens { ids: ids.into_iter().collect(), logprobs: Some(logprobs) }).await.unwrap();
+            feed.send(Event::Finished { reason: FinishReason::Stop, usage, timings: Timings::default() }).await.unwrap();
+            tokio::time::timeout(STUCK, feed.closed()).await.unwrap();
+        }
+        let mut chunks = chunks_of(&sse_events(&response.await.unwrap().2));
+        let roles: Vec<_> = chunks.iter().filter(|c| c["choices"][0]["delta"]["role"] == "assistant").map(|c| &c["choices"][0]["index"]).collect();
+        let expected = if ordered_choice_roles { (0..n).collect() } else { order.to_vec() };
+        assert_eq!(json!(roles), json!(expected));
+        let answers = assemble_choices(&chunks, n);
+        assert_eq!(answers[0].content, "ok");
+        if n > 1 {
+            assert_eq!(answers[1].tool_calls[0].2, r#"{"city":"Rome"}"#);
+        }
+        for chunk in &mut chunks {
+            chunk["id"] = Value::Null;
+            chunk["created"] = Value::Null;
+            if chunk["choices"][0]["delta"]["tool_calls"][0].get("id").is_some() {
+                chunk["choices"][0]["delta"]["tool_calls"][0]["id"] = Value::Null;
+            }
+        }
+        chunks.sort_by_key(|c| c["choices"][0]["index"].as_u64());
+        chunks
+    }
+    assert_eq!(run(false, &[0], "bypass").await, run(true, &[0], "bypass").await);
+    for policy in ["bypass", "use_only"] {
+        let control = run(false, &[0, 1], policy).await;
+        assert_eq!(control, run(false, &[1, 0], policy).await);
+        assert_eq!(control, run(true, &[1, 0], policy).await);
+    }
+}

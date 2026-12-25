@@ -2977,7 +2977,8 @@
                   "properties": {
                     "role": {
                       "type": "string",
-                      "const": "assistant"
+                      "const": "assistant",
+                      "description": "With `--ordered-choice-roles` the role chunks are in index order. The role may precede the start of generation for this choice."
                     },
                     "content": {
                       "type": "string"

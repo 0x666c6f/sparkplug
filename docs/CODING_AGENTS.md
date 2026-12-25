@@ -166,6 +166,41 @@ prompt tokens had been in the prompt before. Codex leaves the tools out, and the
 - Once the model has called Codex's `create_goal`, Codex asks again and again until it calls `update_goal`. A model that
   forgets this fills its context.
 
+## Pi with Responses
+
+For a reasoning-enabled model in Pi, merge this provider into `models.json` in Pi's agent directory. Set `SPARKPLUG_API_KEY` to
+the server key and adjust `baseUrl` and `contextWindow` to match the server. Select it with
+`pi --provider sparkplug --model nemochonk-nano`. This example leaves other models' thinking levels alone.
+
+```json
+{
+  "providers": {
+    "sparkplug": {
+      "baseUrl": "http://localhost:18001/v1",
+      "api": "openai-responses",
+      "apiKey": "$SPARKPLUG_API_KEY",
+      "models": [{
+        "id": "nemochonk-nano",
+        "reasoning": true,
+        "input": ["text"],
+        "contextWindow": 131072,
+        "maxTokens": 16384,
+        "thinkingLevelMap": {
+          "off": "none", "minimal": null, "low": "low", "medium": null,
+          "high": "high", "xhigh": null, "max": "max"
+        }
+      }]
+    }
+  }
+}
+```
+
+[MEASURED-CPU] Pi 1.11.0 sent `medium` on a fresh session without the map, which the default server refuses.
+A `null` entry hides a level. With this map both a fresh session and a session restored from `medium` sent `high`.
+The other choices send `low`, `max` or, for off, `none`. On the default server `none` leaves the effort out of the
+prompt and the model may still reason. Keep the same level through tool calls so the settings at the start of
+the prompt stay the same.
+
 ## Trying a client without a model
 
 `scripted` is a server whose answers come from a file. The HTTP, the chat template, the tool parser and the streaming are
