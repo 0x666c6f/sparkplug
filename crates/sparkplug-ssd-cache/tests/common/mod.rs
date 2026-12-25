@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::arch::{PrefillFp8, StateGeometry};
-use sparkplug_core::backend::{Backend, Buf, BufSlice, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkSlotView};
+use sparkplug_core::backend::{Backend, Buf, BufSlice, DemandMemoryStats, Dev, DeviceCaps, GraphId, KernelCall, MemClass, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolConfig, SlotLease, StatePool};
 use sparkplug_core::telemetry::RestoreSource;
+use sparkplug_core::testing::DemandBackend;
 use sparkplug_core::weights::HostRegion;
 
 use sparkplug_ssd_cache::format::{segment_file_name, strip_start, RECORD_HEADER_BYTES};
@@ -96,9 +97,14 @@ pub fn cat(parts: &[&[TokenId]]) -> Vec<TokenId> {
 
 // ---- the device --------------------------------------------------------------------------------
 
+/// In such pieces a device with memory on demand gives it.
+const MEMORY_CHUNK: u64 = 1_024;
+
 /// The reference backend, which also remembers what the host transferred and fails a chosen call.
 pub struct Device {
-    pub inner: ReferenceBackend,
+    pub inner: DemandBackend<ReferenceBackend>,
+    /// Whether the slots get their memory on demand.
+    on_demand: bool,
     /// `(address, bytes)` of every host write and every host read.
     pub written: Vec<(Dev, u64)>,
     pub read: Vec<(Dev, u64)>,
@@ -108,7 +114,12 @@ pub struct Device {
 
 impl Device {
     pub fn new() -> Device {
-        Device { inner: ReferenceBackend::new(), written: vec![], read: vec![], fail_in: None }
+        Device { inner: DemandBackend::new(ReferenceBackend::new(), MEMORY_CHUNK, u64::MAX), on_demand: false, written: vec![], read: vec![], fail_in: None }
+    }
+
+    /// Gives the slots memory on demand, `bytes` of it and no more.
+    pub fn with_memory(bytes: u64) -> Device {
+        Device { inner: DemandBackend::new(ReferenceBackend::new(), MEMORY_CHUNK, bytes), on_demand: true, ..Device::new() }
     }
 
     pub fn transfer(&mut self) -> Result<(), BackendError> {
@@ -126,7 +137,7 @@ impl Device {
     }
 
     pub fn peek(&self, at: Dev, bytes: u64) -> Vec<u8> {
-        self.inner.mem().read(at, bytes as usize).unwrap()
+        self.inner.inner.mem().read(at, bytes as usize).unwrap()
     }
 }
 
@@ -136,6 +147,29 @@ impl Backend for Device {
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         self.inner.alloc(bytes, class)
+    }
+    fn alloc_demand(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        if self.on_demand {
+            self.inner.alloc_demand(bytes, class)
+        } else {
+            self.inner.alloc(bytes, class)
+        }
+    }
+    fn commit_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.inner.commit_range(buf, offset, bytes)
+    }
+    fn release_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.inner.release_range(buf, offset, bytes)
+    }
+    fn zero_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.inner.zero_range(buf, offset, bytes)
+    }
+    fn demand_memory_stats(&self) -> DemandMemoryStats {
+        if self.on_demand {
+            self.inner.demand_memory_stats()
+        } else {
+            DemandMemoryStats::default()
+        }
     }
     fn free(&mut self, buf: Buf) {
         self.inner.free(buf)
@@ -185,6 +219,9 @@ pub struct Setup {
     pub max_rows: u32,
     /// Bytes of the inner pool's RAM tier.
     pub ram_tier: u64,
+    /// Bytes there are for the KV rows and indexer keys of all slots, which get them on demand. `None`: every slot has its
+    /// own from the start.
+    pub memory: Option<u64>,
     pub ssd: SsdCacheConfig,
 }
 
@@ -197,6 +234,7 @@ impl Default for Setup {
             anchor_interval: 4_096,
             max_rows: 8_192,
             ram_tier: 0,
+            memory: None,
             ssd: SsdCacheConfig {
                 budget_bytes: 64 << 20,
                 min_free_bytes: 0,
@@ -273,7 +311,7 @@ impl Engine {
     }
 
     pub fn try_on(fs: SimFs, setup: Setup) -> Result<Engine, SsdCacheError> {
-        let mut device = Device::new();
+        let mut device = setup.memory.map_or_else(Device::new, Device::with_memory);
         let (cache, _) = SsdPrefixCache::open_on(Arc::new(fs.clone()), Path::new(DIR), &names(&setup.geometry), setup.ssd.clone())?;
         let inner = HostStatePool::new(setup.geometry, setup.pool, &mut device).unwrap().with_policy(setup.anchor_interval, 0.5);
         let inner = inner.with_ram_tier(setup.ram_tier, &mut device).unwrap();
@@ -379,6 +417,7 @@ impl Engine {
         let max = (end - r.len).min(self.setup.max_rows as Position) as u32;
         let rows = self.pool.prefill_pass_rows(&r.lease, r.len, max).clamp(1, max);
         let to = r.len + rows as Position;
+        self.pool.ensure_kv(&r.lease, to, &mut self.device)?;
         self.write_rows(r, to)?;
         let wanted = self.pool.wanted_checkpoints(&r.lease, r.len, rows).positions(r.len);
         for (k, &at) in wanted.iter().enumerate() {
@@ -405,6 +444,7 @@ impl Engine {
     /// One decode step after the prefill: the last token goes in, `next` comes out.
     pub fn step(&mut self, r: &mut Request, next: TokenId) -> Result<(), StateError> {
         let to = r.len + 1;
+        self.pool.ensure_kv(&r.lease, to, &mut self.device)?;
         self.write_rows(r, to)?;
         self.write_state(r, to)?;
         self.pool.commit(&mut r.lease, &[r.tokens[r.len as usize]], to);
@@ -419,7 +459,7 @@ impl Engine {
 
     pub fn release(&mut self, r: Request, outcome: Outcome) {
         self.learn(&r.tokens[..r.len as usize]);
-        self.pool.release(r.lease, outcome);
+        self.pool.release_with_backend(r.lease, outcome, &mut self.device);
         self.check();
     }
 

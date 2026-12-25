@@ -13,6 +13,8 @@ const KEY: u64 = 20;
 const RB: u64 = 256;
 /// The chunks of a whole slot: 18 of KV rows, 5 of indexer keys.
 const SLOT: u64 = 23 * CHUNK;
+/// A frame of the RAM tier: a strip with its token ids, or a GDP state.
+const FRAME: u64 = 64 * (ROW + KEY) + 256;
 
 fn geom() -> StateGeometry {
     StateGeometry { kv_layers: 1, kv_row_bytes: ROW as u32, index_key_bytes: KEY as u32, recurrent_bytes: RB, checkpoint_grid: 64, ring_entries: 4 }
@@ -404,6 +406,28 @@ fn the_ram_tier_is_not_on_demand_and_fills_a_slot_that_is() {
     r.b.audit();
 }
 
+/// A prompt comes back to a conversation in the RAM tier, and its slot has to take the memory of an idle one. That one goes
+/// into the tier too, which has no room for both: what is about to be read stays, though it was used longer ago.
+#[test]
+fn the_ram_tier_keeps_what_a_slot_is_about_to_read_while_that_finds_its_memory() {
+    // Memory for one conversation of 300 tokens. In the tier it is four strips and a GDP state.
+    let mut r = Rig::new(2, chunks_of(300));
+    r.p = r.p.with_ram_tier(9 * FRAME, &mut r.b).unwrap();
+    let (a, b) = (seq(1, 300), seq(2, 300));
+    r.turn(&a, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA);
+    r.turn(&b, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xBB);
+    assert_eq!((r.p.ram_tier_prefixes(true), r.p.stats().kv_slots_reclaimed), (vec![a[..256].to_vec()], 1));
+    let again = [&a[..], &seq(3, 20)[..]].concat();
+    let lease = r.p.acquire(&again, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    let st = r.p.stats();
+    assert_eq!((lease.restored_to, lease.from, st.kv_slots_reclaimed), (256, RestoreSource::Ram, 2));
+    assert!(r.holds(lease.slot, 256, 0xAA));
+    r.nothing_left_from(lease.slot, 256);
+    // The other one found no room, and is gone.
+    assert_eq!((r.p.ram_tier_prefixes(true), st.tier.refused, st.tier.evicted), (vec![a[..256].to_vec()], 1, 0));
+    r.b.audit();
+}
+
 /// Memory for two slots of three. The third request takes that of an idle slot, and not of the one that is kept: the next
 /// request of the other conversation hears that a slot gave it up.
 #[test]
@@ -463,18 +487,22 @@ impl Rig {
 
 /// Requests that run side by side, begin like each other, leave in the middle and find no memory, in any order: each starts
 /// from rows of its own prompt, and has all of its rows until it ends, whoever else wants memory. Of what they
-/// leave nothing stands in the way of one that needs a whole slot.
+/// leave nothing stands in the way of one that needs a whole slot. Every history runs without a RAM tier and with one that
+/// is too small for all of them.
 #[test]
 fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows() {
-    let (mut refused, mut resumed, mut left) = (0, 0, 0);
-    for seed in 0..60 {
+    let (mut refused, mut resumed, mut left, mut from_tier) = (0, 0, 0, 0);
+    for (seed, tier) in (0..60).flat_map(|seed| [(seed, false), (seed, true)]) {
         let mut rng = Rng(mix(seed));
         let slots = 2 + rng.below(3);
         let mut r = Rig::new(slots as u32, SLOT + rng.below((slots - 1) * SLOT / 2));
+        if tier {
+            r.p = r.p.with_ram_tier((2 + Rng(mix(1_000 + seed)).below(40)) * FRAME, &mut r.b).unwrap();
+        }
         let mut said: Vec<Vec<u32>> = vec![];
         let mut running: Vec<(SlotLease, Vec<u32>)> = vec![];
         for step in 0..80 {
-            let what = format!("history {seed}, step {step}");
+            let what = format!("history {seed}, RAM tier: {tier}, step {step}");
             if (running.len() as u64) < slots && rng.one_in(2) {
                 let mut tokens = if said.is_empty() || rng.one_in(3) { vec![] } else { said[rng.below(said.len() as u64) as usize].clone() };
                 tokens.truncate(rng.below(tokens.len() as u64 + 1) as usize);
@@ -483,6 +511,7 @@ fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows(
                 match r.p.acquire(&tokens, CachePolicy::UseAndStore, &mut r.b) {
                     Ok(lease) => {
                         resumed += usize::from(!r.p.history(lease.slot).is_empty());
+                        from_tier += usize::from(lease.from == RestoreSource::Ram);
                         running.push((lease, tokens));
                     }
                     Err(StateError::Backend(BackendError::OutOfMemory(_))) => refused += 1,
@@ -505,11 +534,15 @@ fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows(
             for (lease, tokens) in &running {
                 r.reads_its_own(lease, tokens, &what);
             }
+            if let Some(tier) = &r.p.tier {
+                tier.check(&r.p.tree);
+            }
         }
         for (lease, _) in running {
             r.p.release_with_backend(lease, Outcome::Cancelled, &mut r.b);
         }
         r.turn(&seq(1_000, CAPACITY as usize), CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA);
     }
+    assert!(from_tier > 20, "{from_tier} resumed from the RAM tier");
     assert!(refused > 100 && resumed > 100 && left > 100, "{refused} refused, {resumed} resumed, {left} left");
 }
