@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use serde::Serialize;
 
 use crate::dist::Pace;
+use crate::gpu::Load;
 use crate::host::Machine;
 use crate::ledger::Leak;
 use crate::rates::SECOND;
@@ -47,7 +48,7 @@ kinds! {
     MemoryLow "memory_low" "ratio" "Less than 5 % of the memory is available for a minute, or programs wait for memory more than 10 % of the time; critical below 2 %.",
     MemoryLeak "memory_leak" "bytes" "The process grows by 64 MiB in 30 minutes with four of five pairs of minutes rising, or by 256 MiB since the first request; or 512 MiB of the machine go, minute by minute, that nothing explains.",
     GpuThrottled "gpu_throttled" "" "The GPU slows down for heat or power for 5 s, or its clock is below 80 % of its best for 10 s while it works. Its software power limit does not count: many GPUs reach it under full load.",
-    StartedUnderPressure "started_under_pressure" "bytes" "At the start less memory was free than the plan and 5 % need, or another program used the GPU.",
+    StartedUnderPressure "started_under_pressure" "bytes" "At the start less memory was free than the plan and 5 % need; or other programs have had more than 13 % of the GPU, and no step has been timed without them yet. It ends when they have ended, or stopped while the server had no work. Where the driver does not say what they compute, it is a note until steps have been timed.",
     HeadScreenWrong "head_screen_wrong" "audits" "The full head disagrees with the screen about a token. After three of them within a minute the warning stays until the server is started again.",
     Panic "panic" "panics" "The engine, a handler or a background task has panicked.",
     StreamStalled "stream_stalled" "streams" "A client does not read its stream.",
@@ -64,6 +65,16 @@ const ENDS_AFTER: u64 = 10 * SECOND;
 /// until the server is started again.
 const WRONG_HEADS: f64 = 3.0;
 const WRONG_HEADS_IN: u64 = 60 * SECOND;
+/// How many times its best median a step of a single stream may take.
+const SLOW: f64 = 1.15;
+/// With so much of the GPU's time others make a difference: a step that has the rest takes 1 / (1 - share)
+/// times as long, and from 13 % on that is more than [`SLOW`]. A best median that was taken beside them would hide it from that rule.
+/// Less is what the rule lets pass anyway.
+const DISTURBS: f64 = 1.0 - 1.0 / SLOW;
+/// A look a second, over the time that a best median is taken of. What the driver of a GB10 says is an average already, over some 13 s
+/// `[MEASURED]`, so that three of them are enough where the first request comes early.
+const LOOKS: usize = 10;
+const FEWEST_LOOKS: usize = 3;
 /// Rules that have ended and are kept.
 const ENDED: usize = 64;
 
@@ -109,6 +120,12 @@ pub(crate) struct Signs<'a> {
     pub machine: Option<Machine>,
     pub leak: Leak,
     pub gpu: Option<&'a Gpu>,
+    /// What other programs have lately computed on it; `None` if the driver does not say.
+    pub beside: Option<Load>,
+    /// The other programs that have memory of it, as long as it matters what they compute.
+    pub programs: &'a [u32],
+    /// There is a request, or steps ran in the last ten seconds.
+    pub works: bool,
     /// Memory that was free at the start and that was needed, where it was too little.
     pub tight_start: Option<(u64, u64)>,
     pub totals: Totals,
@@ -162,8 +179,12 @@ pub(crate) struct Rules {
     wrong_heads: VecDeque<(u64, f64)>,
     /// It was wrong about [`WRONG_HEADS`] of them within [`WRONG_HEADS_IN`].
     head_distrusted: bool,
-    /// Other programs on the GPU when it was first looked at.
-    others: Option<u32>,
+    /// What other programs had of the GPU in each of the last seconds, as far as the driver says, until `timed`.
+    beside: VecDeque<Option<Load>>,
+    /// Ten seconds of steps have been timed while no other program was seen to compute. The best medians hold from then on, and those
+    /// from before are put right by the first ten seconds of their shape: a best median is the least of all, and it is taken before a
+    /// step is compared with it.
+    timed: bool,
 }
 
 fn gib(bytes: u64) -> String {
@@ -185,7 +206,7 @@ fn shape(streams: u32, k: u32) -> String {
 impl Rules {
     /// Judges the last second.
     pub fn second(&mut self, now: u64, unix_ms: u64, s: &Signs) {
-        self.others = self.others.or(s.gpu.and_then(|g| g.other_processes));
+        self.look_beside(s);
         let before = self.before.replace(s.totals).unwrap_or(s.totals);
         self.count_wrong_heads(now, s.totals.head_wrong - before.head_wrong);
         for kind in Kind::ALL {
@@ -209,6 +230,37 @@ impl Rules {
             self.wrong_heads.push_back((now, more));
         }
         self.head_distrusted |= self.wrong_heads.iter().map(|(_, n)| n).sum::<f64>() >= WRONG_HEADS;
+    }
+
+    fn look_beside(&mut self, s: &Signs) {
+        if self.timed {
+            return;
+        }
+        // While this server computes, the driver counts too little for others, or nothing at all: see [`Load`]. Of a program that is
+        // still there, less than before is no news then.
+        let share = self.share_beside();
+        let less = s.beside.is_none_or(|l| l.share < share);
+        if s.works && less && share > DISTURBS && self.most().is_some_and(|most| s.programs.contains(&most)) {
+            return;
+        }
+        self.beside.truncate(LOOKS - 1);
+        self.beside.push_front(s.beside);
+        self.timed = self.beside.len() == LOOKS && self.share_beside() <= DISTURBS && !s.paces.is_empty();
+    }
+
+    /// What others had of the GPU over the last [`LOOKS`], or as many as there are.
+    fn share_beside(&self) -> f64 {
+        self.beside.iter().flatten().map(|l| l.share).sum::<f64>() / self.beside.len().max(FEWEST_LOOKS) as f64
+    }
+
+    /// The process that had the most of it, the last time that one had any.
+    fn most(&self) -> Option<u32> {
+        self.beside.iter().flatten().find(|l| l.share > 0.0).map(|l| l.most)
+    }
+
+    /// Whether it matters what others compute: until steps have been timed without them. Asking the driver takes time.
+    pub fn looks_beside(&self) -> bool {
+        !self.timed
     }
 
     fn read(&self, kind: Kind, s: &Signs, before: &Totals) -> Reading {
@@ -267,14 +319,11 @@ impl Rules {
                     _ => format!("The GPU has lowered its clock: {}.", why.join(", ")),
                 })
             }
-            Kind::StartedUnderPressure => {
-                let others = self.others.filter(|n| *n > 0);
-                let (free, needed) = (s.tight_start.map(|t| t.0 as f64), s.tight_start.map(|t| t.1 as f64));
-                Reading::new(free, needed).when(others.is_some() || free.is_some(), Warning, 0, || match (s.tight_start, others) {
-                    (Some((free, needed)), _) => format!("The server started with {} free and needs {}, a reserve included.", gib(free), gib(needed)),
-                    (None, n) => format!("The server started while other programs used the GPU ({}).", n.unwrap_or(0)),
-                })
-            }
+            Kind::StartedUnderPressure => match s.tight_start {
+                Some((free, needed)) => Reading::new(free as f64, needed as f64)
+                    .when(true, Warning, 0, || format!("The server started with {} free and needs {}, a reserve included.", gib(free), gib(needed))),
+                None => self.disturbed(s),
+            },
             Kind::HeadScreenWrong if self.head_distrusted => {
                 let wrong = now.head_wrong;
                 Reading::new(wrong, None).when(true, Critical, 0, || {
@@ -298,11 +347,37 @@ impl Rules {
         }
     }
 
+    /// Others compute on the GPU, and no step has been timed without them. What they cost after that is for [`Rules::slow`] to see. A
+    /// program that only holds memory, such as an idle remote desktop, takes no time from a step.
+    fn disturbed(&self, s: &Signs) -> Reading {
+        let share = self.share_beside();
+        let others = s.gpu.and_then(|g| g.other_processes).unwrap_or(0);
+        let r = Reading::default();
+        match self.most() {
+            _ if self.timed => r,
+            Some(most) if share > DISTURBS => r.when(true, Warning, 0, || {
+                format!(
+                    "Other programs have had at least {:.0} % of the GPU, process {most} the most of it. Steps take longer beside them, and no step has been timed without them yet to say by how much. Whether they have stopped shows when they end, or when this server has no work for half a minute.",
+                    100.0 * share
+                )
+            }),
+            // One answer that did not come says nothing.
+            None if self.beside.iter().all(Option::is_none) => r.when(others > 0, Info, 5, || {
+                let (who, compute, do_so) = match others {
+                    1 => ("Another program has".into(), "it computes", "it does"),
+                    n => (format!("{n} other programs have"), "they compute", "they do"),
+                };
+                format!("{who} memory on the GPU, and this server cannot tell whether {compute}. If {do_so}, steps take longer, and the times that are measured now are too high.")
+            }),
+            _ => r,
+        }
+    }
+
     /// The shape that is the furthest above its limit. The mix of prompts alone makes the same shape of several streams up to 1.15
     /// times as slow; the best median is the measure because a server that starts beside a build would learn a slow normal. How fast
     /// a context is read is known less well than how long it is: it may be half as fast.
     fn slow(&self, paces: &[Pace]) -> Reading {
-        let limit = |p: &Pace| if p.streams == 1 { 1.15 } else { 1.30 };
+        let limit = |p: &Pace| if p.streams == 1 { SLOW } else { 1.30 };
         let took = |p: &Pace| p.median.saturating_add(p.keys);
         let fair = |p: &Pace| p.best.max(1).saturating_add(p.keys.saturating_mul(2));
         let times = |p: &Pace| took(p) as f64 / fair(p) as f64;
@@ -545,7 +620,12 @@ mod tests {
         }
         assert_eq!(with(Kind::GpuThrottled, &["low_clock"], 0), Some(10));
         assert_eq!((with(Kind::GpuThrottled, &[], 0), with(Kind::GpuThrottled, &["sw_power_cap"], 0)), (None, None));
-        assert_eq!(with(Kind::StartedUnderPressure, &[], 2), Some(1), "at the first look");
+        let beside = |others, share: f64| Signs { gpu: Some(others), beside: Some(Load { share, most: 7 }), ..Signs::default() };
+        let (nobody, two) = (gpu(&[], 0), gpu(&[], 2));
+        assert_eq!(opens(Kind::StartedUnderPressure, &beside(&two, 1.0)), Some(1), "from the first look on: a third of three");
+        assert_eq!(opens(Kind::StartedUnderPressure, &beside(&two, 0.14)), Some(2));
+        assert_eq!((opens(Kind::StartedUnderPressure, &beside(&two, 0.13)), opens(Kind::StartedUnderPressure, &beside(&nobody, 0.0))), (None, None));
+        assert_eq!((with(Kind::StartedUnderPressure, &[], 2), with(Kind::StartedUnderPressure, &[], 0)), (Some(5), None), "the driver does not say");
         assert_eq!(opens(Kind::StartedUnderPressure, &Signs { tight_start: Some((1 << 30, 2 << 30)), ..s.clone() }), Some(1));
 
         let totals = |totals| Signs { totals, ..s.clone() };

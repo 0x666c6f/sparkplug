@@ -10,6 +10,7 @@ use sparkplug_core::TokenId;
 
 use super::*;
 use crate::events::Step;
+use crate::gpu::Load;
 use crate::host::Host;
 use crate::ledger::tests::nano_plan;
 use crate::model::tests::{facts, weights};
@@ -702,12 +703,189 @@ fn a_machine_with_less_memory_than_its_gpu_does_not_start_under_pressure() {
         plan.available_before = Some(30 << 30);
         b.s.ledger = Ledger::new(plan, &b.s.facts, &b.s.weights);
         let fake = crate::gpu::tests::gb10();
-        b.input.sensed.sensors = Some(Sensors { vram, ..crate::gpu::tests::sensor(&fake).read() });
+        b.input.sensed.sensors = Some(Sensors { vram, ..crate::gpu::tests::sensor(&fake).read(true) });
         b.run(3, SECOND, &mut |f| f.rest(SECOND));
         b.opened
     };
     assert_eq!(start(None), ["started_under_pressure"], "one memory for both");
     assert_eq!(start(Some(Vram { total_bytes: 80 << 30, used_bytes: 60 << 30, free_bytes: 20 << 30 })), Vec::<String>::new());
+}
+
+/// What the driver says of others: that they had so much of the GPU, or nothing at all; and how many have memory of it.
+fn beside(others: u32, share: Option<f64>) -> Option<Sensors> {
+    let fake = crate::gpu::tests::gb10();
+    let mut sensors = crate::gpu::tests::sensor(&fake).read(false);
+    sensors.gpu.other_processes = Some(others);
+    sensors.beside = share.map(|share| Load { share, most: 4242 });
+    sensors.programs = (0..others).map(|i| 4242 + i).collect();
+    Some(sensors)
+}
+
+/// Eight streams whose steps take `times` as long as they do alone.
+fn slowed(times: f64) -> impl FnMut(&mut Fake) {
+    move |f: &mut Fake| {
+        while f.streams() < 8 {
+            f.begin(500, 300);
+        }
+        f.round(2, |n, entries| (took(n, entries) as f64 * times) as u64);
+    }
+}
+
+/// A remote desktop has memory of the GPU for as long as the machine is up. While it does nothing, there is nothing to say.
+#[test]
+fn a_program_that_only_holds_memory_is_no_load() {
+    for (others, share) in [(2, 0.0), (1, 0.13), (0, 0.0)] {
+        let mut b = Bench::new();
+        b.input.sensed.sensors = beside(others, Some(share));
+        b.run(60, SECOND, &mut |f| f.rest(SECOND));
+        b.run(60, 250_000, &mut slowed(1.0));
+        assert_eq!(b.opened, Vec::<String>::new(), "{others} with {share}");
+        assert!(!b.s.looks_beside(), "the driver is not asked for ever");
+    }
+}
+
+/// The steps that were timed beside another program are no measure. The warning is there for as long as that goes on, and when it is
+/// over the best medians are those of steps that had the GPU to themselves.
+#[test]
+fn a_busy_program_is_told_until_steps_have_been_timed_without_it() {
+    let mut b = Bench::new();
+    b.input.sensed.sensors = beside(3, Some(0.4));
+    b.run(90, 250_000, &mut slowed(1.0 / 0.6));
+    assert_eq!(b.opened, ["started_under_pressure"], "that all steps are slow is not to be seen in the steps");
+    let text = b.s.snapshot().anomalies[0].text.clone();
+    assert!(text.contains("40 % of the GPU") && text.contains("process 4242") && text.contains("no step has been timed without them"), "{text}");
+
+    b.input.sensed.sensors = beside(2, Some(0.0));
+    b.input.sensed.sensors.as_mut().unwrap().programs = vec![1, 2]; // it has ended
+    b.run(25, 250_000, &mut slowed(1.0));
+    let of = |b: &Bench| b.s.snapshot().anomalies.iter().map(|a| (a.kind.clone(), a.ended_unix_ms.is_some())).collect::<Vec<_>>();
+    assert_eq!(of(&b), [("started_under_pressure".to_string(), true)]);
+    assert!(!b.s.looks_beside());
+
+    // Beside the best median of the first minute, 1.67 times too long, this would pass for a good speed.
+    b.input.sensed.sensors = beside(3, Some(0.4));
+    b.run(20, 250_000, &mut slowed(1.5));
+    assert_eq!(b.opened, ["started_under_pressure", "step_slow"], "from now on the steps tell");
+}
+
+/// Beside a server that computes, the driver of a GB10 counts too little for others: one with 40 % of its time was shown with nothing.
+/// So less than before says nothing until the server has no work, or the program is gone.
+#[test]
+fn a_busy_program_is_not_over_because_the_server_computes_too() {
+    // Two seconds before the first request, twenty before it.
+    for alone in [2, 20] {
+        let hidden = || {
+            let mut b = Bench::new();
+            b.input.sensed.sensors = beside(3, Some(0.4));
+            b.run(alone, SECOND, &mut |f| f.rest(SECOND));
+            b.input.sensed.sensors = beside(3, Some(0.0));
+            b.run(120, 250_000, &mut slowed(1.0 / 0.6));
+            assert!(b.s.is_open(Kind::StartedUnderPressure) && b.s.looks_beside(), "{alone} s: it computes as before");
+            b
+        };
+        let mut b = hidden();
+        while b.fake.streams() > 0 {
+            b.fake.end(0, "stop");
+        }
+        b.run(30, SECOND, &mut |f| f.rest(SECOND));
+        assert!(!b.s.is_open(Kind::StartedUnderPressure), "{alone} s: the server has no work, and nobody computes");
+        assert!(b.s.looks_beside(), "but no step has been timed since");
+        assert_eq!(b.opened, ["started_under_pressure"]);
+
+        let mut b = hidden();
+        b.input.sensed.sensors = beside(2, Some(0.0));
+        b.input.sensed.sensors.as_mut().unwrap().programs = vec![1, 2];
+        b.run(25, 250_000, &mut slowed(1.0));
+        assert!(!b.s.is_open(Kind::StartedUnderPressure) && !b.s.looks_beside(), "{alone} s: the program has ended");
+        assert_eq!(b.opened, ["started_under_pressure"]);
+    }
+}
+
+/// One that computes all the time is seen beside the server too, if with less than it has. Steps beside it are no measure, however many.
+#[test]
+fn what_is_seen_of_others_beside_the_servers_steps_counts() {
+    let mut b = Bench::new();
+    for second in 0..30 {
+        b.input.sensed.sensors = beside(3, Some(0.17 + 0.01 * second as f64));
+        b.run(1, 250_000, &mut slowed(1.5));
+    }
+    assert_eq!(b.opened, ["started_under_pressure"]);
+    assert!(b.s.is_open(Kind::StartedUnderPressure) && b.s.looks_beside());
+}
+
+/// Ten seconds of steps make a best median. One that comes before they are over spoils it.
+#[test]
+fn a_program_that_comes_while_the_first_steps_are_timed_is_told() {
+    let mut b = Bench::new();
+    b.input.sensed.sensors = beside(2, Some(0.0));
+    b.run(1, SECOND, &mut |f| f.rest(SECOND));
+    b.run(4, 250_000, &mut slowed(1.0));
+    assert!(!b.s.steps.paces().is_empty() && b.s.looks_beside() && b.opened.is_empty());
+    b.input.sensed.sensors = beside(3, Some(0.4));
+    b.run(6, 250_000, &mut slowed(1.0));
+    assert_eq!(b.opened, ["started_under_pressure"]);
+}
+
+/// Nobody asked it anything while the other program ran, so nothing was timed beside it.
+#[test]
+fn a_busy_program_that_ends_before_the_first_request_leaves_nothing_behind() {
+    let mut b = Bench::new();
+    b.input.sensed.sensors = beside(1, Some(0.9));
+    b.run(30, SECOND, &mut |f| f.rest(SECOND));
+    assert!(b.s.is_open(Kind::StartedUnderPressure));
+    b.input.sensed.sensors = beside(0, Some(0.0));
+    b.run(20, SECOND, &mut |f| f.rest(SECOND));
+    assert!(!b.s.is_open(Kind::StartedUnderPressure) && b.s.looks_beside(), "nothing has been timed yet");
+    // It comes back, and there is still no measure for a step.
+    b.input.sensed.sensors = beside(1, Some(0.9));
+    b.run(5, SECOND, &mut |f| f.rest(SECOND));
+    assert!(b.s.is_open(Kind::StartedUnderPressure));
+}
+
+/// Two seconds of work are a picture that is drawn, not a load. The driver of a GB10 spreads them over 13.
+#[test]
+fn a_moment_of_work_is_no_load() {
+    let mut b = Bench::new();
+    for _ in 0..12 {
+        b.input.sensed.sensors = beside(1, Some(0.8 * 2.0 / 13.0));
+        b.run(13, 250_000, &mut slowed(1.0));
+        b.input.sensed.sensors = beside(1, Some(0.0));
+        b.run(10, 250_000, &mut slowed(1.0));
+    }
+    assert_eq!(b.opened, Vec::<String>::new());
+}
+
+/// The driver may not answer for a moment.
+#[test]
+fn an_answer_that_does_not_come_is_no_news() {
+    let mut b = Bench::new();
+    for _ in 0..5 {
+        b.input.sensed.sensors = beside(2, Some(0.0));
+        b.run(3, SECOND, &mut |f| f.rest(SECOND));
+        b.input.sensed.sensors = beside(2, None);
+        b.run(7, SECOND, &mut |f| f.rest(SECOND));
+    }
+    assert_eq!(b.opened, Vec::<String>::new());
+}
+
+/// A driver that does not say what a program computes. Then it is a note, which says so, and it ends with the first steps.
+#[test]
+fn what_the_driver_does_not_say_is_told_as_such() {
+    let mut b = Bench::new();
+    b.input.sensed.sensors = beside(2, None);
+    b.run(30, SECOND, &mut |f| f.rest(SECOND));
+    let a = b.s.snapshot().anomalies[0].clone();
+    assert!(
+        a.severity == Severity::Info && a.text.starts_with("2 other programs have memory on the GPU, and this server cannot tell whether they compute."),
+        "{a:?}"
+    );
+    b.run(25, 250_000, &mut slowed(1.0));
+    assert!(!b.s.is_open(Kind::StartedUnderPressure));
+    assert_eq!(b.opened, ["started_under_pressure"]);
+    let mut b = Bench::new();
+    b.input.sensed.sensors = beside(0, None);
+    b.run(30, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, Vec::<String>::new(), "there is nobody");
 }
 
 #[test]
@@ -844,6 +1022,7 @@ impl Watching {
             spans: vec![],
             pauses: Pauses::default(),
             shares: Shares::default(),
+            looks_beside: true,
             at: None,
         };
         Watching { s: Sampler::new(fixed), probe, input: Input::new() }
