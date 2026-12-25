@@ -1203,6 +1203,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let to_the_end = budget > s.engine().info().max_context - tokens.len() as u32;
     let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
+    generate.fork_parent = sub_agent && s.config().fork_sub_agents;
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, begun: 0, open: None, blanks: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };

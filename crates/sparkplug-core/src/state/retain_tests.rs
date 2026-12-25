@@ -87,7 +87,11 @@ impl Rig {
     }
 
     fn open_with(&mut self, prompt: &[u32], hint: &CacheRetention, policy: CachePolicy) -> Result<(SlotLease, Ran), StateError> {
-        let mut lease = self.p.acquire_for(prompt, policy, true, &mut self.b)?;
+        self.open_as(prompt, hint, policy, true, false)
+    }
+
+    fn open_as(&mut self, prompt: &[u32], hint: &CacheRetention, policy: CachePolicy, drafts: bool, child: bool) -> Result<(SlotLease, Ran), StateError> {
+        let mut lease = self.p.acquire_with(prompt, policy, drafts, child, &mut self.b)?;
         // As the engine does: the pool hears of a hint only if it asks for something.
         if hint.asks() {
             self.p.retain(&lease, hint);
@@ -870,4 +874,176 @@ fn a_hint_that_is_renewed_in_the_ram_tier_is_not_counted_twice() {
     assert!(after.contains(&(2, 448, Some(CachePriority::Normal))), "{after:?}");
     assert!(after.contains(&(1, 128, Some(CachePriority::Normal))), "the share has room for both, as before: {after:?}");
     r.p.tier.as_ref().unwrap().check(&r.p.tree);
+}
+
+impl Rig {
+    fn child(&mut self, prompt: &[u32], drafts: bool) -> Ran {
+        let hint = keyed("agent", CachePriority::Normal, 0);
+        let (lease, ran) = self.open_as(prompt, &hint, CachePolicy::UseAndStore, drafts, true).unwrap();
+        self.close(lease, prompt, &[43]);
+        ran
+    }
+}
+
+#[test]
+fn a_full_history_child_leaves_the_waiting_parent_in_its_slot() {
+    for drafts in [false, true] {
+        let mut r = Rig::new(2, 151);
+        let parent = seq(1, 8_193);
+        let main = keyed("agent", CachePriority::Normal, 300);
+        let (lease, first) = r.open_as(&parent, &main, CachePolicy::UseAndStore, drafts, false).unwrap();
+        r.close(lease, &parent, &[42]);
+        let child = [parent.clone(), vec![42], seq(2, 128)].concat();
+        let fork = r.child(&child, drafts);
+        assert_ne!(fork.slot, first.slot);
+        assert_eq!((r.kept(first.slot), r.kept(fork.slot)), (Some((CachePriority::Normal, 300)), None));
+        r.turn(&seq(3, 321), &[44], &NONE);
+        r.turn(&seq(4, 321), &[45], &NONE);
+        let (lease, again) = r.open_as(&parent, &main, CachePolicy::UseAndStore, drafts, false).unwrap();
+        r.close(lease, &parent, &[42]);
+        assert_eq!((fork.restored, again.restored), (8_192, 8_192));
+    }
+}
+
+/// A server that has run for a while has no free record any more: the slot that a child takes gives its own back.
+#[test]
+fn a_child_leaves_the_parent_in_its_slot_when_every_record_has_an_owner() {
+    for pages in [false, true] {
+        let cfg = PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 6 * RB, turn_keep: 8 };
+        let mut r = if pages { Rig::shared(cfg, 65_536) } else { Rig::of(cfg, RetentionLimits::default(), 0) };
+        let main = keyed("agent", CachePriority::Normal, 300);
+        let parent = seq(1, 1_025);
+        let first = r.turn(&parent, &[42], &main);
+        for id in 2..8 {
+            r.turn(&seq(id, 700), &[43], &NONE);
+        }
+        assert!(r.p.records.iter().all(|r| r.owner.is_some()));
+        let fork = r.child(&[parent.clone(), vec![42], seq(20, 128)].concat(), true);
+        assert_ne!(fork.slot, first.slot);
+        assert_eq!((fork.restored, r.turn(&parent, &[42], &main).restored), (1_024, 1_024));
+    }
+}
+
+/// The same with slots that nobody has had: the record comes from a conversation that goes before the parent.
+#[test]
+fn a_child_in_an_empty_slot_takes_a_record_from_a_conversation_that_goes_before_its_parent() {
+    for others in [NONE, hint(LOW, 0)] {
+        let cfg = PoolConfig { slots: 8, capacity_tokens: 4_096, checkpoint_budget: 4 * RB, turn_keep: 8 };
+        let mut r = Rig::of(cfg, RetentionLimits::default(), 0);
+        let main = keyed("agent", CachePriority::Normal, 300);
+        let parent = seq(1, 1_025);
+        let first = r.turn(&parent, &[42], &main);
+        for id in 2..6 {
+            r.turn(&seq(id, 65), &[43], &others);
+        }
+        assert!(r.p.records.iter().all(|r| r.owner.is_some()) && r.p.slots.iter().any(|s| s.history.is_empty()));
+        let fork = r.child(&[parent.clone(), vec![42], seq(20, 128)].concat(), true);
+        assert_ne!(fork.slot, first.slot);
+        assert_eq!((fork.restored, r.turn(&parent, &[42], &main).restored), (1_024, 1_024));
+    }
+}
+
+/// The parent's next request may find as much in the slot of its child as in its own, and go on there. The state it leaves
+/// behind is then an old copy of its conversation, which nothing keeps.
+#[test]
+fn a_parent_that_goes_on_in_the_slot_of_a_child_leaves_no_hint_behind() {
+    let mut r = Rig::new(4, 64);
+    let main = keyed("agent", CachePriority::Normal, 300);
+    let parent = seq(1, 1_025);
+    let first = r.turn(&parent, &[42], &main);
+    let with = |id| [parent.clone(), vec![42], seq(id, 128)].concat();
+    assert_ne!(r.child(&with(20), true).slot, first.slot);
+    let next = r.turn(&with(21), &[43], &main);
+    assert_eq!((next.restored, r.kept(next.slot)), (1_024, Some((CachePriority::Normal, 300))));
+    assert_eq!(r.p.slots.iter().filter(|s| s.kept.is_some()).count(), 1);
+}
+
+/// A published conversation takes its records along. If the parent's is the only one that can go then, there is no fork.
+#[test]
+fn a_child_does_not_take_the_only_record_of_its_parent() {
+    let cfg = PoolConfig { slots: 2, capacity_tokens: 4_096, checkpoint_budget: 4 * RB, turn_keep: 8 };
+    let mut r = Rig::shared(cfg, 65_536);
+    let main = keyed("agent", CachePriority::Normal, 300);
+    let parent = seq(1, 1_025);
+    let first = r.turn(&parent, &seq(7, 201), &main);
+    r.turn(&seq(2, 65), &[43], &NONE);
+    assert!(r.p.records.iter().all(|r| r.owner.is_some()));
+    let child = r.child(&[parent.clone(), seq(20, 100)].concat(), true);
+    assert_eq!((child.slot, child.restored), (first.slot, 1_024));
+    assert_eq!(r.turn(&parent, &[42], &main).restored, 1_024);
+}
+
+/// The pages of a pool that is in use are all named by somebody: those of a conversation that goes before the parent are as
+/// good as free.
+#[test]
+fn a_child_takes_the_pages_of_a_conversation_that_goes_before_its_parent() {
+    let cfg = PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 64 * RB, turn_keep: 8 };
+    let mut r = Rig::shared(cfg, 21 * PAGE);
+    let main = keyed("agent", CachePriority::Normal, 300);
+    let parent = seq(1, 1_025);
+    let first = r.turn(&parent, &[42], &main);
+    r.turn(&seq(2, 1_700), &[43], &NONE);
+    // 16 pages for the child, 4 of them the parent's: 9 are free.
+    assert_eq!(r.p.stats().pages.free, 9);
+    let fork = r.child(&[parent.clone(), vec![42], seq(20, 128)].concat(), true);
+    assert_ne!(fork.slot, first.slot);
+    assert_eq!((fork.restored, r.p.stats().pages.evicted), (1_024, 1));
+    assert_eq!(r.turn(&parent, &[42], &main).restored, 1_024);
+}
+
+#[test]
+fn a_child_edit_leaves_later_checkpoints_for_the_parent() {
+    let main = keyed("agent", HIGH, 300);
+    let parent = [seq(1, 4_097), vec![42], seq(2, 12_287)].concat();
+    let edit = [&parent[..8_193], &seq(3, 128)].concat();
+    for pages in [None, Some(KvPoolConfig::of(65_536))] {
+        for child in [false, true] {
+            let cfg = PoolConfig { capacity_tokens: 65_536, slots: 2, checkpoint_budget: 151 * RB, turn_keep: 8 };
+            let mut r = Rig::of(cfg, RetentionLimits::default(), 0);
+            if let Some(pool) = pages {
+                r.p = HostStatePool::shared(geom(), cfg, pool, &mut r.b).unwrap();
+            }
+            r.turn(&parent[..4_097], &[42], &main);
+            let first = r.turn(&parent, &[43], &main);
+            let fork = if child { r.child(&edit, true) } else { r.turn(&edit, &[44], &NONE) };
+            assert_eq!((fork.restored, first.slot != fork.slot), (8_192, child));
+            assert_eq!(r.turn(&parent, &[43], &main).restored, if child { 16_384 } else { 8_192 });
+        }
+    }
+}
+
+#[test]
+fn a_child_does_not_need_an_extra_slot_or_pages() {
+    for (slots, priority, wait, disabled) in [(1, HIGH, 0, false), (2, LOW, 0, false), (2, HIGH, 300, false), (2, HIGH, 0, true)] {
+        let mut r = Rig::new(slots, 64);
+        if disabled {
+            r.p = r.p.with_retention(RetentionLimits { max_ttl: Duration::ZERO, ..Default::default() });
+        }
+        let first = r.turn(&seq(1, 321), &[42], &hint(priority, 300));
+        r.wait(wait);
+        let child = r.child(&seq(1, 400), true);
+        assert_eq!((child.slot, child.restored), (first.slot, 320));
+    }
+    let mut r = Rig::new(2, 64);
+    let cfg = PoolConfig { slots: 2, capacity_tokens: 4_096, checkpoint_budget: 64 * RB, turn_keep: 8 };
+    // A copy of the partial page would take the last page needed for the reservation.
+    r.p = HostStatePool::shared(geom(), cfg, KvPoolConfig::of(4_096), &mut r.b).unwrap();
+    let first = r.turn(&seq(1, 321), &[42], &hint(HIGH, 300));
+    assert!(r.kept(first.slot).is_some());
+    let child = r.child(&seq(1, 400), true);
+    assert_eq!((child.slot, child.restored), (first.slot, 320));
+    assert_eq!(r.p.stats().pages.evicted, 0);
+}
+
+#[test]
+fn a_deeper_ram_hit_can_go_to_another_slot_too() {
+    let cfg = PoolConfig { slots: 2, capacity_tokens: 4_096, checkpoint_budget: 64 * RB, turn_keep: 8 };
+    let mut r = Rig::of(cfg, RetentionLimits::default(), 1 << 20);
+    r.turn(&seq(1, 321), &[42], &NONE);
+    r.turn(&seq(1, 769), &[42], &NONE);
+    let parent = r.turn(&seq(1, 449), &[42], &hint(HIGH, 300));
+    let child = r.child(&seq(1, 800), true);
+    assert_eq!(child.restored, 768);
+    assert_ne!(child.slot, parent.slot);
+    assert!(r.kept(parent.slot).is_some());
 }

@@ -80,6 +80,9 @@ pub struct ServeArgs {
     /// ended, in seconds (`prompt_cache_retention`, `x_cache_ttl_s`); 0 ignores what requests say about it.
     #[arg(long, env = "SPARKPLUG_CACHE_RETENTION_MAX", default_value_t = 3600, value_name = "SECS", value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]
     pub cache_retention_max: u64,
+    /// A sub-agent of `/v1/messages` that begins with a whole conversation kept by a cache hint takes another idle slot.
+    #[arg(long, env = "SPARKPLUG_FORK_SUB_AGENTS", value_parser = boolean())]
+    pub fork_sub_agents: bool,
     /// Requests that may wait while --max-concurrency others are active; the next one gets 429.
     #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=u32::MAX as u64))]
     pub queue_capacity: usize,

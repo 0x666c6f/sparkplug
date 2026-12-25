@@ -46,6 +46,8 @@ pub struct GenerateRequest {
     /// changes the order in which idle state is given up and never which tokens anybody gets; the default asks
     /// for nothing.
     pub retention: CacheRetention,
+    /// Prefer a cheaper idle slot to continuing a protected conversation in place.
+    pub fork_parent: bool,
     /// Do not stop at the architecture's EOS (fixed-budget benchmarks; `stop_token_ids` still apply).
     pub ignore_eos: bool,
     /// What the text may be, for structured output. It ends with a stop token, where the constraint
@@ -77,6 +79,7 @@ impl GenerateRequest {
             logprobs: None,
             cache: CachePolicy::UseAndStore,
             retention: CacheRetention::default(),
+            fork_parent: false,
             ignore_eos: false,
             constraint: None,
             dictated: 0,

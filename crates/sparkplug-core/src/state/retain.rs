@@ -120,7 +120,7 @@ impl RetentionLimits {
             return None;
         }
         let ttl = hint.ttl.unwrap_or(self.default_ttl).min(self.max_ttl);
-        Some(Kept { key: hint.key, priority: hint.priority, ttl, until: Duration::MAX })
+        Some(Kept { key: hint.key, priority: hint.priority, ttl, until: Duration::MAX, spared: false })
     }
 
     /// Slots a group keeps at most, in a pool of `slots`.
@@ -169,6 +169,8 @@ pub(super) struct Kept {
     pub ttl: Duration,
     /// When it runs out, by the pool's clock; the end of time while its request runs.
     pub until: Duration,
+    /// A child has left this conversation in its slot ([`StatePool::acquire_with`]).
+    pub spared: bool,
 }
 
 /// Where idle state stands in the order of eviction: the rank, and within a rank when its hint runs

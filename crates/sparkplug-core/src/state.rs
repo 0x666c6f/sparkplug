@@ -276,6 +276,17 @@ pub trait StatePool: Send {
     /// attends to the drafter's KV rows of the whole prefix, so it gets one that has them all
     /// ([`StatePool::drafted`]). Any other request gets the longest there is, and writes no such rows.
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError>;
+    /// Like [`StatePool::acquire_for`], with a preference to leave a protected parent in its slot.
+    fn acquire_with(
+        &mut self,
+        prompt: &[TokenId],
+        policy: CachePolicy,
+        drafts: bool,
+        _fork_parent: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<SlotLease, StateError> {
+        self.acquire_for(prompt, policy, drafts, sink)
+    }
     /// [`StatePool::acquire_for`] a request that writes every row there is.
     fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         self.acquire_for(prompt, policy, true, sink)
@@ -1191,6 +1202,75 @@ impl HostStatePool {
         shared > 0 && shared >= s.first_prompt.min(len) && shared as f64 >= self.fork_threshold as f64 * len as f64
     }
 
+    /// Whether a child with a prompt of `len` tokens leaves the conversation of `slot`, which waits for it, where it is: a hint
+    /// protects that one, and what the fork needs is free or comes from others that give way before it. `pages` is what it has to
+    /// have in a shared pool, and `source` what it shares pages with there, if anything. Memory on demand is taken here.
+    fn spare_parent(
+        &mut self,
+        slot: SlotId,
+        len: Position,
+        now: Duration,
+        pages: u32,
+        source: Option<Source>,
+        sink: &mut dyn Backend,
+    ) -> Result<bool, StateError> {
+        let parent = &self.slots[slot as usize];
+        if parent.leased || !parent.kept.is_some_and(|k| k.holds(now)) {
+            return Ok(false);
+        }
+        let Some(other) = self.idle_slot(Some(slot)) else { return Ok(false) };
+        if self.order(other as usize, now) >= self.order(slot as usize, now) || self.grid() && !self.spares_a_record(slot, other, now) {
+            return Ok(false);
+        }
+        if let Some(kv) = &self.pages {
+            // Of a lower rank: within one, `make_room` does not go by the order alone.
+            let rank = |i: SlotId| self.order(i as usize, now).0 .0;
+            let goes = |&i: &SlotId| !self.slots[i as usize].leased && !self.slots[i as usize].history.is_empty() && rank(i) < rank(slot);
+            let going: Vec<SlotId> = (0..self.slots.len() as SlotId).filter(goes).collect();
+            if kv.lacking(pages, source, &kv.going(source, &going)) > 0 {
+                return Ok(false);
+            }
+        } else {
+            match self.slots[other as usize].arena.ensure_positions(len, sink) {
+                Err(BackendError::OutOfMemory(_)) => return Ok(false),
+                asked => asked?,
+            }
+        }
+        if let Some(kept) = &mut self.slots[slot as usize].kept {
+            kept.spared = true;
+        }
+        Ok(true)
+    }
+
+    /// `prompt` goes on with a conversation that a child has left in its slot, and has another slot: a child's has as much of
+    /// it, and the pool took that one. Nobody comes back for the first, so its hint ends.
+    fn let_go_of_the_spared(&mut self, prompt: &[TokenId]) {
+        let gone = |&i: &SlotId| {
+            let s = &self.slots[i as usize];
+            !s.leased && s.kept.is_some_and(|kept| kept.spared) && self.continues(i, common(&s.history, prompt) as Position)
+        };
+        let gone: Vec<SlotId> = (0..self.slots.len() as SlotId).filter(gone).collect();
+        for i in gone {
+            self.slots[i as usize].kept = None;
+        }
+    }
+
+    /// Whether the checkpoint of a fork into `other` costs neither the conversation of `slot` nor one that goes after it what a
+    /// next turn needs: [`HostStatePool::free_record`] as it will find things then.
+    fn spares_a_record(&self, slot: SlotId, other: SlotId, now: Duration) -> bool {
+        // What `other` has comes free, unless its conversation is published with it.
+        if self.records.iter().any(|r| r.owner.is_none_or(|o| self.published == 0 && o.slot == other)) {
+            return true;
+        }
+        let before = |i: SlotId| self.order_by_hints(i as usize, now) < self.order_by_hints(slot as usize, now);
+        if let Some(&(i, spare)) = self.order_of_checkpoints(self.vacant().unwrap_or(other)).first() {
+            return spare || before(i);
+        }
+        // With nothing but tails an idle slot goes whole.
+        let idle = |&i: &SlotId| !self.slots[i as usize].leased && self.owned(i).next().is_some();
+        (0..self.slots.len() as SlotId).filter(idle).any(before)
+    }
+
     /// The idle slot whose conversation `prompt` continues, if any, and how much of what the RAM tier has up to
     /// `hit` is in it already.
     fn own(&self, hit: Hit, found: &Lookup, drafts: bool) -> Option<Source> {
@@ -1447,6 +1527,7 @@ impl HostStatePool {
         deeper: Option<Hit>,
         found: &Lookup,
         drafts: bool,
+        fork_parent: bool,
         sink: &mut dyn Backend,
     ) -> Result<(SlotId, Position, Position), StateError> {
         let l = prompt.len() as Position;
@@ -1463,6 +1544,13 @@ impl HostStatePool {
             }
             (None, None) => None,
         };
+        if let Some(s) = source.filter(|s| s.in_place && fork_parent) {
+            // What comes from the RAM tier has pages of its own in another slot.
+            let fork = deeper.is_none().then_some(Source { in_place: false, ..s });
+            if self.spare_parent(s.slot, l, found.now, pages, fork, sink)? {
+                source = fork;
+            }
+        }
         let pin = deeper.map(|hit| hit.node);
         if !self.make_room(pages, source, pin, sink)? {
             // Without the pages of what goes on from the prefix, then: that conversation ends there.
@@ -1631,6 +1719,17 @@ impl StatePool for HostStatePool {
     }
 
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        self.acquire_with(prompt, policy, drafts, false, sink)
+    }
+
+    fn acquire_with(
+        &mut self,
+        prompt: &[TokenId],
+        policy: CachePolicy,
+        drafts: bool,
+        fork_parent: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<SlotLease, StateError> {
         self.memory_fault()?;
         self.clock += 1;
         let l = prompt.len() as Position;
@@ -1639,15 +1738,24 @@ impl StatePool for HostStatePool {
         // Out of the RAM tier only what no slot has as far: a slot costs less to copy or nothing.
         let deeper = found.tier.filter(|hit| found.slot.is_none_or(|m| hit.at > m.restore));
         let (slot, restored_to, shared_prefix) = match (deeper, found.slot) {
-            _ if self.pages.is_some() => self.acquire_pages(prompt, deeper, &found, drafts, sink)?,
-            (Some(hit), _) => (self.unpack(prompt, hit, self.own(hit, &found, drafts), &found, sink)?, hit.at, found.tier_shared),
+            _ if self.pages.is_some() => self.acquire_pages(prompt, deeper, &found, drafts, fork_parent, sink)?,
+            (Some(hit), _) => {
+                let mut own = self.own(hit, &found, drafts);
+                if let Some(s) = own.filter(|_| fork_parent) {
+                    if self.spare_parent(s.slot, l, found.now, 0, None, sink)? {
+                        own = None;
+                    }
+                }
+                (self.unpack(prompt, hit, own, &found, sink)?, hit.at, found.tier_shared)
+            }
             (None, Some(m)) => {
                 let other = self.idle_slot(Some(m.slot));
                 // In place: the prompt continues this slot's conversation, or the slot is the one a
                 // new conversation would evict anyway — nothing is gained by copying out of it.
                 let continues = self.continues(m.slot, m.shared);
                 let evicted_anyway = other.is_none_or(|o| self.order(o as usize, found.now) >= m.order);
-                if !m.leased && (continues || evicted_anyway) {
+                let fork = fork_parent && self.spare_parent(m.slot, l, found.now, 0, None, sink)?;
+                if !m.leased && (continues && !fork || evicted_anyway) {
                     self.rewind(m.slot, m.restore, sink)?;
                     if !continues {
                         self.slots[m.slot as usize].first_prompt = l;
@@ -1697,6 +1805,9 @@ impl StatePool for HostStatePool {
             // The drafter's row of a position is made with the token after it. Where the prompt leaves what
             // it resumes from, the last one is not its own, and this request makes none.
             s.drafted = s.drafted.min(restored_to.saturating_sub(1));
+        }
+        if stores && !fork_parent {
+            self.let_go_of_the_spared(prompt);
         }
         self.stats.restored_tokens += restored_to;
         let from = match deeper {

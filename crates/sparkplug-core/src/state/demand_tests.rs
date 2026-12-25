@@ -508,7 +508,7 @@ fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows(
                 tokens.truncate(rng.below(tokens.len() as u64 + 1) as usize);
                 tokens.extend(seq(step + 1, 1 + rng.below(CAPACITY) as usize));
                 tokens.truncate(CAPACITY as usize - 8);
-                match r.p.acquire(&tokens, CachePolicy::UseAndStore, &mut r.b) {
+                match r.p.acquire_with(&tokens, CachePolicy::UseAndStore, true, seed % 3 == 0, &mut r.b) {
                     Ok(lease) => {
                         resumed += usize::from(!r.p.history(lease.slot).is_empty());
                         from_tier += usize::from(lease.from == RestoreSource::Ram);
@@ -526,6 +526,10 @@ fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows(
                 if leaves || starves || r.p.history(lease.slot).len() == tokens.len() {
                     (left, refused) = (left + usize::from(leaves), refused + usize::from(starves));
                     let (lease, tokens) = running.swap_remove(i);
+                    if seed % 3 == 0 {
+                        // Who goes on from this one leaves it in its slot, if there is memory for both.
+                        r.p.retain(&lease, &CacheRetention { ttl: Some(Duration::from_secs(300)), ..Default::default() });
+                    }
                     r.p.release_with_backend(lease, if leaves || starves { Outcome::Cancelled } else { Outcome::Ok }, &mut r.b);
                     said.push(tokens);
                 }
@@ -545,4 +549,39 @@ fn whatever_runs_side_by_side_over_little_memory_every_request_has_its_own_rows(
     }
     assert!(from_tier > 20, "{from_tier} resumed from the RAM tier");
     assert!(refused > 100 && resumed > 100 && left > 100, "{refused} refused, {resumed} resumed, {left} left");
+}
+
+#[test]
+fn a_child_leaves_the_parent_in_its_slot_if_there_is_memory_for_both() {
+    for (memory, forked) in [(chunks_of(512), false), (2 * chunks_of(512), true)] {
+        let mut r = Rig::new(2, memory);
+        let parent = seq(1, 321);
+        let mut lease = r.p.acquire(&parent, CachePolicy::UseAndStore, &mut r.b).unwrap();
+        r.p.retain(&lease, &CacheRetention { priority: CachePriority::High, ..Default::default() });
+        r.write(&mut lease, &parent, 321, 42).unwrap();
+        let slot = lease.slot;
+        r.p.release_with_backend(lease, Outcome::Ok, &mut r.b);
+        let child = r.p.acquire_with(&seq(1, 400), CachePolicy::UseAndStore, true, true, &mut r.b).unwrap();
+        assert_eq!((child.slot != slot, child.restored_to), (forked, 320));
+        assert!(r.holds(child.slot, 320, 42));
+        r.p.release_with_backend(child, Outcome::Ok, &mut r.b);
+        r.b.audit();
+    }
+}
+
+#[test]
+fn a_fault_while_a_child_asks_for_memory_is_not_taken_for_a_lack_of_it() {
+    let mut r = Rig::new(2, 2 * chunks_of(512));
+    let parent = seq(1, 321);
+    let mut lease = r.p.acquire(&parent, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    r.p.retain(&lease, &CacheRetention { priority: CachePriority::High, ..Default::default() });
+    r.write(&mut lease, &parent, 321, 42).unwrap();
+    let slot = lease.slot;
+    r.p.release_with_backend(lease, Outcome::Ok, &mut r.b);
+    // The memory of the other slot cannot be written any more.
+    let [(rows, _), _] = r.parts(1 - slot);
+    r.b.inner.free(rows);
+    let child = r.p.acquire_with(&seq(1, 400), CachePolicy::UseAndStore, true, true, &mut r.b);
+    assert!(matches!(&child, Err(StateError::Backend(e)) if !matches!(e, BackendError::OutOfMemory(_))), "{child:?}");
+    assert!(r.holds(slot, 321, 42));
 }

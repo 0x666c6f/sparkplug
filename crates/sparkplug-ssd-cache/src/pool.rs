@@ -216,9 +216,20 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
     }
 
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-        let Some(ssd) = &mut self.ssd else { return self.inner.acquire_for(prompt, policy, drafts, sink) };
+        self.acquire_with(prompt, policy, drafts, false, sink)
+    }
+
+    fn acquire_with(
+        &mut self,
+        prompt: &[TokenId],
+        policy: CachePolicy,
+        drafts: bool,
+        fork_parent: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<SlotLease, StateError> {
+        let Some(ssd) = &mut self.ssd else { return self.inner.acquire_with(prompt, policy, drafts, fork_parent, sink) };
         ssd.epoch += 1;
-        let mut lease = ssd.checked(self.inner.acquire_for(prompt, policy, drafts, sink))?;
+        let mut lease = ssd.checked(self.inner.acquire_with(prompt, policy, drafts, fork_parent, sink))?;
         ssd.taken(&lease, policy);
         if policy != CachePolicy::Bypass {
             ssd.restore(&mut self.inner, prompt, drafts, &mut lease, sink);
