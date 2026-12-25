@@ -1204,7 +1204,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, begun: 0, open: None, blanks: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
-    Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })
+    Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading, whole_listing: false })
 }
 
 async fn messages(headers: HeaderMap, received: Received) -> Response {
