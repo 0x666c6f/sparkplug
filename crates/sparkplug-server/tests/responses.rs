@@ -863,3 +863,70 @@ async fn the_engine_answers_as_in_a_chat() {
     let (cached, before) = (next["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap(), v["usage"]["input_tokens"].as_u64().unwrap());
     assert!(cached >= 64 && next["usage"]["input_tokens"].as_u64().unwrap() > before, "{next}");
 }
+
+#[tokio::test]
+async fn unfinished_text_items_continue_one_json_string() {
+    let rig = scripted(server_config());
+    let ask = |parts: &[&str]| {
+        let mut input = vec![json!({"role": "user", "content": "q"})];
+        for part in parts {
+            input.push(json!({"type": "message", "role": "assistant", "status": "incomplete", "content": [{"type": "output_text", "text": part}]}));
+        }
+        json!({"input": input, "text": {"format": {"type": "json_object"}}, "x_resume_items": true})
+    };
+    let prefix = r#"{"s": "abcd"#;
+    let suffix = r#""}"#;
+    rig.say(&[&[suffix, "</s>"]]);
+    rig.answer(PATH, &body(ask(&[prefix]))).await;
+    let control = rig.source.last().prompt;
+    for i in 1..prefix.len() {
+        for j in i + 1..=prefix.len() {
+            let parts = [&prefix[..i], &prefix[i..j], &prefix[j..]];
+            let fields = ask(&parts[..if j == prefix.len() { 2 } else { 3 }]);
+            for stream in [false, true] {
+                rig.say(&[&[suffix, "</s>"]]);
+                let v = if stream { streamed(&rig, &fields).await.1 } else { rig.answer(PATH, &body(fields.clone())).await };
+                assert_eq!(rig.source.last().prompt, control, "{parts:?}");
+                assert_eq!(v["output"][0]["content"][0]["text"], suffix);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_length_cut_preserves_the_end_of_reasoning() {
+    let rig = scripted(server_config());
+    for (budget, status, tail) in [(2, "incomplete", "[THINK]x"), (3, "completed", "[THINK]x[/THINK]"), (4, "completed", "[THINK]x[/THINK]a")] {
+        for stream in [false, true] {
+            let fields = json!({"input": "q", "max_output_tokens": budget, "x_resume_items": true});
+            rig.say(&[&["[THINK]", "x", "[/THINK]", "a"]]);
+            let v = if stream { streamed(&rig, &fields).await.1 } else { rig.answer(PATH, &body(fields)).await };
+            assert_eq!(v["status"], "incomplete");
+            assert_eq!(v["output"][0]["status"], status, "{v}");
+            let mut input = vec![json!({"role": "user", "content": "q"})];
+            input.extend(v["output"].as_array().unwrap().clone());
+            rig.say(&[&["42", "</s>"]]);
+            let rest = rig.answer(PATH, &body(json!({"input": input, "x_resume_items": true}))).await;
+            assert_eq!(rig.show(&rig.source.last().prompt), format!("<s>[INST]q[/INST]{tail}"));
+            assert_eq!(rest["output"][0]["type"], if budget == 2 { "reasoning" } else { "message" });
+            assert_eq!(rest["output"][0]["content"][0]["text"], "42");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_an_explicitly_unfinished_item_joins_the_next() {
+    let rig = scripted(server_config());
+    let thought = |text| json!({"type":"reasoning","status":"incomplete","content":[{"type":"reasoning_text","text":text}]});
+    let text = |s, status| json!({"role":"assistant","content":s,"status":status});
+    for (first, second, want) in [
+        (thought("a"), thought("b"), "[THINK]ab"),
+        (text("a", "completed"), text("b", "incomplete"), "a\n\nb"),
+        (text("a", "in_progress"), text("b", "completed"), "ab"),
+        (thought("a"), text("b", "incomplete"), "[THINK]a[/THINK]b"),
+    ] {
+        let fields = json!({"input":[{"role":"user","content":"q"},first,second],"x_resume_items":true});
+        rig.answer(PATH, &body(fields)).await;
+        assert_eq!(rig.show(&rig.source.last().prompt), format!("<s>[INST]q[/INST]{want}"));
+    }
+}

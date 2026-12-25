@@ -252,6 +252,9 @@ All notable changes to this project are documented in this file. The format is b
 - `x_named_tool_only` for chats, `/v1/responses` and `/v1/messages`, off by default: with a function named in
   `tool_choice`, every call of the answer is of that function. Without it only the first one is, and those behind it
   can be of any tool of the request.
+- `x_resume_items` for `/v1/responses`, off by default: the items of an answer that was cut go on exactly where it
+  was, also after a second cut. A thought that the model had closed is `completed`, so it is not opened again, and the
+  pieces of one text are joined without the blank line that a string in a JSON answer cannot have.
 - `x_require_prompt_scores` for `/v1/completions` with `echo` and `logprobs`, off by default: a prompt whose tokens
   cannot all be listed, because other requests have the pages of `--kv-pool`, fails the request with 429
   `memory_full`. Without it the list ends early with `finish_reason: "length"`, and `best_of` can choose such an
@@ -751,6 +754,8 @@ All notable changes to this project are documented in this file. The format is b
 - `--otlp-endpoint` reads the number of refused spans from `partialSuccess` in the collector's answer. It took the
   first `rejectedSpans` anywhere in it, also one in a message or in another object, so `trace_export_spans_total`
   could be wrong.
+- `--backend shadow` reports outputs that differ beside an infinite value, compares every logit of a draft screen of several
+  rows, and leaves the state of sampled drafts (`--draft-rule residual`) as the GPU wrote it.
 - An `AsyncClient` of the Python client sends nothing once the deadline of its request has passed. It could still send it
   after looking whether a kept connection was open. A connection whose last answer did not come to its end is not used
   again: the next request on it failed with a `TransportError`.

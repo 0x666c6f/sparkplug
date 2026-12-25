@@ -208,7 +208,7 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 | check | what it looks at |
 |---|---|
 | `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
-| `artifact` | the file opens, and its header and tables are intact; the weights are only checked with `--verify-payload` |
+| `artifact` | the header and tables, plus the encoder and picture token IDs with `--vision`. Only explicit payload verification or recording known answers reads the weights |
 | `page_cache` | how much of the weights is cached, and how much of that in 2 MiB folios (§3) |
 | `huge_pages` | the THP mode (§7) |
 | `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
@@ -217,6 +217,10 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 | `trace_out` | with `--trace-out` only: that file can be written |
 | `port` | the address is free |
 | `self_check` | there are known answers, and they are this artifact's (§6) |
+
+For images, use an artifact converted with `--vision` or add the encoder with `convert --base FILE --vision-from DIR -o NEW`.
+If a cache cannot hold a restore point, use the byte minimum reported for that artifact, disable the RAM tier
+with `--ram-tier 0` or omit `--ssd-cache` to disable the SSD tier. The server refuses undersized budgets before weight placement.
 
 Every finding comes with one line of advice. The exit code is the one `serve` would end with (§6), or 0
 if it would start. `--json` prints the same for a program. While the service runs, the doctor finds
