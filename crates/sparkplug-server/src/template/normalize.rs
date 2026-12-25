@@ -190,6 +190,9 @@ pub(super) fn aggregate(messages: &[Message], own_answers: bool) -> Result<Vec<A
 /// then by the position of the result. Both positions are "last one wins" for a repeated id, as in
 /// the dictionaries of the reference.
 fn sort_tool_results(results: &mut [Agg], latest_call_ids: &[String]) {
+    if results.len() < 2 {
+        return;
+    }
     let id_of = |m: &Agg| match m {
         Agg::Tool { tool_call_id, .. } => tool_call_id.clone(),
         _ => None,
@@ -201,11 +204,7 @@ fn sort_tool_results(results: &mut [Agg], latest_call_ids: &[String]) {
         let call = call_index.get(id.as_deref().filter(|s| !s.is_empty()).unwrap_or("null")).copied().unwrap_or(usize::MAX);
         (call, result_index[&id])
     };
-    let mut keyed: Vec<((usize, usize), Agg)> = results.iter().map(|m| (key(m), m.clone())).collect();
-    keyed.sort_by_key(|(k, _)| *k);
-    for (slot, (_, m)) in results.iter_mut().zip(keyed) {
-        *slot = m;
-    }
+    results.sort_by_cached_key(key);
 }
 
 /// Python's `re.match(r"^[a-zA-Z0-9_-]{1,64}$", name)`. `$` also matches before one final line
@@ -434,5 +433,10 @@ mod tests {
         let mut results = vec![result("c2", "second"), result("zz", "unknown"), result("c1", "first")];
         sort_tool_results(&mut results, &["c1".to_owned(), "c2".to_owned()]);
         assert_eq!(results, vec![result("c1", "first"), result("c2", "second"), result("zz", "unknown")]);
+
+        // Before validation, the last occurrence sets the position. Results tied there stay in order.
+        let mut results = vec![result("x", "a"), result("y", "b"), result("x", "c"), result("p", "d"), result("q", "e")];
+        sort_tool_results(&mut results, &["p".into(), "q".into(), "p".into()]);
+        assert_eq!(results, vec![result("q", "e"), result("p", "d"), result("y", "b"), result("x", "a"), result("x", "c")]);
     }
 }

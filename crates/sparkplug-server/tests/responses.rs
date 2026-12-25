@@ -188,6 +188,7 @@ async fn a_stream_begins_before_the_answer_does() {
         text.push_str(std::str::from_utf8(&frames.frame().await.unwrap().unwrap().into_data().unwrap()).unwrap());
     }
     let begun = response_events(&text);
+    assert_eq!(begun[0]["response"], begun[1]["response"]);
     assert_eq!((&begun[1]["type"], &begun[1]["response"]["status"]), (&json!("response.in_progress"), &json!("in_progress")));
     // Whoever leaves takes the answer along.
     let feed = rig.source.feed(0).await;

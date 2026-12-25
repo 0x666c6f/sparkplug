@@ -3,6 +3,8 @@
 //!
 //! Reading requests is [`crate::template::pyjson`]'s job; its string and number writers are used
 //! here too, so a float is written with the shortest digits that read back as the same value.
+use std::fmt::Write as _;
+
 use crate::template::pyjson;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,7 +61,9 @@ impl Json {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::UInt(u) => out.push_str(&u.to_string()),
+            Json::UInt(u) => {
+                let _ = write!(out, "{u}");
+            }
             Json::Float(f) if !f.is_finite() => out.push_str("null"),
             Json::Float(f) => pyjson::write_float(out, *f),
             Json::Str(s) => pyjson::write_str(out, s),

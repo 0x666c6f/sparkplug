@@ -85,8 +85,13 @@ impl Fifo {
         if !g.open {
             return Err(Box::new((Rejected::NotAccepting, q)));
         }
-        let (cancelled, live): (Vec<Queued>, Vec<Queued>) = g.items.drain(..).partition(|x| x.cancelled());
-        g.items.extend(live);
+        // A live queue can stay in place. Only rebuild the part from the first cancellation on.
+        let mut cancelled = Vec::new();
+        if let Some(first) = g.items.iter().position(Queued::cancelled) {
+            let (gone, live): (Vec<Queued>, Vec<Queued>) = g.items.drain(first..).partition(Queued::cancelled);
+            cancelled = gone;
+            g.items.extend(live);
+        }
         if g.active + g.items.len() >= self.slots + self.capacity {
             drop(g);
             return Err(Box::new((Rejected::QueueFull, q)));
@@ -214,6 +219,20 @@ mod tests {
         assert!(matches!(f.try_pop(), Some(Next::Request(q)) if q.id == RequestId(3)));
         assert_eq!((f.depth(), f.try_pop().is_none()), ((0, 1), true));
         assert!(f.close().is_empty() && matches!(f.try_pop(), Some(Next::Stop)) && matches!(f.pop(), Next::Stop));
+    }
+
+    #[test]
+    fn a_push_preserves_the_order_of_both_live_and_cancelled_requests() {
+        let f = Fifo::new(1, 3);
+        let [(a, _, _a), (b, gone, _b), (c, _, _c), (d, _, closed), (e, _, _e)] = [1, 2, 3, 4, 5].map(request);
+        for q in [a, b, c, d] {
+            assert!(f.push(q, |_| ()).is_ok_and(|purged| purged.is_empty()));
+        }
+        gone.store(true, Ordering::SeqCst);
+        drop(closed);
+        let ids = |requests: Vec<Queued>| requests.into_iter().map(|q| q.id.0).collect::<Vec<_>>();
+        assert!(f.push(e, |_| ()).is_ok_and(|purged| ids(purged) == [2, 4]));
+        assert_eq!(ids(f.close()), [1, 3, 5]);
     }
 
     #[test]

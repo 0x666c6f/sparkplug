@@ -502,6 +502,7 @@ impl History {
         let failed = part.boolean("is_error")?.unwrap_or(false);
         let mut parts = match part.fields.take("content") {
             None => vec![],
+            Some(text @ Value::Str(_)) if !failed => return Ok(text),
             Some(Value::Str(text)) => vec![text_part(text)],
             Some(Value::Array(blocks)) => {
                 let at = format!("{}.content", part.at);
@@ -607,10 +608,13 @@ impl History {
                     if !said.texts.is_empty() || !said.calls.is_empty() {
                         self.say(std::mem::take(&mut said), false);
                     }
-                    if !said.reasoning.is_empty() {
+                    if said.reasoning.is_empty() {
+                        said.reasoning = thought;
+                    } else {
+                        said.reasoning.reserve(2 + thought.len());
                         said.reasoning.push_str("\n\n");
+                        said.reasoning.push_str(&thought);
                     }
-                    said.reasoning.push_str(&thought);
                 }
                 "text" => said.texts.push(text_part(part.text_block()?)),
                 "tool_use" => {
@@ -797,8 +801,8 @@ impl Effort {
 ///   think with: below 4,096 tokens it is `low`, below 32,768 `high`, from there `max`.
 ///
 /// `budget` is `max_tokens`, where the request has one: a budget to think with is smaller.
-fn effort(body: &Fields, budget: Option<u32>) -> Result<Option<Effort>, ApiError> {
-    let asked = match section(body, "output_config")? {
+fn effort(body: &Fields, config: Option<&Part>, budget: Option<u32>) -> Result<Option<Effort>, ApiError> {
+    let asked = match config {
         None => None,
         Some(config) => match config.string("effort")? {
             None => None,
@@ -838,8 +842,8 @@ fn effort(body: &Fields, budget: Option<u32>) -> Result<Option<Effort>, ApiError
 
 /// `output_config.format` as the `response_format` of a chat. This API has one form of it: a schema that the
 /// answer, a text, conforms to.
-fn format(body: &Fields) -> Result<Option<Value>, ApiError> {
-    let Some(mut config) = section(body, "output_config")? else { return Ok(None) };
+fn format(config: Option<Part>) -> Result<Option<Value>, ApiError> {
+    let Some(mut config) = config else { return Ok(None) };
     let Some(format) = config.fields.take("format") else { return Ok(None) };
     let mut format = Part::of("output_config.format".to_owned(), format)?;
     if format.kind()? != "json_schema" {
@@ -848,6 +852,12 @@ fn format(body: &Fields) -> Result<Option<Value>, ApiError> {
     let schema = format.fields.take("schema").ok_or_else(|| format.wrong("schema", "is required"))?;
     let held = object([("name", string("output")), ("schema", schema), ("strict", Value::Bool(true))]);
     Ok(Some(object([("type", string("json_schema")), ("json_schema", held)])))
+}
+
+/// Read the effort and move the schema into the chat without copying the configuration.
+fn output_config(body: &mut Fields, budget: Option<u32>) -> Result<(Option<Effort>, Option<Value>), ApiError> {
+    let config = body.take("output_config").map(|value| Part::of("output_config".to_owned(), value)).transpose()?;
+    Ok((effort(body, config.as_ref(), budget)?, format(config)?))
 }
 
 /// The most `stop_sequences` of a request: every one of them is looked for at every token.
@@ -971,8 +981,9 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>) -> Result<C
     }
     let (choice, parallel) = tool_choice(body)?;
     fields.extend(choice.map(|choice| ("tool_choice", choice)));
-    fields.extend(effort(body, budget)?.map(|effort| ("reasoning_effort", string(effort.of_a_chat(limits.grammar)))));
-    fields.extend(format(body)?.map(|format| ("response_format", format)));
+    let (effort, format) = output_config(body, budget)?;
+    fields.extend(effort.map(|effort| ("reasoning_effort", string(effort.of_a_chat(limits.grammar)))));
+    fields.extend(format.map(|format| ("response_format", format)));
     if native {
         fields.extend(body.take("chat_template_kwargs").map(|kwargs| ("chat_template_kwargs", kwargs)));
     }
@@ -1038,7 +1049,7 @@ fn stop_json(choice: &Choice, to_the_end: bool) -> [(&'static str, Json); 2] {
 fn event<const N: usize>(name: &str, fields: [(&str, Json); N], out: &mut Vec<Bytes>) {
     let mut data = Json::object([("type", name.into())]);
     fields.into_iter().for_each(|(field, value)| data.insert(field, value));
-    out.push(Bytes::from(format!("event: {name}\ndata: {}\n\n", data.compact())));
+    out.push(crate::chat::frame(Some(name), &data));
 }
 
 /// The one answer of a message.
@@ -1171,7 +1182,7 @@ impl Shape for Messages {
     }
 
     fn fail(&mut self, _run: &mut Run, error: &ApiError, out: &mut Vec<Bytes>) {
-        out.push(Bytes::from(format!("event: error\ndata: {}\n\n", error_json(error).compact())));
+        out.push(crate::chat::frame(Some("error"), &error_json(error)));
     }
 }
 
@@ -1361,7 +1372,9 @@ mod tests {
     #[test]
     fn thinking_becomes_an_effort() {
         use Effort::*;
-        let effort = |fields: &str, budget: Option<u32>| effort(&self::fields(&format!("{{{fields}}}")), budget).map_err(|e| e.message);
+        let effort = |fields: &str, budget: Option<u32>| {
+            output_config(&mut self::fields(&format!("{{{fields}}}")), budget).map(|(effort, _)| effort).map_err(|e| e.message)
+        };
         assert_eq!(effort("", Some(100)), Ok(Some(Off)));
         assert_eq!(effort(r#""thinking": {"type": "disabled"}, "output_config": {"effort": "max"}"#, Some(100)), Ok(Some(Off)));
         assert_eq!(effort(r#""thinking": {"type": "adaptive"}"#, Some(100)), Ok(None), "the server's default");
@@ -1383,6 +1396,7 @@ mod tests {
         assert_eq!(all(Some(Grammar::MuseGlimmer)), ["low", "low", "medium", "high", "xhigh", "xhigh"]);
         for (bad, says) in [
             (r#""thinking": "on""#, "`thinking` must be an object, not a string"),
+            (r#""thinking": {}, "output_config": {"format": false}"#, "`thinking.type` is required"),
             (r#""thinking": {}"#, "`thinking.type` is required"),
             (r#""thinking": {"type": "on"}"#, "`thinking.type` must be \"enabled\", \"adaptive\" or \"disabled\""),
             (r#""thinking": {"type": "enabled"}"#, "`thinking.budget_tokens` is required with the type \"enabled\""),

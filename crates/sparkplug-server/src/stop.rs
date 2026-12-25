@@ -7,17 +7,65 @@ use std::sync::Arc;
 pub struct StopMatcher {
     /// Those of the request: all of its answers have the same.
     stops: Arc<[String]>,
-    /// Text not yet released: a proper prefix of at least one stop string.
-    held: String,
+    /// How far the text has matched each stop string.
+    prefixes: Vec<Prefix>,
+    /// The text not yet released is the longest such prefix.
+    longest: usize,
     /// Which of them matched, once one has.
     matched: Option<usize>,
+}
+
+/// KMP matching for one stop string. Only build the fallback table as far as
+/// the text has matched, and only on a mismatch. A short answer need never read a long stop.
+#[derive(Debug, Clone, Default)]
+struct Prefix {
+    len: usize,
+    /// For each matched byte, the longest shorter prefix ending there.
+    back: Vec<usize>,
+}
+
+impl Prefix {
+    fn next(&self, stop: &[u8], mut len: usize, byte: u8) -> usize {
+        while len > 0 && stop[len] != byte {
+            len = self.back[len - 1];
+        }
+        len + usize::from(stop[len] == byte)
+    }
+
+    /// The end of the first match, in bytes of the new text.
+    fn push(&mut self, stop: &str, text: &str) -> Option<usize> {
+        let stop = stop.as_bytes();
+        if self.len == 0 && !text.as_bytes().contains(&stop[0]) {
+            return None;
+        }
+        for (i, byte) in text.bytes().enumerate() {
+            if stop[self.len] != byte && self.len > 0 {
+                // No shorter prefix can end in a byte it never contained. This scan either
+                // discards the whole match or happens just once, before building the table.
+                if self.back.is_empty() && !stop[..self.len].contains(&byte) {
+                    self.len = 0;
+                    continue;
+                }
+                while self.back.len() < self.len {
+                    let j = self.back.len();
+                    let shorter = if j == 0 { 0 } else { self.next(stop, self.back[j - 1], stop[j]) };
+                    self.back.push(shorter);
+                }
+            }
+            self.len = self.next(stop, self.len, byte);
+            if self.len == stop.len() {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
 }
 
 impl StopMatcher {
     /// None of `stops` is empty: that would match before anything is said.
     pub fn new(stops: Arc<[String]>) -> StopMatcher {
         debug_assert!(stops.iter().all(|s| !s.is_empty()));
-        StopMatcher { stops, held: String::new(), matched: None }
+        StopMatcher { prefixes: vec![Prefix::default(); stops.len()], stops, longest: 0, matched: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -30,21 +78,37 @@ impl StopMatcher {
         if self.stops.is_empty() {
             return (text.to_owned(), false);
         }
-        let mut buf = std::mem::take(&mut self.held);
-        buf.push_str(text);
-        // The earliest match wins: it decides what the client sees. A stop string that is longer than the
-        // text is not looked for: a search begins by reading all of what it looks for.
-        // Of two that begin at the same place, the one the request names first.
-        let found = |(which, s): (usize, &String)| Some((buf.find(s.as_str())?, which));
-        if let Some((at, which)) = self.stops.iter().enumerate().filter(|(_, s)| s.len() <= buf.len()).filter_map(found).min() {
-            buf.truncate(at);
+        let previous = self.longest;
+        let held = self.prefixes[previous].len;
+        // The earliest start wins. At the same start take the first stop in request order.
+        let found = self.stops.iter().zip(&mut self.prefixes).enumerate().filter_map(|(which, (stop, prefix))| {
+            let end = prefix.push(stop, text)?;
+            Some((held + end - stop.len(), which))
+        });
+        let (release, hit) = if let Some((at, which)) = found.min() {
             self.matched = Some(which);
-            return (buf, true);
+            self.reset();
+            (at, true)
+        } else {
+            self.longest = (0..self.prefixes.len()).max_by_key(|&i| self.prefixes[i].len).unwrap();
+            (held + text.len() - self.prefixes[self.longest].len, false)
+        };
+        // The old tail is already in the stop string. Copy only what is released. A match starts
+        // with a UTF-8 leading byte, so the split, even for a partial match, is a character boundary.
+        let mut out = String::with_capacity(release);
+        out.push_str(&self.stops[previous][..held.min(release)]);
+        out.push_str(&text[..release.saturating_sub(held)]);
+        (out, hit)
+    }
+
+    fn reset(&mut self) {
+        for prefix in &mut self.prefixes {
+            prefix.len = 0;
         }
-        // Keep the longest tail that begins a stop string.
-        let keep = buf.char_indices().map(|(i, _)| i).find(|&i| self.stops.iter().any(|s| s.starts_with(&buf[i..]))).unwrap_or(buf.len());
-        self.held = buf.split_off(keep);
-        (buf, false)
+    }
+
+    fn held(&self) -> &str {
+        self.stops.get(self.longest).map_or("", |s| &s[..self.prefixes[self.longest].len])
     }
 
     /// The stop string that matched, if one has.
@@ -55,7 +119,9 @@ impl StopMatcher {
     /// The content ended (another state, or the end of generation) without a match: what was held
     /// back is content after all.
     pub fn flush(&mut self) -> String {
-        std::mem::take(&mut self.held)
+        let held = self.held().to_owned();
+        self.reset();
+        held
     }
 }
 
@@ -111,7 +177,7 @@ mod tests {
         let mut m = matcher(&["abcd", "xy"]);
         for chunk in ["a", "ab", "zabc", "x", "abca", "bcx"] {
             let (_, hit) = m.push(chunk);
-            assert!(!hit && m.held.len() <= 3, "{chunk}: held {:?}", m.held);
+            assert!(!hit && m.held().len() <= 3, "{chunk}: held {:?}", m.held());
         }
     }
 
@@ -177,6 +243,23 @@ mod tests {
         // As long as the text: all of it is the match.
         let mut m = matcher(&["abc"]);
         assert_eq!(m.push("abc"), (String::new(), true));
+    }
+
+    #[test]
+    fn a_long_partial_match_can_overlap_itself_and_another_stop() {
+        let run = "éあ".repeat(4096);
+        let stop = format!("{run}!");
+        let mut m = matcher(&["あ?", &stop, "éあ!"]);
+        assert_eq!(m.push(&run), (String::new(), false));
+        assert_eq!(m.push("éあ"), ("éあ".into(), false));
+        assert_eq!(m.push("!"), (String::new(), true));
+        assert_eq!(m.matched(), Some(stop.as_str()));
+        assert!(m.flush().is_empty());
+
+        let mut m = matcher(&[&stop, "éあ?"]);
+        assert_eq!(m.push(&run), (String::new(), false));
+        assert_eq!(m.push("?"), ("éあ".repeat(4095), true));
+        assert_eq!(m.matched(), Some("éあ?"));
     }
 
     #[test]

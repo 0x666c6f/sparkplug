@@ -165,6 +165,7 @@ class Core:
         if method == "POST":
             headers["Content-Length"] = str(len(content))
         request = request_bytes(method, self._path + path, headers, content)
+        del content  # The request holds the body for this attempt and any retries.
         attempt = 0
         while True:
             reply = await self._attempt(request, method == "GET" or path in SAME_TWICE, until)

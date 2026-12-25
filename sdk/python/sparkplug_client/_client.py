@@ -184,6 +184,7 @@ class AsyncStream(Generic[Piece, Answer]):
         """Sends the request. An error is returned, as there may be nobody left to raise it to."""
         try:
             self._reply = await self._ask()
+            del self._ask  # The reply is shared from here on. Let go of the request body.
         except Exception as e:
             return e
         finally:

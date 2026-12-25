@@ -15,7 +15,7 @@ use crate::chat::{answer, sse, usage_chunk, Asked, Choice, Listing, Reading, Rec
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{Markup, Piece};
-use crate::prompt::{check_length, text_and_begins, Start};
+use crate::prompt::{check_length, text_and_begins, text_of, Start};
 use crate::schema::{article, choices, is_json, no_such_form, token_ids, Common, Fields, MOST_CHOICES};
 use crate::template::pyjson::Value;
 use crate::AppState;
@@ -55,8 +55,8 @@ struct Completions {
     include_usage: bool,
 }
 
-fn choice_json(index: usize, text: &str, logprobs: Option<Json>, finish: Option<&str>) -> Json {
-    Json::object([("index", index.into()), ("text", text.into()), ("logprobs", logprobs.into()), ("finish_reason", finish.into())])
+fn choice_json(index: usize, text: impl Into<String>, logprobs: Option<Json>, finish: Option<&str>) -> Json {
+    Json::object([("index", index.into()), ("text", Json::Str(text.into())), ("logprobs", logprobs.into()), ("finish_reason", finish.into())])
 }
 
 fn chunk(run: &Run, index: usize, text: &str, logprobs: Option<Json>, finish: Option<&str>) -> Bytes {
@@ -85,7 +85,9 @@ impl Shape for Completions {
             let prompt = self.echo.get(at).map_or("", String::as_str);
             for choice in candidates.into_iter().take(self.n) {
                 let logprobs = choice.turn.take_logprobs();
-                answers.push(choice_json(answers.len(), &format!("{prompt}{}", choice.turn.content()), logprobs, choice.finish));
+                let content = choice.turn.content();
+                let text = if prompt.is_empty() { content } else { [prompt, content.as_str()].concat() };
+                answers.push(choice_json(answers.len(), text, logprobs, choice.finish));
             }
         }
         let mut body = run.meta.envelope(OBJECT);
@@ -169,14 +171,16 @@ fn prompts(s: &AppState, body: &Fields, n: usize, answers: usize, listed: bool) 
             return invalid(format!("`{name}` goes on behind a token that ends a text: the model does not say how likely that is"));
         }
         if echo {
-            // The token in front of a text is not in it.
-            let added = text.and_then(|_| s.renderer().first(t)).filter(|_| special).iter().len();
-            let (spelled, begins) = if text.is_none() || listed { text_and_begins(t, &tokens[added..]) } else { Default::default() };
-            if listed {
+            // Echo a text as it was sent. Only log-probabilities need character offsets.
+            let text = if listed {
+                // The token in front of a text is not in it.
+                let added = text.and_then(|_| s.renderer().first(t)).filter(|_| special).iter().len();
+                let (spelled, begins) = text_and_begins(t, &tokens[added..]);
                 prompts.listed.push(std::iter::repeat_n(0, added).chain(begins).collect());
-            }
-            // A text as it was sent, not as its tokens spell it.
-            let text = text.cloned().unwrap_or(spelled);
+                text.cloned().unwrap_or(spelled)
+            } else {
+                text.cloned().unwrap_or_else(|| text_of(t, &tokens))
+            };
             // Many answers to a few long prompts would be gigabytes. One to each is no more than was sent.
             echoed += text.len() * n;
             if echoed > most {

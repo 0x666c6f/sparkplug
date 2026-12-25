@@ -7,6 +7,7 @@
 //! `tools`, `tool_choice` — are converted by the template's request reader, which follows
 //! `mistral_common` and is held to the T-TOK golden corpus, or go to the renderer of the model's own
 //! chat format; everything else is the server's and is checked here.
+use std::collections::HashSet;
 use std::time::Duration;
 
 use sparkplug_core::ids::TokenId;
@@ -444,7 +445,9 @@ impl ChatRequest {
         let include_usage = body.include_usage()?;
         let parallel_tool_calls = body.boolean("parallel_tool_calls")?.unwrap_or(true);
         let named_tool_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
-        let prediction = prediction(body.get("prediction"))?;
+        let mut prediction = prediction(body.take("prediction"))?;
+        // A decoded file can have spare capacity. Keep only the text while rendering the prompt.
+        prediction.shrink_to_fit();
         if limits.grammar.is_none() {
             answered(body.get("messages").and_then(Value::as_array).unwrap_or_default())?;
         }
@@ -596,23 +599,29 @@ fn logit_bias(v: Option<&Value>, vocab_size: u32) -> Result<Vec<(TokenId, f32)>,
 
 /// `prediction` (OpenAI's Predicted Outputs): `{"type": "content", "content": …}`, the content a
 /// string or a list of text parts, which are one text.
-fn prediction(v: Option<&Value>) -> Result<String, ApiError> {
+fn prediction(v: Option<Value>) -> Result<String, ApiError> {
     let invalid = |param: &str, message: &str| Err(ApiError::invalid_value(param, message));
     let Some(v) = v else { return Ok(String::new()) };
-    if v.as_object().is_none() {
+    let Value::Object(members) = v else {
         return invalid("prediction", "`prediction` must be an object: {\"type\": \"content\", \"content\": …}");
-    }
+    };
+    let mut v = Fields::of(members);
     if v.get("type").and_then(Value::as_str) != Some("content") {
         return invalid("prediction.type", "`prediction.type` must be \"content\"");
     }
-    match v.get("content") {
-        Some(Value::Str(text)) => Ok(text.clone()),
+    match v.take("content") {
+        Some(Value::Str(text)) => Ok(text),
         Some(Value::Array(parts)) => {
-            let text = |part: &Value| match part.get("type").and_then(Value::as_str) {
-                Some("text") => part.get("text").and_then(Value::as_str).map(str::to_owned),
-                _ => None,
+            let text = |part| {
+                let Value::Object(members) = part else { return None };
+                let mut part = Fields::of(members);
+                if part.get("type")?.as_str()? != "text" {
+                    return None;
+                }
+                let Value::Str(text) = part.take("text")? else { return None };
+                Some(text)
             };
-            match parts.iter().map(text).collect::<Option<String>>() {
+            match parts.into_iter().map(text).collect::<Option<String>>() {
                 Some(text) => Ok(text),
                 None => invalid("prediction.content", "every part of `prediction.content` must be {\"type\": \"text\", \"text\": …}"),
             }
@@ -644,7 +653,8 @@ pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Con
 /// answer such a conversation once and refuse it from then on, with nothing that its client could still do about it.
 pub(crate) fn unanswered(messages: &[Value]) -> Vec<&str> {
     let (mut open, mut spoken): (Vec<&str>, bool) = (vec![], false);
-    for message in messages {
+    let mut remaining: Option<HashSet<&str>> = None;
+    for (i, message) in messages.iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("assistant") {
             if spoken && !open.is_empty() {
@@ -657,9 +667,22 @@ pub(crate) fn unanswered(messages: &[Value]) -> Vec<&str> {
         }
         spoken = true;
         if role == Some("tool") {
-            let of = message.get("tool_call_id").and_then(Value::as_str);
-            open.retain(|id| of != Some(*id));
+            let Some(of) = message.get("tool_call_id").and_then(Value::as_str) else { continue };
+            // Only a large group needs an index. Keep the list for the order and repetitions in an error.
+            if open.len() <= 32 || remaining.is_none() && messages.len() - i <= 32 {
+                open.retain(|id| of != *id);
+            } else {
+                let ids = remaining.get_or_insert_with(|| open.iter().copied().collect());
+                ids.remove(of);
+                if ids.is_empty() {
+                    open.clear();
+                    remaining = None;
+                }
+            }
         }
+    }
+    if let Some(ids) = remaining {
+        open.retain(|id| ids.contains(id));
     }
     open
 }
@@ -1246,6 +1269,22 @@ mod tests {
         }
         let unfinished = r#"{"model": "spark", "messages": [{"role": "user", "content": "q"}], "continue_final_message": true}"#;
         assert_eq!(rejected(parse(unfinished)), invalid("continue_final_message"));
+    }
+
+    #[test]
+    fn a_large_turn_reports_the_first_unanswered_calls_in_order() {
+        let calls = |start, end| {
+            let list = (start..end).map(|id| format!(r#"{{"id":"{id}"}}"#)).collect::<Vec<_>>().join(",");
+            pyjson::parse(&format!(r#"{{"role":"assistant","tool_calls":[{list}]}}"#)).unwrap()
+        };
+        let result = |id| pyjson::parse(&format!(r#"{{"role":"tool","tool_call_id":"{id}"}}"#)).unwrap();
+        let mut history = vec![calls(0, 40)];
+        history.extend((0..40).rev().map(result));
+        assert!(unanswered(&history).is_empty());
+        history.extend([calls(0, 20), calls(20, 40), calls(9, 10)]);
+        history.extend((0..40).filter(|&id| id != 9 && id != 25).map(result));
+        history.extend([result(3), result(99), calls(40, 41), result(9)]);
+        assert_eq!(unanswered(&history), ["9", "25", "9"]);
     }
 
     #[test]

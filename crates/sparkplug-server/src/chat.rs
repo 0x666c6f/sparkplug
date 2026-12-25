@@ -160,8 +160,8 @@ pub(crate) struct Turn {
     /// The answer so far, in the order it was generated.
     pub items: Vec<Item>,
     listing: Option<Listing>,
-    /// The log-probabilities of the tokens listed since they were last taken, written out with commas
-    /// between: the objects in the first of these, or a column in each.
+    /// The log-probabilities listed since they were last taken, as arrays still to be closed.
+    /// The objects in the first of these, or a column in each.
     logprobs: [String; 4],
     logprobs_pending: usize,
     /// With [`Listing::Texts`]: those of each text of the answer, in order.
@@ -276,6 +276,12 @@ impl Turn {
     /// Sends the parser's pieces on: content goes through the stop strings, and text they hold
     /// back is released as soon as the output is no longer content.
     fn route(&mut self, parsed: &mut Vec<Piece>, out: &mut Vec<Piece>) {
+        if self.stop.is_empty() {
+            for piece in parsed.drain(..) {
+                self.emit(piece, out);
+            }
+            return;
+        }
         for piece in parsed.drain(..) {
             match piece {
                 Piece::Content(text) => {
@@ -322,15 +328,13 @@ impl Turn {
             if self.listing == Some(Listing::Columns) {
                 self.offset += parsed.iter().map(|p| if let Piece::Content(text) = p { text.chars().count() } else { 0 }).sum::<usize>();
             }
-            let mut pieces = vec![];
-            self.route(&mut parsed, &mut pieces);
+            self.route(&mut parsed, &mut step);
             if flow == Flow::Enough && self.cut.is_none() && !self.to_the_end {
                 self.cut = Some(Cut::ToolCall);
             }
             if self.per_token {
-                out.append(&mut pieces);
-            } else {
-                pieces.into_iter().for_each(|p| push_piece(&mut step, p));
+                // Keep the boundary between tokens and reuse the buffer for the next one.
+                out.append(&mut step);
             }
         }
         out.append(&mut step);
@@ -378,9 +382,7 @@ impl Turn {
 
     fn write_row(&mut self, row: impl IntoIterator<Item = Json>) {
         for (written, entry) in self.logprobs.iter_mut().zip(row) {
-            if self.logprobs_pending > 0 {
-                written.push(',');
-            }
+            written.push(if written.is_empty() { '[' } else { ',' });
             entry.write(written);
         }
         self.logprobs_pending += 1;
@@ -421,7 +423,14 @@ impl Turn {
     pub fn take_logprobs(&mut self) -> Option<Json> {
         self.logprobs_pending = 0;
         let [first, second, third, fourth] = std::mem::take(&mut self.logprobs);
-        let list = |entries: String| Json::Written(format!("[{entries}]"));
+        let list = |mut entries: String| {
+            if entries.is_empty() {
+                return Json::Array(vec![]);
+            }
+            entries.reserve_exact(1);
+            entries.push(']');
+            Json::Written(entries)
+        };
         match self.listing? {
             Listing::Texts => None,
             Listing::Tokens => Some(Json::object([("content", list(first))])),
@@ -746,6 +755,12 @@ impl Run {
         self.choices[i].stage = Stage::Generating(generation, further);
         self.live.push(i);
         self.waiting -= 1;
+        if self.waiting == 0 {
+            // No choice can need another attempt. Release the buffers while the engine runs.
+            self.prompts = Vec::new();
+            self.logit_bias = Vec::new();
+            self.prediction = Vec::new();
+        }
         Ok(())
     }
 
@@ -1139,10 +1154,11 @@ pub(crate) async fn read<T: Send + 'static>(
 /// Has the model say a prompt, token by token, instead of reading it: that is how each of its tokens gets a
 /// log-probability. The answer goes on behind it.
 fn say(request: &mut GenerateRequest) {
-    let rest = request.prompt.split_off(1);
+    let rest = &request.prompt[1..];
     request.dictated = rest.len() as u32;
     request.max_new_tokens += request.dictated;
-    request.constraint = Some(Box::new(Dictation::of(&rest)));
+    request.constraint = Some(Box::new(Dictation::of(rest)));
+    request.prompt.truncate(1);
 }
 
 /// Submits a request; `Err` is the response of one that never ran. `caller` is the span of the
@@ -1424,7 +1440,21 @@ async fn hand_over(out: &mut Outbox, frames: Vec<Bytes>, conn: Option<&Conn>) ->
 }
 
 pub(crate) fn sse(json: &Json) -> Bytes {
-    Bytes::from(format!("data: {}\n\n", json.compact()))
+    frame(None, json)
+}
+
+/// Write into the frame itself. Only the bytes on the wire count against the stream backlog.
+pub(crate) fn frame(event: Option<&str>, json: &Json) -> Bytes {
+    let mut out = String::with_capacity(256);
+    if let Some(name) = event {
+        out.push_str("event: ");
+        out.push_str(name);
+        out.push('\n');
+    }
+    out.push_str("data: ");
+    json.write(&mut out);
+    out.push_str("\n\n");
+    Bytes::from(out.into_bytes().into_boxed_slice())
 }
 
 pub(crate) const SSE_DONE: &[u8] = b"data: [DONE]\n\n";

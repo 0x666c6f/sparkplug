@@ -404,7 +404,7 @@ impl Parser<'_> {
     }
 }
 
-fn write_value(out: &mut String, value: &Value, schema: bool) {
+pub(super) fn write_value(out: &mut String, value: &Value, schema: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -440,7 +440,10 @@ fn write_value(out: &mut String, value: &Value, schema: bool) {
 /// A string as `json.dumps(…, ensure_ascii=False)` writes it: only `"`, `\` and U+0000..U+001F are escaped.
 pub fn write_str(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
+    // Only ASCII bytes need escaping. Copy the plain prefix in one go.
+    let first = s.bytes().position(|b| b < 0x20 || b == b'"' || b == b'\\').unwrap_or(s.len());
+    out.push_str(&s[..first]);
+    for c in s[first..].chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
