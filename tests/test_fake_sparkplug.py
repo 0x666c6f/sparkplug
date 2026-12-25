@@ -284,7 +284,9 @@ class Answers(unittest.TestCase):
                     connection.sendall(whole % (len(body), body))
                     came = b""
                     while came.count(b"data: ") < words:
-                        came += connection.recv(1 << 16)
+                        part = connection.recv(1 << 16)
+                        self.assertTrue(part, f"stream ended before {words} events")
+                        came += part
                     until(lambda: server.active() == 1)
                 until(lambda: server.active() == 0)
         self.assertEqual((server.end(), "Traceback" in server.log()), (0, False))

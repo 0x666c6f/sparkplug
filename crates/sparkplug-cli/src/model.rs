@@ -595,7 +595,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
             "W2 of the experts stored by column"
         );
     }
-    // Binding and the engine's own start, with the step graphs of `--precapture`; the others are captured when their shape first runs.
+    // Binding and engine startup. Step graphs are captured on first use after startup.
     st.add("graph", bind_s + t.elapsed().as_secs_f64());
     let ready_s = origin.elapsed().as_secs_f64();
     let engine = Arc::new(engine);

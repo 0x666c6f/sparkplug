@@ -1,7 +1,7 @@
 //! How the steps of an engine get their drafts: the rule that picks K, what a step costs on this machine
 //! (ADR-003), and who drafts: the model's MTP drafter alone, or beside it one on the host that copies on
-//! where a text repeats itself (docs/V2_SPEC_TREE.md §7.4). None of it changes a token, only how many tokens
-//! a step commits.
+//! where a text repeats itself (docs/V2_SPEC_TREE.md §7.4). Greedy drafting preserves seeded tokens.
+//! With residual sampling the tokens can depend on the draft depth.
 use std::path::Path;
 
 use clap::{Args, ValueEnum};
@@ -67,7 +67,7 @@ impl StepCostsArg {
 pub struct DraftArgs {
     /// Who picks how many drafts a step verifies: `auto`, the engine for each step, up to `--mtp-k`; or
     /// `fixed`. A request that names its K has that one. Default: `auto` for `serve`, `fixed` for `run`
-    /// and `bench`, which are there to compare. The tokens are the same either way.
+    /// and `bench`, which are there to compare. Greedy drafting preserves seeded tokens. See `--draft-rule` for residual sampling.
     #[arg(long, env = "SPARKPLUG_K_POLICY", value_name = "WHO")]
     pub k_policy: Option<KPolicyArg>,
     /// What the steps take on this machine, for `--k-policy auto`: a JSON file of them, as `tools/step_sim
@@ -77,7 +77,7 @@ pub struct DraftArgs {
     #[arg(long, env = "SPARKPLUG_STEP_COSTS", value_name = "FILE|NAME=MS,…", value_parser = StepCostsArg::parse)]
     pub step_costs: Option<StepCostsArg>,
     /// Who drafts: `mtp`, the model's own drafter, or `hybrid`, beside it the text a request has seen so far:
-    /// where it repeats itself, the host drafts how it went on. The tokens are the same either way.
+    /// where it repeats itself, the host drafts how it went on. Greedy drafting preserves seeded tokens. See `--draft-rule` for residual sampling.
     #[arg(long, alias = "host-drafter", env = "SPARKPLUG_DRAFTER", value_name = "WHO", default_value = "mtp")]
     pub drafter: DrafterArg,
     /// The most drafts of a window that the host writes: the host drafter's, and the text a response

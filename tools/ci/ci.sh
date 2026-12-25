@@ -105,7 +105,7 @@ stage() {
       cargo test --manifest-path crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml --locked || code=1
       return $code
       ;;
-    sdk) python_tests sdk/python/tests ;;
+    sdk) SPARKPLUG_TEST_CURRENT_SERVER=1 python_tests sdk/python/tests ;;
     # What needs no more than the standard library of Python, the longest first: the eval harness's test_paired.py takes
     # most of a minute, the rest seconds. Of the drafter trainer only the suites without NumPy and PyTorch: CI installs neither. The Kernel Lab's suites are there without
     # nvcc and recordings, so that this stage does the same on every machine, and without the two for which that is too

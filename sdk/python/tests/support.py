@@ -35,7 +35,8 @@ from sparkplug_client import AsyncClient, AsyncStream, Client, Stream  # noqa: E
 DESCRIPTION = REPOSITORY / "sdk/openapi.json"
 # The client and the file are for a server that has the chat formats of Muse-Glimmer and Qwen4. In a checkout
 # with an older one, what that one cannot do is skipped.
-NEW = (REPOSITORY / "crates/sparkplug-cli/src/chat_format.rs").exists()
+# The repository CI stage always tests its own server, regardless of the source layout.
+NEW = os.environ.get("SPARKPLUG_TEST_CURRENT_SERVER") == "1" or (REPOSITORY / "crates/sparkplug-cli/src/chat_format.rs").exists()
 needs_the_new_server = unittest.skipUnless(NEW, "the server of this checkout is older than this")
 _directory = tempfile.mkdtemp(prefix="sparkplug-sdk-")
 atexit.register(shutil.rmtree, _directory, ignore_errors=True)

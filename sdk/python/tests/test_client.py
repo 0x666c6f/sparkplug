@@ -747,7 +747,13 @@ class ThePackage(unittest.TestCase):
         allowed = set(sys.stdlib_module_names) | {"sparkplug_client"}
         for file in [*Path(sparkplug_client.__file__).parent.glob("*.py"), *(PYTHON / "examples").glob("*.py")]:
             tree = ast.parse(file.read_text())
-            guarded = {id(n) for i in ast.walk(tree) if isinstance(i, ast.If) and "TYPE_CHECKING" in ast.dump(i.test) for n in ast.walk(i)}
+            guarded = {
+                id(node)
+                for branch in ast.walk(tree)
+                if isinstance(branch, ast.If) and isinstance(branch.test, ast.Name) and branch.test.id == "TYPE_CHECKING"
+                for statement in branch.body
+                for node in ast.walk(statement)
+            }
             for node in ast.walk(tree):
                 names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) and not node.level else []
                 for name in names:

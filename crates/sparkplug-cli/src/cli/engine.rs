@@ -109,8 +109,7 @@ pub struct EngineArgs {
     pub max_context: u32,
     /// Default K (draft tokens per step), the most of them where `--k-policy` is `auto`; 0 is exact
     /// decode without the drafter. Above 2 a slot keeps a state ring of K + 2 entries, and a step
-    /// program has room for 32 rows across all slots. The tokens are the same
-    /// at every K.
+    /// program has room for 32 rows across all slots. With greedy drafting the tokens are the same at every K.
     #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=7))]
     pub mtp_k: u8,
     #[arg(long, env = "SPARKPLUG_RESIDENCY", default_value = "auto")]
@@ -142,7 +141,7 @@ pub struct EngineArgs {
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN", value_parser = boolean())]
     pub no_head_screen: bool,
     /// Draft from the full draft head instead of its Q2 screen (lever L1); the LM head keeps its own.
-    /// The drafts may differ, the emitted tokens do not.
+    /// Greedy drafting keeps the same output tokens. This flag disables residual sampling.
     #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN", value_parser = boolean())]
     pub no_draft_screen: bool,
     /// Pack the scales of MXFP4 experts in device memory at start-up (MXFP4-S2, ADR-013 §4), so that
@@ -165,12 +164,12 @@ pub struct EngineArgs {
     #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM", value_parser = boolean())]
     pub no_dual_stream: bool,
     /// The most decoding slots one step program advances together; 1 runs a program per slot, one
-    /// after the other. The tokens are the same either way.
+    /// after the other. Greedy drafting keeps the same tokens. Residual sampling may change them.
     #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = DEFAULT_STEP_BATCH, value_parser = clap::value_parser!(u32).range(1..=MAX_STEP_BATCH as i64))]
     pub step_batch: u32,
     /// With `--k-policy fixed`, and for requests that name their K: the most slots a step program makes
-    /// so many drafts for; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are
-    /// the same either way.
+    /// so many drafts for; a larger one makes one draft a slot, which is faster (ADR-003). Greedy drafting keeps
+    /// the same tokens. Residual sampling may change them.
     #[arg(long, env = "SPARKPLUG_MTP_FULL_BATCH", default_value_t = SPK_FULL_K_ENTRIES, value_parser = clap::value_parser!(u32).range(0..=MAX_STEP_BATCH as i64))]
     pub mtp_full_batch: u32,
     /// Send the experts' hidden activations of a prefill pass through a ring that fits the device's L2

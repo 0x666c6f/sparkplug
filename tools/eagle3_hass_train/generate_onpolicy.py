@@ -128,8 +128,6 @@ def _open_output(path: Path) -> Iterator[Tuple[BinaryIO, Set[str]]]:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError(f"another collector is writing to {path}") from exc
-            except OSError:  # a file system without locks
-                pass
         yield f, _load_done_ids(f, path)
 
 

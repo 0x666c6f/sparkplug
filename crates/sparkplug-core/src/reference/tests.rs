@@ -412,23 +412,20 @@ fn k11_k12_single_visible_position_attends_to_its_own_value() {
     b.launch(&KernelCall::DsaIndex(&a)).unwrap();
     assert_eq!(b.mem().i32s(sel, 4).unwrap(), vec![0, -1, -1, -1]);
     let out = buf(&mut b, (qh * hd * 2) as u64);
-    b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs {
-        qkv,
-        sel,
-        out,
-        slot,
-        rows: 1,
-        kv_layer: 0,
-        heads: qh as u32,
-        head_dim: hd as u32,
-        topk: 4,
-        ..Default::default()
-    }))
-    .unwrap();
+    let attend = SpkSmqaArgs { qkv, sel, out, slot, rows: 1, kv_layer: 0, heads: qh as u32, head_dim: hd as u32, topk: 4, ..Default::default() };
+    b.launch(&KernelCall::SmqaAttend(&attend)).unwrap();
     let o = b.mem().bf16(out, qh * hd).unwrap();
     let want: Vec<f32> = (0..hd).map(|i| (i % 4) as f32 * 0.5).collect();
     assert_eq!(&o[..hd], &want[..]);
     assert_eq!(&o[hd..], &want[..]);
+    // Even an addressable row outside the declared layers is invalid, and a bad count cannot extend the array.
+    sv.kv_rows[1] = kv;
+    for layer in [sv.kv_rows.len() as u32, 1] {
+        sv.kv_layers = if layer == 1 { 1 } else { layer + 1 };
+        b.write(slot, &sv.to_bytes()).unwrap();
+        let err = b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { kv_layer: layer, ..attend })).unwrap_err();
+        assert!(err.to_string().contains("kv_layer"), "{err}");
+    }
     // LayerNorm with unit weight and zero bias leaves zero mean.
     let xl = b.mem().bf16(x_ln, d).unwrap();
     assert!(xl.iter().sum::<f32>().abs() < 1e-2);

@@ -979,7 +979,7 @@
     },
     "responses": {
       "BadRequest": {
-        "description": "The request is not valid.\n\n- `invalid_json`: the body is not a JSON object.\n- `invalid_value`: a field has the wrong type or range; `param` names it.\n- `unsupported_parameter`: a field, or a value of it, that this server does not have, such as a keyword of a schema that it cannot enforce. With `--strict-requests` also a field it does not know.\n- `unsupported_content`: audio or a file, or a picture that the server does not take: any without `--vision`, and with it one behind a URL, of another kind than PNG and JPEG, or in another place than a message of the user.\n- `context_length_exceeded`: the prompt leaves no room for an answer.",
+        "description": "The request is not valid.\n\n- `invalid_json`: the body is not a JSON object.\n- `invalid_value`: a field has the wrong type or range; `param` names it.\n- `unsupported_parameter`: a field, or a value of it, that this server does not have, such as a keyword of a schema that it cannot enforce. With `--strict-requests` also a field it does not know.\n- `unsupported_content`: audio or a file, or a picture that the server does not take: any without `--vision`, and with it one behind a URL, of another kind than PNG and JPEG, or outside a user message or tool result.\n- `context_length_exceeded`: the prompt leaves no room for an answer.",
         "content": {
           "application/json": {
             "schema": {
@@ -1719,7 +1719,7 @@
               "integer",
               "null"
             ],
-            "description": "Any integer. The same seed, prompt and options give the same tokens. Without one every request draws its own."
+            "description": "Any integer. The same seed, prompt and options give the same tokens with greedy drafting. For eligible requests with residual sampling, batching can change draft depth and the tokens drawn. Without one every request draws its own."
           },
           "stop": {
             "anyOf": [
@@ -1842,7 +1842,7 @@
             ],
             "minimum": 0,
             "maximum": 2,
-            "description": "Tokens drafted per step, for this request. It changes the speed, not the answer.",
+            "description": "Tokens drafted per step, for this request. With greedy drafting, tokens are unchanged. With residual sampling, depth can change seeded tokens while preserving their distribution.",
             "x-sparkplug-extension": true
           },
           "x_cache": {
@@ -2008,7 +2008,7 @@
             }
           }
         ],
-        "description": "A text, or a list of parts that are one text together. Audio and files are refused with `unsupported_content`, and so are pictures: only a message of the user can have them."
+        "description": "A text, or a list of parts that are one text together. Audio and files are refused with `unsupported_content`, as are pictures in text-only fields. With `--vision`, user messages and tool results can include pictures."
       },
       "UserContent": {
         "anyOf": [

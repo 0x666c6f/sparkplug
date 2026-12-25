@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import http.server
 import io
 import json
@@ -266,6 +267,16 @@ class TestResume(_WithServer):
         self.output = self.prompts
         with self.assertRaisesRegex(ValueError, "is the file with the prompts"):
             self.collect("a", "b")
+
+    def test_a_lock_failure_leaves_the_partial_record_intact(self) -> None:
+        partial = gen.RECORD_START
+        self.output.write_bytes(partial)
+        with mock.patch.object(gen, "fcntl") as locks:
+            locks.flock.side_effect = OSError(errno.ENOLCK, "no locks available")
+            with self.assertRaises(OSError) as error, gen._open_output(self.output):
+                pass
+        self.assertEqual(error.exception.errno, errno.ENOLCK)
+        self.assertEqual(self.output.read_bytes(), partial)
 
     def test_two_collectors_do_not_share_an_output(self) -> None:
         if gen.fcntl is None:

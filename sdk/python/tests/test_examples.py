@@ -82,7 +82,7 @@ class Examples(unittest.TestCase):
         self.assertEqual(file.read_text(), "```sh\nsleep 10\n```\n")
 
     def test_the_last_line_of_a_file(self):
-        """It ends as it did, and the difference that is shown is the one that is written, line by line."""
+        """A plain answer may add a newline. The diff shows the exact bytes written."""
         no_end = "\\ No newline at end of file"
         for before, answer, after, shown in [
             (b"a\r\nb\r\n", "a\r\nc", b"a\r\nc\r\n", [" a\r", "-b\r", "+c\r"]),

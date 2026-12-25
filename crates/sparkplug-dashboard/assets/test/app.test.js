@@ -740,3 +740,12 @@ test('a server that records nothing is not said to have done nothing', () => {
 test('how a request ended', () => {
   assert.deepEqual(['stop', 'length', 'tool_calls', 'cancelled', 'rejected', 'failed'].map(app.ending), ['answered', 'answered', 'answered', 'cancelled', 'failed', 'failed']);
 });
+
+test('a failed goodbye survives missed snapshots until a fresh server answers', async () => {
+  const log = await play([
+    { body: [hello(1, 'ready'), bye('failed')] },
+    'down', 'down', 'down', { body: snapshot(2, 'ready') }, { body: [hello(3, 'ready')] },
+  ]);
+  assert.deepEqual(log.filter(line => line.startsWith('-> gone')), ['-> gone (failed)']);
+  assert.ok(log.includes('hello 2') && log.includes('hello 3'));
+});

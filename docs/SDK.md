@@ -122,8 +122,8 @@ python3 twenty_questions.py report.txt
 
 ## JSON output
 
-With `response_format` the answer is JSON that fits a schema. The server sees to that while the model writes, so there
-is nothing to check and nothing to ask again:
+With `response_format` the server enforces the schema as the model writes. Check that the answer finished before
+parsing its JSON.
 
 ```python
 import json
@@ -132,7 +132,10 @@ fields = {"name": {"type": "string", "maxLength": 80}, "length_km": {"type": "in
 river = {"type": "object", "properties": fields, "required": ["name", "length_km"], "additionalProperties": False}
 schema = {"name": "river", "schema": river}
 answer = client.chat("Name a river in France.", response_format={"type": "json_schema", "json_schema": schema})
-print(json.loads(answer.text)["length_km"])
+if answer.finish_reason == "stop":
+    print(json.loads(answer.text)["length_km"])
+else:
+    print("Incomplete answer", answer.finish_reason)
 ```
 
 - **Look at `finish_reason` first.** With `length` the answer has used up its budget and is cut, and so is its JSON.
@@ -305,7 +308,8 @@ A client opens a connection for each request, and a request may take as long as 
 - **The reasoning is there to read**, in `reasoning` of a message and as an item of a response. Send it back with the
   conversation, as `answer.message` and `response.output` do, or the cache does not find the prompt again. Which
   `reasoning_effort` there is depends on [the model](#prompts-as-the-model-reads-them). There are no summaries.
-- **The same `seed` gives the same answer** to the same request. OpenAI's API makes no promise of that.
+- **The same `seed` gives the same tokens** for the same request with the default greedy draft rule.
+  For requests using residual sampling, changes in batch composition can change draft depth and the tokens drawn.
 - **Fields the server does not know are ignored**, unless it runs with `--strict-requests`. The client checks the names
   of its options for that reason. `extra={...}` sends a field that it does not know.
 - **There is more**: `top_k`, `min_p`, `repetition_penalty`, `continue_final_message`, the prefix cache (`x_cache`,

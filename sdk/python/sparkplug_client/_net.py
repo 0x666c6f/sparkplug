@@ -282,6 +282,7 @@ class AsyncConnection(asyncio.Protocol):
     async def send(self, data: bytes) -> None:
         # After the connection is lost the transport takes nothing more: then nothing of this is on its way.
         self.unsent = self._lost
+        wait_of(self._address, "send to", self._timeout, self.until)
         self._transport.write(data)
         try:
             while self._behind and not self._over:
