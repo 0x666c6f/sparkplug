@@ -63,6 +63,11 @@
 //! the memory to take back and of the slot whose checkpoints go first, a slot whose hint stands higher goes
 //! later, and among slots that stand alike the least recently used goes first, as ever. The hint of a slot is
 //! that of the request that last used it. It is a preference: no request waits or fails for another one's.
+//! And it takes no more from others than its conversation needs. Of the checkpoints it keeps those the next turn
+//! goes on from: the tails, and those from the deepest one before the end of the last prompt on. The others, most
+//! of them anchors, go as if there were no hint. And a conversation at work loses its slot to one that waits once
+//! at most: if it came back to find its state gone, it stands above the others until it has been silent for a
+//! minute. Only [`CachePriority::High`] stands above that.
 //!
 //! **Memory on demand.** Where the backend has it ([`Backend::alloc_demand`]), the KV rows and indexer keys
 //! of a slot are addresses without memory until a request gets there ([`StatePool::ensure_kv`]), and no more
@@ -97,7 +102,7 @@ use crate::telemetry::RestoreSource;
 use arena::{Arena, Rows};
 pub use loss::{Known, LostPrefixes, Place, Trace};
 use paged::PagedPoolConfig;
-use retain::{standing, Kept, Standing, NOTHING_TO_LOSE};
+use retain::{standing, Kept, Standing, AT_WORK, AT_WORK_FOR, NOTHING_TO_LOSE, PLAIN};
 pub use retain::{CacheKey, CachePriority, CacheRetention, RetentionClock, RetentionLimits};
 use shared::{refused, SharedKv, Source, PAGE};
 use tier::{Hit, Losing, Tier};
@@ -431,6 +436,10 @@ struct Slot {
     /// Length of the prompt of its last request that stores: the next prompt that begins like it parts from
     /// it before here, and not in the answer.
     last_prompt: Position,
+    /// Its conversation came here because the slot it had before was given up: it came back, and its state was gone.
+    displaced: bool,
+    /// When its last request ended, by the clock of the hints: zero before a request has given one.
+    ended_at: Duration,
     /// The hint of the request that last used the slot, as far as it was granted ([`StatePool::retain`]).
     kept: Option<Kept>,
 }
@@ -539,6 +548,8 @@ impl HostStatePool {
             turn: 0,
             first_prompt: 0,
             last_prompt: 0,
+            displaced: false,
+            ended_at: Duration::ZERO,
             kept: None,
         };
         for _ in 0..cfg.slots.max(1) {
@@ -662,8 +673,20 @@ impl HostStatePool {
 
     /// Where a slot stands in the order of eviction at `now`: by its hint first, if it has one that lives,
     /// and then by when it was last used. Without hints that is the least recently used first. A slot with
-    /// nothing to resume from comes before all that have something, whatever their hints.
+    /// nothing to resume from comes before all that have something, whatever their hints. And where there are
+    /// hints, a conversation at work ([`AT_WORK_FOR`]) that has lost a slot already goes after those that only wait.
     fn order(&self, slot: usize, now: Duration) -> (Standing, u64) {
+        let (standing, used) = self.order_by_hints(slot, now);
+        let s = &self.slots[slot];
+        let at_work = s.displaced && now < s.ended_at.saturating_add(AT_WORK_FOR);
+        if standing >= PLAIN && at_work && self.slots.iter().any(|s| s.kept.is_some_and(|kept| kept.holds(now))) {
+            return (standing.max(AT_WORK), used);
+        }
+        (standing, used)
+    }
+
+    /// [`HostStatePool::order`] by hints and use alone.
+    fn order_by_hints(&self, slot: usize, now: Duration) -> (Standing, u64) {
         let s = &self.slots[slot];
         let standing = if s.last_used == 0 { NOTHING_TO_LOSE } else { standing(s.kept.as_ref(), now) };
         (standing, s.last_used)
@@ -751,6 +774,7 @@ impl HostStatePool {
         s.turn = 0;
         s.first_prompt = 0;
         s.last_prompt = 0;
+        s.displaced = false;
         s.kept = None;
     }
 
@@ -850,7 +874,9 @@ impl HostStatePool {
     /// After a short answer that is the deepest one before the tails. A longer answer takes the tails along
     /// and leaves behind what is kept at the end of the prompt, where only a prompt that contains all of it
     /// can resume.
-    fn first_to_go(&self, slot: SlotId) -> Option<usize> {
+    ///
+    /// With `spare`, only of those before that one: the conversation does not need them to go on.
+    fn first_to_go(&self, slot: SlotId, spare: bool) -> Option<usize> {
         let prompt_end = floor64(self.slots[slot as usize].last_prompt.saturating_sub(1));
         let others = || self.owned(slot).filter(|(_, o)| o.roles & TAIL == 0);
         let last_pre_tail = others().map(|(_, o)| o.at).filter(|&at| at < prompt_end).max();
@@ -862,7 +888,15 @@ impl HostStatePool {
             };
             (Some(o.at) == last_pre_tail, class, rank, o.at)
         };
-        others().min_by_key(|(_, o)| order(o)).map(|(i, _)| i)
+        others().filter(|(_, o)| !spare || Some(o.at) < last_pre_tail).min_by_key(|(_, o)| order(o)).map(|(i, _)| i)
+    }
+
+    /// Where a slot stands when a new checkpoint needs a record, and whether it gives one to spare. A hint keeps what
+    /// its conversation goes on from and no more: what the slot has beyond that goes when it would without a hint.
+    fn order_of_checkpoints(&self, slot: SlotId, now: Duration) -> (Standing, u64, bool) {
+        let (standing, used) = self.order_by_hints(slot as usize, now);
+        let spare = standing > PLAIN && self.first_to_go(slot, true).is_some();
+        (if spare { PLAIN } else { standing }, used, spare)
     }
 
     /// A record for a new checkpoint of `slot` with `roles`, evicting by policy; `None` when
@@ -871,20 +905,21 @@ impl HostStatePool {
         if let Some(i) = self.records.iter().position(|r| r.owner.is_none()) {
             return Some(i);
         }
-        // Slot by slot from the one that gives way first ([`HostStatePool::order`]), the requesting slot last.
+        // Slot by slot from the one that gives way first ([`HostStatePool::order_of_checkpoints`]), the requesting slot last.
         let now = self.now();
         // An empty place for a published conversation has no checkpoints.
-        let mut order: Vec<SlotId> = (0..self.slots.len()).filter(|&i| i < self.leasable() || !self.slots[i].history.is_empty()).map(|i| i as SlotId).collect();
-        order.sort_by_key(|&s| (s == slot, self.order(s as usize, now)));
+        let places = (0..self.slots.len()).filter(|&i| i < self.leasable() || !self.slots[i].history.is_empty());
+        let mut order: Vec<(SlotId, _)> = places.map(|i| (i as SlotId, self.order_of_checkpoints(i as SlotId, now))).collect();
+        order.sort_by_key(|&(s, (standing, used, _))| (s == slot, standing, used));
         // Who has more than tails, so that the walk below does not look for it conversation by conversation.
         let mut spares = vec![false; self.slots.len()];
         self.records.iter().filter_map(|r| r.owner).filter(|o| o.roles & TAIL == 0).for_each(|o| spares[o.slot as usize] = true);
-        for &s in &order {
+        for &(s, (_, _, spare)) in &order {
             // An anchor does not displace the other checkpoints of its own conversation.
             if s == slot && roles & (TAIL | TURN) == 0 {
                 break;
             }
-            if let Some(i) = spares[s as usize].then(|| self.first_to_go(s)).flatten() {
+            if let Some(i) = spares[s as usize].then(|| self.first_to_go(s, spare)).flatten() {
                 self.records[i].owner = None;
                 self.stats.checkpoints_evicted += 1;
                 if s as usize >= self.leasable() {
@@ -907,7 +942,7 @@ impl HostStatePool {
             }
             // Tails go only with their slot: so that an active request stays resumable, the idle slot
             // that gives way first is evicted whole, whatever its hint.
-            let victim = order.iter().copied().find(|&s| s != slot && !self.slots[s as usize].leased && self.owned(s).next().is_some())?;
+            let victim = order.iter().map(|&(s, _)| s).find(|&s| s != slot && !self.slots[s as usize].leased && self.owned(s).next().is_some())?;
             self.stats.slots_evicted += 1;
             self.clear_slot(victim);
             return self.records.iter().position(|r| r.owner.is_none());
@@ -1621,6 +1656,7 @@ impl StatePool for HostStatePool {
             s.turn += 1;
             s.last_prompt = l;
         }
+        s.displaced |= found.known.is_some_and(|known| known.lost_most(l));
         if !drafts && shared_prefix == restored_to {
             // The drafter's row of a position is made with the token after it. Where the prompt leaves what
             // it resumes from, the last one is not its own, and this request makes none.
@@ -1783,6 +1819,7 @@ impl StatePool for HostStatePool {
         }
         // The lifetime of a hint begins when its request has ended.
         let now = self.now();
+        self.slots[slot as usize].ended_at = now;
         if let Some(kept) = &mut self.slots[slot as usize].kept {
             kept.ended(now);
         }

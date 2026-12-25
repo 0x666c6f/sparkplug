@@ -1495,8 +1495,8 @@ async fn an_agent(retention: RetentionLimits, marks: bool, named: bool) -> (u64,
 }
 
 /// Every request is marked, as Claude Code does it. If all marks counted alike the waiting conversation would be the
-/// first to go, as it is without marks; the header of the sub-agents tells whose marks are worth something. Run it
-/// with `--nocapture` for the table.
+/// first to go, as it is without marks, until it has lost its slot once; the header of the sub-agents tells whose marks
+/// are worth something. Run it with `--nocapture` for the table.
 #[tokio::test]
 async fn an_agent_that_marks_every_request_keeps_its_conversation_if_its_sub_agents_are_named() {
     let limits = RetentionLimits::default();
@@ -1512,7 +1512,7 @@ async fn an_agent_that_marks_every_request_keeps_its_conversation_if_its_sub_age
         let (prompt, read, texts) = an_agent(limits, marks, named).await;
         println!("{name:<42} {read:>5} of {prompt} prompt tokens read from the cache");
         // What the sub-agents share with it is its system prompt, which is short.
-        assert!(if kept { read * 10 > prompt * 8 } else { read * 10 < prompt * 2 }, "{name}: {read} of {prompt}");
+        assert!(if kept { read * 10 > prompt * 8 } else { read * 2 < prompt }, "{name}: {read} of {prompt}");
         all.push((prompt, texts));
     }
     assert!(all.windows(2).all(|pair| pair[0] == pair[1]), "the same prompts and answers, wherever they came from");

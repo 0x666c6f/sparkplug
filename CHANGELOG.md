@@ -238,6 +238,9 @@ All notable changes to this project are documented in this file. The format is b
   memory (`step_graph_host_bytes`): an estimate, by what the process grew while each was captured. The dashboard shows
   both with the memory, and their growth no longer counts as a leak there. There are at most as many graphs as shapes of
   a step ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3).
+- `tools/agent_replay.py` asks for `/metrics` every 15 s while a leg runs (`--scrape`), keeps the page before and the one after
+  it, and its table says why the server read tokens again and why streams paused, where the server counts that. Asked only at the
+  end of a leg, a server knew the pauses of the last minute alone.
 
 ### Changed
 
@@ -682,6 +685,13 @@ All notable changes to this project are documented in this file. The format is b
   them. From then on `step_slow` tells what another program costs. While the server computes, the driver counts too little
   for others, so that they have stopped shows only when they end, or when the server has no work for half a minute. Where
   the driver does not report shares, a note says so until the first steps have been timed.
+- Conversations that are kept with `prompt_cache_retention`, `x_cache_ttl_s` or `cache_control` no longer slow down the
+  agents that run beside them. They held on to every GDP checkpoint of their prompts, which filled `--checkpoint-budget`,
+  so agents at work lost those they go on from and had their prompts read again. Now a hint keeps the checkpoints that
+  the next turn of its conversation needs, and an agent that has lost its slot once does not lose it again to a
+  conversation that waits ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.1).
+- `prefix_cache_read_tokens_total` counted a prompt that had been evicted as `unknown` once another one had taken the entry of
+  a single block of it, which a long prompt has hundreds of. Now any later block that is still known tells what was lost.
 
 ## [0.1.0] - 2026-12-22
 

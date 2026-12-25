@@ -116,35 +116,35 @@ impl LostPrefixes {
         }
     }
 
-    /// How much of `tokens`, which come after the whole strips with the fingerprint `mark`, was lost: from the first strip
-    /// on, as far as one follows the other.
-    pub(super) fn follow(&self, mut mark: u64, tokens: &[TokenId]) -> Trail {
+    /// How much of `tokens`, which come after the whole strips with the fingerprint `mark`, was lost: up to the last strip
+    /// that was. A strip whose entry is another's by now does not end the search, since the fingerprint of a later one is
+    /// that of all before it too.
+    pub(super) fn follow(&self, mark: u64, tokens: &[TokenId]) -> Trail {
         let mut trail = Trail { tokens: 0, from: Place::Slot, rest: Rest::Perhaps };
-        for strip in tokens.chunks(STRIP) {
-            let before = mark;
+        let (mut before, mut mark, mut new) = (mark, mark, !tokens.is_empty());
+        for (n, strip) in (1..).zip(tokens.chunks_exact(STRIP)) {
             mark = extend(mark, strip);
-            let whole = if strip.len() == STRIP { self.trace(mark) } else { Trace::Never };
-            if let Trace::Lost { from, end: false } = whole {
-                (trail.tokens, trail.from) = (trail.tokens + STRIP as Position, from);
-                continue;
+            match self.trace(mark) {
+                Trace::Lost { from, end: false } => (trail.tokens, trail.from, before, new) = (n * STRIP as Position, from, mark, false),
+                Trace::Perhaps => new = false,
+                _ => break,
             }
-            // The text that was lost may have ended within this strip, more than once: the longest counts.
-            let mut at = before;
-            let ends = (1..).zip(strip).filter_map(|(n, token)| {
-                at = extend(at, std::slice::from_ref(token));
-                match self.trace(at) {
-                    Trace::Lost { from, end: true } => Some((n, from)),
-                    _ => None,
-                }
-            });
-            if let Some((n, from)) = ends.last() {
-                return Trail { tokens: trail.tokens + n, from, rest: Rest::New };
+        }
+        // The text that was lost may have ended within the strip after that, more than once: the longest counts.
+        let mut at = before;
+        let ends = (1..).zip(tokens[trail.tokens as usize..].iter().take(STRIP)).filter_map(|(n, token)| {
+            at = extend(at, std::slice::from_ref(token));
+            match self.trace(at) {
+                Trace::Lost { from, end: true } => Some((n, from)),
+                _ => None,
             }
-            if trail.tokens == 0 && whole == Trace::Never {
-                trail.rest = Rest::New;
-            }
-            // Else the next strip went on differently, or ended here, or was never whole: strips do not say which.
-            return trail;
+        });
+        if let Some((n, from)) = ends.last() {
+            return Trail { tokens: trail.tokens + n, from, rest: Rest::New };
+        }
+        // Else the next strip went on differently, or ended here, or was never whole: strips do not say which.
+        if new {
+            trail.rest = Rest::New;
         }
         trail
     }
@@ -197,6 +197,12 @@ impl Known {
     /// Leading tokens that are cached.
     pub fn cached(&self) -> Position {
         self.cached
+    }
+
+    /// Whether a slot or the RAM tier had most of a prompt of `len` tokens once and has lost it: so the conversation was
+    /// here before. A new one can share its beginning with one that is gone, which is less.
+    pub(super) fn lost_most(&self, len: Position) -> bool {
+        2 * self.lost.saturating_sub(self.cached) > len
     }
 
     /// The SSD has the first `cached` tokens of the prompt, `parts` as above, and it had the first `lost` once. `sure`: it

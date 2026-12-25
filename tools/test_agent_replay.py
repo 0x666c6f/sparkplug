@@ -72,7 +72,8 @@ class Fake(BaseHTTPRequestHandler):
         if self.path == "/v1/models":
             self.answer(200, "application/json", json.dumps({"data": [{"id": "toy", "max_model_len": s.a.context}]}).encode())
         else:
-            page = f'# HELP x y\nsparkplug_prefix_cache_lookups_total{{result="miss"}} {s.missed}\nsparkplug_other_total 9\nsparkplug_kv_on_demand_mapped_bytes 4096\n'
+            s.scraped += 1
+            page = f'# HELP x y\nsparkplug_stream_pauses_total{{cause="prompt"}} {s.scraped}\nsparkplug_prefix_cache_lookups_total{{result="miss"}} {s.missed}\nsparkplug_other_total 9\nsparkplug_kv_on_demand_mapped_bytes 4096\n'
             self.answer(200, "text/plain", page.encode())
 
     def do_POST(self):
@@ -102,7 +103,7 @@ def serve(argv):
     for flag in ("--refuse", "--slow", "--short"):
         p.add_argument(flag, type=int, default=-1, help="the length of the prompts this happens to")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
-    server.daemon_threads, server.a, server.missed = True, p.parse_args(argv), 0
+    server.daemon_threads, server.a, server.missed, server.scraped = True, p.parse_args(argv), 0, 0
     server.slots = Slots(server.a.slots, server.a.heeds)
     print(f"listening on 127.0.0.1:{server.server_port}", file=sys.stderr, flush=True)
     server.serve_forever()
@@ -247,7 +248,7 @@ class Runs(Case):
         self.assertIn(replay.NOT_A_SCORE, table)
         self.assertIn(replay.SAYS_NOTHING, table)
         self.assertEqual(table.count("\n| "), 5)
-        self.assertEqual(lines[0]["server"], {'prefix_cache_lookups_total{result="miss"}': lines[0]["server"]['prefix_cache_lookups_total{result="miss"}'], "kv_on_demand_mapped_bytes": 8192})
+        self.assertEqual(lines[0]["server"], {'prefix_cache_lookups_total{result="miss"}': lines[0]["server"]['prefix_cache_lookups_total{result="miss"}'], 'stream_pauses_total{cause="prompt"}': 2, "kv_on_demand_mapped_bytes": 8192})
 
     def test_a_conversation_that_waits_keeps_its_slot_only_where_its_hint_is_heeded(self):
         """Two slots and three conversations: the main one is the one used longest ago."""
@@ -263,6 +264,15 @@ class Runs(Case):
             self.assertLess(max(ends), next(r["sent"] for r in leg["rows"] if r["main"] and r["turn"]), "it has to wait for both")
         self.assertIn("gone after", table)
         self.assertEqual([(x["main"]["kept"], x["main"]["again"], x["losses"]["again"]) for x in self.lines()], [(0, 1, 2), (1, 1, 2)])
+
+    def test_the_server_is_asked_for_its_metrics_while_a_leg_runs_and_the_first_and_last_page_are_kept(self):
+        """A server knows why its streams paused for about a minute: asked only at the end of a leg, it says the last of it."""
+        status, _, err = self.replay("--arm", "a", self.server("a", "--slow", "330", "--hang", "1"), "--clients", 1, "--episodes", 1, "--rounds", 1, "--scrape", 0.1)
+        self.assertEqual(status, 0, err)
+        before, after = (replay.parse_metrics((self.dir / "out" / f"1-1-a.{when}.prom").read_text()) for when in ("before", "after"))
+        asked = after['sparkplug_stream_pauses_total{cause="prompt"}'] - before['sparkplug_stream_pauses_total{cause="prompt"}']
+        self.assertGreaterEqual(asked, 4)
+        self.assertEqual(self.lines()[0]["server"]['stream_pauses_total{cause="prompt"}'], asked)
 
     def test_a_failed_call_ends_its_conversation_and_is_in_the_exit_status(self):
         for flag, label in (("--refuse", "http_429"), ("--short", "wrong_length")):
@@ -310,7 +320,7 @@ class Runs(Case):
 
     def test_options_that_make_no_sense(self):
         arm = ["--arm", "a", "x"]
-        for args in ([], [*arm, "--hint", "b", "{}"], [*arm, "--hint", "a", "7"], [*arm, *arm], [*arm, "--clients", "0"], [*arm, "--rate", "0"], [*arm, "--clients", "x"]):
+        for args in ([], [*arm, "--hint", "b", "{}"], [*arm, "--hint", "a", "7"], [*arm, *arm], [*arm, "--clients", "0"], [*arm, "--rate", "0"], [*arm, "--scrape", "0"], [*arm, "--clients", "x"]):
             with self.subTest(args):
                 self.assertEqual(self.replay(*args)[0], 2)
         (self.dir / "full").mkdir()
@@ -354,6 +364,9 @@ class Figures(unittest.TestCase):
         before = replay.parse_metrics(page)
         after = before | {'sparkplug_prefix_cache_lookups_total{result="miss"}': 5.0, "sparkplug_requests_total": 9.0}
         self.assertEqual(replay.said(before, after), {'prefix_cache_lookups_total{result="miss"}': 2.0})
+        why = {'prefix_cache_read_tokens_total{reason="evicted_slot"}': 64.0, 'prefix_cache_losses_total{reason="evicted_slot"}': 1.0}
+        why |= {'stream_pauses_total{cause="prompt"}': 3.0, 'stream_pause_lost_seconds_total{cause="prompt"}': 1.5, "stream_pause_spans_missed_total": 7.0}
+        self.assertEqual(replay.said({}, {f"sparkplug_{name}": value for name, value in why.items()}), why)
 
     def test_a_stream_is_held_to_its_budget(self):
         usage = {"prompt_tokens": 7, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 3}}

@@ -19,6 +19,14 @@
 //!
 //! Within a rank, the hint that expires first goes first, and of two alike, the one used longer ago.
 //!
+//! **What it does not take from others.** A sub-agent with work of its own comes back too, and sooner than the
+//! conversation that waits for it. With too few slots for everybody, the hints would have such agents evict each other
+//! at every call. So a conversation that came back and found its state gone goes after those of the third rank, with a
+//! hint or without, until its last request ended a minute ago; the least recently used of them goes first. The
+//! conversation that waits gives way to it, as it does without a hint. Sub-agents that come and go and miss nothing
+//! change nothing. And of the checkpoints, which are fewer than the slots could fill, a hint keeps those its
+//! conversation goes on from; the rest of them go as if there were no hint.
+//!
 //! **Its bounds.** A hint lives for its `ttl` after the request that gave it has ended, and no longer
 //! than [`RetentionLimits::max_ttl`]; a priority without a `ttl` lives for
 //! [`RetentionLimits::default_ttl`]. Once it has run out the state is like any other. And no group of
@@ -174,6 +182,14 @@ pub(super) const PLAIN: Standing = (1, Duration::ZERO);
 /// than this.
 pub(super) const NOTHING_TO_LOSE: Standing = (0, Duration::ZERO);
 
+/// How long after its last request a conversation counts as at work: longer than most tools take that an agent calls,
+/// and shorter than the wait for a sub-agent.
+pub(super) const AT_WORK_FOR: Duration = Duration::from_secs(60);
+
+/// The standing of a conversation at work that has lost a slot already, beside those with hints: only a high priority goes
+/// after it.
+pub(super) const AT_WORK: Standing = (3, Duration::ZERO);
+
 impl Kept {
     /// Its request has ended at `now`: the lifetime begins.
     pub fn ended(&mut self, now: Duration) {
@@ -197,7 +213,7 @@ impl Kept {
         let rank = match self.priority {
             CachePriority::Low => 0,
             CachePriority::Normal => 2,
-            CachePriority::High => 3,
+            CachePriority::High => 4,
         };
         (rank, self.until)
     }
@@ -271,8 +287,9 @@ mod tests {
         };
         let (low, normal, high) = (grant(CachePriority::Low, 60), grant(CachePriority::Normal, 60), grant(CachePriority::High, 30));
         let at = |now: u64| [low, normal, high].map(|kept| kept.standing(s(now)));
-        assert_eq!(at(100), [(0, s(160)), (2, s(160)), (3, s(130))]);
+        assert_eq!(at(100), [(0, s(160)), (2, s(160)), (4, s(130))]);
         assert!(at(100)[0] < PLAIN && PLAIN < at(100)[1] && at(100)[1] < at(100)[2]);
+        assert!(at(100)[1] < AT_WORK && AT_WORK < at(100)[2]);
         assert_eq!(at(129), at(100));
         assert_eq!(at(130), [(0, s(160)), (2, s(160)), PLAIN], "run out: like any other");
         assert_eq!(at(160), [PLAIN; 3]);

@@ -51,6 +51,31 @@ fn the_place_is_the_last_that_had_it() {
     assert_eq!(trail(0), Trail { tokens: 0, from: Place::Slot, rest: Rest::Perhaps });
 }
 
+/// The fingerprint of a strip is that of all before it too. So one whose entry went to another text hides only itself, and
+/// not that a long conversation was here before.
+#[test]
+fn a_strip_that_is_forgotten_hides_none_that_come_after_it() {
+    let mut lost = LostPrefixes::default();
+    let t = text(0, 10 * STRIP + 20);
+    lose(&mut lost, &t, Place::Slot);
+    let forget = |lost: &mut LostPrefixes, strip: usize| {
+        let (i, tag) = lost.entry(extend(lost.root(), &t[..strip * STRIP]));
+        lost.table[i] = tag ^ !FLAGS | CROWDED | Place::Ram as u32;
+    };
+    for strip in [1, 4, 5] {
+        forget(&mut lost, strip);
+    }
+    let trail = |lost: &LostPrefixes, prompt: &[TokenId]| lost.follow(lost.root(), prompt);
+    assert_eq!(trail(&lost, &t), Trail { tokens: 660, from: Place::Slot, rest: Rest::New });
+    assert_eq!(trail(&lost, &t[..320]), Trail { tokens: 192, from: Place::Slot, rest: Rest::Perhaps });
+    assert_eq!(trail(&lost, &t[..70]), Trail { tokens: 0, from: Place::Slot, rest: Rest::Perhaps });
+    let next = [t.clone(), text(9_000, 600)].concat();
+    assert!(Known::new(0, false, trail(&lost, &next)).lost_most(1_260));
+    // Without the last whole strip nothing leads to where the text ended.
+    forget(&mut lost, 10);
+    assert_eq!(trail(&lost, &t), Trail { tokens: 576, from: Place::Slot, rest: Rest::Perhaps });
+}
+
 /// 1,000 tokens are cached, and the last restore point before their end is at 960.
 #[test]
 fn a_prompt_is_split_at_its_restore_point_and_where_it_leaves_what_is_cached() {

@@ -29,6 +29,9 @@ repeats the whole of the last one, and Sparkplug tells by that whether a convers
 letter TraceBench's ids, each turn counts as a new conversation and takes another slot. `carried`, the default, lets the next
 prompt repeat them. Lengths and shared blocks of 64 are the same either way.
 
+While a leg runs, `/metrics` is asked for every `--scrape` seconds, since a server only remembers for about a minute why its
+streams paused. The page before a leg and the one after it are kept beside its log, as `NAME.before.prom` and `.after.prom`.
+
 `--dry-run` says what would be sent and starts nothing. Exit status: 0 if every leg ran, no call failed and
 there was something to compare, 1 if not, 2 if the options or the data are wrong.
 """
@@ -335,8 +338,11 @@ class Server:
         except (ValueError, LookupError, TypeError) as e:
             raise Stop("the server does not say on /v1/models which model it has and how long a prompt can be") from e
 
-    def metrics(self) -> dict[str, float]:
-        return parse_metrics((self.get("/metrics") or b"").decode("utf-8", "replace"))
+    def pages(self, every: float, over: threading.Event) -> None:
+        """Asks for /metrics again and again, until it is `over`. A server works out the pauses of its streams from its last
+        steps when it is asked, and forgets those steps after about a minute."""
+        while not over.wait(every):
+            self.get("/metrics")
 
     def end(self) -> None:
         """SIGTERM, and SIGKILL for one that does not heed it."""
@@ -363,8 +369,12 @@ def parse_metrics(page: str) -> dict[str, float]:
 
 
 def said(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
-    """What the server's own counters say about the cache and about memory: how much they grew."""
-    about = re.compile(r"sparkplug_(prefix_cache_lookups_total|(ram_tier|ssd_prefix_cache)_\w+_total|kv_out_of_memory_total|memory_refused_total)")
+    """What the server's own counters say about the cache, about memory and about pauses: how much they grew. An older server
+    has fewer of them."""
+    about = re.compile(
+        r"sparkplug_(prefix_cache_(lookups|read_tokens|losses)_total|(ram_tier|ssd_prefix_cache)_\w+_total|kv_out_of_memory_total|memory_refused_total"
+        r"|stream_pauses_total|stream_pause_lost_seconds_total|stream_pause_spans_missed_total)"
+    )
     grown = {name.removeprefix("sparkplug_"): value - before.get(name, 0) for name, value in after.items() if about.match(name)}
     grown |= {name.removeprefix("sparkplug_"): value for name, value in after.items() if name.startswith("sparkplug_kv_on_demand_")}
     return {name: value for name, value in grown.items() if value}
@@ -577,7 +587,7 @@ def table(meta: dict, lines: list[dict]) -> str:
         "back\": calls of main conversations after their first. \"A possible\": what a prompt shares with the one before it in its conversation, in whole",
         "blocks of 64; a server can read more, where conversations share a beginning. \"In part\": less than that was found, as after the loss of a slot whose",
         "beginning another conversation has too. Nearest rank; with fewer than 100 calls the p99 is the slowest.", "",
-        "Why beginnings were gone: the server does not say. What a client can see, and what the server counted:", "",
+        "Why beginnings were gone: what a client can see, and what the server counted. An older server does not say why it read a", "token, nor why a stream paused.", "",
     ]
     for x in lines:
         lost, counted = x["losses"], ", ".join(f"{name} {value:g}" for name, value in sorted(x["server"].items())) or "nothing on /metrics"
@@ -605,9 +615,17 @@ def play(a: argparse.Namespace, jobs: list, arm: str, clients: int, turn: int) -
         warm = post(server.address, json.dumps(first).encode(), 8, 8, a.timeout, math.inf)
         if warm["status"] not in ("ok", "no_text"):
             raise Stop(f"the server of `{arm}` does not answer a prompt of token ids as it should: {warm['status']}")
-        leg, before = Leg(a, jobs, clients, server.address, model, a.arms[arm]["hint"]), server.metrics()
-        leg.run()
-        after = server.metrics()
+        leg, before, over = Leg(a, jobs, clients, server.address, model, a.arms[arm]["hint"]), server.get("/metrics") or b"", threading.Event()
+        scraper = threading.Thread(target=server.pages, args=(a.scrape, over), daemon=True)
+        scraper.start()
+        try:
+            leg.run()
+        finally:
+            over.set()
+            scraper.join(30)
+        after = server.get("/metrics") or b""
+        for when, page in (("before", before), ("after", after)):
+            (a.out / f"{name}.{when}.prom").write_bytes(page)
         if server.process.poll() is not None:
             raise Stop(f"the server of `{arm}` ended by itself, see {a.out / name}.log")
     finally:
@@ -615,7 +633,7 @@ def play(a: argparse.Namespace, jobs: list, arm: str, clients: int, turn: int) -
     between(leg.rows)
     for row in leg.rows:
         row["sent"], row["end"] = row["sent"] - leg.origin, row["end"] - leg.origin
-    return {"arm": arm, "clients": clients, "round": turn, "start_s": server.start_s, "server": said(before, after), "played": leg.played, "rows": leg.rows}
+    return {"arm": arm, "clients": clients, "round": turn, "start_s": server.start_s, "server": said(*(parse_metrics(page.decode("utf-8", "replace")) for page in (before, after))), "played": leg.played, "rows": leg.rows}
 
 
 def plan(jobs: list, clients: int) -> str:
@@ -646,6 +664,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--max-gap", type=float, default=math.inf, metavar="SECONDS", help="the longest pause; longer ones are cut to it")
     p.add_argument("--timeout", type=float, default=900, help="seconds a call may take (default %(default)s)")
     p.add_argument("--drain", type=float, default=60, help="seconds the last calls of a leg have to end in; then they are cut (default %(default)s)")
+    p.add_argument("--scrape", type=float, default=15, metavar="SECONDS", help="how often a leg asks for /metrics, for the pauses of its streams (default %(default)s)")
     p.add_argument("--start-timeout", type=float, default=600, help="seconds a server has to start in (default %(default)s)")
     p.add_argument("--budget", type=float, default=math.inf, metavar="SECONDS", help="no round begins that may not end in this time")
     p.add_argument("--cache", type=Path, default=Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "sparkplug-agent-replay", help="where the downloaded sessions are kept")
@@ -660,8 +679,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         p.error(f"--hint for {e}, which is no --arm")
     except (ValueError, TypeError):
         p.error("--clients takes numbers with commas, and --hint a JSON object")
-    if min(a.levels) < 1 or min(a.rounds, a.seconds, a.rate, a.timeout, a.start_timeout) <= 0 or min(a.drain, a.max_gap, a.episodes) < 0:
-        p.error("numbers of clients, --rounds, --seconds, --rate and the timeouts have to be above 0")
+    if min(a.levels) < 1 or min(a.rounds, a.seconds, a.rate, a.timeout, a.start_timeout, a.scrape) <= 0 or min(a.drain, a.max_gap, a.episodes) < 0:
+        p.error("numbers of clients, --rounds, --seconds, --rate, --scrape and the timeouts have to be above 0")
     if len(a.arms) != len(a.arm):
         p.error("two arms have the same name")
     if not a.dry_run and not (a.arms and a.out):

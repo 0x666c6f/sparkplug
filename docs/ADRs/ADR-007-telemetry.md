@@ -117,7 +117,8 @@ speculative or lossy ones.
     and one entry of a table per strip that leaves it. The tables have a fixed size, 4 MB each, and are made with the pool. The
     drive's is in the memory plan of `serve`, with the buffers of the SSD cache. With an SSD prefix cache, a request that
     has 64 tokens or more that are not in RAM walks the drive's index once more.
-  - *What it cannot know.* The table forgets: an entry that another fingerprint has overwritten answers "perhaps", and
+  - *What it cannot know.* The table forgets: an entry that another fingerprint has overwritten answers "perhaps". A
+    later strip that is still noted answers for it, since its fingerprint is that of all before it too; without one
     the tokens are `unknown`. So is what follows a lost strip, because the strip that came next is not noted with it. After a
     restart nothing is known of what was lost before.
   - *A place, not a policy.* Retention hints decide which slot or restore point goes first, and nothing else about it. So a
