@@ -553,3 +553,48 @@ async fn a_listed_prompt_there_is_no_memory_for_is_told_to_come_back() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_later_prompt_that_cannot_fit_is_refused_once() {
+    let path = "/v1/completions";
+    for stream in [false, true] {
+        for first in [false, true] {
+            let options = EngineOptions { slots: 1, max_concurrency: 1, ..Default::default() };
+            let (rig, _) = short_of_memory(options, 1200 * MIB);
+            let mut prompts = [vec![300], vec![301; 200]];
+            if first {
+                prompts.reverse();
+            }
+            let request = body(json!({"prompt": prompts, "max_tokens": 1, "stream": stream}));
+            let response = tokio::time::timeout(Duration::from_secs(1), call(&rig.app, to(path, &request))).await;
+            let memory = rig.state.guard().memory().unwrap();
+            let (status, headers, text) = response.unwrap_or_else(|_| panic!("still waiting after {} refusals", memory.refused()));
+            if stream && !first {
+                assert_eq!(status, StatusCode::OK);
+                let events = sse_events(&text);
+                assert!(matches!(events.last(), Some(SseEvent::Data(v)) if error_code(v) == "memory_full"));
+                assert_eq!(events.iter().filter(|e| matches!(e, SseEvent::Data(v) if v.get("error").is_some())).count(), 1);
+                assert!(!events.contains(&SseEvent::Done));
+            } else {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert!(headers.iter().any(|(k, v)| k == "retry-after" && v == "5"));
+                assert_eq!(error_code(&serde_json::from_str(&text).unwrap()), "memory_full");
+            }
+            assert_eq!((memory.refused(), memory.promised()), (1, 0));
+            assert_eq!(rig.state.metrics().outcome(Outcome::Rejected), 1);
+            let stats = rig.engine.stats();
+            assert_eq!((stats.active, stats.queued), (0, 0));
+            rig.answer(path, &body(json!({"prompt": [300], "max_tokens": 1}))).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sibling_can_make_room_for_a_later_prompt() {
+    let (rig, _) = short_of_memory(EngineOptions::default(), 1200 * MIB);
+    let request = body(json!({"prompt": [vec![300; 150], vec![301; 150]], "max_tokens": 1}));
+    let v = rig.answer("/v1/completions", &request).await;
+    assert_eq!(v["choices"].as_array().unwrap().len(), 2);
+    let memory = rig.state.guard().memory().unwrap();
+    assert_eq!((memory.refused(), memory.promised()), (0, 0));
+}
