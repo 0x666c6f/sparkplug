@@ -51,6 +51,24 @@ On Messages, Claude Code can request a thinking token count through `anthropic-b
 needs in the same comma-separated list because an explicit header replaces the list Pi would send. Pi reads the
 count as `usage.reasoning`. It is already part of the output total.
 
+## Pi on Messages
+
+If a Pi profile uses `anthropic-messages` with `supportsMidConvoEffort`, Pi can send `low` at the top of
+the request and put the selected level in the conversation. To use that level with NemoChonk-Nano, add
+these entries to the model in `models.json`, keeping any other settings.
+
+```json
+{
+  "compat": {"forceAdaptiveThinking": true, "supportsMidConvoEffort": true},
+  "headers": {"x-sparkplug-turn-effort": "true"}
+}
+```
+
+Pi supplies the beta. If the profile sets `anthropic-beta` itself, include
+`mid-conversation-output-config-2026-07-01` in that list. A change after only a tool result waits for fresh
+user input. The option is off by default. It can change the answer and how much of the prompt the cache
+can reuse ([API_AND_CLI.md](API_AND_CLI.md) §6.14).
+
 ## Codex CLI
 
 `~/.codex/config.toml`, or `config.toml` in the directory that `CODEX_HOME` names:

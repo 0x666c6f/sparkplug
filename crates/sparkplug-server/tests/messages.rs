@@ -830,6 +830,81 @@ async fn thinking_is_an_effort_and_none_unless_it_is_asked_for() {
     }
 }
 
+#[tokio::test]
+async fn per_turn_effort_starts_with_new_user_input() {
+    // The usual tiny tokenizer lacks the model settings tokens.
+    const NAMES: &[&str] =
+        &["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[TOOL_CALLS]", "[ARGS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"];
+    let tok = ByteTokenizer { n_special: NAMES.len() as u32, specials: NAMES.iter().map(|name| name.to_string()).collect() };
+    let (engine, _, gate) = engine(EngineOptions::default());
+    let rig = with_script(server_config(), engine, tok, gate, NAMES);
+    let opt = ("x-sparkplug-turn-effort", "true");
+    let beta = ("anthropic-beta", "other, mid-conversation-output-config-2026-07-01");
+    let both = &[VERSION, opt, beta][..];
+    let both_with_count = &[VERSION, opt, beta, ("anthropic-beta", "thinking-token-count-2026-05-13")][..];
+    let level = |effort: &str| json!({"role": "system", "content": [], "output_config": {"effort": effort}});
+    let question = json!({"role": "user", "content": "Read the note."});
+    let read = json!({"role": "assistant", "content": [{"type": "tool_use", "name": "read", "input": {}, "id": "a"}]});
+    let result = json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "OK"}]});
+    let done = json!({"role": "assistant", "content": "Done."});
+    let fresh = json!([question, level("high")]);
+    let tools = json!([question, level("high"), read, result, level("max")]);
+    let mut again = tools.clone();
+    again.as_array_mut().unwrap().extend([done.clone(), question.clone()]);
+    let mut mixed = tools.clone();
+    mixed[3]["content"].as_array_mut().unwrap().push(json!({"type": "text", "text": "Explain it."}));
+
+    for (messages, headers, expected) in [
+        (fresh.clone(), &[VERSION, beta][..], "low"),
+        (fresh.clone(), &[VERSION, opt][..], "low"),
+        (fresh.clone(), &[VERSION, opt, opt, beta][..], "low"),
+        (fresh.clone(), both_with_count, "high"),
+        (fresh, both, "high"),
+        (tools, both, "high"),
+        (again, both, "max"),
+        (mixed, both, "max"),
+        (json!([question, done, level("high"), question]), both, "high"),
+        (json!([question, done, level("high")]), both, "low"),
+    ] {
+        let fields = json!({"messages": messages, "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}});
+        let mut control = fields.clone();
+        control["output_config"]["effort"] = json!(expected);
+        control["messages"].as_array_mut().unwrap().retain(|m| m["role"] != "system");
+        answer(&rig, control).await;
+        let want = rig.source.last().prompt;
+        assert!(rig.show(&want).contains(&format!(r#""reasoning_effort": "{expected}""#)));
+        let (status, _, text) = call(&rig.app, sent(PATH, headers, &message(fields.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(rig.source.last().prompt, want, "{fields}");
+        if headers == both_with_count {
+            let reply: Value = serde_json::from_str(&text).unwrap();
+            assert!(reply["usage"]["output_tokens_details"]["thinking_tokens"].is_u64(), "{text}");
+        }
+        let (status, _, text) = call(&rig.app, sent(COUNT, headers, &body(fields))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"input_tokens": want.len()}));
+    }
+
+    let disabled = message(json!({"messages": [question, level("high")], "thinking": {"type": "disabled"}}));
+    let (status, _, text) = call(&rig.app, sent(PATH, both, &disabled)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!rig.show(&rig.source.last().prompt).contains("[MODEL_SETTINGS]"));
+
+    for marker in [
+        level("unknown"),
+        with(&level("high"), json!({"content": "also text"})),
+        with(&level("high"), json!({"output_config": {"effort": "high", "format": {}}})),
+        with(&question, json!({"output_config": {"effort": "high"}})),
+    ] {
+        let request = message(json!({"messages": [question, marker], "thinking": {"type": "adaptive"}}));
+        for path in [PATH, COUNT] {
+            let (status, _, text) = call(&rig.app, sent(path, both, &request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            assert!(text.contains("messages[1].output_config"), "{text}");
+        }
+    }
+}
+
 /// What each model is told of it, in the prompts of the real formats: the nearest effort that it knows.
 #[tokio::test]
 async fn every_chat_format_is_told_an_effort_that_it_knows() {

@@ -1504,6 +1504,7 @@ the key comes as `x-api-key: KEY` or as `Authorization: Bearer KEY`, on these tw
 The server reads comma-separated names and repeated headers. It ignores other beta names. The count is part of
 `output_tokens` and includes the thinking delimiters the model generated. It appears only on the whole answer or
 the final `message_delta` of a stream, including when the count is zero.
+The optional headers below select per-turn effort.
 
 | Field | Notes |
 |---|---|
@@ -1522,6 +1523,21 @@ the final `message_delta` of a stream, including when the count is zero.
 | `metadata` | `user_id` must be a string: the group whose requests share one allowance in the cache, as `prompt_cache_key` in §6.1 |
 | `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |
 | `seed`, `min_p`, `x_cache`, `x_cache_ttl_s`, `x_cache_priority`, `prompt_cache_key`, `x_mtp_k`, `ignore_eos`, `logit_bias`, the penalties | Sparkplug's own, as in §6.1. A lifetime or key said here wins over `cache_control` and `metadata.user_id`; `x_cache_ttl_s: 0` takes a mark back |
+
+**Per-turn effort for NemoChonk-Nano.** This can change the answer and is off by default. On both paths, send a single
+`x-sparkplug-turn-effort: true` and include `mid-conversation-output-config-2026-07-01` in `anthropic-beta`
+with `"thinking": {"type": "adaptive"}`. Only then does a message like this change the effort.
+
+```json
+{"role": "system", "content": [], "output_config": {"effort": "high"}}
+```
+
+Use the same levels as at the top of the request. The marker must come after the first message and have an empty
+content array and only `effort` in `output_config`. A change directly after fresh user input applies to the reply
+to that input. Otherwise it waits for the next fresh user input. A user message containing only tool results continues
+the previous turn. Until a change takes effect the top-level setting applies. The last active change wins.
+The server writes the selected effort once at the front of the prompt. Changing it can reduce prefix cache reuse.
+Thinking signatures and `block_binding` are not checked.
 
 **Refused with 400, by type and place** (`` `messages[0].content[1]` is of type "image": … ``), never left out: `image`
 without `--vision`, in `system` and in a `tool_result`,

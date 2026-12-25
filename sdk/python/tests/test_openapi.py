@@ -73,10 +73,13 @@ class Asker:
         self.server = server
         self.met = set() if met is None else met
 
-    def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None, *, beta: Optional[str] = None) -> Reply:
+    def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None, *, beta: Optional[str] = None, per_turn: bool = False) -> Reply:
         """The reply to a request. An `AssertionError` if the file does not describe it."""
         connection = http.client.HTTPConnection(urlsplit(self.server.url).netloc, timeout=60)
         headers = {"Content-Type": "application/json", "Anthropic-Version": "2023-06-01", **({"Authorization": f"Bearer {key}"} if key else {})}
+        if per_turn:
+            beta = ", ".join(filter(None, (beta, "mid-conversation-output-config-2026-07-01")))
+            headers["X-Sparkplug-Turn-Effort"] = "true"
         if beta is not None:
             headers["Anthropic-Beta"] = beta
         data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
@@ -336,11 +339,19 @@ class Requests(unittest.TestCase):
         for name, member in fields(body_of(path)).items() if path != "/tokenize" else self.of_tokenize():
             for value in variations(member):
                 body = {**REQUESTS[path], **NEEDS.get((path, name), {}), name: value}
-                bodies[json.dumps(body)] = name, body
+                # Exercise a system message's output_config where the server reads it.
+                per_turn = False
+                if path in (MESSAGES, COUNT) and name == "messages" and isinstance(value, list):
+                    for message in value:
+                        if isinstance(message, dict) and "output_config" in message:
+                            message["content"] = []
+                            body["thinking"] = {"type": "adaptive"}
+                            per_turn = True
+                bodies[json.dumps(body)] = name, body, per_turn
         with Server(tiny_fixture(), "--queue-capacity", "1000") as server, ThreadPoolExecutor(8) as pool:
             it = Asker(server)
-            replies = pool.map(lambda entry: it.send("POST", path, entry[1]), bodies.values())
-            for (name, body), reply in zip(bodies.values(), replies):
+            replies = pool.map(lambda entry: it.send("POST", path, entry[1], per_turn=entry[2]), bodies.values())
+            for (name, body, _), reply in zip(bodies.values(), replies):
                 wrong = SCHEMAS.check(body, body_of(path)).errors
                 if wrong and name in NOT_LOOKED_AT[path] and reply.status == 200:
                     continue
@@ -566,7 +577,7 @@ class Replies(unittest.TestCase):
             weather.ask(COUNT, body)
         for stream in (False, True):
             body = {**QUESTION_BLOCKS, "model": MODEL, "max_tokens": 64, "stream": stream}
-            reply = weather.send("POST", MESSAGES, body, beta="thinking-token-count-2026-05-13")
+            reply = weather.send("POST", MESSAGES, body, beta="thinking-token-count-2026-05-13", per_turn=True)
             usage = (json.loads(reply.events[-2][1]) if stream else reply.json)["usage"]
             self.assertGreater(usage["output_tokens_details"]["thinking_tokens"], 0)
         weather.send("GET", "/v1/models")
