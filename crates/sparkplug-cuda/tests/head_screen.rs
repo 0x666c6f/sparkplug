@@ -401,3 +401,39 @@ fn time_the_screen_of_a_step() {
         eprintln!("{rows:>2} rows: median {:7.1} µs, best {:7.1}, {:5.1} GB/s", times[4], times[0], (v * d) as f64 * 0.3125 / times[4] / 1e3);
     }
 }
+
+#[test]
+fn full_head_argmax_respects_the_byte_stride() {
+    let c = Case { full: true, ..Case::new(512, 512, 2, 64, 2.0, 41) };
+    let h = host(&c);
+    let mut device = CudaBackend::new().unwrap();
+    let mut a = place(&mut device, &h, &c);
+    a.ops = SPK_HEAD_FULL | SPK_HEAD_ARGMAX;
+    let logits = full_head(&mut device, &a);
+    for stride in [0, 4, 16] {
+        let mut expected = [UNTOUCHED; 32];
+        a.argmax_out = put(&mut device, &expected);
+        a.argmax_stride = stride;
+        device.launch(&KernelCall::HeadScreen(&a)).unwrap();
+        for (r, row) in logits.chunks_exact(c.v).enumerate() {
+            let best = (0..row.len()).reduce(|i, j| if row[i] >= row[j] { i } else { j }).unwrap();
+            let at = r * stride.max(4) as usize;
+            expected[at..at + 4].copy_from_slice(&(best as u32).to_le_bytes());
+        }
+        assert_eq!(read(&mut device, a.argmax_out, expected.len()), expected, "stride {stride}");
+    }
+}
+
+#[test]
+fn full_head_argmax_shadow_checks_each_padded_row() {
+    let c = Case { full: true, ..Case::new(512, 512, 2, 64, 2.0, 41) };
+    let (mut b, report) = sparkplug_cuda::shadow::ShadowBackend::new().unwrap();
+    let mut a = place(&mut b, &host(&c), &c);
+    a.ops = SPK_HEAD_FULL | SPK_HEAD_ARGMAX;
+    a.argmax_stride = 16;
+    a.argmax_out = put(&mut b, &[UNTOUCHED; 32]);
+    b.launch(&KernelCall::HeadScreen(&a)).unwrap();
+    let stats = report.snapshot();
+    assert_eq!(stats.failed, 0, "{:?}", stats.failures);
+    assert_eq!(stats.families["K13"].outputs["argmax"].compared, 2);
+}
