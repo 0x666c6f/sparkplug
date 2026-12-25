@@ -233,6 +233,11 @@ impl Turn {
         self.parser.reasoning_tokens()
     }
 
+    /// Whether the answer ends in a thought that the model has closed.
+    pub fn ends_in_a_closed_thought(&self) -> bool {
+        matches!(self.items.last(), Some(Item::Reasoning(_))) && self.parser.thought_closed()
+    }
+
     /// Everything of the answer that is content, in one text.
     pub fn content(&self) -> String {
         self.items.iter().map(|item| if let Item::Content(t) = item { t.as_str() } else { "" }).collect()

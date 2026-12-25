@@ -294,3 +294,43 @@ fn the_size_of_a_picture_and_the_memory_go_by_the_flag() {
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert_eq!(answer["usage"]["prompt_tokens_details"]["image_tokens"], 2, "{answer}");
 }
+
+#[test]
+fn doctor_checks_the_encoder_when_vision_is_requested() {
+    let m = made();
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, _) = write_checkpoint(dir.path(), 7).unwrap();
+    let params = paths.checkpoint.join("params.json");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&params).unwrap()).unwrap();
+    model["vision_encoder"]["image_token_id"] = json!(11);
+    std::fs::write(params, model.to_string()).unwrap();
+    let wrong = dir.path().join("wrong.splug");
+    let o = run(&["convert", "--from-safetensors", s(&paths.checkpoint), "--vision", "--threads", "2", "-o", s(&wrong)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+
+    for (file, want, hint) in [(&m.plain, 3, "--vision-from"), (&wrong, 3, "[IMG]"), (&m.whole, 0, ""), (&m.added, 0, "")] {
+        let args = ["doctor", s(file), "--backend", "reference", "--checkpoint-budget", "1MiB", "--port", "0", "--json"];
+        for via_env in [false, true] {
+            let mut cmd = bin();
+            cmd.args(args);
+            if via_env {
+                cmd.env("SPARKPLUG_VISION", "1");
+            } else {
+                cmd.arg("--vision");
+            }
+            let o = cmd.output().unwrap();
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(code(&o), want, "{v}");
+            if want != 0 {
+                let first = v["checks"].as_array().unwrap().iter().find(|c| c["status"] == "fail").unwrap();
+                assert_eq!(first["check"], "artifact");
+                assert!(first["detail"].as_str().unwrap().contains(hint) && !first["advice"].as_str().unwrap().contains("damaged"), "{v}");
+            }
+        }
+        let off = bin().args(args).env("SPARKPLUG_VISION", "0").output().unwrap();
+        assert_eq!(code(&off), 0, "{}", stdout(&off));
+    }
+    let (status, log) = Server::try_start_on(&wrong, &["--vision"]).err().expect("no server");
+    assert_eq!(status, Some(3), "{log}");
+    assert!(log.contains("[IMG]"), "{log}");
+}

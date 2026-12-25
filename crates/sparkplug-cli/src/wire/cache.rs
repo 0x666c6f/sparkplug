@@ -34,12 +34,14 @@ pub struct Opening {
 /// Starts to open the SSD prefix cache that `--ssd-cache` asks for, for the slots of the model in
 /// `store` on a device of these `caps`. `None` without the flag, and for a model without GDP state,
 /// which the SSD prefix cache does not know how to resume.
-pub fn open_ssd(e: &EngineArgs, store: &MmapStore, caps: &DeviceCaps, router: &RouterConfig) -> Result<Option<Opening>> {
+pub fn open_ssd(e: &EngineArgs, store: &MmapStore, caps: &DeviceCaps, router: &RouterConfig, geometry: StateGeometry) -> Result<Option<Opening>> {
     let Some((dir, cfg)) = e.ssd_cache.config() else { return Ok(None) };
-    let geometry = sparkplug_models::model_from_store(store, router)?.state_geometry();
     if geometry.recurrent_bytes == 0 {
         tracing::warn!("--ssd-cache: not used, this architecture has no GDP state");
         return Ok(None);
+    }
+    if let Some((_, why)) = short_ssd_budget(&geometry, cfg.budget_bytes) {
+        return Err(Fail::usage(why));
     }
     let art = store.artifact();
     let (uuid, arch, recipe, caps, router) = (art.header.uuid, art.arch(), art.recipe(), caps.clone(), router.clone());
@@ -49,6 +51,7 @@ pub fn open_ssd(e: &EngineArgs, store: &MmapStore, caps: &DeviceCaps, router: &R
         let build = this_build()?;
         SsdPrefixCache::open(&at, &namespace(uuid, arch, recipe, &geometry, &caps, &build, &router, fp8)?, config)
     };
+    tracing::debug!("starting SSD prefix cache worker");
     let thread = std::thread::Builder::new()
         .name("sparkplug-ssd-open".into())
         .spawn(open)
@@ -118,6 +121,18 @@ pub fn least_ram_tier(geometry: &StateGeometry) -> u64 {
 pub fn least_ssd_budget(geometry: &StateGeometry) -> u64 {
     let layout = ssd_layout(geometry);
     layout.stored_bytes(Kind::Kv) + layout.stored_bytes(Kind::Checkpoint)
+}
+
+/// The minimum and the diagnostic for a budget that cannot work. Zero disables the RAM tier.
+pub fn short_ram_tier(geometry: &StateGeometry, bytes: u64) -> Option<(u64, String)> {
+    let least = least_ram_tier(geometry);
+    (1..least).contains(&bytes).then(|| (least, format!("--ram-tier: {bytes} bytes cannot hold one restore point (at least {least} bytes)")))
+}
+
+/// Called only for an SSD cache the model can use.
+pub fn short_ssd_budget(geometry: &StateGeometry, bytes: u64) -> Option<(u64, String)> {
+    let least = least_ssd_budget(geometry);
+    (bytes < least).then(|| (least, format!("--ssd-cache-budget: {bytes} bytes cannot hold one restore point (at least {least} bytes)")))
 }
 
 /// The host memory of the buffers that `--ssd-cache` takes for slots of this `geometry`: 0 without the flag, and where

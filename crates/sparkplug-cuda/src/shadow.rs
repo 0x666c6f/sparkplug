@@ -21,6 +21,7 @@ use sparkplug_core::error::BackendError;
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f16_slice_to_f32, f32_slice, sigmoid};
 use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::sampled_drafts::{Records, DRAFTS, DRAFT_BYTES, GEN_BYTES, HEADER_BYTES, KEEP};
 use sparkplug_core::weights::HostRegion;
 
 use crate::CudaBackend;
@@ -151,12 +152,20 @@ pub struct ShadowBackend {
     pub every: u64,
 }
 
+fn draft_logits(a: &SpkHeadArgs, first: u64, count: u64, check: Check) -> impl Iterator<Item = Out> {
+    let v = a.head.n as u64;
+    let pitch = (v + SPK_M2_SCREEN_BLOCKS as u64) * 4;
+    let base = a.approx;
+    (first..first + count).map(move |r| Out { label: "approx", dev: base + r * pitch, bytes: v * 4, check })
+}
+
 fn norm_stats(got: &[f32], want: &[f32]) -> (f64, f64, f64) {
     let (mut d2, mut w2, mut g2, mut dot, mut max_abs) = (0f64, 0f64, 0f64, 0f64, 0f64);
     for (&g, &w) in got.iter().zip(want) {
         let (g, w) = (g as f64, w as f64);
-        if g.is_nan() || w.is_nan() {
-            if g.is_nan() != w.is_nan() {
+        // Matching sentinels contribute nothing to a norm. Keep judging the finite lanes.
+        if !g.is_finite() || !w.is_finite() {
+            if g != w && !(g.is_nan() && w.is_nan()) {
                 return (f64::INFINITY, 0.0, f64::INFINITY);
             }
             continue;
@@ -392,20 +401,43 @@ impl ShadowBackend {
                         o.push(Out { label: "logits", dev: a.logits + first * v * 4, bytes: count * v * 4, check: Check::F32 { rel: 2e-3, cos: 0.99999 } });
                     }
                     if a.ops & SPK_HEAD_ARGMAX != 0 {
-                        o.push(Out { label: "argmax", dev: a.argmax_out + first * 4, bytes: count * 4, check: Check::Exact });
+                        for r in first..first + count {
+                            o.push(Out { label: "argmax", dev: a.argmax_out + r * stride_or_4(a.argmax_stride), bytes: 4, check: Check::Exact });
+                        }
                     }
                 } else if a.reserved == SPK_M2_HEAD_DRAFT && a.ops & SPK_HEAD_ARGMAX != 0 {
                     if let Some((addr, j)) = a.draft_control()? {
                         let dev = addr + (std::mem::offset_of!(SpkStepCtl, draft_confidence) + 4 * j) as u64;
                         o.push(Out { label: "draft_confidence", dev, bytes: 4, check: Check::F32 { rel: 2e-3, cos: 0.0 } });
+                        if a.ops & SPK_HEAD_DRAW != 0 {
+                            let ctl = self.ctl(addr)?;
+                            if Records::current(&ctl).is_some() {
+                                let dev = addr + std::mem::offset_of!(SpkStepCtl, draft_gen) as u64;
+                                o.push(Out { label: "draft_gen", dev, bytes: 4, check: Check::Exact });
+                                // Draft zero starts the other generation. Replay must preserve both for redo.
+                                let active = (ctl.draft_gen ^ u32::from(j == 0)) & 1;
+                                for gen in 0..2 {
+                                    let dev = ctl.draft_records + gen as u64 * GEN_BYTES as u64;
+                                    let label = if gen == active { "draft_write" } else { "draft_saved" };
+                                    o.push(Out { label, dev, bytes: GEN_BYTES as u64, check: Check::Opaque });
+                                }
+                            }
+                        }
                     }
                     // The draft screen's pick (lever L1): the argmax of its candidates' exact logits.
-                    o.push(Out { label: "argmax", dev: a.argmax_out + first * 4, bytes: count * 4, check: Check::Exact });
+                    for r in first..first + count {
+                        o.push(Out { label: "argmax", dev: a.argmax_out + r * stride_or_4(a.argmax_stride), bytes: 4, check: Check::Exact });
+                    }
                 }
                 if a.ops & (SPK_HEAD_SCREEN | SPK_HEAD_RESCORE) != 0 {
                     let cap = a.cap as u64;
                     if a.approx != 0 {
-                        o.push(Out { label: "approx", dev: a.approx + first * v * 4, bytes: count * v * 4, check: Check::F32 { rel: 2e-3, cos: 0.99999 } });
+                        let check = Check::F32 { rel: 2e-3, cos: 0.99999 };
+                        if a.reserved == SPK_M2_HEAD_DRAFT {
+                            o.extend(draft_logits(a, first, count, check));
+                        } else {
+                            o.push(Out { label: "approx", dev: a.approx + first * v * 4, bytes: count * v * 4, check });
+                        }
                     }
                     if a.ops & SPK_HEAD_RESCORE != 0 {
                         o.push(Out { label: "cand_ids", dev: a.cand_ids + first * cap * 4, bytes: count * cap * 4, check: Check::Exact });
@@ -514,7 +546,7 @@ impl ShadowBackend {
             st.max_rel = r;
             st.min_cos = c;
             st.max_abs = m;
-            (r > rel || c < cos)
+            (!r.is_finite() || !c.is_finite() || r > rel || c < cos)
                 .then(|| format!("{fam} {}: rel {r:.3e} (≤ {rel:.0e}), cos {c:.7} (≥ {cos}), max_abs {m:.3e} over {} values", out.label, g.len()))
         };
         match out.check {
@@ -552,14 +584,13 @@ impl ShadowBackend {
                 st.max_rel = r;
                 st.min_cos = c;
                 st.max_abs = m;
-                let (mut excess, mut den, mut differ, mut steps, mut nan) = (0.0f64, 0.0f64, 0u64, 0u32, false);
+                let (mut excess, mut den, mut differ, mut steps) = (0.0f64, 0.0f64, 0u64, 0u32);
                 for ((a, b), (ab, bb)) in g.iter().zip(&w).zip(got.chunks_exact(2).zip(want.chunks_exact(2))) {
                     let (ab, bb) = (u16::from_le_bytes([ab[0], ab[1]]), u16::from_le_bytes([bb[0], bb[1]]));
-                    den += (*b as f64).powi(2);
-                    if a.is_nan() || b.is_nan() {
-                        nan |= a.is_nan() != b.is_nan();
-                        continue;
+                    if !a.is_finite() || !b.is_finite() {
+                        continue; // norm_stats checks the nonfinite pairs.
                     }
+                    den += (*b as f64).powi(2);
                     if ab != bb {
                         differ += 1;
                         steps = steps.max((bf16_ord(ab) - bf16_ord(bb)).unsigned_abs());
@@ -569,8 +600,8 @@ impl ShadowBackend {
                 st.max_ulp = steps;
                 let excess = if den > 0.0 { (excess / den).sqrt() } else { excess.sqrt() };
                 let allowed = ((1000.0 * pre * g.len() as f64).ceil() as u64).max(3);
-                if nan {
-                    fail = Some(format!("{fam} {}: NaN on one side only", out.label));
+                if !r.is_finite() {
+                    fail = Some(format!("{fam} {}: nonfinite values disagree", out.label));
                 } else if excess > pre {
                     fail = Some(format!(
                         "{fam} {}: beyond one BF16 step, rel {excess:.3e} (≤ {pre:.0e}); stored rel {r:.3e}, {differ} of {} values differ",
@@ -596,6 +627,23 @@ impl ShadowBackend {
         (st, fail)
     }
 
+    /// The reference clears unused record lanes while the device leaves their bytes alone.
+    fn compare_draft(&self, j: usize, out: &Out, got: &[u8], want: &[u8]) -> (OutStats, Option<String>) {
+        let start = HEADER_BYTES + j * DRAFT_BYTES;
+        let n = u32::from_le_bytes(want[start + 4..start + 8].try_into().unwrap()) as usize;
+        let ids = start..start + 8 + n * 4;
+        let counts = |i| HEADER_BYTES + i * DRAFT_BYTES + 4;
+        let bad_header = j == 0 && (got[..8] != want[..8] || (1..DRAFTS).map(counts).any(|p| got[p..p + 4] != want[p..p + 4]));
+        if bad_header || n > KEEP || got[ids.clone()] != want[ids] {
+            let stats = OutStats { compared: 1, failed: 1, ..Default::default() };
+            return (stats, Some(format!("K13 draft {j}: position, token, count or ids differ")));
+        }
+        let weights = start + 8 + KEEP * 4;
+        let span = weights..weights + n * 4;
+        let values = Out { check: Check::F32 { rel: 2e-3, cos: 0.99999 }, ..*out };
+        self.compare("K13", &values, &got[span.clone()], &want[span])
+    }
+
     /// Compares every output of a launch. Families whose outputs are discrete decisions over
     /// computed scores are judged as a whole.
     fn judge(&self, call: &KernelCall<'_>, outs: &[Out], got: &[Vec<u8>], want: &[Vec<u8>]) -> Result<Vec<Judged>, BackendError> {
@@ -608,7 +656,10 @@ impl ShadowBackend {
                 .zip(got)
                 .zip(want)
                 .map(|((o, g), w)| {
-                    let (st, fail) = self.compare(fam, o, g, w);
+                    let (st, fail) = match (call, o.label) {
+                        (KernelCall::HeadScreen(a), "draft_write") => self.compare_draft(a.draft_index as usize - 1, o, g, w),
+                        _ => self.compare(fam, o, g, w),
+                    };
                     (o.label, st, fail)
                 })
                 .collect()),
@@ -862,12 +913,11 @@ impl Backend for ShadowBackend {
         for (o, b) in outs.iter().zip(&before) {
             self.refb.mem_mut().write(o.dev, b)?;
         }
-        self.refb.launch(call)?;
-        let want = read(self, &outs)?;
+        let want = self.refb.launch(call).and_then(|_| read(self, &outs));
         for (o, g) in outs.iter().zip(&got) {
             self.refb.mem_mut().write(o.dev, g)?;
         }
-        let results = self.judge(call, &outs, &got, &want)?;
+        let results = self.judge(call, &outs, &got, &want?)?;
         match self.record(fam, false, results) {
             Some(msg) if self.strict => Err(BackendError::Device(format!("kernel parity: {msg}"))),
             _ => Ok(()),
@@ -905,5 +955,56 @@ impl Backend for ShadowBackend {
     }
     fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
         self.cuda.crc32c(dev, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_infinities_do_not_hide_mismatches() {
+        let (backend, _) = ShadowBackend::new().unwrap();
+        let half = Out { label: "y", dev: 0, bytes: 4, check: Check::F16 { rel: 2e-3, cos: 0.99999 } };
+        let want = [0, 0x7c, 0, 0x3c]; // +inf, 1
+        assert!(backend.compare("K03", &half, &want, &want).1.is_none());
+        for got in [[0, 0x7c, 0, 0xc0], [0, 0xfc, 0, 0x3c], [0, 0x7e, 0, 0x3c]] {
+            assert!(backend.compare("K03", &half, &got, &want).1.is_some(), "{got:?}");
+        }
+        let stored = Out { check: Check::Stored { pre: 1e-5, ulp: 0 }, ..half };
+        let want = [0x80, 0x7f, 0x80, 0x3f]; // +inf, 1 in BF16
+        assert!(backend.compare("K02", &stored, &[0x80, 0x7f, 0, 0xc0], &want).1.is_some());
+        assert!(backend.compare("K02", &stored, &[0x80, 0xff, 0x80, 0x3f], &want).1.is_some());
+    }
+
+    #[test]
+    fn shadow_checks_the_last_draft_logit_and_skips_scratch() {
+        let (backend, _) = ShadowBackend::new().unwrap();
+        let a = SpkHeadArgs {
+            head: SpkWeight { n: 512, ..Default::default() },
+            approx: 4,
+            rows: 2,
+            ops: SPK_HEAD_SCREEN,
+            reserved: SPK_M2_HEAD_DRAFT,
+            ..Default::default()
+        };
+        let call = KernelCall::HeadScreen(&a);
+        let outs: Vec<_> = draft_logits(&a, 0, a.rows as u64, Check::F32 { rel: 2e-3, cos: 0.99999 }).collect();
+        let pitch = (a.head.n + SPK_M2_SCREEN_BLOCKS) as usize;
+        let mut data = vec![0.0f32; 2 * pitch];
+        let ranges = |data: &[f32]| -> Vec<Vec<u8>> {
+            outs.iter()
+                .map(|o| {
+                    let i = ((o.dev - a.approx) / 4) as usize;
+                    data[i..i + o.bytes as usize / 4].iter().flat_map(|x| x.to_le_bytes()).collect()
+                })
+                .collect()
+        };
+        let want = ranges(&data);
+        data[pitch + a.head.n as usize - 1] = 1.0;
+        assert!(backend.judge(&call, &outs, &ranges(&data), &want).unwrap().iter().any(|r| r.2.is_some()));
+        data.fill(0.0);
+        data[a.head.n as usize..pitch].fill(f32::NEG_INFINITY);
+        assert!(backend.judge(&call, &outs, &ranges(&data), &want).unwrap().iter().all(|r| r.2.is_none()));
     }
 }

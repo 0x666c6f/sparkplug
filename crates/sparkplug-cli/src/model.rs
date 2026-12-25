@@ -289,7 +289,7 @@ pub fn warn_of_forced(profile: &ProfileResolution) {
 
 /// What a start takes of the machine's memory. `architecture` is built for it once more, because a program
 /// is bound to its weights where they are, and here they have no place yet: that costs a millisecond.
-fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolArgs) -> Result<(Plan, Limits)> {
+fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolArgs) -> Result<(Plan, Limits, StateGeometry)> {
     let (arch, router, profile, max_context) = architecture(store, e)?;
     wire::cache::kv_pool(p.kv_pool, e, arch.as_ref())?;
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
@@ -299,7 +299,7 @@ fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolAr
     let on_demand = if demand.enabled { memory::on_demand_bytes(&arch.state_geometry(), p.slots, max_context, demand.chunk_bytes) } else { 0 };
     let plan =
         Plan { comes_with_use: backend.caps().is_reference, on_demand, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) };
-    Ok((plan, memory::limits(arch.as_ref(), step, e, p, max_context)))
+    Ok((plan, memory::limits(arch.as_ref(), step, e, p, max_context), arch.state_geometry()))
 }
 
 /// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
@@ -463,11 +463,15 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let router = router_config(e);
     let (mut plan, mut ssd) = (None, None);
     let mut checked = |store: &MmapStore, backend: &dyn Backend| {
-        let needed = plan_for(store, backend, e, p)?;
-        fits(&needed.0)?;
-        let beside = needed.0.committed().saturating_sub(needed.0.weights);
-        plan = Some(needed);
-        ssd = wire::cache::open_ssd(e, store, backend.caps(), &router)?;
+        let (needed, limits, geometry) = plan_for(store, backend, e, p)?;
+        fits(&needed)?;
+        let beside = needed.committed().saturating_sub(needed.weights);
+        if let Some((_, why)) = wire::cache::short_ram_tier(&geometry, e.ram_tier) {
+            return Err(Fail::usage(why));
+        }
+        plan = Some((needed, limits));
+        ssd = wire::cache::open_ssd(e, store, backend.caps(), &router, geometry)?;
+        tracing::debug!("placing weights");
         Ok(beside)
     };
     let Opened { backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
