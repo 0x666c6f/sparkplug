@@ -210,6 +210,45 @@ rounds. The second table changed the decode rate by +0.5 % at one stream (−0.1
 steps to each other, and up to eight streams that has hardly moved. The best fixed K is 2 at one stream and 1 at four and eight, and `auto` is 0.4 % ahead of it, 1.1 % ahead and
 1.1 % behind (medians). For the six numbers of `--step-costs`, `pass=11.80,row=1.47,batch=0.10,entry=0.63,draft=0.85,draft-entry=0.11` misses none of the steps above by more than 3.5 %.
 
+**Why `auto` stays behind one draft at eight streams.** The draft head is surer than it is right. I recorded its drafts and their scores behind every token of 152 answers of
+SPEED-Bench, 11 categories, temperature 0, up to 256 tokens, and what the model then said `[MEASURED]`:
+
+| | 4-bit experts: score | history | right | 2.25-bit: score | history | right |
+|---|---:|---:|---:|---:|---:|---:|
+| First draft | 0.762 | 0.676 | 0.659 | 0.765 | 0.688 | 0.674 |
+| Second draft, behind a right first one | 0.725 | 0.601 | 0.594 | 0.733 | 0.618 | 0.612 |
+| Both | 0.544 | | 0.391 | 0.554 | | 0.413 |
+
+The history is how often the drafts of the request were right so far, as `k::Acceptance` counts them. `auto` picks the rows of a step by the score, and the drafts to be made
+by the mean of score and history. The scores are too high in each of the 11 categories; only over the first eight tokens of an answer are they not. At eight streams with 4-bit
+experts a second row pays if both drafts are right in about 44 % of the cases `[ESTIMATE: from the steps timed]`. In the steps that `auto` ran with two, the scores said 61 %
+and it was 47 %, so they bring next to nothing. And 22 % of the second drafts made there were never verified, which makes a step 1.9 ms longer for nothing, 42.8 ms in place
+of 40.9 `[MEASURED: 11 categories, 96 tokens an answer]`.
+
+**A better estimate wins too little, so the engine keeps its own.** I replayed these answers with the engine's planner and the steps it was timed at, one category at a time,
+each number from 24 draws of the texts. Decode rate against `auto` in % `[ESTIMATE: replay with measured steps]`:
+
+| Streams, 4-bit experts | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| Scores corrected to what was right, drafts made by the history alone | +0.3 | +0.5 | +0.8 | +0.3 | 0.0 |
+| K = 1 | −6.1 | −4.4 | +0.7 | +0.7 | +0.2 |
+| K = 2 | −0.5 | −0.2 | −2.8 | −5.1 | |
+| The best K up to 2 for each step, known in advance | +12.5 | +9.1 | +6.8 | +4.7 | +5.5 |
+
+| Streams, 2.25-bit experts | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| Scores corrected to what was right, drafts made by the history alone | +0.2 | +0.5 | −0.2 | +0.2 | 0.0 |
+| K = 1 | −8.1 | −4.6 | −1.2 | +0.7 | +0.1 |
+| K = 2 | −0.4 | −0.2 | −1.1 | −4.1 | |
+| The best K up to 2 for each step, known in advance | +10.4 | +8.0 | +6.1 | +4.8 | +4.5 |
+
+The last row is out of reach: it knows which drafts are right. With what the engine knows when it picks, I found no rule that wins more than 0.8 % at eight streams with the
+4-bit experts and one category at a time. With the categories mixed the corrected scores win 0.7 % there and lose 0.3 % at four streams with 2.25 bits; a limit of one draft
+from five streams on wins 0.6 % by category and 1.1 % mixed, but a text whose drafts are right nine times in ten would lose about 11 %. The steps of 2 and 16 streams with
+2.25 bits are those of `CostLine::default`, the others were timed. Answers of up to 1,024 tokens and temperature 1 change nothing: +0.3 and +0.5 % at eight streams with 4-bit
+experts. The recording stands for the real steps: these left the same drafts at all 34,703 places I compared, with `auto`, K = 1 and K = 2 and 1 to 16 streams, and the same
+scores wherever `auto` asked for them `[MEASURED]`.
+
 ### 6.2 The gain
 
 **There is a published example of what such a training gives**: the 3-tap file of §9 is this very block, trained on chains of five passes over 19,996
