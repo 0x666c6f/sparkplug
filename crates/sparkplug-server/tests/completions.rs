@@ -680,3 +680,71 @@ async fn penalties_can_count_only_the_continuation_of_a_listed_prompt() {
     assert_ne!(rows(&counted, "tokens")[4], rows(&plain, "tokens")[0]);
     assert_eq!(rows(&counted, "token_logprobs")[..4], rows(&echoed, "token_logprobs")[..4]);
 }
+
+#[tokio::test]
+async fn a_partial_prompt_score_cannot_be_an_answer_or_win_best_of() {
+    let rig = one_by_one(server_config());
+    let mut results = vec![];
+    for (budget, candidates) in [(0, 1), (1, 2)] {
+        let ask =
+            body(json!({"prompt": [300, 301, 302], "max_tokens": budget, "best_of": candidates, "echo": true, "logprobs": 1, "x_require_prompt_scores": true}));
+        if candidates == 2 {
+            rig.source.script(vec![vec![301, 302, 303]]);
+        }
+        rig.source.script(vec![vec![301]]);
+        let (status, v) = rig.post_to(PATH, &ask).await;
+        results.push((status, v));
+    }
+    for (status, v) in &results {
+        assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{results:?}");
+        assert_eq!(error_code(v), "internal_error");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_scoring_needs_pages_for_the_whole_prompt() {
+    for stream in [false, true] {
+        let options = EngineOptions { kv_pool: 1024, quantum: 1, pause_on: Some(decode_start()), ..Default::default() };
+        let rig = real(server_config(), options);
+        let ask = |prompt: Value, stream| {
+            body(
+                json!({"prompt": prompt, "stream": stream, "max_tokens": 0, "echo": true, "logprobs": 1, "x_require_prompt_scores": true, "x_cache": "bypass"}),
+            )
+        };
+        let prompts = [vec![300; 800], vec![301; 800]];
+        let (app, request) = (rig.app.clone(), to(PATH, &ask(json!(prompts), stream)));
+        let reply = tokio::spawn(async move { call(&app, request).await });
+        let gate = rig.gate.clone();
+        tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+        until("both submitted", || rig.engine.stats().submitted == 2).await;
+        rig.gate.open();
+        let (status, headers, text) = reply.await.unwrap();
+        assert!(rig.engine.stats().ended_for_pages > 0);
+        if status == StatusCode::OK && !stream {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            let rows: Vec<_> = v["choices"].as_array().unwrap().iter().map(|c| c["logprobs"]["tokens"].as_array().unwrap().len()).collect();
+            panic!("successful partial prompt scoring with {rows:?} rows");
+        }
+        if stream {
+            let events = sse_events(&text);
+            assert!(!events.contains(&SseEvent::Done));
+            let errors: Vec<_> = events.iter().filter(|e| matches!(e, SseEvent::Data(v) if v.get("error").is_some())).collect();
+            assert_eq!(errors.len(), 1);
+            assert!(matches!(events.last(), Some(SseEvent::Data(v)) if error_code(v) == "memory_full"));
+        } else {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(headers.iter().any(|(k, v)| k == "retry-after" && v == "5"));
+            assert_eq!(error_code(&serde_json::from_str(&text).unwrap()), "memory_full");
+        }
+        until("all pages returned", || {
+            let st = rig.engine.stats();
+            st.active == 0 && st.queued == 0 && st.kv_pages.reserved == 0
+        })
+        .await;
+        for prompt in prompts {
+            let v = rig.answer(PATH, &ask(json!(prompt), false)).await;
+            assert_eq!(v["choices"][0]["logprobs"]["tokens"].as_array().unwrap().len(), prompt.len());
+            assert_eq!(v["usage"]["completion_tokens"], 0);
+        }
+    }
+}

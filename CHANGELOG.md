@@ -255,6 +255,10 @@ All notable changes to this project are documented in this file. The format is b
 - `x_resume_items` for `/v1/responses`, off by default: the items of an answer that was cut go on exactly where it
   was, also after a second cut. A thought that the model had closed is `completed`, so it is not opened again, and the
   pieces of one text are joined without the blank line that a string in a JSON answer cannot have.
+- `x_require_prompt_scores` for `/v1/completions` with `echo` and `logprobs`, off by default: a prompt whose tokens
+  cannot all be listed, because other requests have the pages of `--kv-pool`, fails the request with 429
+  `memory_full`. Without it the list ends early with `finish_reason: "length"`, and `best_of` can choose such an
+  answer.
 - `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
   reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
   answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes

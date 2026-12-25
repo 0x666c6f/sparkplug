@@ -224,6 +224,11 @@ impl Turn {
         self.offset = self.prompt[self.listed] as usize;
     }
 
+    /// Whether the next token is one of the prompt. The last entry is where the answer begins.
+    fn lists_the_prompt(&self) -> bool {
+        self.listed + 1 < self.prompt.len()
+    }
+
     pub fn reasoning_tokens(&self) -> u32 {
         self.parser.reasoning_tokens()
     }
@@ -303,8 +308,7 @@ impl Turn {
                 break;
             }
             let logprobs = logprobs.and_then(|l| l.get(i));
-            // The last entry is where the answer begins.
-            if self.listed + 1 < self.prompt.len() {
+            if self.lists_the_prompt() {
                 logprobs.into_iter().for_each(|lp| self.list(lp));
                 self.next_of_prompt();
                 continue;
@@ -594,6 +598,8 @@ pub(crate) struct Asked<S> {
     /// What the client says the answer probably is, as tokens. Empty: nothing.
     pub prediction: Vec<TokenId>,
     pub reading: Reading,
+    /// A choice that ends before all tokens of its prompt are `listed` is an error, not a short answer.
+    pub whole_listing: bool,
 }
 
 /// Where a choice is.
@@ -685,6 +691,8 @@ pub(crate) struct Run {
     stream: bool,
     /// Per prompt, until its last choice is in the engine.
     prompts: Vec<Option<GenerateRequest>>,
+    /// [`Asked::whole_listing`].
+    whole_listing: bool,
     /// [`Asked::logit_bias`].
     logit_bias: Vec<(TokenId, f32)>,
     prediction: Vec<TokenId>,
@@ -846,6 +854,16 @@ impl Run {
                 Ok(if turn.cut.is_some() { self.end(i, None) } else { Step::Went })
             }
             Some(Event::Finished { reason: FinishReason::Cancelled, .. }) => Err(self.fail(Outcome::Cancelled, ApiError::shutting_down())),
+            Some(Event::Finished { reason, .. }) if self.whole_listing && self.choices[i].turn.lists_the_prompt() => {
+                // Other requests have the pages of a shared pool (`--kv-pool`), and will give them back.
+                let short = reason == FinishReason::Length && self.s.engine().stats().kv_pages.total > 0;
+                let (outcome, error) = if short {
+                    (Outcome::Rejected, ApiError::memory_full("the KV pool has no page left for the rest of the prompt"))
+                } else {
+                    (Outcome::Failed, ApiError::internal("the answer ended before the end of its prompt"))
+                };
+                Err(self.fail(outcome, error))
+            }
             Some(Event::Finished { reason, usage, .. }) => {
                 let choice = &mut self.choices[i];
                 choice.prediction = Predicted { accepted: usage.accepted_prediction_tokens, rejected: usage.rejected_prediction_tokens };
@@ -1130,7 +1148,7 @@ fn say(request: &mut GenerateRequest) {
 /// Submits a request; `Err` is the response of one that never ran. `caller` is the span of the
 /// client's trace that made the request.
 async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Asked<S>) -> Result<(Run, S), ApiError> {
-    let Asked { shape, model, stream, mut prompts, listed, logit_bias, n, prediction, reading } = asked;
+    let Asked { shape, model, stream, mut prompts, listed, logit_bias, n, prediction, reading, whole_listing } = asked;
     prompts.iter_mut().for_each(|p| p.trace = caller);
     let mut ids = fresh_seed();
     let meta = Meta {
@@ -1176,6 +1194,7 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
         stream,
         shared: prompts.iter().all(|p| p.cache == CachePolicy::UseAndStore),
         prompts: prompts.into_iter().map(Some).collect(),
+        whole_listing,
         logit_bias,
         prediction,
         n,
@@ -1558,7 +1577,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
     let Common { model, stream, stop, logit_bias, .. } = req.common;
     let reading = Reading { markup, start, max_calls, held: is_held(&req.prompt), stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
-    Ok(Asked { shape, model, stream, prompts, listed: vec![], logit_bias, n: req.n, prediction, reading })
+    Ok(Asked { shape, model, stream, prompts, listed: vec![], logit_bias, n: req.n, prediction, reading, whole_listing: false })
 }
 
 pub(crate) async fn chat_completions(received: Received) -> Response {

@@ -71,6 +71,7 @@ class CompletionOptions(SamplingOptions, total=False):
     echo: bool
     suffix: str
     add_special_tokens: bool
+    x_require_prompt_scores: bool
 
 
 class ResponseOptions(SamplingOptions, total=False):
