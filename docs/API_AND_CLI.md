@@ -1023,13 +1023,19 @@ The parser consumes **token ids**, not text, so content that merely looks like a
   `[ARGS]` arrives; argument text follows as it is generated.
 - Tool-call ids are 9 random alphanumeric characters, the format the baseline's Mistral parser produces
   `[WT: vllm tool parser]`.
-- `finish_reason` is `tool_calls` if at least one tool call was parsed, also where the budget cut it. Only an
+- By default `finish_reason` is `tool_calls` if at least one tool call was parsed, also where the budget cut it. Only an
   answer that is held to a format or to strict tools has `length` then.
 - Arguments are returned verbatim. If they are not valid JSON at the end of generation the response is
   still returned and `sparkplug_tool_call_invalid_json_total` is incremented. For a tool that is `strict` that
   takes a budget that ran out.
 - This mirrors the baseline's `--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice`
   configuration `[STUDY, deploy-vllm-sanitized.json]`.
+
+On `/v1/chat/completions`, send the header `x-sparkplug-require-complete-batch: true` to get `finish_reason: "length"`
+when the budget or context runs out after the model has begun several calls with `tool_choice: "auto"`. This applies per
+choice, in the whole reply or its final stream chunk, even if all the arguments parse as JSON. Call IDs, arguments and
+usage stay intact. Single calls, forced calls, EOS, stop strings and the limit from `parallel_tool_calls: false` keep
+their usual finish. Only a single header with the value `true` enables this.
 
 `tool_choice`:
 

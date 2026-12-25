@@ -273,6 +273,8 @@ All notable changes to this project are documented in this file. The format is b
   that the default server accepts.
 - `serve --fork-sub-agents`, off by default: a sub-agent of `/v1/messages` that begins with the whole conversation of its parent
   takes another idle slot, as long as a cache hint keeps the parent's. The parent's next request finds its state where it left it.
+- With the optional `x-sparkplug-require-complete-batch: true` header, Chat reports `length` when a token limit cuts
+  short a choice with several automatic tool calls. Clients such as Pi can then retry the whole batch.
 
 ### Changed
 
