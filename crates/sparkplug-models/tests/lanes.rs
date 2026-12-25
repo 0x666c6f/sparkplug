@@ -207,11 +207,18 @@ fn touches(call: &KernelCall<'_>, mem: &Mem) -> Result<Option<Vec<Touch>>, Backe
             #[rustfmt::skip]
             let SpkDsaIndexArgs { qkv, x, q_idx, wk_wp, q_norm, k_norm, head_w, x_ln, sel, ctl, slot, ops, rows, kv_layer, topk,
                 row_sel, q_heads, head_dim, idx_heads, idx_dim, scores, scores_stride, scores_rows,
-                start_position: _, from_ctl: _, entry_rows: _, reserved: _ } = *a;
+                start_position: _, from_ctl: _, entry_rows: _, window } = *a;
             every_row(row_sel)?;
             let (r, d, l) = (rows as u64, wk_wp.k as u64, kv_layer as usize);
             t.control(ctl);
             let view = t.slot(slot, mem)?;
+            if ops == SPK_DSA_EXTEND {
+                t.read("qkv", qkv, r * ((q_heads + 2) * head_dim) as u64 * 2);
+                t.read("x", x, r * (window * topk) as u64 * 4);
+                t.write("slot.kv_rows", view.kv_rows[l], view.capacity_tokens * kv_row_bytes(head_dim) as u64);
+                t.write("sel", sel, r * (topk + SPK_DSA_EXTRA) as u64 * 4);
+                return Ok(Some(t.0));
+            }
             let keys = (view.index_keys[l], view.capacity_tokens * index_key_bytes(idx_dim) as u64);
             if ops & SPK_DSA_APPEND != 0 {
                 // Each norm is a weight and a bias, one after the other or packed beside the other norm's.
@@ -772,7 +779,8 @@ impl OnPaper {
     }
 
     /// What a step program over `entries` slots at `k` launches between fork and join, if its scratch is `scratch`.
-    fn step(&self, scratch: &HashMap<String, Buf>, entries: u32, k: u8) -> Seen {
+    /// `reuse`: the drafter's passes after the first reuse its selection.
+    fn step(&self, scratch: &HashMap<String, Buf>, entries: u32, k: u8, reuse: bool) -> Seen {
         let mut backend = Watched::new(true);
         backend.read_only.push(self.store.payload_region());
         backend.memory.extend(scratch.values());
@@ -803,6 +811,7 @@ impl OnPaper {
         let control = ControlAddrs { ctl, slot, ..Default::default() };
         let mut bound = self.arch.bind(&self.store, &ScratchMap { buffers: scratch.clone(), control }, self.store.recipe).unwrap();
         assert!(bound.enable_dual_stream());
+        assert!(!reuse || bound.reuse_draft_selection());
         let drafter = if k > 0 { Drafter::Draft(k) } else { Drafter::Off };
         bound.emit_step(StepShape { entries: entries as u8, k, head: HeadMode::Full, part: StepPart::Whole, drafter }, &mut backend).unwrap();
         let seen = std::mem::take(&mut *backend.seen.lock().unwrap());
@@ -815,15 +824,17 @@ fn nor_does_a_lane_of_the_reference_model() {
     for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
         let model = OnPaper::new(recipe);
         for (entries, k) in (1..=SPK_MAX_ENTRIES).flat_map(|e| (0..=2.min((SPK_STEP_ROWS / e - 1) as u8)).map(move |k| (e, k))) {
-            let at = format!("{} at K = {k}, {entries} entries", recipe.name());
-            let seen = model.step(&model.scratch, entries, k);
-            assert!(seen.problems.is_empty(), "{at}: {:#?}", seen.problems);
-            for fork in &seen.forks {
-                assert_eq!(races(fork), Vec::<String>::new(), "{at}");
+            for reuse in [false, true] {
+                let at = format!("{} at K = {k}, {entries} entries{}", recipe.name(), if reuse { ", the drafter's selection reused" } else { "" });
+                let seen = model.step(&model.scratch, entries, k, reuse);
+                assert!(seen.problems.is_empty(), "{at}: {:#?}", seen.problems);
+                for fork in &seen.forks {
+                    assert_eq!(races(fork), Vec::<String>::new(), "{at}");
+                }
+                // Its 28 blocks with experts, 20 of them behind a GDP mixer, and one fork per draft.
+                let behind = |mixer: &str| seen.forks.iter().filter(|f| families(f, false).contains(&mixer)).count();
+                assert_eq!((seen.forks.len(), behind("K09"), behind("K12")), (28 + k as usize, 20, 8 + (k == 2) as usize), "{at}");
             }
-            // Its 28 blocks with experts, 20 of them behind a GDP mixer, and one fork per draft.
-            let behind = |mixer: &str| seen.forks.iter().filter(|f| families(f, false).contains(&mixer)).count();
-            assert_eq!((seen.forks.len(), behind("K09"), behind("K12")), (28 + k as usize, 20, 8 + (k == 2) as usize), "{at}");
         }
     }
 }
@@ -833,7 +844,8 @@ fn nor_does_a_lane_of_the_reference_model() {
 #[test]
 fn two_buffers_at_one_address_are_found() {
     let model = OnPaper::new(RecipeId::W25_INT4_MXFP8);
-    let seen = model.step(&model.scratch, 1, 2);
+    // With the drafter's selection reused, or nobody would touch `mtp_sel`.
+    let seen = model.step(&model.scratch, 1, 2, true);
     // The buffers of one lane of a fork: the name, whether it is written, whether that is at its start.
     let buffers = |fork: &[Launch], side: bool| -> BTreeSet<(&str, bool, bool)> {
         let of = |t: &Touch| model.scratch.iter().find(|(_, b)| part(b, t).is_some()).map(|(name, b)| (name.as_str(), t.write, t.at == b.dev));
@@ -850,7 +862,7 @@ fn two_buffers_at_one_address_are_found() {
     for (a, b) in &pairs {
         let mut scratch = model.scratch.clone();
         scratch.get_mut(*b).unwrap().dev = model.scratch[*a].dev;
-        assert!(model.step(&scratch, 1, 2).forks.iter().any(|f| !races(f).is_empty()), "`{a}` of the side lane and `{b}` of the origin at one address");
+        assert!(model.step(&scratch, 1, 2, true).forks.iter().any(|f| !races(f).is_empty()), "`{a}` of the side lane and `{b}` of the origin at one address");
     }
     assert!(pairs.len() > 100, "{pairs:?}");
     // The rest of the scratch is for the heads and the dense FFN, which never run beside anything. Another

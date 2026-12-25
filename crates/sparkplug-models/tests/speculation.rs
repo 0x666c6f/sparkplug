@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{KernelCall, SpkSlotView};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, CostLine, Event, FinishReason, GenerateRequest, KPolicy};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
@@ -52,15 +53,25 @@ fn x1_k1_and_k2_emit_the_tokens_of_k0() {
 }
 
 /// X-2: whatever the drafts — all accepted, all rejected, or any mix — the tokens are those of
-/// K = 0, and the steps commit what verification says.
+/// K = 0, and the steps commit what verification says; also when a second draft reuses the first
+/// one's selection.
 #[test]
 fn x2_scripted_drafts_never_change_the_tokens() {
     let base = k0();
     for len in [9, 70] {
         let prompt = long_prompt(&base, len);
         let want = base.greedy(&prompt, 31);
-        for (k, pattern) in [(2, ALL_RIGHT), (2, ALL_WRONG), (2, MIXED), (1, ALL_RIGHT), (1, MIXED)] {
-            let (r, script) = scripted_rig(k, RigOptions::default());
+        for (k, pattern, reuse_draft_selection) in [
+            (2, ALL_RIGHT, false),
+            (2, ALL_WRONG, false),
+            (2, MIXED, false),
+            (1, ALL_RIGHT, false),
+            (1, MIXED, false),
+            (2, ALL_RIGHT, true),
+            (2, ALL_WRONG, true),
+            (2, MIXED, true),
+        ] {
+            let (r, script) = scripted_rig(k, RigOptions { reuse_draft_selection, ..Default::default() });
             script.set(len, &want, pattern);
             let ev = r.run(GenerateRequest::greedy(prompt.clone(), 31));
             assert_eq!(emitted_tokens(&ev), want, "prompt of {len}, K = {k}, {pattern:?}");
@@ -129,21 +140,22 @@ fn x3_slot_history_follows_every_commit() {
 
 /// X-4 (rollback, I6): after a run whose windows were rolled back again and again, the committed
 /// KV rows, indexer keys and GDP state are byte for byte those of a run that never drafted a
-/// wrong token — rows written past a commit row are rewritten before anything reads them.
+/// wrong token — rows written past a commit row are rewritten before anything reads them. So are
+/// the indexer keys that a pass with a reused selection does not write.
 #[test]
 fn x4_rolled_back_rows_leave_no_trace() {
     let base = k0();
     let prompt = long_prompt(&base, 50);
     let want = base.greedy(&prompt, 33);
-    let state = |pattern: &[[Draft; 2]]| {
-        let (r, script) = scripted_rig(2, RigOptions::default());
+    let state = |pattern: &[[Draft; 2]], reuse_draft_selection: bool| {
+        let (r, script) = scripted_rig(2, RigOptions { reuse_draft_selection, ..Default::default() });
         script.set(prompt.len(), &want, pattern);
         assert_eq!(r.greedy(&prompt, 33), want);
         slot_state(&r, &script)
     };
-    let (right, wrong, mixed) = (state(ALL_RIGHT), state(ALL_WRONG), state(MIXED));
+    let right = state(ALL_RIGHT, false);
     assert_eq!(right.context_len, (prompt.len() + want.len() - 1) as Position);
-    for other in [&wrong, &mixed] {
+    for other in &[state(ALL_WRONG, false), state(MIXED, false), state(ALL_RIGHT, true), state(ALL_WRONG, true), state(MIXED, true)] {
         assert_eq!(other.context_len, right.context_len);
         assert!(other.trunk == right.trunk, "trunk KV rows and indexer keys");
         assert!(other.gdp == right.gdp, "GDP state");
@@ -400,12 +412,17 @@ fn x13_two_slots_speculate_side_by_side() {
 /// would, and the KV rows each leaves are those of a prefill of its conversation.
 #[test]
 fn x14_every_batch_size_speculates() {
+    x14_three_slots(false);
+    x14_three_slots(true);
+}
+
+fn x14_three_slots(reuse_draft_selection: bool) {
     let base = k0();
     let prompts = [long_prompt(&base, 70), base.prompt("a completely different second request about foxes"), long_prompt(&base, 33)];
     let budgets = [40u32, 40, 8];
     let truths: Vec<Vec<TokenId>> = (0..3).map(|i| emitted_tokens(&k0().run(fixed(&prompts[i], budgets[i])))).collect();
     let on = Arc::new(AtomicBool::new(true));
-    let (r, script) = scripted_rig(2, RigOptions { slots: 3, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+    let (r, script) = scripted_rig(2, RigOptions { slots: 3, reuse_draft_selection, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
     for i in 0..3 {
         script.set_slot(i as u32, prompts[i].len(), &truths[i], ALL_RIGHT);
     }
@@ -470,14 +487,17 @@ fn x15_gx1_32_prompts_of_256_tokens() {
 /// for each further one, 6 to keep its KV rows only — and K14 is launched twice, sampling before
 /// the drafter's rows and verification after them, whenever a drafter runs. Without one a program
 /// is launch for launch what it is at K = 0. In the dual-stream order (the default) a draft takes
-/// one call more: the FFN's two reads are two K02 launches, one on each lane.
+/// one call more: the FFN's two reads are two K02 launches, one on each lane. A further draft that
+/// reuses the selection takes two calls less: one K11 in place of two, and no K03 for the query.
 #[test]
 fn x16_the_drafter_adds_a_known_number_of_launches() {
-    x16_launches(false);
-    x16_launches(true);
+    for reuse_draft_selection in [false, true] {
+        x16_launches(false, reuse_draft_selection);
+        x16_launches(true, reuse_draft_selection);
+    }
 }
 
-fn x16_launches(dual_stream: bool) {
+fn x16_launches(dual_stream: bool, reuse_draft_selection: bool) {
     // Launcher calls per program: a program of the trunk starts with K01 into the wide residual.
     let counted = |k: u8| {
         let programs = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
@@ -490,7 +510,7 @@ fn x16_launches(dual_stream: bool) {
             *p.last_mut().unwrap() += 1;
             false
         });
-        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), dual_stream, ..Default::default() });
+        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), dual_stream, reuse_draft_selection, ..Default::default() });
         (r, script, programs)
     };
     let (base, _, k0) = counted(0);
@@ -505,6 +525,7 @@ fn x16_launches(dual_stream: bool) {
     script.set(prompt.len(), &want, ALL_WRONG);
     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 9))), want);
     let (draft0, draft, track, k14) = if dual_stream { (22, 20, 6, 1) } else { (21, 19, 6, 1) };
+    let draft = if reuse_draft_selection { draft - 2 } else { draft };
     let want_calls = [
         // The prefill pass keeps the drafter's KV rows too.
         vec![prefill + track],
@@ -515,7 +536,7 @@ fn x16_launches(dual_stream: bool) {
         vec![step + k14 + track; 2],
     ]
     .concat();
-    assert_eq!(*k2.lock().unwrap(), want_calls, "dual stream {dual_stream}");
+    assert_eq!(*k2.lock().unwrap(), want_calls, "dual stream {dual_stream}, reuse {reuse_draft_selection}");
 }
 
 /// X-17 (lever L1): with the draft screen on (the default) the drafter reads its head through a
@@ -902,4 +923,35 @@ fn x24_an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
         assert_eq!((s.waited_for_pages, s.ended_for_pages), (0, 0));
         assert!(r.engine.telemetry().mtp_drafted(0) > 0);
     }
+}
+
+/// X-25 (`reuse_draft_selection`): passes j ≥ 1 without an indexer draft what they draft with one
+/// for as long as they see no more positions than the indexer selects, since both then attend to all
+/// of them. Beyond that a draft may differ, and the tokens still do not.
+#[test]
+fn x25_a_reused_selection_changes_no_draft_within_top_k() {
+    let topk = sparkplug_format::fixture::IDX_TOPK as u64;
+    let base = k0();
+    let prompt = long_prompt(&base, 3);
+    let want = emitted_tokens(&base.run(fixed(&prompt, 60)));
+    let mut differ = false;
+    for k in [2u8, 5] {
+        let run = |reuse_draft_selection: bool| {
+            let (drafts, script) = (DraftLog::default(), DraftScript::default());
+            script.set(prompt.len(), &want, &[[Wrong, Wrong], [Right, Natural], [Natural, Natural]]);
+            let window = WindowLimits::for_k(k).unwrap();
+            let r = rig_with(RigOptions { default_k: k, reuse_draft_selection, window, after: Some(drafts.hook(script.hook())), ..Default::default() });
+            assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 60))), want, "K = {k}, reuse {reuse_draft_selection}");
+            drafts.of(0)
+        };
+        let (with, without) = (run(true), run(false));
+        // Draft j's pass runs at position + j − 1 and sees the positions up to its own.
+        let within = |d: &std::collections::BTreeMap<(Position, u64), TokenId>| {
+            d.iter().filter(|(at, _)| at.0 + at.1 <= topk).map(|(&at, &t)| (at, t)).collect::<Vec<_>>()
+        };
+        assert_eq!(within(&with), within(&without), "K = {k}");
+        assert!(within(&with).iter().filter(|(at, _)| at.1 > 0).count() >= 8, "{:?}", within(&with));
+        differ |= with != without;
+    }
+    assert!(differ, "beyond top-k the reused selection is another one, and shows in some draft");
 }

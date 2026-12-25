@@ -768,10 +768,14 @@ SCAN_ROWS, SCAN_SHAPE = 32, (4, 128)  # k_dsa_scan_rows: the rows of an item, an
 SCAN_ROWS_SMEM = 4 * (16 * 257 * 4 + SCAN_ROWS * 4 * 65 + 256)  # keys, queries and head weights, the keys' scales
 
 
-def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True):
+SEL_TOP, SEL_WARPS = 13, 16  # k_dsa_select_step: the bits its first read counts by, and its threads by 32
+
+
+def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True, step=True):
     """`start`: the position of row 0 where the launcher knows it (prefill); None in a step. `pairs`: False for the
     builds before 6562d82, whose scan had no copy for two rows, nor the head weights beside the queries. `tiles`: False
-    for the builds that had no k_dsa_scan_rows, the scan of 32 rows or more of a prefill pass."""
+    for the builds that had no k_dsa_scan_rows, the scan of 32 rows or more of a prefill pass. `step`: False for the
+    builds whose steps had k_dsa_scan and the select of a prefill, whatever the index."""
 
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
@@ -791,9 +795,15 @@ def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True):
                 share = 4 if own >= 4 and fits(4) else 3 if own >= 2 and entry_rows and fits(3) else 1
             if tiles and start is not None and not entry_rows and group >= SCAN_ROWS and (g.idx_heads, g.idx_dim) == SCAN_SHAPE:
                 out.append(launch("k_dsa_scan_rows", g.sm_count, 256, SCAN_ROWS_SMEM, SCAN_ROWS_SMEM))
+            elif step and start is None and (g.idx_heads, g.idx_dim) == SCAN_SHAPE:
+                out.append(launch("k_dsa_scan_step", g.sm_count * 2, 256, keys + min(own, 4) * q))
             else:
                 out.append(launch(f"k_dsa_scan<{share}>", g.sm_count * 2, 256, keys + share * q))
-        out.append(launch("k_dsa_select", group, 512))
+        smem = 4 * ((1 << SEL_TOP) + g.idx_topk + 2 * SEL_WARPS + 4 + 256)
+        if step and start is None and smem <= BLOCK_SHARED_DEFAULT:
+            out.append(launch("k_dsa_select_step", group, 32 * SEL_WARPS, smem))
+        else:
+            out.append(launch("k_dsa_select", group, 512))
         first += group
     return out
 
@@ -1044,7 +1054,8 @@ def most_dynamic(g=NANO):
     """{kernel: the most dynamic shared memory a launcher gives its blocks}, over every number of rows it takes."""
     out = {}
     for kind, plan in launchers().values():
-        for rows in range(1, MOST_ROWS[kind] + 1) if kind != "pass" else [1, 4, 8, *PASS_ROWS]:
+        # 2,049 and 2,052: K11 scans one and four rows on their own, behind the whole groups that see no more than it selects.
+        for rows in range(1, MOST_ROWS[kind] + 1) if kind != "pass" else [1, 4, 8, 2049, 2052, *PASS_ROWS]:
             try:
                 launches = plan(g, rows)
             except DoesNotFit:

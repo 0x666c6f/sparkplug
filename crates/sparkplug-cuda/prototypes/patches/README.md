@@ -14,6 +14,9 @@ changes what the engine does, tested on the reference backend; `cargo fmt` and `
 | `p2-3-skip-unread-query.patch` | contexts under 2,048 tokens do not read the indexer's query matrix | no | 0.7 to 0.9% of a step, for those contexts only | a short prompt; not G-D1 |
 | `k08-prefill-grid.patch` | MXFP4 experts in prefill: no more blocks than an SM holds | no | recipe `mxfp4` only; the baseline of P1 | `proto_bench experts` |
 
+**`p2-2-reuse-selection.patch` is in the production code now**, brought up to date by hand: page tables, the lanes of the dual
+stream and entries of a batch came after it. The file stays here for the record and no longer applies.
+
 ## Applying them
 
 They are made against `main` 6562d82 and apply there with plain `git apply`, in the order below. The two for K06 and K08 fit anywhere.

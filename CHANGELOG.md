@@ -241,6 +241,9 @@ All notable changes to this project are documented in this file. The format is b
 - `tools/agent_replay.py` asks for `/metrics` every 15 s while a leg runs (`--scrape`), keeps the page before and the one after
   it, and its table says why the server read tokens again and why streams paused, where the server counts that. Asked only at the
   end of a leg, a server knew the pauses of the last minute alone.
+- `--mtp-reuse-selection`, off by default: the drafter's passes after the first attend to what the first pass selected
+  and to the drafts since, instead of scoring the whole context again. The drafts may differ, the emitted tokens do not
+  ([docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §4).
 
 ### Changed
 
@@ -381,6 +384,10 @@ All notable changes to this project are documented in this file. The format is b
 - Shapes of a step whose programs are the same launch for launch share one CUDA graph. The engine captures fewer of them, so
   it holds less host memory and fewer steps wait for a capture. The step costs and the telemetry still go by the shape
   ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3).
+- Decode over long contexts is faster, with the same tokens: the rows of a step have kernels of their own for the scan and the
+  selection of the attention index (`k_dsa_scan_step`, `k_dsa_select_step`). At 129,939 tokens a step of one stream takes 20.55 ms
+  instead of 22.06 with the 4-bit experts, which is 103.3 tok/s instead of 96.3. At 522,013 tokens it is 81.8 tok/s instead of
+  59.2, and at 6,000 as much as before `[MEASURED]` ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md), K11).
 
 ### Fixed
 

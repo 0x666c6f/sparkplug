@@ -74,7 +74,8 @@ HISTORY = {
         "by route",  # before k08_batch.cu: k_expert_line for any number of rows
     ),
     "k11": (
-        "one to four rows a copy",  # of the keys, in the scan
+        "a step's own",  # scan and select, where the rows of a window share a copy of the keys, for a stream alone too
+        "one to four rows a copy",  # k_dsa_scan and k_dsa_select in every pass
         "one, three or four rows a copy",  # 6562d82: and the head weights were not beside the queries
     ),
     "k03": (
@@ -103,7 +104,7 @@ class Build:
     k05: str = "in flight"
     k06: str = "batch"
     k08: str = "batch"
-    k11: str = "one to four rows a copy"
+    k11: str = "a step's own"
     k03: str = "once"
     heads: str = "once"
     draft_screen: bool = True
@@ -223,7 +224,7 @@ class Program:
     @property
     def pairs(self):
         """Whether the scan has a copy of the keys for two rows."""
-        return self.build.k11 == "one to four rows a copy"
+        return self.build.k11 != "one, three or four rows a copy"
 
     def call(self, what, launches, once=0, read=None, state=0, guess=False):
         self.calls.append(Call(self.lane, self.block, self.forked, what, tuple(launches), once, once if read is None else read, state, guess))
@@ -355,7 +356,7 @@ class Step(Program):
         rows = self.streams * window
         self.linear("wq_b", rows)
         batch = self.dsa_batch
-        self.call("dsa top-k", self.by_batch(functools.partial(limits.k11_topk, pairs=self.pairs), window, batch), state=self.streams * self.context * self.index_key)
+        self.call("dsa top-k", self.by_batch(functools.partial(limits.k11_topk, pairs=self.pairs, step=self.build.k11 == "a step's own"), window, batch), state=self.streams * self.context * self.index_key)
         self.call("attention", self.by_batch(limits.k12, window, batch), state=rows * min(self.g.idx_topk, self.context) * self.kv_row)
         self.linear("dsa_o_proj", rows)
 

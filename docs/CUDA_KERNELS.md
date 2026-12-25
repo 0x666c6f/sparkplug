@@ -198,7 +198,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_batch.cu`, `k08_prefill.cu`, `k08_columns.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; W1 of a step of 2 to 32 rows `k_expert_batch_mxfp4`; from 33 rows `k_expert_mxfp4_gemm`; W2 by column: `k_w2_columns`, from 601 rows `k_w2_columns_gemm` (reordered by `spk_rt_w2_columns`: `k_columns_scales`, `k_columns_codes`); packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
-| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; from 32 rows of one entry `k_dsa_scan_rows` |
+| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; in a step `k_dsa_scan_step` and `k_dsa_select_step`; from 32 rows of one entry `k_dsa_scan_rows`; with `--mtp-reuse-selection` `k_dsa_extend` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
 | K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
 | K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, `k_pick_draw`, and the rescore kernels |
@@ -1153,13 +1153,14 @@ of five. At c8 (16 rows, nsys) the scan takes 68 µs instead of 115 with nothing
 153 beside the experts. At c1 it is not on the critical path. `dsa.rs` compares every score with the
 reference's sum.
 
-**As built (the scan of a prefill pass).** `k_dsa_scan` gives a warp one to four rows, which is right for a step. In a
+**As built (the scan of a prefill pass).** `k_dsa_scan` gives a warp one to four rows, which is right for few rows. In a
 prefill pass thousands of rows look at the same keys, and at 32K the scan was a tenth of the pass and more. From 32 rows
 of one entry on, `k_dsa_scan_rows` takes 32 rows by 256 positions as an item: it decodes the keys once into shared memory
 as BF16 and computes tiles of four rows by eight positions from registers. The sums run from left to right as above,
 so every score has the same bits (`tests/dsa.rs`). The kernel alone is 2.8 to 3.0 times as fast at 8K to 100K positions,
 and 1.98 times at 32 rows `[MEASURED: by turns with the kernel for a step]`. It needs 100,096 B of shared memory, one
-block an SM. Rows of several entries, the append's commit and other geometries stay with `k_dsa_scan`.
+block an SM. Rows of several entries, the append's commit and other geometries stayed with `k_dsa_scan`;
+those of a step have a kernel of their own since (below).
 
 **As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
@@ -1167,6 +1168,80 @@ block an SM. Rows of several entries, the append's commit and other geometries s
 norms come from the one `[2, 3200]` tensor `MTP_IDX_NORMS` (weights `q ‖ k`, then biases `q ‖ k`), so each
 bias is 3,200 values after its weight instead of directly behind it. The M1 device kernel ignored both
 ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5); the device kernel has had them since M2.
+
+**As built (the index of a step at long contexts).** What grows with the context in a decode step is this index. From 5,988
+to 129,939 tokens the step of one stream grew by 3.09 ms (4-bit experts, K = 2). Its ten launches of K11, nine with three rows
+and one with one, grew by 3.13 ms in all when timed alone `[MEASURED]`. The kernels alone, with random keys and the caches
+emptied before each launch, for the three rows of one stream; each figure is a median in µs and holds about 5 µs of an
+empty launch `[MEASURED: GB10]`:
+
+| Positions | Reading the keys once | `k_dsa_scan` | `k_dsa_select` | K11 before | K11 now | K12 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 3,000 | – | – | – | 23 | 26 | 33 |
+| 6,000 | 10 | 18 | 18 | 30 | 28 | 36 |
+| 12,000 | 13 | 27 | 26 | 48 | 36 | 38 |
+| 32,000 | 25 | 49 | 58 | 100 | 61 | 39 |
+| 130,000 | 79 | 161 | 205 | 350 | 169 | 40 |
+| 523,000 | 301 | 922 | 787 | 1,724 | 626 | 40 |
+
+With four streams of three rows K11 went from 690–705 µs to 415 at 130,000 positions, where reading the keys once takes 300,
+and from 43 to 32 at 3,000 `[MEASURED]`. The bus was not the limit, and page mapping costs nothing that shows: at 130,000
+positions a kernel that only reads the keys gets 232 GB/s. Two other things cost the time:
+
+- *The scan was general.* `k_dsa_scan` takes the number of heads and their dimensions at run time. It has a branch for every
+  possible head and computes addresses for every four dimensions: 269 instructions in the inner loop for three rows, where
+  the same loop with 4 heads of 128 as constants has 73 `[MEASURED-CPU: SASS]`. `k_dsa_scan_step` has them as constants. Its rows
+  share a copy of the keys, for a window on its own too, where `k_dsa_scan` reads them once for each row. At 130,000
+  positions the repeated reads came out of the cache and cost 7 µs; at 523,000 they did not, and three reads took 834 µs where one
+  takes 301 `[MEASURED]`. The sums run in the same order, and so every score has the same bits.
+- *The select waited for memory.* One block a row read the scores five times, 128 lines in flight, with a barrier for every
+  512 positions of its last pass. `k_dsa_select_step` reads them twice, 256 lines in flight. The first read counts the scores by
+  their upper 13 bits, and the topk-th highest falls into a bucket of a few hundred. The second walks the positions in order
+  and keeps two lists, those above the bucket and those in it. The threshold is found inside the second list, and the two
+  are merged by position. When a bucket holds more than 4,096 scores (ties, scores that hardly differ), further reads
+  refine it first. The threshold, the ties and the order of `sel` are those of `k_dsa_select`.
+
+A trace of the server's launches shows the same. With one stream these two kernels grow between 8,000 and 130,000 tokens and
+no other one does; with four, K12 grows a little too. In µs a launch, before and now `[MEASURED: SPARKPLUG_KERNEL_TRACE, K = 2]`:
+
+| Tokens | Streams | Scan | Select | K12, both launches |
+|---:|---:|---:|---:|---:|
+| 8,000 | 1 | 18 → 15 | 19 → 18 | 36 → 33 |
+| 32,000 | 1 | 46 → 32 | 54 → 32 | 35 → 36 |
+| 130,000 | 1 | 165 → 103 | 189 → 83 | 37 → 36 |
+| 8,000 | 4 | 44 → 30 | 20 → 18 | 80 → 69 |
+| 32,000 | 4 | 118 → 96 | 54 → 33 | 78 → 70 |
+| 130,000 | 4 | 359 → 309 | 197 → 88 | 101 → 95 |
+
+With four streams the scan is now at what the memory gives: reading their keys once takes 300 µs. The new kernels have no trace
+at 522,013 tokens; the ones before took 830 and 760 µs a launch there.
+
+In the server, with both kernels in one process and by turns over the same cached prompts, greedy, K = 2, 4-bit experts
+`[MEASURED: median time between steps]`:
+
+| Prompt | Streams | Before | Now | Pairs | Change, median (range) |
+|---:|---:|---:|---:|---:|---:|
+| 5,988 | 1 | 18.97 ms | 18.93 ms | 60 | −0.2 % (−1.0 to +1.1) |
+| 5,988 | 4 | 24.07 ms | 23.81 ms | 48 | −0.2 % (−13.2 to +10.3) |
+| 31,947 | 1 | 19.71 ms | 19.40 ms | 3 | −1.7 % (−1.8 to −1.3) |
+| 31,947 | 4 | 27.90 ms | 27.80 ms | 3 | −0.5 % (−0.8 to −0.1) |
+| 129,939 | 1 | 22.06 ms | 20.55 ms | 3 | **−6.9 %** (−7.0 to −6.6) |
+| 129,939 | 4 | 29.77 ms | 27.17 ms | 3 | −8.9 % (−13.3 to −5.5) |
+| 522,013 | 1 | 35.35 ms | 25.33 ms | 3 | **−28.5 %** (−28.5 to −28.1) |
+
+Every text was the same with both. In tok/s that is 103.3 instead of 96.3 for one stream at 129,939 tokens, 69.9 instead of
+63.9 for each of four, and 81.8 instead of 59.2 for one at 522,013.
+
+At 3,000 positions K11 takes about 3 µs a launch longer for one stream than before `[MEASURED]`; up to `topk` positions there is
+nothing to choose. Prefill keeps `k_dsa_scan_rows` and `k_dsa_select`: for 256 rows the new select takes 83 µs instead of 64 at 6,000
+positions and 231 instead of 294 at 32,000 `[MEASURED]`, so the prefill of a long prompt could gain from it. That is not built.
+
+**As built (a drafter's pass without an index).** With `--mtp-reuse-selection` the drafter's passes `j ≥ 1` run `k_dsa_extend`
+(`SPK_DSA_EXTEND = 8`) in place of the append, the scan and the select. It stores the row's KV row and no key, and
+writes a selection of `topk + 32` entries: what the commit row selected in pass 0, then the positions of the drafts so
+far, then −1. While all visible positions fit into `topk` that is the selection an index would make. Beyond that the
+drafts may differ, and the emitted tokens do not, because the trunk verifies them. The key a draft pass leaves out
+is written by the next step's pass 0, as the key of a rejected draft is.
 
 **As built (page tables, [ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md) stage 1).** A slot record may name a
 page table, `SpkSlotView.page_table`; the engine names one with `serve --kv-pool`. Without one, position `p` is
@@ -1658,4 +1733,5 @@ The questions as the design left them, and what has become of each.
 4. K10's sequential scan rate. *Answered:* §3, K10.
 5. The per-launch cost inside a CUDA Graph (2.5 µs is derived from an eager micro-benchmark of the baseline).
    *Answered:* the graph places a kernel while the one before it ends, and a c1 step idles for about 0.05 ms (§4.1).
-6. Top-2,048 selection cost at 524,288 positions. *Open.*
+6. Top-2,048 selection cost at 524,288 positions. *Answered:* 0.79 ms for the three rows of one stream with `k_dsa_select`, 0.31 ms
+   with `k_dsa_select_step`, which steps use now `[MEASURED]` (§3, K11).

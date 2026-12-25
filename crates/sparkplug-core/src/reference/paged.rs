@@ -80,6 +80,11 @@ fn table_of(m: &Mem, sv: &SpkSlotView) -> Result<Vec<u32>, BackendError> {
     Ok(m.read(sv.page_table, entries * 4)?.chunks_exact(4).map(|e| u32::from_le_bytes(e.try_into().unwrap())).collect())
 }
 
+/// The row of position `pos` in a slot whose record `sv` has a page table.
+pub(super) fn record(m: &Mem, sv: &SpkSlotView, pos: u64) -> Result<u64, BackendError> {
+    PageMap { table: &table_of(m, sv)?, page_shift: SPK_KV_PAGE_SHIFT }.row(pos)
+}
+
 /// K11 for a slot record `sv` that has a page table: [`dsa_index_paged`] through it.
 pub(super) fn dsa_index_tabled(m: &mut Mem, a: &SpkDsaIndexArgs, sv: &SpkSlotView) -> Result<(), BackendError> {
     let table = table_of(m, sv)?;

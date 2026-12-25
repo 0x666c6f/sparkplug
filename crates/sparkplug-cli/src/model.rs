@@ -538,6 +538,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     cfg.packed_scales = e.packed_scales;
     cfg.w2_columns = !e.no_w2_columns;
     cfg.dual_stream = !e.no_dual_stream;
+    cfg.reuse_draft_selection = e.mtp_reuse_selection;
     cfg.step_batch = e.step_batch;
     cfg.full_k_batch = e.mtp_full_batch;
     cfg.expert_ring = e.expert_ring;

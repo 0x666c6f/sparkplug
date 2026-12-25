@@ -7,8 +7,8 @@
 #![cfg(feature = "cuda")]
 
 use sparkplug_core::backend::{
-    smqa_parts_floats, Backend, Dev, KernelCall, MemClass, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_APPEND, SPK_DSA_TOPK,
-    SPK_ROWS_ALL,
+    smqa_parts_floats, Backend, Dev, KernelCall, MemClass, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_APPEND, SPK_DSA_EXTEND,
+    SPK_DSA_EXTRA, SPK_DSA_TOPK, SPK_ROWS_ALL,
 };
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
 use sparkplug_core::numerics::{bf16_slice_to_f32, e4m3_to_f32, f32_to_bf16_bytes};
@@ -423,4 +423,307 @@ fn attention_takes_any_selection_at_any_geometry() {
         assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
         assert!(rep.reference_only().is_empty() && rep.families.get("K12").is_some_and(|f| f.launches == 4));
     }
+}
+
+/// `SPK_DSA_EXTEND` for one entry and for two, from a context that top-k holds and from a longer one,
+/// whichever row of the window was committed: the KV row and the extended selection are the
+/// reference's, and K12 attends to the selection, a chunk longer than top-k, within its tolerance.
+#[test]
+fn an_extended_selection_is_exact_and_can_be_attended_to() {
+    const WINDOW: usize = 3;
+    let h = |i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
+    let bytes = |v: &[i32]| v.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
+    let (mut b, parity) = ShadowBackend::new().expect("backend");
+    let (kvb, qkv_w, slots) = (kv_row_bytes(HD) as usize, ((QH + 2) * HD) as usize, TOPK + SPK_DSA_EXTRA);
+    let qkv: Vec<f32> = (0..2 * qkv_w).map(|i| (h(i as u64) % 2001) as f32 / 1000.0 - 1.0).collect();
+    let qkv = put(&mut b, &f32_to_bf16_bytes(&qkv), MemClass::Scratch);
+    // Each entry's context, the row its window committed, and what the rows of the window selected:
+    // all of a short context; of a long one TOPK positions with a gap at another place in every row.
+    let entries = [(700u64, 2u32), (CAPACITY - 8, 0)];
+    let (mut from, mut ctls, mut views) = (vec![], vec![], vec![]);
+    for (e, &(context, commit_row)) in entries.iter().enumerate() {
+        for r in 0..WINDOW {
+            let gap = context.saturating_sub(TOPK as u64) as i32;
+            from.extend((0..TOPK as i32).map(|i| {
+                if i as u64 >= context {
+                    -1
+                } else if i < 100 * (1 + r as i32) {
+                    i
+                } else {
+                    i + gap
+                }
+            }));
+        }
+        let mut kv: Vec<u8> = (0..CAPACITY as usize * kvb).map(|i| h((i + e) as u64) as u8 & 0xF7).collect();
+        for row in kv.chunks_exact_mut(kvb) {
+            row[2 * HD as usize..].chunks_exact_mut(4).for_each(|s| s.copy_from_slice(&0.0078125f32.to_le_bytes()));
+        }
+        let mut view = SpkSlotView { capacity_tokens: CAPACITY, kv_layers: 1, ..Default::default() };
+        view.kv_rows[0] = put(&mut b, &kv, MemClass::State);
+        views.extend(view.to_bytes());
+        ctls.extend(SpkStepCtl { position: context, commit_row, ..Default::default() }.to_bytes());
+    }
+    let (from, ctl, slot) = (put(&mut b, &bytes(&from), MemClass::Scratch), put(&mut b, &ctls, MemClass::Control), put(&mut b, &views, MemClass::Control));
+    let sel = put(&mut b, &vec![0u8; 2 * slots as usize * 4], MemClass::Scratch);
+    let out = put(&mut b, &vec![0u8; 2 * (QH * HD) as usize * 2], MemClass::Scratch);
+    let parts_floats = smqa_parts_floats(2, slots.div_ceil(32), QH, HD) as u32;
+    let parts = put(&mut b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch);
+    let mut calls = 0;
+    // Both entries in one call, then each alone.
+    for (first, rows, entry_rows) in [(0u64, 2u32, 1u32), (0, 1, 0), (1, 1, 0)] {
+        let (qkv, sel) = (qkv + first * qkv_w as u64 * 2, sel + first * slots as u64 * 4);
+        let (ctl, slot) = (ctl + first * SpkStepCtl::BYTES as u64, slot + first * SpkSlotView::BYTES as u64);
+        for pass in [1u64, 2, 7] {
+            let extend = SpkDsaIndexArgs {
+                qkv,
+                x: from + first * (WINDOW as u64 * TOPK as u64) * 4,
+                sel,
+                ctl,
+                slot,
+                start_position: pass - 1,
+                ops: SPK_DSA_EXTEND,
+                rows,
+                topk: TOPK,
+                from_ctl: 1,
+                row_sel: SPK_ROWS_ALL,
+                q_heads: QH,
+                head_dim: HD,
+                idx_heads: IH,
+                idx_dim: IDIM,
+                entry_rows,
+                window: WINDOW as u32,
+                ..Default::default()
+            };
+            b.launch(&KernelCall::DsaIndex(&extend)).unwrap();
+            let att = SpkSmqaArgs {
+                qkv,
+                sel,
+                out,
+                slot,
+                rows,
+                heads: QH,
+                head_dim: HD,
+                topk: slots,
+                row_sel: SPK_ROWS_ALL,
+                parts,
+                parts_floats,
+                entry_rows,
+                ..Default::default()
+            };
+            b.launch(&KernelCall::SmqaAttend(&att)).unwrap();
+            calls += 1;
+            for e in 0..rows as usize {
+                let (context, _) = entries[first as usize + e];
+                let got = read(&mut b, sel + (e * slots as usize * 4) as u64, slots as u64 * 4);
+                let got: Vec<i32> = got.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).filter(|&p| p >= 0).collect();
+                assert_eq!(got.len() as u64, context.min(TOPK as u64) + pass, "entry {e}, pass {pass}");
+                assert!(got.windows(2).all(|w| w[0] < w[1]) && got.ends_with(&(0..pass).map(|i| (context + i) as i32).collect::<Vec<_>>()));
+            }
+        }
+    }
+    let rep = parity.snapshot();
+    eprintln!("{}", rep.table());
+    assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
+    assert!(rep.reference_only().is_empty() && ["K11", "K12"].iter().all(|f| rep.families.get(*f).is_some_and(|f| f.launches == calls)));
+}
+
+/// The rows of a window share a copy of the keys, up to four of them. Each has the scores it has as a step of its own, bit for
+/// bit, at contexts of fewer items than the scan has blocks and of more; and nothing is written past them.
+#[test]
+fn the_rows_of_a_window_have_the_scores_they_have_alone() {
+    const CAPACITY: usize = 26_000;
+    let ikb = index_key_bytes(IDIM) as usize;
+    let h = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
+    let mut b = CudaBackend::new().expect("backend");
+    let mut keys: Vec<u8> = (0..CAPACITY * ikb).map(|i| h(i) as u8 & 0xF7).collect();
+    keys.chunks_exact_mut(ikb).enumerate().for_each(|(r, rec)| rec[IDIM as usize..].copy_from_slice(&2f32.powi(-((h(r + 5) % 13) as i32)).to_le_bytes()));
+    let mut sv = SpkSlotView { capacity_tokens: CAPACITY as u64, kv_layers: 1, ..Default::default() };
+    sv.index_keys[0] = put(&mut b, &keys, MemClass::State);
+    let slot = put(&mut b, &sv.to_bytes(), MemClass::Control);
+    let (width, unset) = ((IH * IDIM) as usize, 0x7FC0_1234u32.to_le_bytes());
+    let q: Vec<f32> = (0..8 * width).map(|i| (h(i + 11) % 2001) as f32 / 500.0 - 2.0).collect();
+    let q = put(&mut b, &f32_to_bf16_bytes(&q), MemClass::Scratch);
+    let w: Vec<u8> = (0..8 * IH as usize).flat_map(|i| (0.02 + 0.01 * (h(i) % 5) as f32).to_le_bytes()).collect();
+    let w = put(&mut b, &w, MemClass::Scratch);
+    let scores = put(&mut b, &unset.repeat(8 * CAPACITY), MemClass::Scratch);
+    let sel = put(&mut b, &vec![0u8; 8 * TOPK as usize * 4], MemClass::Scratch);
+    let ctl = put(&mut b, &SpkStepCtl::default().to_bytes(), MemClass::Control);
+    let mut run = |first: usize, rows: usize, position: usize| {
+        b.write(ctl, &SpkStepCtl { position: position as u64, ..Default::default() }.to_bytes()).unwrap();
+        b.write(scores, &unset.repeat(rows * CAPACITY)).unwrap();
+        let a = SpkDsaIndexArgs {
+            q_idx: q + (first * width * 2) as u64,
+            head_w: w + (first * IH as usize * 4) as u64,
+            sel,
+            scores,
+            scores_stride: CAPACITY as u32,
+            scores_rows: rows as u32,
+            ctl,
+            slot,
+            ops: SPK_DSA_TOPK,
+            rows: rows as u32,
+            topk: TOPK,
+            from_ctl: 1,
+            row_sel: SPK_ROWS_ALL,
+            q_heads: QH,
+            head_dim: HD,
+            idx_heads: IH,
+            idx_dim: IDIM,
+            ..Default::default()
+        };
+        b.launch(&KernelCall::DsaIndex(&a)).unwrap();
+        read(&mut b, scores, (rows * CAPACITY * 4) as u64)
+    };
+    for (rows, position) in [(2usize, 3000usize), (2, 25_000), (3, 6000), (3, 12_287), (3, 24_576), (3, 25_990), (4, 25_000), (5, 25_000), (8, 24_570)] {
+        let window = run(0, rows, position);
+        for (r, got) in window.chunks_exact(CAPACITY * 4).enumerate() {
+            let alone = run(r, 1, position + r);
+            let differ = got.chunks_exact(4).zip(alone.chunks_exact(4)).position(|(a, b)| a != b);
+            assert!(differ.is_none(), "{rows} rows from {position}: row {r} has another score for position {differ:?} than alone");
+            assert_eq!(got.chunks_exact(4).filter(|v| **v != unset).count(), position + r + 1, "{rows} rows from {position}, row {r}");
+        }
+    }
+}
+
+/// The selection of `a` on `b`: entry `e` has the keys `recs` and sees `at[e]` positions from its first row.
+fn topk_on<B: Backend>(b: &mut B, a: &SpkDsaIndexArgs, recs: &[u8], q: &[f32], w: &[u8], at: &[usize]) -> Vec<u8> {
+    let keys = put(b, recs, MemClass::State);
+    let (mut slots, mut ctls) = (vec![], vec![]);
+    for &visible in at {
+        let mut sv = SpkSlotView { capacity_tokens: a.scores_stride as u64, kv_layers: 1, ..Default::default() };
+        sv.index_keys[0] = keys;
+        slots.extend(sv.to_bytes());
+        // The first row sees `visible` positions.
+        ctls.extend(SpkStepCtl { position: visible as u64 - 1, ..Default::default() }.to_bytes());
+    }
+    let a = SpkDsaIndexArgs {
+        q_idx: put(b, &f32_to_bf16_bytes(q), MemClass::Scratch),
+        head_w: put(b, w, MemClass::Scratch),
+        sel: put(b, &vec![0u8; (a.rows * TOPK) as usize * 4], MemClass::Scratch),
+        scores: put(b, &vec![0u8; (a.rows * a.scores_stride) as usize * 4], MemClass::Scratch),
+        ctl: put(b, &ctls, MemClass::Control),
+        slot: put(b, &slots, MemClass::Control),
+        ..*a
+    };
+    b.launch(&KernelCall::DsaIndex(&a)).unwrap();
+    read(b, a.sel, a.rows as u64 * TOPK as u64 * 4)
+}
+
+/// The top-k of a step against the reference's, on keys that make the threshold hard to find: scores that are all one
+/// value, or two; that rise or fall with the position; that differ in their last bits only, so that thousands lie
+/// beside the threshold; that are mostly the zero of the relu, so that it falls into them; NaN and negative ones. With
+/// contexts around the top-k and around the kernels' own steps (256 positions an item of the scan, 8,192 a round of the
+/// select) and one with more items than the scan has blocks, for windows of one to eight rows, alone and as entries with
+/// different contexts.
+#[test]
+fn a_steps_selection_is_the_references_whatever_the_scores() {
+    const CAPACITY: usize = 26_000;
+    let ikb = index_key_bytes(IDIM) as usize;
+    let h = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
+    // An E4M3 code: `e` eighths of a power of two from 1 (`0x38`) on.
+    let one = 0x38u8;
+    type Key<'a> = &'a dyn Fn(usize, &mut [u8]) -> i32;
+    let ramp = |i: usize, k: &mut [u8]| {
+        // 128 magnitudes under each of the 16 scales: the score is a function of i that never falls, in steps of ties.
+        k[0] = 8 + (i * 7 / CAPACITY * 16 + (i * 7 % CAPACITY) * 16 / CAPACITY) as u8;
+        0
+    };
+    let keys: [(&str, Key); 9] = [
+        ("random", &|i, k| {
+            k.iter_mut().enumerate().for_each(|(d, c)| *c = h(i * 131 + d) as u8 & 0xF7);
+            -((h(i + 5) % 5) as i32)
+        }),
+        ("one value", &|_, k| {
+            k.fill(one);
+            0
+        }),
+        ("two values", &|i, k| {
+            k.fill(if h(i) % 9 == 0 { one + 1 } else { one });
+            0
+        }),
+        ("rising", &|i, k| ramp(i, k)),
+        ("falling", &|i, k| ramp(CAPACITY - 1 - i, k)),
+        ("last bits", &|i, k| {
+            k[0] = one;
+            // 2^-6 times a few of 2^-7 … 2^-9 beside 1: all in one bucket of the select's first count.
+            (1..12).for_each(|d| k[d] = (h(i * 17 + d) % 8) as u8);
+            0
+        }),
+        ("mostly zero", &|i, k| {
+            // One position in 40 above zero: fewer than the top-k takes.
+            k[0] = if h(i) % 40 == 0 { one + (h(i + 1) % 8) as u8 } else { 0x80 | one };
+            0
+        }),
+        ("NaN", &|i, k| {
+            k.iter_mut().enumerate().for_each(|(d, c)| *c = h(i * 137 + d) as u8 & 0xF7);
+            if h(i) % 3 != 0 {
+                k[h(i + 9) as usize % 128] = 0x7F;
+            }
+            0
+        }),
+        ("mostly NaN", &|i, k| {
+            k.fill(if h(i) % 30 == 0 { one } else { 0xFF });
+            0
+        }),
+    ];
+    let top = TOPK as usize;
+    let contexts = [top - 1, top, top + 1, 2303, 2304, 2305, 8191, 8192, 8193, 16_383, 16_385, 25_000];
+    let (mut device, mut chosen) = (CudaBackend::new().expect("backend"), 0);
+    for (name, key) in keys {
+        let mut recs = vec![0u8; CAPACITY * ikb];
+        for (i, rec) in recs.chunks_exact_mut(ikb).enumerate() {
+            let scale = key(i, &mut rec[..IDIM as usize]);
+            rec[IDIM as usize..].copy_from_slice(&2f32.powi(scale).to_le_bytes());
+        }
+        // (rows an entry, the entries' contexts); one entry is a call without `entry_rows`.
+        for (own, at) in [
+            (1usize, &contexts[3..4]),
+            (3, &contexts[2..3]),
+            (3, &contexts[11..]),
+            (2, &contexts[8..9]),
+            (4, &contexts[9..10]),
+            (5, &contexts[6..7]),
+            (8, &contexts[10..11]),
+            (3, &contexts[..4]),
+            (2, &contexts[4..8]),
+            (1, &contexts[..]),
+        ] {
+            let rows = own * at.len();
+            // Head 0 alone sees the made-up scores, by its first dimensions; the random ones take all four. A row's
+            // last head has a negative weight, so that some scores lie below zero.
+            let plain = !matches!(name, "random" | "NaN");
+            let q: Vec<f32> = (0..rows * (IH * IDIM) as usize)
+                .map(|i| match (plain, i % (IH * IDIM) as usize) {
+                    (true, d) if d < 12 => 1.0,
+                    (true, _) => 0.0,
+                    (false, _) => (h(i + 77) % 2001) as f32 / 500.0 - 2.0,
+                })
+                .collect();
+            let w: Vec<u8> = (0..rows * IH as usize).flat_map(|i| (if i % 4 == 3 { -0.021f32 } else { 0.02 }).to_le_bytes()).collect();
+            let args = SpkDsaIndexArgs {
+                scores_stride: CAPACITY as u32,
+                scores_rows: rows as u32,
+                ops: SPK_DSA_TOPK,
+                rows: rows as u32,
+                entry_rows: if at.len() > 1 { own as u32 } else { 0 },
+                topk: TOPK,
+                from_ctl: 1,
+                row_sel: SPK_ROWS_ALL,
+                q_heads: QH,
+                head_dim: HD,
+                idx_heads: IH,
+                idx_dim: IDIM,
+                ..Default::default()
+            };
+            let got = topk_on(&mut device, &args, &recs, &q, &w, at);
+            let want = topk_on(&mut ReferenceBackend::new(), &args, &recs, &q, &w, at);
+            let ids = |b: &[u8]| b.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+            for (r, (got, want)) in ids(&got).chunks_exact(top).zip(ids(&want).chunks_exact(top)).enumerate() {
+                let first = got.iter().zip(want).position(|(a, b)| a != b);
+                assert!(first.is_none(), "{name}, {own} rows an entry, contexts {at:?}, row {r}: slot {first:?} differs");
+                chosen += 1;
+            }
+        }
+    }
+    assert_eq!(chosen, 9 * (1 + 3 + 3 + 2 + 4 + 5 + 8 + 12 + 8 + 12));
 }

@@ -176,7 +176,7 @@ fn settings(m: &Loaded, a: &ServeArgs) -> String {
             "kv_pool": a.kv_pool, "step_batch": cfg.step_batch, "mtp_k": info.effective_k(cfg.default_k), "k_policy": if info.auto_k { "auto" } else { "fixed" },
             "mtp_full_batch": cfg.full_k_batch, "host_drafts": cfg.host_drafts.max_k,
             "max_prefill_rows": cfg.max_prefill_rows, "interleaved_prefill_rows": cfg.interleaved_prefill_rows,
-            "dual_stream": cfg.dual_stream, "packed_scales": cfg.packed_scales, "expert_ring": cfg.expert_ring,
+            "dual_stream": cfg.dual_stream, "reuse_draft_selection": cfg.reuse_draft_selection, "packed_scales": cfg.packed_scales, "expert_ring": cfg.expert_ring,
             "w2_columns": cfg.w2_columns, "prefill_fp8": e.prefill_fp8.to_string(), "on_demand_kv": e.on_demand_kv,
             "head_screen": !e.no_head_screen, "draft_screen": !e.no_draft_screen, "head_audit": e.head_audit,
             "router_pruning": !e.no_router_pruning, "router_min_k": e.router_min_k, "router_cum_mass": shortest(e.router_cum_mass),

@@ -1,6 +1,9 @@
 //! What the tests share: the emulated kernels' entry points, line-aligned buffers, synthetic records and
 //! routes, and the reference backend on the same memory.
-use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkExpertArgs, SpkLinearArgs, SpkStepCtl, SpkWeight, SPK_EPI_F32, SPK_ROWS_COMMIT};
+use sparkplug_core::backend::{
+    Backend, Dev, KernelCall, SpkDsaIndexArgs, SpkExpertArgs, SpkLinearArgs, SpkSlotView, SpkStepCtl, SpkWeight, SPK_DSA_TOPK, SPK_EPI_F32, SPK_ROWS_ALL,
+    SPK_ROWS_COMMIT,
+};
 use sparkplug_core::geometry::GroupsLayout;
 use sparkplug_core::layouts::{mxfp8_stride, ExpertGeom};
 use sparkplug_core::numerics::{f32_to_bf16, f32_to_f16, round_bf16};
@@ -51,6 +54,8 @@ extern "C" {
     fn k03_emu_production(rt: *mut SpkRt, a: *const SpkLinearArgs) -> c_int;
     fn k03_emu_small(rt: *mut SpkRt, a: *const SpkLinearArgs, c: *const SpkSmallCut) -> c_int;
     pub fn k03_emu_code_pair(codes: u32) -> u32;
+    fn k11_emu_index(rt: *mut SpkRt, a: *const SpkDsaIndexArgs) -> c_int;
+    fn k11_emu_select(of_a_step: c_int, scores: *const f32, stride: u32, rows: u32, ctl: *const SpkStepCtl, slot: *const SpkSlotView, topk: u32, sel: *mut i32);
     pub fn emu_fma(a: u32, b: u32, c: u32) -> u32;
     pub fn emu_fmaf(a: u32, b: u32, c: u32) -> u32;
     pub fn emu_mul_add(a: u32, b: u32, c: u32) -> u32;
@@ -409,8 +414,136 @@ impl Linear {
     }
 }
 
+/// The selection of K11 over made-up scores: rows of `stride` scores, row `r` of a window at `position`. `of_a_step`: by
+/// the kernel for a step, or by the one for prefill.
+pub fn select(of_a_step: bool, scores: &[f32], stride: usize, position: u64, topk: usize) -> Vec<i32> {
+    let rows = scores.len() / stride;
+    let ctl = SpkStepCtl { position, ..Default::default() };
+    let slot = SpkSlotView { capacity_tokens: stride as u64, ..Default::default() };
+    let mut sel = Buf::new(rows * topk * 4);
+    unsafe {
+        k11_emu_select(of_a_step as c_int, scores.as_ptr(), stride as u32, rows as u32, &ctl, &slot, topk as u32, sel.bytes_mut().as_mut_ptr() as *mut i32)
+    };
+    assert!(sel.intact(), "a write past `sel`");
+    sel.i32s()
+}
+
+/// K11's selection for the windows of a step, over arbitrary keys.
+pub struct Index {
+    /// The rows of an entry's window, and each entry's position.
+    pub window: usize,
+    pub positions: Vec<u64>,
+    pub topk: usize,
+    keys: Vec<Buf>,
+    q: Buf,
+    head_w: Buf,
+}
+
+impl Index {
+    const HEADS: usize = 4;
+    const DIM: usize = 128;
+    /// Positions a slot holds.
+    pub const CAPACITY: usize = 8192;
+
+    /// Any E4M3 code, one position in 50 with a NaN; scales of 2^-3 to 1. With `ties` a key is one of 16.
+    pub fn new(window: usize, positions: &[u64], topk: usize, ties: bool, salt: u64) -> Index {
+        let record = Self::DIM + 4;
+        let key = |entry: usize| {
+            let mut b = Buf::new(Self::CAPACITY * record);
+            for (p, r) in b.bytes_mut().chunks_exact_mut(record).enumerate() {
+                let id = hash(salt ^ ((entry as u64) << 32) ^ p as u64) % if ties { 16 } else { u64::MAX };
+                for (d, c) in r[..Self::DIM].iter_mut().enumerate() {
+                    let h = hash(id ^ ((d as u64) << 40)) as u8;
+                    *c = if h & 0x7F == 0x7F { 0x3C } else { h };
+                }
+                if id % 50 == 7 {
+                    r[(id / 50) as usize % Self::DIM] = 0x7F;
+                }
+                r[Self::DIM..].copy_from_slice(&2f32.powi(-((id >> 8) as i32 & 3)).to_le_bytes());
+            }
+            b
+        };
+        let rows = window * positions.len();
+        let value = |i: usize, of: u64| (hash(salt ^ of ^ i as u64) % 4001) as f32 / 1000.0 - 2.0;
+        let q: Vec<u8> = (0..rows * Self::HEADS * Self::DIM).flat_map(|i| f32_to_bf16(value(i, 1 << 50)).to_le_bytes()).collect();
+        let head_w: Vec<u8> = (0..rows * Self::HEADS).flat_map(|i| value(i, 1 << 51).to_le_bytes()).collect();
+        Index { window, positions: positions.to_vec(), topk, keys: (0..positions.len()).map(key).collect(), q: Buf::of(&q), head_w: Buf::of(&head_w) }
+    }
+
+    /// `known`: the call says where the rows are, as in prefill, and not the control block.
+    fn call(&self, known: bool, run: impl FnOnce(&SpkDsaIndexArgs, Vec<&Buf>) -> Result<(), String>) -> (Vec<i32>, Vec<f32>) {
+        fn records<T>(v: &[T]) -> Buf {
+            Buf::of(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) })
+        }
+        let rows = self.window * self.positions.len();
+        let ctl = records(&self.positions.iter().map(|&position| SpkStepCtl { position, ..Default::default() }).collect::<Vec<_>>());
+        let slot = records(
+            &self
+                .keys
+                .iter()
+                .map(|k| {
+                    let mut v = SpkSlotView { capacity_tokens: Self::CAPACITY as u64, kv_layers: 1, ..Default::default() };
+                    v.index_keys[0] = k.dev();
+                    v
+                })
+                .collect::<Vec<_>>(),
+        );
+        let (mut sel, mut scores) = (Buf::new(rows * self.topk * 4), Buf::new(rows * Self::CAPACITY * 4));
+        sel.bytes_mut().fill(0x11);
+        scores.bytes_mut().fill(0);
+        let a = SpkDsaIndexArgs {
+            q_idx: self.q.dev(),
+            head_w: self.head_w.dev(),
+            sel: sel.dev(),
+            ctl: ctl.dev(),
+            slot: slot.dev(),
+            ops: SPK_DSA_TOPK,
+            rows: rows as u32,
+            topk: self.topk as u32,
+            from_ctl: !known as u32,
+            start_position: if known { self.positions[0] } else { 0 },
+            row_sel: SPK_ROWS_ALL,
+            q_heads: 16,
+            head_dim: 256,
+            idx_heads: Self::HEADS as u32,
+            idx_dim: Self::DIM as u32,
+            scores: scores.dev(),
+            scores_stride: Self::CAPACITY as u32,
+            scores_rows: rows as u32,
+            entry_rows: if self.positions.len() > 1 { self.window as u32 } else { 0 },
+            ..Default::default()
+        };
+        run(&a, self.keys.iter().chain([&self.q, &self.head_w, &ctl, &slot, &sel, &scores]).collect()).unwrap();
+        assert!(sel.intact() && scores.intact(), "a write past `sel` or `scores`");
+        (sel.i32s(), scores.f32s())
+    }
+
+    /// What the reference backend selects.
+    pub fn reference(&self) -> Vec<i32> {
+        self.call(false, |a, mem| {
+            let mut b = ReferenceBackend::new();
+            for x in mem {
+                b.adopt(HostRegion { addr: x.dev(), bytes: x.bytes().len() as u64 }, false).map_err(|e| e.to_string())?;
+            }
+            b.launch(&KernelCall::DsaIndex(a)).map_err(|e| e.to_string())
+        })
+        .0
+    }
+
+    /// Production's selection and scores on a device of `sms` SMs, by the kernels of a step or, for one entry, by those of
+    /// a prefill pass of a few rows.
+    pub fn production(&self, sms: i32, prefill: bool) -> (Vec<i32>, Vec<f32>) {
+        assert!(!prefill || self.positions.len() == 1);
+        self.call(prefill, |a, _| status_on(sms, |rt| unsafe { k11_emu_index(rt, a) }))
+    }
+}
+
 fn status(f: impl FnOnce(*mut SpkRt) -> c_int) -> Result<(), String> {
-    let rt = unsafe { emu_runtime(48) };
+    status_on(48, f)
+}
+
+fn status_on(sms: i32, f: impl FnOnce(*mut SpkRt) -> c_int) -> Result<(), String> {
+    let rt = unsafe { emu_runtime(sms) };
     if f(rt) == 0 {
         Ok(())
     } else {

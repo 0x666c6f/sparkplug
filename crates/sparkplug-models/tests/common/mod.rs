@@ -9,7 +9,7 @@ pub mod muse;
 pub mod qwen4;
 pub mod slots;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -125,6 +125,8 @@ pub struct RigOptions {
     pub waits: Option<Arc<AtomicU64>>,
     /// What the pool does in the engine's idle time; `None` keeps the pool's own work, which is none.
     pub on_idle: Option<IdleWork<HostStatePool>>,
+    /// `EngineConfig::reuse_draft_selection`: drafter passes after the first without an indexer.
+    pub reuse_draft_selection: bool,
     /// The architecture's windows (version 1's), and the rows of one the backend says it computes
     /// exactly (`None`: what the reference backend says).
     pub window: WindowLimits,
@@ -194,6 +196,7 @@ impl Default for RigOptions {
             lanes: None,
             waits: None,
             on_idle: None,
+            reuse_draft_selection: false,
             window: WindowLimits::V1,
             window_rows: None,
             program_rows: None,
@@ -334,6 +337,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         picture_cache: o.picture_cache,
         router: o.router,
         max_new_pictures: o.max_new_pictures,
+        reuse_draft_selection: o.reuse_draft_selection,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {
@@ -635,6 +639,42 @@ pub fn replace_draft(backend: &mut dyn Backend, ctl: Dev, j: usize, token: Token
     backend.write(ctl + SpkStepCtl::window_id_offset(1 + j), &token.to_le_bytes()).unwrap();
     let offset = std::mem::offset_of!(SpkStepCtl, draft_confidence) + 4 * j;
     backend.write(ctl + offset as u64, &0.0f32.to_le_bytes()).unwrap();
+}
+
+/// Drafts by slot, position and index.
+type Drafts = BTreeMap<(SlotId, Position, u64), TokenId>;
+
+/// What the drafter wrote, before any script: draft `j` of the step that left slot `slot` at
+/// `position`, by `(slot, position, j)`.
+#[derive(Clone, Default)]
+pub struct DraftLog(Arc<Mutex<Drafts>>);
+
+impl DraftLog {
+    /// Logs each draft, then runs `then`.
+    pub fn hook(&self, mut then: AfterLaunch) -> AfterLaunch {
+        let (log, mut ctl) = (self.0.clone(), 0);
+        Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| {
+            match call {
+                KernelCall::SampleVerify(a) => ctl = a.ctl,
+                KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_ARGMAX != 0 && a.shortlist != 0 => {
+                    let j = (a.argmax_out - ctl - SpkStepCtl::window_id_offset(1)) / 4;
+                    for e in 0..a.rows as u64 {
+                        let mut bytes = [0u8; SpkStepCtl::BYTES];
+                        backend.read(ctl + e * SpkStepCtl::BYTES as u64, &mut bytes).unwrap();
+                        let c = SpkStepCtl::from_bytes(&bytes);
+                        log.lock().unwrap().insert((c.slot_id, c.position, j), c.window_ids[1 + j as usize]);
+                    }
+                }
+                _ => {}
+            }
+            then(call, backend)
+        })
+    }
+
+    /// The drafts of one slot, by `(position, j)`.
+    pub fn of(&self, slot: SlotId) -> BTreeMap<(Position, u64), TokenId> {
+        self.0.lock().unwrap().iter().filter(|(at, _)| at.0 == slot).map(|(at, &draft)| ((at.1, at.2), draft)).collect()
+    }
 }
 
 /// A rig that speculates at `k`, with its drafts scripted.

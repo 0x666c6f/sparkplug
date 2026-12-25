@@ -443,7 +443,7 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_k_gdp_prefill", words(&mixer_pass(8)), vec!["k_gdp_prep", "k_gdp_scan"]),
         ("spk_k_gdp_prefill", words(&mixer_pass(256)), vec!["k_gdp_gates", "k_gdp_prep_scan", "k_gdp_norm"]),
         ("spk_k_dsa_index", words(&index(SPK_DSA_APPEND)), vec!["k_dsa_dots", "k_dsa_append"]),
-        ("spk_k_dsa_index", words(&index(SPK_DSA_TOPK)), vec!["k_dsa_scan", "k_dsa_select"]),
+        ("spk_k_dsa_index", words(&index(SPK_DSA_TOPK)), vec!["k_dsa_scan_step", "k_dsa_select_step"]),
         ("spk_k_dsa_index", words(&index_pass(256)), vec!["k_dsa_scan_rows", "k_dsa_select"]),
         ("spk_k_smqa_attend", words(&attend()), vec!["k_smqa_tc", "k_smqa_merge"]),
         ("spk_k_head_screen", words(&screen(262_144)), vec!["k_head_screen", "k_head_collect", "k_head_order", "k_rescore_u4"]),
@@ -657,7 +657,8 @@ fn k08_reads_w1_once_for_the_rows_of_a_step() {
 }
 
 /// K11's scan by tiles is for 32 rows or more of one entry whose positions the host knows, at the model's index
-/// geometry; the rows left over at the end of a pass, a step's rows and a batch's have the scan by rows.
+/// geometry; the rows left over at the end of a pass have the scan by rows. A step's have a scan and a select of their own,
+/// the scan at that geometry too.
 #[test]
 fn a_scan_that_the_tiles_do_not_take_goes_by_rows() {
     let a = index_pass(256);
@@ -670,10 +671,34 @@ fn a_scan_that_the_tiles_do_not_take_goes_by_rows() {
         SpkDsaIndexArgs { idx_dim: 64, ..a },
         SpkDsaIndexArgs { q_idx: a.q_idx + 2, ..a },
     ] {
-        launches("spk_k_dsa_index", &other, &["k_dsa_scan", "k_dsa_select"]);
+        let own = other.from_ctl == 1;
+        launches("spk_k_dsa_index", &other, &[if own { "k_dsa_scan_step" } else { "k_dsa_scan" }, if own { "k_dsa_select_step" } else { "k_dsa_select" }]);
+    }
+    let step = index(SPK_DSA_TOPK);
+    for other in [SpkDsaIndexArgs { idx_heads: 2, ..step }, SpkDsaIndexArgs { idx_dim: 64, ..step }] {
+        launches("spk_k_dsa_index", &other, &["k_dsa_scan", "k_dsa_select_step"]);
     }
     // Rows that see at most topk positions need no scan.
     launches("spk_k_dsa_index", &SpkDsaIndexArgs { start_position: 0, ..a }, &["k_dsa_select"]);
+}
+
+/// A draft pass that reuses a selection is one launch with a row per entry, and the call has no other operation.
+#[test]
+fn a_reused_selection_is_a_call_of_its_own() {
+    let a = SpkDsaIndexArgs { qkv: mem(), x: mem(), q_idx: 0, head_w: 0, scores: 0, rows: 1, window: 3, ops: SPK_DSA_EXTEND, ..index(SPK_DSA_TOPK) };
+    launches("spk_k_dsa_index", &a, &["k_dsa_extend"]);
+    launches("spk_k_dsa_index", &SpkDsaIndexArgs { rows: 4, entry_rows: 1, start_position: 5, ..a }, &["k_dsa_extend"]);
+    for bad in [
+        SpkDsaIndexArgs { ops: SPK_DSA_EXTEND | SPK_DSA_TOPK, ..a },
+        SpkDsaIndexArgs { rows: 3, ..a },
+        SpkDsaIndexArgs { rows: 4, entry_rows: 2, ..a },
+        SpkDsaIndexArgs { window: 0, ..a },
+        SpkDsaIndexArgs { from_ctl: 0, ..a },
+        SpkDsaIndexArgs { start_position: SPK_DSA_EXTRA as u64, ..a },
+    ] {
+        refused("spk_k_dsa_index", &bad, SPK_E_INVALID, "extend takes a row per entry");
+    }
+    refused("spk_k_dsa_index", &SpkDsaIndexArgs { x: 0, ..a }, SPK_E_INVALID, "extend: null buffer");
 }
 
 /// K10's prep and scan in one kernel are for the geometry of the model: another one has its vectors in the records, between two kernels.
@@ -710,7 +735,7 @@ fn rows_of_the_attention_off_their_boundary_are_refused() {
 #[test]
 fn a_kv_layer_that_a_slot_does_not_have_is_refused() {
     let (i, a) = (index(SPK_DSA_TOPK), attend());
-    launches("spk_k_dsa_index", &SpkDsaIndexArgs { kv_layer: 15, ..i }, &["k_dsa_scan", "k_dsa_select"]);
+    launches("spk_k_dsa_index", &SpkDsaIndexArgs { kv_layer: 15, ..i }, &["k_dsa_scan_step", "k_dsa_select_step"]);
     launches("spk_k_smqa_attend", &SpkSmqaArgs { kv_layer: 15, ..a }, &["k_smqa_tc", "k_smqa_merge"]);
     for kv_layer in [16, u32::MAX] {
         refused("spk_k_dsa_index", &SpkDsaIndexArgs { kv_layer, ..i }, SPK_E_INVALID, "a slot has 16");

@@ -504,6 +504,11 @@ A step at a context of 5,000 tokens `[ROOFLINE]`:
 | 5 | 8.71 MB, 37 µs | 12.37 MB, 53 µs |
 | 7 | 12.19 MB, 52 µs | 18.56 MB, 80 µs |
 
+**Patch 2 is in the production code**, behind `--mtp-reuse-selection` and off by default. It is not the patch as it lies in
+the folder: since then the KV rows can lie in shared pages (`put_kv` in `k11_dsa.cu` finds the row's record), the dual stream
+asks what a call touches (`backend/lanes.rs`), and a selection of 2,080 slots goes to scratch of its own (`mtp_sel`). Patches 1
+and 3 are not in it.
+
 Patches 1 and 3 change no bit of anything that is read. Patch 2 can change a draft once the context is longer than
 2,048 tokens, so **its gain has to be judged with the tokens a step it leaves** (2.12 today on the c1 prompt). That is
 why it is behind a switch.
@@ -539,11 +544,28 @@ What the proof does not cover is a kernel that breaks step 1 on the device. G-X1
 | Where | What | State |
 |---|---|---|
 | CPU, `tests/speculation.rs` | X-2, X-4, X-14, X-16 with the switch on and off; x18 (one row attends), x19 (same drafts alone and beside another request), x20 (reuse is exact up to the top-k), x21 (the query is skipped exactly while nobody reads it) | pass (§7) |
-| Device, `tests/dsa.rs` | `an_extended_selection_is_exact_and_can_be_attended_to`; `from_ctl = 2` through the shadow backend | compiled, not run |
+| Device, `tests/dsa.rs` | `an_extended_selection_is_exact_and_can_be_attended_to` | pass on the GB10; `from_ctl = 2` belongs to patch 1 |
 | Device, `bench --suite parity --mtp-k 2` and `7` | every launch against the reference | to do |
 | G-X1, `bench --suite exactness` | with the switch on and off, K = 2 and 7 | to do; must be 32 of 32 |
-| Drafts | acceptance by draft position and tokens a step on the bench prompt and on two long ones, patch 2 on and off | to do; patch 1 must leave them unchanged to the last digit |
+| Drafts | acceptance by draft position and tokens a step on the bench prompt and on two long ones, patch 2 on and off | tokens a step on three long texts: below; patch 1 must leave them unchanged to the last digit |
 | G-D1, G-D2 | `bench --suite decode --mtp-k 2 --warm-passes 5 --prompt-file prompt0.txt`, A/B/A | to do |
+
+**Patch 2 at 130,000 tokens** `[MEASURED: 4-bit experts, one stream, greedy, K = 2, 256 tokens, the switch by turns in one
+process over the same cached prompt, 3 pairs]`. The base has the index kernels a step has now:
+
+| Text | Step, median of the pairs | Tokens a step, off and on | tok/s, off and on |
+|---|---:|---:|---:|
+| Documents | −0.55 % | 2.116, 2.098 | 103.3, 103.1 |
+| Source code | −0.53 % | 1.910, 1.910 | 93.0, 93.4 |
+| Server log | −0.43 % | 2.169, 2.188 | 106.1, 107.4 |
+
+Every text came out the same with and without. The steps are shorter by what one launch of the index costs, and a few
+drafts more or fewer weigh as much. So the switch stays off. At 522,013 tokens, over the first of the texts alone, a step
+takes 24.85 ms with it and 25.33 without, for the same 2.065 tokens: 83.9 tok/s and 81.8.
+
+**Patch 1 is not ported.** With the kernels a step has now, one row in place of three saves about 7 µs of K11 and 17 of K12 at
+130,000 positions, once a step of 20.5 ms `[MEASURED: the kernels alone]`. The overlap with the experts, the larger part of
+what §4.2 expects, does not grow with the context and has not been measured.
 
 ## 5. P3: K02
 

@@ -79,6 +79,9 @@ where other builds ran, 7 s of it the tests `[MEASURED-CPU]`. It covers:
   the other kernels of K03 and K04 are not covered.
 - **The prototype `p1_mxf4`**, MXFP4 experts on the FP4 tensor core: every operand against the reference's decode, whole
   windows within the bound of the device tests, and each row with the bits it has alone. `p1_mxf8` has no test there.
+- **The index of a step** (`k11_dsa.cu`): the selection against its definition over made-up scores with ties, NaN and
+  crowded buckets, and calls through the launcher, `k_dsa_scan_step` and `k_dsa_select_step`, against the reference
+  backend's selection. The append, the scans of a prefill pass and K12 are not covered.
 - **The emulated FP32 and FP16 instructions**, bit for bit: one rounding of a fused multiply-add on ties, subnormals and
   overflow, also on a machine that has no such instruction.
 - **Loads**: `__ldg` of anything but the call's weights stops the process, since another kernel may have written it

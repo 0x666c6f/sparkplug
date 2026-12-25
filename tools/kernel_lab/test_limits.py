@@ -697,6 +697,8 @@ class Constants(unittest.TestCase):
         (limits.SCAN_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kScanRows = (\d+)"),
         (limits.SCAN_SHAPE[0], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileHeads = (\d+)"),
         (limits.SCAN_SHAPE[1], "sparkplug-cuda/kernels/k11_dsa.cu", r" kTileDim = (\d+)"),
+        (limits.SEL_TOP, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSelTop = (\d+)"),
+        (limits.SEL_WARPS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSelWarps = (\d+)"),
         (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
         (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
         (limits.K08_BATCH_ROWS, "sparkplug-cuda/kernels/k08_batch.cu", r" kBatchRows = (\d+)"),

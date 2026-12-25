@@ -191,6 +191,12 @@ G-Q2 on the stack, not by three runs that each pass at 285 of 300.
 K = 2 step (eight trunk mixers, two draft steps of the MTP block). At the 5,633 tokens of the reference
 point this is 7.4 MB ([SPEC.md](SPEC.md) §4.6, R-11).
 
+**Measured since** `[MEASURED]`. The bytes are the smaller part of it. With the kernels there were when this was written, a step
+of one stream grew by 3.09 ms from 5,988 to 129,939 tokens, four times what the table below has for the scan. With those a
+step has now, which select the same positions, it grows by 1.62, and up to 522,013 tokens by 6.4 instead of 16.4
+([CUDA_KERNELS.md](CUDA_KERNELS.md), K11, "the index of a step at long contexts"). A sketch would save bytes of the scan. The
+select over all positions would stay, and alone it takes as long as the scan: 93 and 89 µs for three rows at 130,000 positions.
+
 **The idea.** Select in two stages. Keep a 16-byte **sketch** of every indexer key next to it (the signs
 of its 128 values are one candidate). Scan the sketches, keep 8,192 candidates per row, rescore those
 with their full 132-byte keys, and select the 2,048 exactly among them.
@@ -230,6 +236,13 @@ of the 10 scans]`. All columns in tok/s unless a unit is given.
   and merge. That is exact, costs ten more exchanges per step, and pays above 45,000 positions.
 - Open kernel question 6 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §8), the cost of selecting among 524,288
   scores, applies to every variant: the first stage still selects among all positions.
+- **Selecting every second step only** is another lossy option, and it is not built. StrideKV
+  ([arXiv 2612.35527](https://arxiv.org/abs/2612.35527)) selects on every s-th step of a fixed schedule and attends to
+  the same entries in between. Its abstract reports, for s = 2, the same top-1 prediction on 99.4 % of the steps and
+  scores within 0.60 points on RULER at 128K and 0.34 on LongBench v2 `[REPORTED, four other models]`. In the trunk
+  that changes answers, so it would need the same gate as a sketch. In the drafter it cannot change a token: what is
+  built there is the reuse of the first pass's selection within a step (`--mtp-reuse-selection`, off by default,
+  [P1_P2_P3_PREP.md](P1_P2_P3_PREP.md) §4).
 
 ## 5. Reach
 

@@ -96,6 +96,17 @@ pub const SPK_DSA_TOPK: u32 = 2;
 /// tensor (`MTP_IDX_NORMS`: the weights `q ‖ k`, then the biases `q ‖ k`). `q_norm` points at it
 /// and `k_norm` at its element `d_model`; each bias is `d_model + idx_dim` values after its weight.
 pub const SPK_DSA_PACKED_NORMS: u32 = 4;
+/// An operation of its own, for a drafter's pass `j ≥ 1` that has no indexer: one row per entry, at
+/// `ctl->position + start_position` (`from_ctl == 1`, `start_position = j − 1`). It writes the row's
+/// KV row from `qkv`, and no indexer key, `head_w` or `x_ln`. Into `sel` — i32
+/// `[entries, topk + SPK_DSA_EXTRA]` — it writes the positions the entry's commit row selected, row
+/// `ctl->commit_row` of the entry's `window` rows in `x` (i32 `[entries · window, topk]`, what
+/// `SPK_DSA_TOPK` left before K14 verified the window), then the positions of the drafts so far,
+/// `ctl->position … ctl->position + j − 1`, then −1. While `position + j <= topk` that is what `SPK_DSA_TOPK`
+/// selects: every position the row sees.
+pub const SPK_DSA_EXTEND: u32 = 8;
+/// The slots `SPK_DSA_EXTEND` adds to a selection: a chunk of K12, more than a window has drafts.
+pub const SPK_DSA_EXTRA: u32 = 32;
 
 pub const SPK_HEAD_SCREEN: u32 = 1;
 pub const SPK_HEAD_RESCORE: u32 = 2;
@@ -876,7 +887,8 @@ pub struct SpkDsaIndexArgs {
     pub scores_rows: u32,
     /// Rows per entry (`SPK_MAX_ENTRIES`).
     pub entry_rows: u32,
-    pub reserved: u32,
+    /// `SPK_DSA_EXTEND`: the rows of an entry in `x`.
+    pub window: u32,
 }
 
 /// K12 arguments.
@@ -1258,7 +1270,7 @@ pub fn abi_layout() -> AbiLayout {
                 scores_stride,
                 scores_rows,
                 entry_rows,
-                reserved
+                window
             ]
         ),
         layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel, parts, parts_floats, entry_rows]),
@@ -1383,6 +1395,18 @@ impl KernelCall<'_> {
                     ctl: ctl(a.ctl, b),
                     slot: slot(a.slot, b),
                     records: at(a.records, r * g.record_bytes()),
+                    rows: a.entry_rows,
+                    entry_rows: 0,
+                    ..*a
+                })
+            }),
+            KernelCall::DsaIndex(a) if a.ops & SPK_DSA_EXTEND != 0 => split(a.rows, a.entry_rows, &|b, r| {
+                OwnedCall::DsaIndex(SpkDsaIndexArgs {
+                    qkv: at(a.qkv, r * ((a.q_heads + 2) * a.head_dim) as u64 * 2),
+                    x: at(a.x, b as u64 * (a.window * a.topk) as u64 * 4),
+                    sel: at(a.sel, r * (a.topk + SPK_DSA_EXTRA) as u64 * 4),
+                    ctl: ctl(a.ctl, b),
+                    slot: slot(a.slot, b),
                     rows: a.entry_rows,
                     entry_rows: 0,
                     ..*a

@@ -247,6 +247,12 @@ step. At the bench prompt's 5,633 tokens that is 7.4 MB (included above). At 131
 the bench prompt, as the baseline's number was, and decode throughput at 131,072 and 524,288 tokens is
 reported, not gated.
 
+**Measured since** (4-bit experts, one stream, K = 2 `[MEASURED]`): from 5,988 to 129,939 tokens a step grew from
+18.97 to 22.06 ms, by 3.09 where this estimate has 0.73. The estimate counts bytes alone, and most of the time was not
+spent on them ([CUDA_KERNELS.md](CUDA_KERNELS.md), K11, "the index of a step at long contexts"). Since the index of a
+step has kernels of its own, the longer one takes 20.55 ms, a growth of 1.62. At 522,013 tokens a step went from
+35.35 to 25.33 ms, 81.8 tok/s in place of 59.2.
+
 ### 4.7 Exact decode (milestone M1)
 
 K = 0 with the full INT4-g32 head: 3,070.5 MB of weights `[TOOL]` plus about 65 MB of state, 481 launches
@@ -743,7 +749,7 @@ G-Q1 and G-Q2 still pass with it.
 | **R-8** | Sizing assumptions are wrong | 48 SMs and a 65,536-entry register file are read from comments and compiled caps | the probe reads the SM count; register budget re-derived in M1 | M1 |
 | **R-9** | Licensing | weights are under the Mistral 5 Ecosystem Open-Weight License; W25 kernels derive from MIT-licensed spark.cu; the W25 file is a derived weight artifact | code under Apache-2.0 with a NOTICE for spark.cu; no weights or artifacts distributed by the project; provenance recorded in every artifact | M3 |
 | **R-10** | GPU time on Spark A | this specification itself was written without a single CUDA call because the GPU was busy | M0 is GPU-free by design; the reference backend and tiny fixture keep most work GPU-free | continuous |
-| **R-11** | Decode slows at long contexts | indexer scan grows linearly: +3.0 ms per step at 524,288 tokens (§4.6) | reported, not gated; a coarser indexer is version 2 | — |
+| **R-11** | Decode slows at long contexts | indexer scan grows linearly: +3.0 ms per step at 524,288 tokens estimated, +16.4 measured, and +6.4 since a step's index has kernels of its own (§4.6) | reported, not gated; a coarser indexer is version 2 | — |
 | **R-12** | Prompt rendering differs from `mistral_common` in an edge case | two points are settled only by the golden corpus ([API_AND_CLI.md](API_AND_CLI.md) §6.4) | T-TOK at 100% is a gate | M3 |
 | **R-13** | Graph capture cost or limits | 526 nodes per graph; capture time is in the cold-start budget and unmeasured | only the default graph is captured at start; measured in M2 | M2 |
 | **R-14** | The baseline's acceptance figures disagree | 57.14% (step model), 55.66% (sweep), 52.71% (live) `[STUDY §1.7, §3.2]` | every throughput number is reported with its acceptance rate; §4 shows all three | M2 |
