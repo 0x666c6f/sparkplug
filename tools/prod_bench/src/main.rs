@@ -203,9 +203,8 @@ struct MatrixArgs {
     /// --k, only the settings of this run are.
     #[arg(long, value_name = "FILE.json")]
     reference: Option<PathBuf>,
-    /// Keep this run as the reference of later ones (tools/prod_bench/matrix.json in the repository; --label names the
-    /// machine). Exits 0 whatever changed, and 4 without writing if the run did not follow the protocol; what rules it
-    /// out beforehand is said before the first request.
+    /// Keep a reference for this machine and recipe. Name the machine with --label.
+    /// A regression still exits 8. Invalid measurements exit 4 without writing a file.
     #[arg(long, value_name = "FILE.json")]
     write_reference: Option<PathBuf>,
     /// Write the whole result as JSON: a decode result like any other.
@@ -785,11 +784,15 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
                     log(format!("{} is the reference of later runs now", p.display()));
                 }
                 tried.push(written);
-                0
+                if code == GATE_FAILED {
+                    code
+                } else {
+                    0
+                }
             }
             Err(why) => {
                 log(format!("{} not written, this run is no reference: {why}", p.display()));
-                NOT_JUDGED
+                code.max(NOT_JUDGED)
             }
         };
     } else if !d.after_only.is_empty() {

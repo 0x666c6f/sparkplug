@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dataset  # noqa: E402
 import metrics  # noqa: E402
+from compare_outputs import FINISH_REASONS  # noqa: E402
 
 SCHEMA = "sparkplug.speed_bench/1"
 WARMUP_PROMPT = "Count from one to twenty in words."
@@ -98,7 +99,9 @@ class Server:
                 self._read_stream(resp, rec, clock)
             else:
                 self._read_whole(resp, rec)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if rec["error"] is None and rec["finish_reason"] is None:
+                raise ValueError("the answer has no finish_reason")
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
             rec["error"] = f"{type(exc).__name__}: {exc}"
         finally:
             rec["done"] = clock()
@@ -108,24 +111,59 @@ class Server:
                 # A server that sends no usage: a chunk is taken for a token.
                 rec["completion_tokens"], rec["tokens_estimated"] = rec["chunks"], True
             rec["ok"] = True
+        else:
+            rec["completion_tokens"] = None
         return rec
 
     @staticmethod
-    def _usage(rec, usage):
-        if isinstance(usage, dict):
-            rec["prompt_tokens"] = usage.get("prompt_tokens")
-            rec["completion_tokens"] = usage.get("completion_tokens")
+    def _choice(rec, event, stream):
+        """One choice, possibly spread over many deltas, followed by an optional usage trailer."""
+        if not isinstance(event, dict):
+            raise ValueError("the response must be an object")
+        if event.get("error") is not None or event.get("object") == "error":
+            raise ValueError(f"server error: {json.dumps(event.get('error') or event)[:300]}")
+        usage = event.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                raise ValueError("invalid usage")
             details = usage.get("prompt_tokens_details")
-            rec["cached_tokens"] = details.get("cached_tokens") if isinstance(details, dict) else None
+            if details is not None and not isinstance(details, dict):
+                raise ValueError("invalid prompt_tokens_details")
+            for key, source in [("prompt_tokens", usage), ("completion_tokens", usage), ("cached_tokens", details or {})]:
+                if key in source:
+                    value = source[key]
+                    if type(value) is not int or value < 0:
+                        raise ValueError(f"invalid {key}")
+                    rec[key] = value
+
+        choices = event.get("choices")
+        if stream and rec["finish_reason"] is not None:
+            if choices == [] and usage is not None:
+                return "", ""
+            raise ValueError("another choice after the answer finished")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            raise ValueError("expected exactly one choice")
+        choice = choices[0]
+        index = choice.get("index", 0)
+        if type(index) is not int or index != 0:
+            raise ValueError("expected choice index 0")
+        reason = choice.get("finish_reason")
+        if reason is not None and reason not in FINISH_REASONS:
+            raise ValueError(f"unexpected finish_reason {reason!r}")
+        rec["finish_reason"] = reason
+        part = choice.get("delta" if stream else "message")
+        if not isinstance(part, dict):
+            raise ValueError("expected a message or stream delta")
+        fields = ("content", "reasoning", "reasoning_content")
+        if not stream and not any(field in part for field in fields):
+            raise ValueError("the message has no content or reasoning field")
+        for field in fields:
+            if part.get(field) is not None and not isinstance(part[field], str):
+                raise ValueError(f"invalid {field}")
+        return part.get("content") or "", part.get("reasoning") or part.get("reasoning_content") or ""
 
     def _read_whole(self, resp, rec):
-        answer = json.loads(resp.read())
-        choice = (answer.get("choices") or [{}])[0]
-        message = choice.get("message") or {}
-        rec["content"] = message.get("content") or ""
-        rec["reasoning"] = message.get("reasoning") or message.get("reasoning_content") or ""
-        rec["finish_reason"] = choice.get("finish_reason")
-        self._usage(rec, answer.get("usage"))
+        rec["content"], rec["reasoning"] = self._choice(rec, json.loads(resp.read()), False)
 
     def _read_stream(self, resp, rec, clock):
         done = False
@@ -141,23 +179,13 @@ class Server:
             if data == b"[DONE]":
                 done = True
                 break
-            event = json.loads(data)
-            if isinstance(event.get("error"), dict):
-                rec["error"] = f"error in the stream: {json.dumps(event['error'])[:300]}"
-                return
-            self._usage(rec, event.get("usage"))
-            for choice in event.get("choices") or []:
-                delta = choice.get("delta") or {}
-                text = delta.get("content") or ""
-                thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                if text or thought:
-                    rec["content"] += text
-                    rec["reasoning"] += thought
-                    rec["chunks"] += 1
-                    rec["first"] = now if rec["first"] is None else rec["first"]
-                    rec["last"] = now
-                if choice.get("finish_reason"):
-                    rec["finish_reason"] = choice["finish_reason"]
+            text, thought = self._choice(rec, json.loads(data), True)
+            if text or thought:
+                rec["content"] += text
+                rec["reasoning"] += thought
+                rec["chunks"] += 1
+                rec["first"] = now if rec["first"] is None else rec["first"]
+                rec["last"] = now
         if not done:
             rec["error"] = "the stream ended without [DONE]"
 
@@ -313,6 +341,12 @@ def parse_args(argv):
     g.add_argument("--label", metavar="TEXT", help="a name for this run, copied into the JSON")
     g.add_argument("--quiet", action="store_true", help="no progress on stderr")
     args = p.parse_args(argv)
+    for field in ("model", "messages", "max_tokens", "max_completion_tokens", "temperature", "stream", "stream_options", "seed"):
+        if field in args.extra_body:
+            p.error(f"--extra-body cannot override {field}")
+    n = args.extra_body.get("n", 1)
+    if type(n) is not int or n != 1:
+        p.error("--extra-body requires n to be the integer 1 for a single answer")
     for name in ("concurrency", "max_tokens"):
         if getattr(args, name) < 1:
             p.error(f"--{name.replace('_', '-')} has to be at least 1")

@@ -120,7 +120,7 @@ Generation:
 | `--max-tokens N` | 4096 | Output budget of each answer; 4096 is the cap the benchmark recommends. |
 | `--seed N` | none | The `seed` of every request, the same for all. |
 | `--no-stream` | | One JSON answer instead of SSE: no TTFT and no decode rate, only `output_tps`. |
-| `--extra-body JSON` | `{}` | Fields added to every request, e.g. `'{"x_cache": "bypass"}'` so that a prompt that comes again is computed again. |
+| `--extra-body JSON` | `{}` | Fields added to every request, e.g. `'{"x_cache": "bypass"}'` so that a prompt that comes again is computed again. Only the integer `1` is allowed for `n`. The runner owns `model`, `messages`, `max_tokens`, `max_completion_tokens`, `temperature`, `seed`, `stream` and `stream_options`. |
 | `--warmup N` | 1 | Rounds of `--concurrency` short requests before the first category. They are sent before the first scrape and are in no figure. |
 
 Output:
@@ -153,6 +153,11 @@ Requests are `POST /v1/chat/completions` with `stream: true` and `stream_options
 are those of the server's `usage`. Draft length and drafter are properties of the server, not of a request: start
 it with `--mtp-k K --k-policy fixed` for a fixed draft length, `--k-policy auto` for the engine's own choice,
 `--drafter hybrid` for the host drafter, and give each run a `--label`.
+
+Each request needs a single choice (index zero if present) ending in `stop` or `length`. An empty answer or
+one containing only reasoning is valid. A stream also needs `[DONE]` and can carry a final usage event with
+empty `choices`. An error or incomplete reply ends that conversation and contributes no tokens to the client
+rates. A failed warm-up stops the run before measurement.
 
 ## What is computed
 
@@ -267,6 +272,13 @@ reason and its number of tokens are. A turn after one that differs had another h
 `after_divergence`, not as a difference of its own. It prints the counts and the first differences and exits 0
 only if every file agrees with the first on every answer. Use `--temperature 0`; with sampling, answers are only
 comparable between servers that draw the same numbers for the same `--seed`.
+
+Both files must contain records with nonempty string IDs and categories, a nonnegative integer turn and
+a boolean `ok`. A successful record needs string `content` and `reasoning`, a finish reason of `stop` or
+`length` and a nonnegative integer `completion_tokens`. Failed records can have null results and never
+count as agreements. Differences and failed requests give exit status 1. Empty files, malformed records and
+duplicate keys give exit status 2. Compare the selected prompt inventory separately if both files could
+have been cut short at the same point.
 
 ## Files
 

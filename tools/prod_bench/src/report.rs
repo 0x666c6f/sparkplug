@@ -169,6 +169,50 @@ pub(crate) fn settings(e: &Value) -> Vec<&Value> {
     e["results"]["settings"].as_array().map(|a| a.iter().collect()).unwrap_or_default()
 }
 
+/// The second measurement of a setting, only if it can speak for the first. In particular a
+/// short answer still gives a rate, but cannot clear a regression.
+pub(crate) fn repeat<'a>(e: &'a Value, first: &Value) -> Result<Option<&'a Value>, String> {
+    let Some(again) = e["results"].get("again") else { return Ok(None) };
+    let rows = again.as_array().ok_or("the repeated settings are not a list")?;
+    let originals = settings(e);
+    let mut found = None;
+    for s in rows {
+        let key = s["key"].as_str().ok_or("a repeated setting has no key")?;
+        if originals.iter().filter(|p| p["key"] == key).count() != 1 {
+            return Err(format!("no unique original for repeated setting {key}"));
+        }
+        if first["key"] == key && found.replace(s).is_some() {
+            return Err(format!("{key} was repeated twice"));
+        }
+    }
+    let Some(s) = found else { return Ok(None) };
+    for field in ["prompts_blake3_16", "concurrency", "temperature", "k"] {
+        if first[field] != s[field] {
+            return Err(format!("the repeat changed {field}"));
+        }
+    }
+    let (a, b) = (&first["summary"], &s["summary"]);
+    let same_passes = first["passes"]
+        .as_array()
+        .zip(s["passes"].as_array())
+        .is_some_and(|(x, y)| !x.is_empty() && x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p["kind"] == q["kind"] && p["seed"] == q["seed"]));
+    let rates_match = ["decode_tok_s", "tok_s_incl_ttft"].iter().all(|&field| values(&a[field]).len() == values(&b[field]).len());
+    if !same_passes || !rates_match || a["warm_passes"] != b["warm_passes"] {
+        return Err("the repeat did not run the same passes".into());
+    }
+    let c = &b["conformance"];
+    if c["ok"] != true || c["usage_reported"] != true || a["conformance"]["usage_reported"] != true || c["prompt_tokens"] != a["conformance"]["prompt_tokens"] {
+        return Err("the repeat did not follow the protocol or report matching usage".into());
+    }
+    if let Some(why) = off_asked_k(e, s).or_else(|| off_mode(e, s)) {
+        return Err(format!("the repeat: {why}"));
+    }
+    if a["as_solo"]["streams"] != b["as_solo"]["streams"] {
+        return Err("the repeat did not check the same streams against their prompts alone".into());
+    }
+    Ok(Some(s))
+}
+
 /// The settings of c streams at a temperature, one for each K that ran. The first is the one a speed
 /// gate is judged on: the engine's choice where it was measured, else the gates' fixed K.
 fn settings_of(e: &Value, c: usize, temperature: f64) -> Vec<&Value> {
@@ -297,7 +341,7 @@ pub(crate) fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<S
 /// What keeps every setting of a run from being judged, whatever it measures: its passes, tokens and seeds, the
 /// fields it adds and the model the server runs. All of it is known before the first request, from the `config`
 /// and the `target` of a result.
-pub(crate) fn off_plan(e: &Value, warm_passes: &Value, temperature: f64) -> Vec<String> {
+pub(crate) fn off_plan(e: &Value, warm_passes: &Value, temperature: f64, model: fn(&Value) -> Option<String>) -> Vec<String> {
     let cfg = &e["config"];
     let mut why = vec![];
     if warm_passes.as_u64() != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS)
@@ -308,15 +352,15 @@ pub(crate) fn off_plan(e: &Value, warm_passes: &Value, temperature: f64) -> Vec<
         why.push(format!("seeds {}, not {}", cfg["seeds"], json!(GATE_SEEDS)));
     }
     why.extend(off_fields(e, temperature, true));
-    why.extend(off_model(e));
+    why.extend(model(e));
     why
 }
 
 /// What keeps a decode setting from being judged besides its prompt, at whichever K it ran: the
 /// passes, the seeds, the tokens, the server, the K that ran against the one asked for, and the mode.
-fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
+fn off_decode_protocol(e: &Value, setting: &Value, model: fn(&Value) -> Option<String>) -> Vec<String> {
     let sum = &setting["summary"];
-    let mut why = off_plan(e, &sum["warm_passes"], setting["temperature"].as_f64().unwrap_or(0.0));
+    let mut why = off_plan(e, &sum["warm_passes"], setting["temperature"].as_f64().unwrap_or(0.0), model);
     if sum["conformance"]["ok"] != true || sum["conformance"]["usage_reported"] != true {
         why.push("the passes did not follow the protocol (see the conformance notes)".into());
     }
@@ -359,7 +403,7 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
             let seen = &s["summary"]["conformance"]["prompt_tokens"];
             why.push(format!("the server counted {seen} prompt tokens, not {}", prompts::BENCH_PROMPT_TOKENS));
         }
-        why.extend(off_decode_protocol(e, s));
+        why.extend(off_decode_protocol(e, s, off_model));
         why.extend(off_gate_k(e, s));
         let (verdict, reason) = judged(why, mean, limit);
         out.push(Gate::new(id, criterion, rate_value(e, s), verdict, reason));
@@ -388,7 +432,7 @@ pub(crate) fn shared_prompts(setting: &Value) -> Option<String> {
 }
 
 /// What keeps a setting from being the batch its gate is defined on, at whichever K it ran.
-pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
+pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize, model: fn(&Value) -> Option<String>) -> Vec<String> {
     let mut why = vec![];
     if let Some(shared) = off_suite(c) {
         why.push(shared);
@@ -404,7 +448,7 @@ pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<St
             None => why.push("the server does not say how many sequences it runs at once".into()),
         }
     }
-    why.extend(off_decode_protocol(e, setting));
+    why.extend(off_decode_protocol(e, setting, model));
     why
 }
 
@@ -418,7 +462,6 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
     let mut out = vec![];
     let (mut streams, mut differing, mut first, mut off) = (0, 0, None, vec![]);
     // G-I1 promises no speed, so that the recipe of the speed gates is no condition of it.
-    let of_the_rates = off_model(e).filter(|_| off_model_in_either_recipe(e).is_none());
     for (id, c, floor) in G_B {
         let ran = settings_of(e, c, 0.0);
         if ran.is_empty() {
@@ -426,8 +469,8 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
             continue;
         }
         for s in &ran {
-            for w in off_batch_protocol(e, s, c) {
-                if !off.contains(&w) && of_the_rates.as_ref() != Some(&w) {
+            for w in off_batch_protocol(e, s, c, off_model_in_either_recipe) {
+                if !off.contains(&w) {
                     off.push(w);
                 }
             }
@@ -442,7 +485,7 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
         }
 
         let s = ran[0];
-        let mut why = off_batch_protocol(e, s, c);
+        let mut why = off_batch_protocol(e, s, c, off_model);
         why.extend(off_gate_k(e, s));
         let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
         let mut value = rate_value(e, s);
@@ -487,7 +530,7 @@ fn attach_control(e: &mut Value, control: &BTreeMap<String, (&Value, &Value)>) {
         let Some((ce, cs)) = control.get(key_of_any_k(s)).filter(|(ce, _)| ce["target"]["server"] != "sparkplug") else { continue };
         let c = s["concurrency"].as_u64().unwrap_or(0) as usize;
         if G_B.iter().any(|g| g.1 == c) {
-            let mut off = off_batch_protocol(ce, cs, c);
+            let mut off = off_batch_protocol(ce, cs, c, off_model);
             off.extend(off_gate_k(ce, cs));
             s["control"] = json!({"label": ce["label"], "tok_s_incl_ttft": cs["summary"]["tok_s_incl_ttft"]["mean"], "off": off});
         }

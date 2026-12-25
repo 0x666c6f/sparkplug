@@ -16,24 +16,41 @@ import argparse
 import json
 import sys
 
+FINISH_REASONS = ("stop", "length")
 FIELDS = ("content", "reasoning", "finish_reason", "completion_tokens")
 
 
 def load(path):
     """{(question_id, turn): answer} of an outputs file."""
     out = {}
-    with open(path, encoding="utf-8") as f:
+    with open(path, "rb") as f:
         for n, line in enumerate(f, 1):
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line.decode("utf-8"))
+                for field in ("question_id", "category"):
+                    if not isinstance(row[field], str) or not row[field].strip():
+                        raise ValueError(f"invalid {field}")
+                if type(row["turn"]) is not int or row["turn"] < 0:
+                    raise ValueError("invalid turn")
+                if type(row["ok"]) is not bool:
+                    raise ValueError("invalid ok")
+                if row["ok"]:
+                    if not isinstance(row["content"], str) or not isinstance(row["reasoning"], str):
+                        raise ValueError("invalid content or reasoning")
+                    if row["finish_reason"] not in FINISH_REASONS:
+                        raise ValueError("invalid finish_reason")
+                    if type(row["completion_tokens"]) is not int or row["completion_tokens"] < 0:
+                        raise ValueError("invalid completion_tokens")
                 key = (row["question_id"], row["turn"])
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, RecursionError) as exc:
                 raise ValueError(f"{path}:{n}: not a line of --save-outputs ({exc})") from exc
             if key in out:
                 raise ValueError(f"{path}:{n}: {key[0]} turn {key[1]} comes twice")
             out[key] = row
+    if not out:
+        raise ValueError(f"{path}: no answers")
     return out
 
 
@@ -53,11 +70,11 @@ def compare(reference, other):
             # A conversation that went another way may also have ended earlier.
             out["after_divergence" if qid in diverged else "missing"] += 1
             continue
-        if not a.get("ok", True) or not b.get("ok", True):
+        if not a["ok"] or not b["ok"]:
             out["failed"] += 1
             diverged.add(qid)
             continue
-        fields = [f for f in FIELDS if a.get(f) != b.get(f)]
+        fields = [f for f in FIELDS if a[f] != b[f]]
         if not fields:
             out["identical"] += 1
         elif qid in diverged:
@@ -68,7 +85,7 @@ def compare(reference, other):
             if len(out["first_differences"]) < 20:
                 out["first_differences"].append({"question_id": qid, "turn": turn, "fields": fields})
     out["extra"] = sum(1 for key in other if key not in reference and key[0] not in diverged)
-    out["same"] = out["identical"] == out["answers"] and out["extra"] == 0
+    out["same"] = bool(reference) and out["identical"] == out["answers"] and out["extra"] == 0
     return out
 
 
