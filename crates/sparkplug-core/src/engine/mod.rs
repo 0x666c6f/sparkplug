@@ -158,6 +158,9 @@ pub struct EngineConfig {
     pub draft_rule: DraftRule,
     /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
+    /// Retry the head of the shared KV queue when prefill makes another whole page reusable.
+    /// Off by default. Every participating lease must already cover its full answer.
+    pub retry_shared_pages: bool,
     /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
     /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
@@ -234,6 +237,7 @@ impl Default for EngineConfig {
             host_drafts: HostDraftConfig::default(),
             draft_rule: DraftRule::Greedy,
             queue_capacity: 8,
+            retry_shared_pages: false,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
             layered_prefill_rows: 0,

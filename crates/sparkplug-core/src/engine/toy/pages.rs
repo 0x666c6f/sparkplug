@@ -9,13 +9,17 @@ const LONG: u32 = 16 * PAGE;
 /// An engine with `slots` slots and a pool of `pages` pages, whose requests get one page beyond their prompt at a time.
 /// It stops at its gate in front of every program that samples.
 pub(super) fn paged(pages: u32, slots: u32) -> (Gate, GatedEngine) {
+    paged_with_retry(pages, slots, false)
+}
+
+fn paged_with_retry(pages: u32, slots: u32, retry_shared_pages: bool) -> (Gate, GatedEngine) {
     let mut backend = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(|c| c.family() == "K14"));
     let gate = backend.gate.clone();
     let arch = Arc::new(Counting::new(LONG));
     let cfg = PoolConfig { slots, capacity_tokens: LONG as Position, checkpoint_budget: 0, turn_keep: 0 };
     let kv = KvPoolConfig { quantum: 1, ..KvPoolConfig::of((pages * PAGE) as u64) };
     let pool = Box::new(HostStatePool::shared(arch.state_geometry(), cfg, kv, &mut backend).unwrap());
-    let cfg = EngineConfig { max_context: LONG, max_concurrency: slots, max_prefill_rows: 512, ..config() };
+    let cfg = EngineConfig { max_context: LONG, max_concurrency: slots, max_prefill_rows: 512, retry_shared_pages, ..config() };
     let e = Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool }).unwrap();
     (gate.clone(), GatedEngine::new(&gate, e))
 }
@@ -299,4 +303,60 @@ fn whoever_asks_a_small_pool_for_much_gets_an_answer() {
         assert!(s.waited_for_pages > 0 && s.kv_pages.evicted > 0, "seed {seed}: {s:?}");
         settled(e);
     }
+}
+
+/// Both extensions queue before warmup releases its slot. Each needs two prompt pages
+/// and one page beyond. The first extension fills a shared page, so five pages suffice
+/// for both leases. A longer answer could still compete for growth and must wait.
+#[test]
+fn a_new_shared_page_can_wake_the_queue_head() {
+    for (pages, retry, budgets, join) in
+        [(5, false, [8, 8], false), (5, true, [8, 8], true), (4, true, [8, 8], false), (5, true, [513, 8], false), (5, true, [8, 513], false)]
+    {
+        let (gate, e) = paged_with_retry(pages, 2, retry);
+        let prompt = text(8, 257);
+        let first = e.submit(ask(prompt[..193].to_vec(), 1)).unwrap();
+        gate.wait_paused();
+        let [a, b] = budgets.map(|n| e.submit(ask(prompt.clone(), n)).unwrap());
+        gate.release();
+        first.collect_blocking();
+        gate.wait_paused();
+        assert_eq!(e.is_queued(b.id), !join, "{pages} pages, retry {retry}, budgets {budgets:?}");
+        gate.open();
+        for (g, n) in [a, b].into_iter().zip(budgets) {
+            let ev = g.collect_blocking();
+            assert_eq!(emitted_tokens(&ev), counted(&prompt, n as usize));
+            assert_eq!(finish_reason(&ev), Some(FinishReason::Length));
+        }
+        let s = e.stats();
+        assert_eq!((s.waited_for_pages, s.ended_for_pages, s.failed), (1, 0, 0));
+        settled(&e);
+    }
+}
+
+/// The new page saves the head one page, but it still needs three and only
+/// two are free. The shorter request must wait until the head cancels.
+#[test]
+fn a_failed_page_retry_keeps_the_queue_in_order() {
+    let (gate, e) = paged_with_retry(5, 3, true);
+    let prompt = text(8, 513);
+    let first = e.submit(ask(prompt[..193].to_vec(), 1)).unwrap();
+    gate.wait_paused();
+    let reader = e.submit(ask(prompt[..257].to_vec(), 8)).unwrap();
+    let head = e.submit(ask(prompt, 8)).unwrap();
+    let next = e.submit(ask(text(2, 10), 3)).unwrap();
+    gate.release();
+    first.collect_blocking();
+    gate.wait_paused();
+    assert!(e.is_queued(head.id) && e.is_queued(next.id));
+    head.cancel();
+    gate.release();
+    gate.wait_paused();
+    assert!(!e.is_queued(next.id));
+    gate.open();
+    assert_eq!(finish_reason(&head.collect_blocking()), Some(FinishReason::Cancelled));
+    assert_eq!(emitted_tokens(&reader.collect_blocking()), counted(&text(8, 257), 8));
+    assert_eq!(emitted_tokens(&next.collect_blocking()), counted(&text(2, 10), 3));
+    assert_eq!(e.stats().waited_for_pages, 1);
+    settled(&e);
 }

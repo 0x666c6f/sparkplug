@@ -244,6 +244,36 @@ impl Runner {
         shown
     }
 
+    /// A short extension may save too little work to wait for, yet complete a page that
+    /// makes a fork affordable. Check before `refresh` forgets the reader. A failed
+    /// restore sets `pageless` again, with the same place and the same wait in the queue.
+    pub(super) fn retry_shared_pages(&mut self, active: &mut [Active]) {
+        let Some(id) = self.pageless else { return };
+        let Some(i) = active.iter().position(|a| a.q.id == id) else { return };
+        let a = &active[i];
+        let pages = a.wait.cached / KvPoolConfig::PAGE;
+        let advanced = |s: &Shares| active[..i].iter().any(|x| x.q.id == s.with && x.read.min(s.upto) / KvPoolConfig::PAGE > pages);
+        if !a.wait.shares.iter().any(advanced) {
+            return;
+        }
+        // No lease may need to compete for another page, even for its last draft window.
+        let covered = |x: &Active| {
+            let prompt = x.q.req.prompt.len() as Position;
+            let last = (prompt + x.q.req.max_new_tokens as Position).saturating_sub(2);
+            self.reach(last) <= self.pool.initial_positions(prompt)
+        };
+        if !active.iter().filter(|x| x.q.id == id || x.lease.is_some()).all(covered) {
+            return;
+        }
+        // Only a restorable checkpoint counts. The pass may have crossed a page
+        // without keeping a state there, or a drafter may need a different successor.
+        let cached = self.offer(a).best(a.speculates).0;
+        if cached / KvPoolConfig::PAGE > pages {
+            active[i].wait.cached = cached;
+            self.pageless = None;
+        }
+    }
+
     /// Gives a slot to every request that waits for one and has no longer anybody to wait for, in
     /// the order they came. In a shared pool of pages a request that finds too few of them keeps its turn:
     /// nobody behind it begins before it, or a long prompt could wait for ever.

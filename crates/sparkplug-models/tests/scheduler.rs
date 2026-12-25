@@ -777,3 +777,34 @@ fn s17_mixed_traffic_beside_passes_that_are_cut() {
         }
     });
 }
+
+/// S-11: a short extension crosses a page boundary. Its sibling has already
+/// asked for a lease and can inherit that page from the prompt-end checkpoint.
+#[test]
+fn shared_page_at_prompt_end() {
+    use sparkplug_core::state::KvPoolConfig;
+    for (pages, warm, join) in [(31, 65, true), (30, 193, false), (31, 193, true)] {
+        let r = rig_with(RigOptions {
+            slots: 2,
+            max_context: 4096,
+            kv_pool: Some(KvPoolConfig::of(pages * KvPoolConfig::PAGE)),
+            retry_shared_pages: true,
+            pause_on: Some(decode_start()),
+            ..Default::default()
+        });
+        let prompt = distinct(&r, 0, 257);
+        let first = r.engine.submit(fixed(&prompt[..warm], 1)).unwrap();
+        r.gate.wait_paused();
+        let a = r.engine.submit(fixed(&prompt, 8)).unwrap();
+        let b = r.engine.submit(fixed(&prompt, 8)).unwrap();
+        r.gate.open();
+        first.collect_blocking();
+        let [a, b] = [a, b].map(|g| g.collect_blocking());
+        assert_eq!(emitted_tokens(&a), emitted_tokens(&b));
+        assert_eq!(usage_of(&a).cached_tokens, warm as u32 - 1);
+        assert_eq!(usage_of(&b).cached_tokens, 256);
+        let s = r.engine.stats();
+        assert_eq!((s.waited_for_pages, s.ended_for_pages), (u64::from(warm == 193), 0));
+        assert_eq!(rounds(&r)[1].streams().len(), if join { 2 } else { 1 });
+    }
+}

@@ -166,6 +166,7 @@ pub struct RigOptions {
     pub max_new_pictures: u32,
     /// The slots share a pool of KV pages like this, in place of memory of their own (ADR-017).
     pub kv_pool: Option<KvPoolConfig>,
+    pub retry_shared_pages: bool,
     /// The host memory that the backend says a captured graph takes.
     pub graph_bytes: Option<u64>,
 }
@@ -223,6 +224,7 @@ impl Default for RigOptions {
             on_demand: None,
             max_new_pictures: EngineConfig::default().max_new_pictures,
             kv_pool: None,
+            retry_shared_pages: false,
             graph_bytes: None,
         }
     }
@@ -331,6 +333,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     };
     let mut cfg = EngineConfig {
         max_context: o.max_context,
+        retry_shared_pages: o.retry_shared_pages,
         max_prefill_rows: o.max_prefill_rows,
         queue_capacity: o.queue_capacity,
         default_k: o.default_k,
