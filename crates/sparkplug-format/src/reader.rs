@@ -417,6 +417,11 @@ pub struct OpenOptions {
     pub drop_page_cache: bool,
     /// The memory that the machine can still give, in bytes. `None`: what `/proc/meminfo` says.
     pub available: Option<u64>,
+    /// The free memory in blocks that a device driver can use, in bytes, each time it is asked for. `None`: what
+    /// `/proc/buddyinfo` says.
+    pub free: Option<u64>,
+    /// What the start allocates when the weights are placed ([`ROOM_BESIDE`]).
+    pub beside: u64,
     /// Threads of step 5, 1 to [`POPULATE_THREADS`].
     pub populate_threads: usize,
     /// How far step 5 may be ahead of the copies into device memory ([`POPULATE_AHEAD`]).
@@ -447,6 +452,8 @@ impl Default for OpenOptions {
             prefault: true,
             drop_page_cache: false,
             available: None,
+            free: None,
+            beside: ROOM_BESIDE,
             populate_threads: POPULATE_THREADS,
             populate_ahead: POPULATE_AHEAD,
             validation: Validation::Serving,
@@ -558,7 +565,11 @@ impl Mapping {
         if lock {
             let _ = self.lock_onfault(off, len);
         }
-        self.populate_range(off, len)
+        self.populate_range(off, len)?;
+        // Only a page that the CPU has read is marked as accessed. The GPU faults on each of the others: 13 GB/s and not
+        // 100 where the file is in folios of 4 KiB.
+        self.touch(off, len);
+        Ok(())
     }
 
     /// Bytes of this mapping the kernel maps with 2 MiB entries (`FilePmdMapped` of its VMAs).
@@ -609,7 +620,11 @@ pub const POPULATE_AHEAD: u64 = 2 << 30;
 /// What a start needs beside the file and its copy: the slots and their caches, the kernels, other programs.
 /// If there is no room for all of it, the kernel takes the pages of the file back that were used longest ago. Of a
 /// file that an earlier start has read in, those are the ones that are copied next. So the loader gives back what
-/// it has copied, as much as is missing.
+/// it has copied, until as much is free as the start has yet to allocate. Memory that the kernel can take back is not
+/// enough, nor what is free in single pages: the driver takes blocks of 64 KiB and more, and waited up to 16 s of a start
+/// for the kernel to make them out of the pages of files. But it gives back no more than is missing and
+/// half of what the start has yet to allocate: the rest is memory that other files hold. Otherwise they would stay, and every
+/// start would read its own file from the drive.
 pub const ROOM_BESIDE: u64 = 16 << 30;
 
 /// `sections` cut into `(offset, bytes)` chunks of at most `chunk` bytes, in the order given.
@@ -696,11 +711,8 @@ impl<'a> ReadAhead<'a> {
         }
     }
 
-    /// Chunk `[off, off + len)` was copied: its pages may go.
-    fn copied(&self, off: u64, len: u64) {
-        if self.lock {
-            self.map.unlock(off, len);
-        }
+    /// A chunk of `len` bytes was copied.
+    fn copied(&self, len: u64) {
         self.change(|s| s.copied += len);
     }
 }
@@ -724,6 +736,19 @@ fn memlock_limit() -> Option<u64> {
     // SAFETY: `rl` is a valid out-pointer for the duration of the call.
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) };
     (rc == 0 && rl.rlim_cur != libc::RLIM_INFINITY).then_some(rl.rlim_cur)
+}
+
+/// The free memory that a device driver gets without waiting, in bytes: what lies in blocks of 64 KiB and more. `None`
+/// if the kernel does not say.
+fn free_memory() -> Option<u64> {
+    Some(free_blocks(&std::fs::read_to_string("/proc/buddyinfo").ok()?))
+}
+
+/// Of `/proc/buddyinfo`, a line `Node 0, zone Normal 3 1 …` with the free blocks of 1, 2, 4 … pages, the bytes in blocks
+/// of 64 KiB and more.
+fn free_blocks(buddyinfo: &str) -> u64 {
+    let zone = |line: &str| line.split_whitespace().skip(4).enumerate().map(|(k, n)| (4096u64 << k, n.parse().unwrap_or(0u64))).collect::<Vec<_>>();
+    buddyinfo.lines().flat_map(zone).filter(|(block, _)| *block >= 64 << 10).map(|(block, n)| block * n).sum()
 }
 
 /// Where one section's bytes live for the kernels.
@@ -978,13 +1003,23 @@ impl MmapStore {
     /// Holds the backend's copy of section `i` against the CRC32C the artifact stores of each of its
     /// tensors, and copies the section once more when one differs. A program that runs on damaged
     /// weights still answers, only with other tokens, so nothing later would notice. Returns the
-    /// seconds taken; does nothing on a backend without the kernel.
-    fn check_copy(&self, backend: &mut dyn Backend, dst: u64, section: &(usize, SectionEntry), kernel_copy: bool, lock: bool) -> Result<f64, FormatError> {
+    /// seconds taken; does nothing on a backend without the kernel. `all_done` is called before the second
+    /// copy, and returns when the pages of the first are unlocked.
+    fn check_copy(
+        &self,
+        backend: &mut dyn Backend,
+        dst: u64,
+        section: &(usize, SectionEntry),
+        kernel_copy: bool,
+        lock: bool,
+        all_done: &dyn Fn(),
+    ) -> Result<f64, FormatError> {
         let t0 = Instant::now();
         let (i, s) = section;
         if self.art.header.checksum_kind & CHECKSUM_CRC32C != 0 {
             if let Some(what) = self.damaged_copy(backend, dst, *i, s)? {
                 tracing::warn!("device memory holds a damaged copy of {what}; copying section {i} again");
+                all_done();
                 let mut again = |off, len| if kernel_copy { self.map.hold(off, len, lock).map_err(populate_err) } else { Ok(()) };
                 let mut copied = |off, len| {
                     if lock {
@@ -1204,11 +1239,16 @@ impl MmapStore {
         let store = &*self;
         let sum = |of: &[(usize, SectionEntry)]| of.iter().map(|(_, s)| s.bytes).sum::<u64>();
         let available = opts.available.or_else(|| sparkplug_core::telemetry::MemInfo::read().map(|m| m.available)).unwrap_or(u64::MAX);
-        // How many bytes memory is short of. As much of what was copied is given back, and what is about to be
-        // copied is locked: where there is room for all, nothing takes it away, and the lock costs up to 40 ms a GiB.
-        let missing = (2 * sum(&copied) + sum(&zero_copy) + ROOM_BESIDE).saturating_sub(available);
-        let lock = kernel_copy && missing > 0 && opts.mlock != MlockPolicy::Off;
-        let mut to_go = if opts.drop_page_cache { u64::MAX } else { missing };
+        // How many bytes there is no room for. If any, what is about to be copied is locked: elsewhere nothing takes it
+        // away, and the lock costs up to 40 ms a GiB.
+        let missing = (2 * sum(&copied) + sum(&zero_copy) + opts.beside).saturating_sub(available);
+        let short = missing > 0;
+        let lock = kernel_copy && short && opts.mlock != MlockPolicy::Off;
+        // Of the weights, what has no memory yet.
+        let mut left = sum(&copied);
+        // What was copied is given back until the rest of the start finds free memory, but not much more than is missing: the
+        // next start has to read it from the drive again, and the kernel can take the pages of other files.
+        let mut to_go = missing + opts.beside / 2;
         let ahead = ReadAhead::new(&store.map, if kernel_copy { &copied } else { &[] }, opts.populate_ahead, lock);
         let threads = opts.populate_threads.clamp(1, POPULATE_THREADS);
         let mut bufs = Vec::with_capacity(copied.len());
@@ -1218,6 +1258,15 @@ impl MmapStore {
                 sc.spawn(|| ahead.read_in());
             }
             let over = Over(&ahead);
+            // Unlocking and giving back walk through every page, 30 ms a GiB, which the copies need not wait for.
+            let (later, jobs) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + '_>>();
+            sc.spawn(move || jobs.into_iter().for_each(|job| job()));
+            // Until all of it is done so far: what is copied a second time is locked a second time.
+            let all_done = || {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let _ = later.send(Box::new(move || drop(tx)));
+                let _ = rx.recv();
+            };
             let (mut chunk, mut waited) = (0, 0.0);
             let made = copied.iter().try_for_each(|section| {
                 let (i, s) = section;
@@ -1240,19 +1289,27 @@ impl MmapStore {
                         }
                         Ok(())
                     };
-                    store.copy_section(backend, buf.dev, section, kernel_copy, &mut ready, &mut |off, len| ahead.copied(off, len))?;
+                    store.copy_section(backend, buf.dev, section, kernel_copy, &mut ready, &mut |off, len| {
+                        if lock {
+                            let _ = later.send(Box::new(move || store.map.unlock(off, len)));
+                        }
+                        ahead.copied(len);
+                    })?;
                 }
                 rep.copy_s += t.elapsed().as_secs_f64() - (waited - before);
                 if !pinned {
-                    rep.check_s += store.check_copy(backend, buf.dev, section, kernel_copy, lock)?;
+                    rep.check_s += store.check_copy(backend, buf.dev, section, kernel_copy, lock, &all_done)?;
                 }
-                if to_go > 0 {
-                    store.map.give_back(&store.file, s.offset, s.bytes);
+                left -= s.bytes;
+                if opts.drop_page_cache || (short && to_go > 0 && opts.free.or_else(free_memory).unwrap_or(0) < left + opts.beside) {
                     to_go = to_go.saturating_sub(s.bytes);
+                    let (off, len) = (s.offset, s.bytes);
+                    let _ = later.send(Box::new(move || store.map.give_back(&store.file, off, len)));
                 }
                 Ok(())
             });
             drop(over);
+            drop(later);
             let populated = pop.map(|h| h.join().unwrap_or_else(|_| Err(FormatError::Io("the thread that populates the page cache panicked".into()))));
             (made, populated, waited)
         });
@@ -1440,6 +1497,15 @@ mod tests {
 
     fn section(offset: u64, bytes: u64) -> (usize, SectionEntry) {
         (0, SectionEntry { kind: SectionKind::Experts as u32, index: 0, offset, bytes, crc32c: 0, flags: 0, blake3: [0; 32] })
+    }
+
+    /// Single pages are free memory too, and of no use to the driver of a device.
+    #[test]
+    fn free_memory_is_counted_in_blocks_of_64_kib_and_more() {
+        let text = "Node 0, zone      DMA      1      0      0      0      0      1\nNode 0, zone   Normal   9999   9999   9999   9999      3      0      2 \n";
+        assert_eq!(free_blocks(text), (128 + 3 * 64 + 2 * 256) << 10);
+        assert_eq!((free_blocks(""), free_blocks("no such file")), (0, 0));
+        assert!(free_memory().is_none_or(|bytes| bytes > 0));
     }
 
     #[test]

@@ -79,10 +79,31 @@ still running when this was decided.
   the artifact has 54,343,503,872 B, not 31,794,925,568 `[TOOL]`. With the state of 8 slots, about 13.6 GiB, a server at
   its defaults needs some 64 GiB `[ESTIMATE]`: a DGX Spark has room for one, not for two.
 - **Slower.** The table above has the price: 4 % less speed with one stream, 8 to 12 % less with 4 to 16.
-- **A start takes longer**, and none with 4 bits has met the 3 s of G-C3: 18.9 to 38.3 s in the five runs above, with 20
-  to 52 % of the file in the page cache `[MEASURED]`, and 6.8 to 31.5 s in four earlier ones, whose page cache was not
-  looked at `[MEASURED: PERF_LEDGER.md, 9896308]`.
+- **A start takes longer**, and none with 4 bits has met the 3 s of G-C3. It took 18.9 to 38.3 s in the five runs above,
+  with 20 to 52 % of the file in the page cache `[MEASURED]`, and 6.8 to 31.5 s in four earlier ones, whose page cache was
+  not looked at `[MEASURED: PERF_LEDGER.md, 9896308]`. Most of that was not the drive: the GPU faulted on the small pages of
+  the file, and the driver waited for memory that the file's pages held. Without both a start takes 5.6 to 7.0 s when
+  there was one before it, and 11.7 to 14.9 s with nothing of the file in memory `[MEASURED: 2026-12-25]`. 3 s stay out of
+  reach: 4.1 s of a start are not reading ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §7.6).
 - **Converting needs no quantized experts from elsewhere.** The W25 file, 25 GB, is for the option only.
+- **The default gives the artifact that was measured.** `convert` on the released checkpoint, with no recipe and no W25 file,
+  makes the payload of the artifact of the tables above, byte for byte, in 85 s and with 9.8 GiB of memory
+  `[MEASURED-CPU: WEIGHT_FORMAT.md §8.2]`.
+- **Long contexts hold.** Both gates pass with either recipe, 3 of 3 identifiers `[MEASURED: 2026-12-25, prod-bench long, one
+  run each]`:
+
+  | | 4 bits | 2.25 bits |
+  |---|---:|---:|
+  | G-L128: cold prefill of 130,015 tokens | 42.4 s | 39.1 s |
+  | decode with 130,000 tokens in the context | 94.3 tok/s | 93.3 tok/s |
+  | G-L512: cold prefill of 523,208 tokens | 355 s | 322 s |
+  | decode with 523,000 tokens in the context | 65.4 tok/s | 58.0 tok/s |
+
+  Decoding is not slower there than with the smaller weights, because more drafts were accepted: 54 against 51 % and 66 against
+  54 %. That is one text, not a rule. Other programs were compiling during both runs of G-L512.
+- **A soak of 30 minutes** found no error, no broken invariant, no repeated answer that differed, and no leak. It still does
+  not pass G-S1: the tok/s of its last five minutes were 9.9 % above those of the first, and 2 % either way are allowed. The engine
+  made as many steps a second in both `[MEASURED: OPS_DEPLOY.md §11]`.
 - **To get the artifact of before:** `sparkplug convert --w25 FILE …`, with or without `--recipe w25-int4-mxfp8`. Both
   give the same bytes as before this change.
 - A script that called `convert` without `--w25` and relied on its error now gets an artifact of 54 GB.

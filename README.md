@@ -40,7 +40,7 @@ All figures below are `[MEASURED]` on one **NVIDIA DGX Spark (GB10, `sm_121a`)**
 
 - **`mxfp4`, the default, when the answers matter most.** It keeps the routed experts as they were released. Of 240 questions that ask for strict JSON it got 225 right and the other recipe 197, with none right only there; 17 of the 28 are variants of one question. Tool calls (239 of 240) and quotes from a long text (240 of 240) came out level `[MEASURED]`.
 - **`w25-int4-mxfp8` for many streams at once, or when other programs need the memory.** `convert --w25 FILE` makes it.
-- **The price of 4 bits:** 21 GiB more memory, and about 4 to 6 % less speed with one stream and 10 to 12 % with eight. A start takes longer too: 19 to 38 s with 20 to 52 % of the file in the page cache, against 7 to 8 s for the smaller file with 21 % of it or less.
+- **The price of 4 bits:** 21 GiB more memory, and about 4 to 6 % less speed with one stream and 10 to 12 % with eight. A start takes longer too: 6 to 7 s when it was started before and 12 to 15 s with nothing of the file in the page cache, against 2.4 to 2.8 s for the smaller file when it is all there.
 
 [ADR-018](docs/ADRs/ADR-018-mxfp4-experts-by-default.md) has all that was measured for and against.
 
