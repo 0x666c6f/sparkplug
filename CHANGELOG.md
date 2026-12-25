@@ -773,6 +773,11 @@ All notable changes to this project are documented in this file. The format is b
   that is `/v1` is taken off.
 - `/v1/completions` with `echo`, `logprobs` and `ignore_eos` answers a prompt of a single token. It was refused with
   400, and as a later prompt of a request it ended the answers to the others with 500.
+- A request with several prompts hears 429 `memory_full` when a later one of them needs more memory than the machine
+  has left beside `--memory-reserve` (reference backend). It waited for as long as its client did, and was refused
+  again 20 times a second, each time in the log and in `memory_refused_total`. That metric now counts a refused
+  request once. A later prompt still waits for memory that running requests were promised. The answers to the other
+  prompts of that request are lost with it, as with any other failure of one prompt.
 
 ## [0.1.0] - 2026-12-22
 

@@ -25,6 +25,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::conn::{self, Conn};
 use crate::errors::ApiError;
+use crate::guard;
 use crate::inbox::{Held, Lost};
 use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
@@ -776,10 +777,13 @@ impl Run {
     fn ask_for_more(&mut self) -> Option<(usize, Option<Event>)> {
         while self.waiting > 0 && self.live.len() < self.places && self.ask_again.is_none() {
             let i = self.next_choice()?;
-            let asked = match self.s.further() {
-                None => Err(Rejected::QueueFull),
-                leave => self.submit(i, leave),
+            let (asked, no_memory) = match self.s.further() {
+                None => (Err(Rejected::QueueFull), None),
+                leave => guard::further(|| self.submit(i, leave)),
             };
+            if let Some(short) = no_memory {
+                return Some((i, Some(Event::Failed(EngineError::OutOfMemory(short.to_string())))));
+            }
             match asked {
                 Ok(()) => {}
                 Err(Rejected::QueueFull) => self.ask_again = Some(Instant::now() + ASK_AGAIN),
