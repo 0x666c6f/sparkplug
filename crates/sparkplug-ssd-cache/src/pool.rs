@@ -630,9 +630,10 @@ impl Ssd {
 
     /// Passes on what a call of the inner pool returned. After a device error the state of every
     /// slot is in doubt, not only that of the lease: a fork that failed half-way, for one, has
-    /// overwritten KV rows of an idle slot that still has its old history.
+    /// overwritten KV rows of an idle slot that still has its old history. A request that found no memory is no such error:
+    /// it asks before it writes, and what the slots say that they hold is there.
     fn checked<T>(&mut self, r: Result<T, StateError>) -> Result<T, StateError> {
-        self.device_failed |= matches!(r, Err(StateError::Backend(_)));
+        self.device_failed |= matches!(&r, Err(StateError::Backend(e)) if !matches!(e, BackendError::OutOfMemory(_)));
         r
     }
 

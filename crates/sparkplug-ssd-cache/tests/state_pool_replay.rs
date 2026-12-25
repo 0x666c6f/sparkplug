@@ -4,7 +4,8 @@
 //! conversations that share documents, branch, take turns and overlap on a few slots, with drafts or
 //! without, under every cache policy, cancelled half-way or not, with idle work in between, with a RAM tier behind the
 //! slots or without, under budgets for GDP checkpoints, for the tier and for the drive that are often
-//! too small. The engine stops cleanly, is killed or loses its power, in the middle of a commit too;
+//! too small, with memory for every slot or on demand and less than that. The engine stops cleanly, is killed or loses its
+//! power, in the middle of a commit too;
 //! records rot; the drive fails a call, or the device does, or a check finds that the device computes
 //! wrong things.
 //!
@@ -33,7 +34,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use sparkplug_core::arch::StateGeometry;
-use sparkplug_core::error::StateError;
+use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolConfig, StatePool};
 
@@ -70,6 +71,9 @@ struct Tally {
     /// Restores that ended at an earlier restore point than the index promised, because a record was damaged.
     shortened: AtomicU64,
     aborted_spills: AtomicU64,
+    /// Requests that the device had no memory for: refused before they had a slot, and ended in one.
+    refused: AtomicU64,
+    starved: AtomicU64,
     complete: AtomicU64,
     evictions: AtomicU64,
     clean_restarts: AtomicU64,
@@ -79,6 +83,11 @@ struct Tally {
     failed_checks: AtomicU64,
     /// Records that a failed check has put in doubt.
     in_doubt: AtomicU64,
+}
+
+/// The device has no memory for what was asked. That ends one request, and nothing else.
+fn no_memory(error: &StateError) -> bool {
+    matches!(error, StateError::Backend(BackendError::OutOfMemory(_)))
 }
 
 fn count(c: &AtomicU64, n: u64) {
@@ -129,19 +138,23 @@ fn geometry(rng: &mut Rng) -> StateGeometry {
 fn setup(rng: &mut Rng, geometry: StateGeometry) -> Setup {
     // Stored: a KV strip is one or two blocks, a GDP checkpoint one or two.
     let path = 20 * 8_192;
+    let pool = PoolConfig {
+        slots: 1 + rng.below(4) as u32,
+        // The second leaves the last strip of the longest prompts no more room than they need.
+        capacity_tokens: *rng.pick(&[1_600, LONGEST + 5]),
+        checkpoint_budget: (4 + rng.below(30)) * geometry.recurrent_bytes,
+        turn_keep: 1 + rng.below(8) as u32,
+    };
+    let slot = pool.capacity_tokens * geometry.kv_layers as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
     Setup {
         geometry,
-        pool: PoolConfig {
-            slots: 1 + rng.below(4) as u32,
-            // The second leaves the last strip of the longest prompts no more room than they need.
-            capacity_tokens: *rng.pick(&[1_600, LONGEST + 5]),
-            checkpoint_budget: (4 + rng.below(30)) * geometry.recurrent_bytes,
-            turn_keep: 1 + rng.below(8) as u32,
-        },
+        pool,
         anchor_interval: *rng.pick(&[0, 128, 256, 640]),
         max_rows: *rng.pick(&[64, 100, 500, 8_192]),
         // A strip of KV rows is 2 to 6 KiB here, and a GDP state up to 5 kB.
         ram_tier: *rng.pick(&[0, 0, 0, 20 << 10, 60 << 10, 200 << 10, 1 << 20]),
+        // A little more than one slot needs, and up to half of what the others do.
+        memory: rng.one_in(2).then(|| slot + slot / 8 + rng.below((pool.slots as u64 - 1) * slot / 2)),
         ssd: SsdCacheConfig {
             budget_bytes: *rng.pick(&[path, 2 * path, 4 * path, 64 << 20, 64 << 20, 64 << 20]),
             min_free_bytes: 0,
@@ -232,9 +245,20 @@ impl World<'_> {
         let drafts = !self.rng.one_in(3);
         self.e().drafts = drafts;
         let expected = (self.lockstep && self.sound).then(|| self.expected(&prompt, policy));
-        let (before, tier) = (self.e().ssd(), self.e().pool.stats().tier.restores);
+        let (before, inner) = (self.e().ssd(), self.e().pool.stats());
+        let slots = 0..self.e().setup.pool.slots;
+        let had: Vec<usize> = slots.clone().map(|slot| self.e().pool.history(slot).len()).collect();
         let request = match self.e().acquire(&prompt, policy) {
             Ok(r) => r,
+            Err(e) if no_memory(&e) => {
+                self.note(format_args!("no memory for a request of {} tokens", prompt.len()));
+                count(&self.tally.refused, 1);
+                // An idle slot that it began to resume in was cut back to what the prompt shares with it.
+                for slot in slots {
+                    self.keeps[slot as usize] &= self.e().pool.history(slot).len() == had[slot as usize];
+                }
+                return self.e().check();
+            }
             Err(e) => return self.device_failed(e),
         };
         let after = self.e().ssd();
@@ -246,6 +270,9 @@ impl World<'_> {
             if from_drive { " from the drive" } else { "" }
         ));
         if let Some((ram, want)) = expected {
+            // Without memory for what the drive has, the request goes on from what RAM has.
+            let short = self.e().pool.stats().kv_growth_refused > inner.kv_growth_refused;
+            let want = if short && !from_drive { ram } else { want };
             assert_eq!(at, want, "with {ram} in RAM");
             assert_eq!(from_drive, want > ram);
         }
@@ -256,7 +283,7 @@ impl World<'_> {
             let whole = at + 1 == prompt.len() as Position;
             count(if whole { &self.tally.whole } else { &self.tally.ends }, (whole || at % GRID != 0) as u64);
         }
-        let from_tier = self.e().pool.stats().tier.restores - tier;
+        let from_tier = self.e().pool.stats().tier.restores - inner.tier.restores;
         count(&self.tally.from_tier, from_tier);
         self.keeps[slot as usize] = false;
         self.open.push(Open { request, response, policy });
@@ -316,6 +343,11 @@ impl World<'_> {
             }
         }
         match done {
+            Err(e) if no_memory(&e) => {
+                self.note(format_args!("slot {slot} has no memory to go on at {}", open.request.len));
+                count(&self.tally.starved, 1);
+                self.release(open, Outcome::Cancelled);
+            }
             Err(e) => {
                 self.open.push(open);
                 self.device_failed(e)
@@ -560,7 +592,8 @@ fn replay(seed: u64, tally: &Tally) -> Result<(), String> {
         let setup = setup(&mut rng, geometry);
         let lockstep = !rng.one_in(4);
         let slots = setup.pool.slots as usize;
-        writeln!(log.lock().unwrap(), "  {geometry:?}\n  {:?}, anchors every {}, {:?}, lockstep: {lockstep}", setup.pool, setup.anchor_interval, setup.ssd)
+        let (anchors, memory) = (setup.anchor_interval, setup.memory);
+        writeln!(log.lock().unwrap(), "  {geometry:?}\n  {:?}, memory: {memory:?}, anchors every {anchors}, {:?}, lockstep: {lockstep}", setup.pool, setup.ssd)
             .unwrap();
         let engine = Some(Engine::with(setup));
         let keeps = vec![false; slots];
@@ -585,7 +618,7 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
     let t = &tally;
     eprintln!(
         "{histories} histories, {} steps, {} requests: {} resumed from RAM and {} from the drive; the RAM tier had {} of them, {} went from the drive on top of a \
-         prefix in RAM, {} to the end of the very prompt and {} to that of another; {} restores that damage shortened and {} that failed, {} aborted spills, {} runs that evicted; {} restore \
+         prefix in RAM, {} to the end of the very prompt and {} to that of another; {} were refused and {} ended for want of memory; {} restores that damage shortened and {} that failed, {} aborted spills, {} runs that evicted; {} restore \
          points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures; {} failed checks put {} records in doubt",
         n(&t.steps),
         n(&t.requests),
@@ -595,6 +628,8 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
         n(&t.extended),
         n(&t.whole),
         n(&t.ends),
+        n(&t.refused),
+        n(&t.starved),
         n(&t.shortened),
         n(&t.failed_restores),
         n(&t.aborted_spills),
@@ -616,6 +651,8 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
             ("restores on top of a prefix in RAM", &t.extended, histories / 10),
             ("restores to the end of the very prompt", &t.whole, histories / 15),
             ("restores to the end of another prompt", &t.ends, histories / 10),
+            ("requests refused for want of memory", &t.refused, histories / 20),
+            ("requests ended for want of memory", &t.starved, histories / 4),
             ("restores that damage shortened", &t.shortened, histories / 20),
             ("failed restores", &t.failed_restores, histories / 10),
             ("aborted spills", &t.aborted_spills, histories / 4),

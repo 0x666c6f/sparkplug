@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use sparkplug_core::arch::{Fp8Class, GridBitmap, PrefillFp8, StateGeometry};
 use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
-use sparkplug_core::error::StateError;
+use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::state::{CachePolicy, CachePriority, CacheRetention, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
 use sparkplug_core::telemetry::{LossReason, RestoreSource};
@@ -300,6 +300,52 @@ fn a_device_error_during_a_restore_leaves_the_lease_of_the_inner_pool() {
     }
     assert!(failed_at > 10, "{failed_at} transfers");
     assert_eq!(kept, 1);
+}
+
+/// The device has no memory for a copy of a prefix that a running request holds. The request that asked is refused, and
+/// nothing else has happened: what the slots hold is as sound as before, and is saved.
+#[test]
+fn a_request_without_memory_does_not_stop_the_saving() {
+    let prompt = stream(1, 1_000);
+    let next = cat(&[&prompt, &stream(2, 20)]);
+    // For 1,600 positions of the 4,096 that the two slots have.
+    let g = geometry();
+    let position = g.kv_layers as u64 * (g.kv_row_bytes + g.index_key_bytes) as u64;
+    let mut e = Engine::with(Setup { memory: Some(1_600 * position), ..Setup::default() });
+    let mut runs = e.acquire(&prompt, UseAndStore).unwrap();
+    while e.pass(&mut runs).unwrap() {}
+    let refused = e.acquire(&next, UseAndStore).err();
+    assert!(matches!(refused, Some(StateError::Backend(BackendError::OutOfMemory(_)))), "{refused:?}");
+    e.finish(runs, &[], Outcome::Ok);
+    e.idle();
+    assert_eq!((e.ssd().unsaved_slots, e.restore_points()), (0, vec![960, 999]));
+    let mut e = e.restart();
+    assert_eq!(e.request(&next, &[]), 999);
+}
+
+/// The same request on a device that has the memory and fails a call: the copy may have left anything in its slot, and
+/// nothing that this engine holds gets on the drive any more.
+#[test]
+fn a_device_error_in_a_copy_stops_the_saving() {
+    let prompt = stream(1, 1_000);
+    let next = cat(&[&prompt, &stream(2, 20)]);
+    let mut calls = 0;
+    loop {
+        let mut e = Engine::with(Setup { memory: Some(1 << 20), ..Setup::default() });
+        let mut runs = e.acquire(&prompt, UseAndStore).unwrap();
+        while e.pass(&mut runs).unwrap() {}
+        e.device.fail_in = Some(calls);
+        let failed = e.acquire(&next, UseAndStore).err();
+        if failed.is_none() {
+            break;
+        }
+        assert!(matches!(failed, Some(StateError::Backend(BackendError::Device(_)))), "call {calls}: {failed:?}");
+        e.finish(runs, &[], Outcome::Ok);
+        assert_eq!((e.unit(), e.ssd().unsaved_slots, e.restore_points()), (None, 1, vec![]), "call {calls}");
+        calls += 1;
+    }
+    // Two parts of two layers, the GDP state, and the checkpoint that later requests resume from.
+    assert_eq!(calls, 6);
 }
 
 #[test]

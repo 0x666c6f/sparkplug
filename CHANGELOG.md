@@ -710,6 +710,12 @@ All notable changes to this project are documented in this file. The format is b
   last two checkpoints before the next one gave up its first anchor. So with `--kv-pool`, which keeps conversations beyond
   their slots, agents read long prompts again whose rows were still there. Now the older checkpoints of all conversations go
   first. An edit far back in a conversation may be read again from a point further back than before.
+- With `--on-demand-kv` and `--ram-tier` together, a request that came back to a conversation in the RAM tier while memory was
+  short could end the server. Its slot took the memory of an idle conversation, that one went into the tier, and the tier
+  could give up the very restore point that was about to be read. That one now stays until it is in the slot.
+- With `--on-demand-kv` and `--ssd-cache` together, one request that got 429 `memory_full` because its cached prefix found no
+  memory stopped all saving to the SSD until the restart, without a word in the log. It was taken for a fault of the device.
+  Now only a call that the device fails stops the saving.
 
 ## [0.1.0] - 2026-12-22
 

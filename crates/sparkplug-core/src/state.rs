@@ -1054,7 +1054,7 @@ impl HostStatePool {
     /// `dst`'s ring entry 0 and into a checkpoint of `dst`'s own.
     fn fork(&mut self, src: SlotId, dst: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
         // Memory for the copy first, and no more: if there is none, `dst` still caches what it did.
-        self.grow(dst, upto, false, Some(src), sink)?;
+        self.grow(dst, upto, false, Some(src), None, sink)?;
         self.make_way(dst, None, sink)?;
         // Committed positions only: the restore point lies in the history.
         let prefix = self.slots[src as usize].history[..upto as usize].to_vec();
@@ -1221,7 +1221,7 @@ impl HostStatePool {
             }
         };
         self.slots[slot as usize].arena.release_from(from, sink)?;
-        self.grow(slot, hit.at, false, None, sink)?;
+        self.grow(slot, hit.at, false, None, Some(hit.node), sink)?;
         if let Some(kv) = &mut self.pages {
             kv.own_end(slot, sink)?;
             kv.pages.prepare_append(slot, hit.at - from).map_err(refused)?;
@@ -1299,8 +1299,17 @@ impl HostStatePool {
 
     /// Gives positions `[0, upto)` of a slot their memory, and with `ahead` some more while there is plenty.
     /// If the machine has none, idle slots give theirs, one at a time from the least recently used: not `slot`,
-    /// nor `spare`, which is being copied from. A slot that is refused is as it was.
-    fn grow(&mut self, slot: SlotId, upto: Position, ahead: bool, spare: Option<SlotId>, sink: &mut dyn Backend) -> Result<(), StateError> {
+    /// nor `spare`, which is being copied from. `pin` is what the RAM tier must not give up for what they had cached. A slot
+    /// that is refused is as it was.
+    fn grow(
+        &mut self,
+        slot: SlotId,
+        upto: Position,
+        ahead: bool,
+        spare: Option<SlotId>,
+        pin: Option<NodeId>,
+        sink: &mut dyn Backend,
+    ) -> Result<(), StateError> {
         let upto = upto.min(self.cfg.capacity_tokens);
         let arena = &self.slots[slot as usize].arena;
         if !arena.on_demand() || upto <= arena.committed() {
@@ -1316,7 +1325,7 @@ impl HostStatePool {
             };
             match took {
                 Err(BackendError::OutOfMemory(bytes)) => {
-                    if !self.reclaim(&[Some(slot), spare], sink)? {
+                    if !self.reclaim(&[Some(slot), spare], pin, sink)? {
                         self.stats.kv_growth_refused += 1;
                         return Err(BackendError::OutOfMemory(bytes).into());
                     }
@@ -1327,13 +1336,14 @@ impl HostStatePool {
     }
 
     /// Takes the memory of the idle slot that has any and gives way first ([`HostStatePool::order`]), but for
-    /// `except`, and with it what the slot cached: the RAM tier keeps its restore points, if there is one.
-    /// Returns whether there was such a slot. A hint does not hold memory back from a request that needs it.
-    fn reclaim(&mut self, except: &[Option<SlotId>], sink: &mut dyn Backend) -> Result<bool, StateError> {
+    /// `except`, and with it what the slot cached: the RAM tier keeps its restore points, if there is one, but gives up
+    /// `pin` for none of them. Returns whether there was such a slot. A hint does not hold memory back from a request that
+    /// needs it.
+    fn reclaim(&mut self, except: &[Option<SlotId>], pin: Option<NodeId>, sink: &mut dyn Backend) -> Result<bool, StateError> {
         let idle = |&i: &usize| !self.slots[i].leased && self.slots[i].arena.committed() > 0 && !except.contains(&Some(i as SlotId));
         let now = self.now();
         let Some(victim) = (0..self.slots.len()).filter(idle).min_by_key(|&i| self.order(i, now)) else { return Ok(false) };
-        self.save(victim as SlotId, 0, None, sink)?;
+        self.save(victim as SlotId, 0, pin, sink)?;
         self.recycle(victim as SlotId);
         self.slots[victim].arena.release_from(0, sink)?;
         self.stats.kv_slots_reclaimed += 1;
@@ -1870,7 +1880,7 @@ impl StatePool for HostStatePool {
         if self.pages.is_some() {
             return self.map_pages(lease.slot, upto, backend);
         }
-        self.grow(lease.slot, upto, true, None, backend)
+        self.grow(lease.slot, upto, true, None, None, backend)
     }
 
     fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, backend: &mut dyn Backend) {
