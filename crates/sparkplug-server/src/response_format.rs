@@ -240,7 +240,7 @@ fn rules(vocabulary: &Arc<VocabMaskIndex>, marks: Marks, wanted: &Wanted<'_>, op
         ResponseFormat::Text => rules,
         ResponseFormat::JsonObject => rules.text(Arc::new(Grammar::json_object(options))),
         ResponseFormat::JsonSchema { schema, strict } => {
-            let grammar = Grammar::json_schema(&pyjson::dumps(schema), options);
+            let grammar = Grammar::json_schema(&pyjson::dumps_schema(schema), options);
             rules.text(kept(grammar, *strict, "response_format", "the schema of `response_format`")?)
         }
     };
@@ -260,7 +260,7 @@ fn rules(vocabulary: &Arc<VocabMaskIndex>, marks: Marks, wanted: &Wanted<'_>, op
         }
         let grammar = parameters.map(|parameters| {
             // A tool that says nothing of parameters takes none.
-            let parameters = match pyjson::dumps(parameters) {
+            let parameters = match pyjson::dumps_schema(parameters) {
                 nothing if nothing == "{}" => r#"{"additionalProperties": false}"#.to_owned(),
                 parameters => parameters,
             };

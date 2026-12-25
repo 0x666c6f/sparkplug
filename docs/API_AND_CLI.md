@@ -996,6 +996,10 @@ other requests.
   would do nothing where it stands is a 400 as well: a `schema` beside the type `json_object`, `strict` beside the
   `function` of a tool, a JSON `response_format` in `/v1/completions`, or a field that other servers have for it,
   such as vLLM's `guided_json`.
+- With `x_exact_schema_numbers: true` on chats, Responses or Messages, the grammar uses the decimal and
+  exponent literals sent in response schemas and strict tool parameters. This can change the answer.
+  By default the grammar sees the rounded numbers printed in the prompt. The option leaves the prompt
+  unchanged and cannot recover digits already rounded by a client.
 - **Reasoning is free**, and so are the arguments of tools that are not `strict`. With `tools` beside a format the
   model may call one in place of the JSON.
 - **An answer that ended is complete.** With `finish_reason: "length"` the budget cut it, and the JSON, or the last
@@ -1290,6 +1294,8 @@ stream is chunks of the same shape and ends with `data: [DONE]`.
 The log-probabilities of a prompt take about as long as an answer of its length with every draft right: the
 engine reads the first token and is made to say the others, in windows of its largest K, for each of the
 `n` answers anew. Nothing of such a prompt comes from the cache, and the penalties count its tokens as said.
+Set `x_output_penalties_only: true` to count only the continuation for presence and frequency penalties.
+Repetition still applies to both prompt and continuation. This option is off by default and can change the answer.
 A prompt with a token inside that ends a text is refused.
 
 A control token spelled in a prompt is ordinary text to a Mistral model, as in `mistral_common`: send

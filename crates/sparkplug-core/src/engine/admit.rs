@@ -100,9 +100,18 @@ impl Runner {
         // same token.
         let greedy = q.req.sampling.temperature == 0.0;
         let in_graph = GraphSampler.supports(&q.req.sampling, q.req.logprobs) && (greedy || self.stochastic_in_graph);
-        let mut sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
         let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
-        sampler.configure(&q.req.sampling, &mut ctl);
+        let sampler: Box<dyn Sampler> = if in_graph {
+            GraphSampler.configure(&q.req.sampling, &mut ctl);
+            Box::new(GraphSampler)
+        } else {
+            let mut host = HostSampler::default();
+            host.configure(&q.req.sampling, &mut ctl);
+            if q.req.output_penalties_only {
+                host.dictated = q.req.dictated as usize;
+            }
+            Box::new(host)
+        };
         let more_stops = name_stops(&mut ctl, &q.req, self.eos);
         let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
         let fixed_k = q.req.k.is_some() || self.costs.is_none();

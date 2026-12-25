@@ -34,6 +34,7 @@ const RESPONSE_FIELDS: &[&str] = &[
     "parallel_tool_calls",
     "reasoning",
     "text",
+    "x_exact_schema_numbers",
     "include",
     "top_logprobs",
     "truncation",
@@ -851,7 +852,7 @@ fn shortest(x: f32) -> Json {
 
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
     let limits = s.limits();
-    let mut body = Fields::read(body)?;
+    let mut body = Fields::read_with_schema(body)?;
     let common = Common::read(&body, &limits, &[RESPONSE_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
     // What it takes is always said; the field only has to be what it should be.
     body.include_usage()?;

@@ -48,6 +48,7 @@ const MESSAGE_FIELDS: &[&str] = &[
     "thinking",
     "cache_control",
     "output_config",
+    "x_exact_schema_numbers",
     "mcp_servers",
     "container",
     "thread",
@@ -1179,7 +1180,7 @@ impl Shape for Messages {
 
 fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, ApiError> {
     let limits = s.limits();
-    let mut body = Fields::read(body)?;
+    let mut body = Fields::read_with_schema(body)?;
     served(&body)?;
     let mut common = Common::read(&body, &limits, &[MESSAGE_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
     let budget = body.budget("max_tokens")?.ok_or_else(|| ApiError::invalid_value("max_tokens", "`max_tokens` is required"))?;

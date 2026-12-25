@@ -139,6 +139,7 @@ impl From<&pyjson::Value> for Json {
             pyjson::Value::Null => Json::Null,
             pyjson::Value::Bool(b) => Json::Bool(*b),
             pyjson::Value::Int(digits) => Json::Written(digits.clone()),
+            pyjson::Value::Decimal(_, digits) => Json::Written(digits.to_string()),
             pyjson::Value::Float(f) => Json::Float(*f),
             pyjson::Value::Str(s) => Json::Str(s.clone()),
             pyjson::Value::Array(list) => Json::Array(list.iter().map(Json::from).collect()),

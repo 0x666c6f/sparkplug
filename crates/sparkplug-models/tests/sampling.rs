@@ -477,6 +477,28 @@ fn c8_a_dictated_text_comes_with_its_log_probabilities() {
     }
 }
 
+#[test]
+fn the_dictated_part_can_count_as_a_prompt_for_penalties() {
+    let prompt = [1, 300, 300, 300];
+    let params = SamplingParams { presence_penalty: 2.0, frequency_penalty: 2.0, logit_bias: vec![(300, 100.0), (301, 96.0)], ..SamplingParams::greedy() };
+    for default_k in 0..=3 {
+        let r = rig_with(RigOptions { window: WindowLimits::for_k(3).unwrap(), default_k, ..Default::default() });
+        let plain = r.run(sampled(&prompt, 4, params.clone()));
+        let listed = |output_penalties_only| GenerateRequest {
+            logprobs: Some(3),
+            constraint: Some(Box::new(Dictation::of(&prompt[1..]))),
+            dictated: 3,
+            output_penalties_only,
+            ..sampled(&prompt[..1], 7, params.clone())
+        };
+        let old = r.run(listed(false));
+        let new = r.run(listed(true));
+        assert_eq!(emitted_tokens(&new)[3..], emitted_tokens(&plain));
+        assert_ne!(emitted_tokens(&old)[3], emitted_tokens(&new)[3]);
+        assert_eq!(logprobs_of(&old)[..3], logprobs_of(&new)[..3]);
+    }
+}
+
 /// The vocabulary of Mistral's Tekken tokenizer.
 const VOCAB: usize = 262_144;
 
