@@ -6,10 +6,13 @@ import threading
 import time
 import unittest
 from typing import Any, Callable, List, Optional
+from unittest import mock
 
 from support import CLIENTS, Received, for_each_client, reply, stream, wait_until  # First: it says where the client is.
 
 from sparkplug_client import AsyncClient, Client, DeadlineExceeded, QueueFullError, TimedOut, TransportError
+from sparkplug_client import _core, _net
+from sparkplug_client._http import Reply
 from sparkplug_client._net import run
 
 MODEL = "m"
@@ -73,7 +76,10 @@ class KeepingStub:
                     head, _, data = data.partition(b"\r\n\r\n")
                     length = int(dict(line.lower().split(": ") for line in head.decode().splitlines()[1:]).get("content-length", 0))
                     while len(data) < length:
-                        data += connection.recv(65536)
+                        more = connection.recv(65536)
+                        if not more:
+                            return
+                        data += more
                     seen = Seen(time.monotonic(), head.decode(), data[:length])
                     seen.connection = number
                     data = data[length:]
@@ -143,6 +149,28 @@ async def pause(kind: Any, condition: Callable[[], Any]) -> None:
 
 
 class Keeping(unittest.TestCase):
+    def test_a_short_request_ends_at_eof(self):
+        with KeepingStub(simply) as stub, mock.MagicMock() as connection:
+            connection.recv.side_effect = [b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nx", b""]
+            stub._talk(connection, 1)
+            self.assertEqual(stub.received, [])
+
+    def test_only_a_complete_chunk_trailer_allows_reuse(self):
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+                connection = mock.Mock(intact=True, until=None)
+                body = chunked("[DONE]")
+                connection.receive = mock.AsyncMock(side_effect=[body if complete else body[:-2], TimedOut("late trailer")])
+                response = Reply(connection)
+                pool = response.pool = _net.Pool(1)
+                run(response.head())
+                self.assertEqual(run(response.event()), "[DONE]")
+                run(response.end())
+                response.close()
+                self.assertEqual(len(pool), int(complete))
+                self.assertEqual(connection.close.called, not complete)
+                pool.close()
+
     @both
     async def test_requests_share_a_connection(self, kind, do):
         with KeepingStub(simply) as stub:
@@ -342,6 +370,26 @@ class Leaving(unittest.TestCase):
 
 
 class Deadlines(unittest.TestCase):
+    def test_expiry_during_reuse_prevents_the_write(self):
+        async def request():
+            client = AsyncClient("http://server.invalid", model=MODEL, keep_alive=1, deadline=1)
+            self.addCleanup(client.close)
+            connection = _net.AsyncConnection(client._core._address)
+            connection._loop = asyncio.get_running_loop()
+            transport = mock.Mock()
+            transport.is_closing.return_value = False
+            connection.connection_made(transport)
+            client._core._pool.give(connection)
+            clock = mock.Mock()
+            clock.monotonic.return_value = 10
+            connection._loop.call_soon(setattr, clock.monotonic, "return_value", 12)
+            with mock.patch.object(_core, "time", clock), mock.patch.object(_net, "time", clock):
+                with self.assertRaises(DeadlineExceeded):
+                    await client.chat("Hi")
+            transport.write.assert_not_called()
+
+        asyncio.run(request())
+
     @for_each_client
     def test_it_covers_the_connection(self, kind):
         with socket.create_server(("127.0.0.1", 0), backlog=0) as listener, socket.create_connection(listener.getsockname()):

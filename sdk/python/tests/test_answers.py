@@ -291,7 +291,7 @@ class Readers(unittest.TestCase):
                 try:
                     understood(json.dumps(event), lambda text: reader.take(json.loads(text)))
                 except SparkplugError as e:
-                    self.assertIsInstance(str(e), str)
+                    self.assertTrue(str(e).strip())
                     readable = False
                 reader.answer
                 if not readable:

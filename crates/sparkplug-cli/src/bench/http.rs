@@ -234,7 +234,7 @@ impl Endpoint {
             return Err(format!("{url}: no host"));
         }
         let path = path.trim_end_matches('/');
-        let path = path.strip_suffix("v1").map_or(path, |p| p.trim_end_matches('/'));
+        let path = if path == "v1" { "" } else { path.strip_suffix("/v1").unwrap_or(path).trim_end_matches('/') };
         let base = if path.is_empty() { String::new() } else { format!("/{path}") };
         Ok(Endpoint { host: host.to_string(), port, base, api_key })
     }
@@ -479,6 +479,10 @@ mod tests {
         assert_eq!(ep("http://localhost:8000/").base, "");
         assert_eq!(ep("http://localhost:8000/v1").base, "", "the paths asked for start with /v1");
         assert_eq!(ep("http://localhost:8000/proxy/v1/").base, "/proxy");
+        assert_eq!(ep("http://host/v1/").base, "");
+        assert_eq!(ep("http://host/dev1").base, "/dev1");
+        assert_eq!(ep("http://host/a/dev1/").base, "/a/dev1");
+        assert_eq!(ep("http://host/a/dev1/v1").base, "/a/dev1");
         assert_eq!(ep("spark:9").url(), "http://spark:9");
         assert_eq!(ep("http://spark").port, 80);
         assert!(Endpoint::parse("https://spark:443", None).unwrap_err().contains("only http://"));

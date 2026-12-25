@@ -126,6 +126,23 @@ class Judge(unittest.TestCase):
         # What a passing test printed is not a run either.
         self.assertEqual(self.problems(binary("a", {"one": "ok"}, [("one", "running 5 tests")])), [])
 
+    def test_a_child_cannot_supply_parent_totals_or_add_passes(self):
+        child = [line.rstrip() for line in binary("child", {"nested": "ok"})[2:]]
+        for tests in ({"one": "ok"}, {"one": "ok", "two": "ok"}):
+            log = binary("parent", tests, stray=child)
+            with self.subTest(tests):
+                self.assertEqual(judge(log, {}), ([], [], len(tests)))
+        log = binary("parent", {"one": "ignored"}, stray=child)
+        self.assertEqual(self.problems(log), ["ignored: one"])
+        cut = binary("parent", {"one": "ok"}, stray=child)[:-1]
+        problems, _, count = judge(cut + binary("whole", {"other": "ok"}), {})
+        self.assertTrue(any("parent" in p and "without the result" in p for p in problems))
+        self.assertEqual(count, 1)
+        # A child which itself launched an unfinished run can still report totals.
+        child.insert(1, "running 2 tests")
+        cut = binary("parent", {"one": "ok"}, stray=child)[:-1]
+        self.assertTrue(any("parent" in p for p in self.problems(cut)))
+
     def test_a_log_without_results_fails(self):
         self.assertEqual(self.problems(["error: could not compile `sparkplug-core`\n"]), ["no test ran"])
 

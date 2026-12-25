@@ -117,6 +117,26 @@ class Stages(unittest.TestCase):
                 self.assertTrue([suite for suite in SUITES if suite.startswith(what)], "there is no such suite any more")
                 self.assertEqual([name for name in stages if what in ran[name]], [stage] if stage else [])
 
+    def test_sdk_runs_the_reply_contract_even_if_the_cli_source_moves(self):
+        # The stand-in has the real skip decorator and no Rust source files.
+        tests = "sdk/python/tests/"
+        files = {
+            tests + "support.py": (ROOT / tests / "support.py").read_text(encoding="utf-8"),
+            tests + "scripted.py": "",
+            tests + "sparkplug_client.py": "AsyncClient = AsyncStream = Client = Stream = None\n",
+            tests + "test_client.py": """import unittest
+from support import needs_the_new_server
+
+@needs_the_new_server
+class Replies(unittest.TestCase):
+    def test_replies(self):
+        self.fail("reply contract failed")
+""",
+        }
+        status, out = self.ci("sdk", files=files)
+        self.assertEqual(status, 1, out)
+        self.assertIn("AssertionError: reply contract failed", out)
+
     def test_a_file_that_ran_no_test_fails(self):
         for why, text in SILENT.items():
             with self.subTest(why):

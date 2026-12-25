@@ -188,8 +188,8 @@ class Reply:
                 raise TransportError(f"the answer is garbled: {line[:40]!r} is not the size of a chunk")
             self._left = int(size, 16)
             if self._left == 0:
-                self._over = True
                 await self._lines()
+                self._over = True
         if self._over:
             return b""
         if not self._raw:

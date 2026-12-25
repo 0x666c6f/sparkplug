@@ -14,6 +14,9 @@ pub fn smqa_attend(m: &mut Mem, a: &SpkSmqaArgs) -> Result<(), BackendError> {
     if sv.page_table != 0 {
         return super::paged::smqa_attend_tabled(m, a, &sv);
     }
+    if a.kv_layer >= sv.kv_layers || a.kv_layer as usize >= sv.kv_rows.len() {
+        return invalid("kv_layer out of range");
+    }
     let (h, hd, topk) = (a.heads as usize, a.head_dim as usize, a.topk as usize);
     let kvb = kv_row_bytes(a.head_dim) as u64;
     let qkv_w = h * hd + 2 * hd;

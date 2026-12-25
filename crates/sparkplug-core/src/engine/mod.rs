@@ -141,14 +141,14 @@ pub struct EngineConfig {
     pub max_concurrency: u32,
     /// The most decoding slots one step program advances (`--step-batch`, default 16): 1 ..= 16,
     /// bounded by what the backend takes (`DeviceCaps::step_entries`) and the architecture's program
-    /// (`ModelArch::max_step_entries`). 1 runs a program per slot. The tokens are the same either way.
+    /// (`ModelArch::max_step_entries`). 1 runs a program per slot. Greedy drafting preserves seeded tokens. See `draft_rule`.
     pub step_batch: u32,
     /// Who picks the K of a request that does not name one: the engine, program by program, or nobody.
-    /// The tokens are the same either way.
+    /// Greedy drafting preserves seeded tokens. See `draft_rule`.
     pub k_policy: KPolicy,
     /// Where nobody picks it: the most slots of a step program that makes `default_k` (or the request's
-    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 16). The tokens are the same
-    /// either way.
+    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 16). Greedy drafting preserves
+    /// seeded tokens. See `draft_rule`.
     pub full_k_batch: u32,
     /// Windows of drafts the host writes.
     pub host_drafts: HostDraftConfig,

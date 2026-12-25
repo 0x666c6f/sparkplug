@@ -36,7 +36,7 @@ if answer.finish_reason != "stop":
 fence = r"(?s)\s*```[^\n]*\n(.*)```\s*"
 fenced = None if re.fullmatch(fence, before) else re.fullmatch(fence, answer.text)
 after = fenced[1] if fenced else answer.text
-# The last line keeps its end, or goes on without one. Before the last ``` there is one in any case.
+# Restore a missing final newline. Only a fenced answer adds a separator that can be removed.
 end = re.search(r"(\r?\n)?\Z", before)[0]
 if fenced and not end:
     after = re.sub(r"\r?\n\Z", "", after)

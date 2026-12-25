@@ -79,6 +79,32 @@ class Files(unittest.TestCase):
         self.assertGreater(refused, 20)
         self.assertGreater(size, 0)
 
+    def test_a_short_category_page_cannot_supply_default_indices(self):
+        data = bytearray(fixture_rows.parquet("V1_SNAPPY_DICT"))
+        size = int.from_bytes(data[-8:-4], "little")
+        footer = _Thrift(memoryview(data)[-8 - size:-8]).struct()
+        start = next(c[3][9] for c in footer[4][0][1] if c[3][3] == [b"category"])
+        # Uncompressed data page. Shorten both sizes from eight to six, or just the decoded size.
+        self.assertEqual(data[start:start + 6], bytes.fromhex("150615101510"))
+        for stored in (12, 16):
+            data[start + 3], data[start + 5] = 12, stored
+            with self.subTest(stored=stored), self.assertRaises(ParquetError):
+                parquet_lite.read_rows(self.write(data))
+
+    def test_the_decoded_page_must_match_its_size(self):
+        data = bytearray(fixture_rows.parquet("V1_SNAPPY_DICT"))
+        data[7] += 2  # Increase the first dictionary page's decoded size by one.
+        with self.assertRaises(ParquetError):
+            parquet_lite.read_rows(self.write(data))
+
+    def test_values_must_fit_their_section(self):
+        for data, end in [(b"\x02", 1), (b"\x02\x01", 1), (b"\x03\xff", 1), (b"\x03", 2)]:
+            with self.subTest(data=data), self.assertRaises(ParquetError):
+                _hybrid(data, 0, end, 1, 1)
+        for kind in (0, 6):
+            with self.subTest(kind=kind), self.assertRaises(ParquetError):
+                parquet_lite._plain(b"", 0, kind, 1, False)
+
     def test_a_truncated_file_is_refused(self):
         good = fixture_rows.parquet("V1_SNAPPY_DICT")
         for cut in (100, len(good) // 2, len(good) - 9):
@@ -100,6 +126,11 @@ class Snappy(unittest.TestCase):
     def test_an_overlapping_copy_repeats_the_last_bytes(self):
         block = varint(11) + bytes([1 << 2]) + b"xy" + bytes([(9 - 4) << 2 | 1, 2])
         self.assertEqual(snappy_decompress(block), b"xyxyxyxyxyx")
+
+    def test_a_short_copy_offset_is_not_zero_extended(self):
+        for kind, short, size in [(1, b"", 5), (2, b"\x01", 2), (3, b"\x01\0\0", 2)]:
+            with self.subTest(kind=kind), self.assertRaises(ParquetError):
+                snappy_decompress(varint(size) + b"\0a" + bytes([kind]) + short)
 
     def test_bad_blocks_are_refused(self):
         for block, what in (

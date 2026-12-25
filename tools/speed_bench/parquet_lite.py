@@ -144,6 +144,8 @@ def snappy_decompress(data):
             out += data[pos:pos + size]
             pos += size
             continue
+        if pos + (1 << (kind - 1)) > end:
+            raise ParquetError("a Snappy copy offset runs past the end of its block")
         if kind == 1:
             size = ((tag >> 2) & 7) + 4
             offset = ((tag >> 5) << 8) | data[pos]
@@ -173,6 +175,13 @@ def snappy_decompress(data):
 
 
 def _decompress(codec, data, size):
+    decoded = _decode(codec, data)
+    if len(decoded) != size:
+        raise ParquetError(f"a decoded page of {len(decoded)} bytes where {size} were expected")
+    return decoded
+
+
+def _decode(codec, data):
     if codec == 0:
         return bytes(data)
     if codec == 1:
@@ -194,6 +203,8 @@ def _decompress(codec, data, size):
 
 def _hybrid(buf, pos, end, width, count):
     """`count` numbers of `width` bits from the RLE/bit-packed hybrid in buf[pos:end]."""
+    if end > len(buf):
+        raise ParquetError("a run of levels or dictionary indices extends beyond its page")
     out = []
     if width == 0:
         return [0] * count
@@ -212,12 +223,11 @@ def _hybrid(buf, pos, end, width, count):
             if not b & 0x80:
                 break
             shift += 7
-        # Bytes of a packed run, or values of one value repeated: neither may be more than there can be.
-        if (head >> 1) * width > end - pos + 8 if head & 1 else head >> 1 > count + 8:
+        size = (head >> 1) * width if head & 1 else nbytes
+        if size > end - pos or (not head & 1 and head >> 1 > count + 8):
             raise ParquetError("a run of levels or dictionary indices is longer than its page")
         if head & 1:
             groups = head >> 1
-            size = groups * width  # bytes: 8 values of `width` bits each
             bits = int.from_bytes(buf[pos:pos + size], "little")
             pos += size
             out.extend((bits >> (i * width)) & mask for i in range(groups * 8))
@@ -237,6 +247,8 @@ def _plain(buf, pos, kind, count, strings):
     if kind == 6:
         out = []
         for _ in range(count):
+            if pos + 4 > len(buf):
+                raise ParquetError("a string length runs past the end of its page")
             n = int.from_bytes(buf[pos:pos + 4], "little")
             pos += 4
             raw = bytes(buf[pos:pos + n])
@@ -247,6 +259,8 @@ def _plain(buf, pos, kind, count, strings):
         return out, pos
     if kind == 0:
         size = (count + 7) // 8
+        if pos + size > len(buf):
+            raise ParquetError("a page of booleans ends too early")
         bits = int.from_bytes(buf[pos:pos + size], "little")
         return [bool((bits >> i) & 1) for i in range(count)], pos + size
     if kind in _PLAIN_NUMBERS:
@@ -347,10 +361,12 @@ def _column(buf, meta, leaf):
             n, encoding = h[1], h[4]
             _sane(n, total - seen)
             len_def, len_rep = h.get(5, 0), h.get(6, 0)
+            if min(len_def, len_rep) < 0 or len_def + len_rep > size:
+                raise ParquetError("the levels run past the end of their page")
             page_reps = _hybrid(buf, body, body + len_rep, width_rep, n) if leaf.max_rep else None
             page_defs = _hybrid(buf, body + len_rep, body + len_rep + len_def, width_def, n) if leaf.max_def else None
             rest = buf[body + len_rep + len_def:pos]
-            data = _decompress(codec, rest, head[2] - len_rep - len_def) if h.get(7, True) else bytes(rest)
+            data = _decompress(codec if h.get(7, True) else 0, rest, head[2] - len_rep - len_def)
             at = 0
         else:
             continue  # an index page

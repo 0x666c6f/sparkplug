@@ -11,8 +11,8 @@
 //! NemoChonk-Nano). A family the CUDA build does not implement yet falls back to the reference
 //! result and is reported as such.
 //!
-//! This is a test and diagnosis instrument (`bench --suite parity`), never a serving backend:
-//! pinned memory is slower for kernels and every launch is synchronous.
+//! Use this for diagnosis with `bench --suite parity` or `serve --backend shadow --residency registered`.
+//! Pinned memory is slower for kernels and every launch is synchronous.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

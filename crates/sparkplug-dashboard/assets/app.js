@@ -155,6 +155,7 @@ export class Link {
         await this.look(signal);
         await this.wait(backoff.about(Math.max(5_000, end.asked)), signal);
       } else if (end.how === 'bye') {
+        this.failed = end.reason === 'failed';
         this.is('gone', { reason: end.reason });
         // Until a server answers whose engine is not over. If that one wants a key or cannot be read, `follow` will find out.
         do await this.wait(backoff.about(2_000), signal);
@@ -225,11 +226,12 @@ export class Link {
       const snapshot = await answer.json();
       if (signal.aborted) return false;
       if (!this.check('hello', snapshot)) return true;
+      this.failed = snapshot.frame.state === 'failed';
       this.hand('hello', snapshot);
       return !OVER.includes(snapshot.frame.state);
     } catch {
-      // Whoever said goodbye and does not answer any more has stopped.
-      if (this.state === 'gone' && !signal.aborted) this.is('gone', { reason: 'stopped' });
+      // A missed poll can confirm a stop, but cannot clear a reported failure.
+      if (this.state === 'gone' && !this.failed && !signal.aborted) this.is('gone', { reason: 'stopped' });
       return false;
     }
   }

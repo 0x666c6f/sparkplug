@@ -109,28 +109,41 @@ def judge(log, test_files, may_skip=frozenset(), again={}):
     passed, ran, ignored = 0, False, []
     unfinished = {}  # what cargo calls a binary: the number of tests it began and has given no result of
     name, binary, test = "a test binary", None, None
+    children = []
     for line in log:
         line = line.rstrip("\n")
         if m := BINARY.match(line):
+            children.clear()
             name, binary, test, ignored = m[1] or m[3], m[2] and os.path.join(ROOT, m[2]), None, []
         elif m := TOTALS.match(line):
-            ran, test = True, None
-            passed += int(m[1])
-            # Another number is the result of a child: a test that runs its own binary again.
-            if sum(map(int, m.groups())) == unfinished.get(name):
+            total = sum(map(int, m.groups()))
+            # A test can run libtest again, even with the same count. A killed child may have no totals.
+            while children and children[-1][0] != total:
+                _, abandoned = children.pop()
+                if abandoned:
+                    problems.append("ignored without a child result: " + ", ".join(t for t, _ in abandoned))
+            verdicts = ignored
+            if children:
+                _, verdicts = children.pop()
+            elif total == unfinished.get(name):
                 del unfinished[name]
-            excused += [f"{t}: {why}" for t, why in ignored if t in may_skip]
-            if len(ignored) != int(m[3]):
+                ran, test = True, None
+                passed += int(m[1])
+            excused += [f"{t}: {why}" for t, why in verdicts if t in may_skip]
+            if len(verdicts) != int(m[3]):
                 problems.append(f"ignored: {m[3]} tests")
-            elif names := [t for t, _ in ignored if t not in may_skip]:
+            elif names := [t for t, _ in verdicts if t not in may_skip]:
                 problems.append(f"ignored: {', '.join(names)}")
         elif m := VERDICT.match(line):
             if m[3] == "ignored":
-                ignored.append((m[1], m[2]))
-        elif not test and name not in unfinished and (m := BEGINS.match(line)):
-            unfinished[name] = int(m[1])
-            if binary in counted:
-                counted[binary] += int(m[1])
+                (children[-1][1] if children else ignored).append((m[1], m[2]))
+        elif m := BEGINS.match(line):
+            if name in unfinished:
+                children.append((int(m[1]), []))
+            elif not test:
+                unfinished[name] = int(m[1])
+                if binary in counted:
+                    counted[binary] += int(m[1])
         elif m := OUTPUT_OF.match(line):
             test = m[1]
         elif LIST.match(line):
