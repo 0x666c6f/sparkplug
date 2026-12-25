@@ -252,6 +252,9 @@ All notable changes to this project are documented in this file. The format is b
 - `x_named_tool_only` for chats, `/v1/responses` and `/v1/messages`, off by default: with a function named in
   `tool_choice`, every call of the answer is of that function. Without it only the first one is, and those behind it
   can be of any tool of the request.
+- `x_resume_items` for `/v1/responses`, off by default: the items of an answer that was cut go on exactly where it
+  was, also after a second cut. A thought that the model had closed is `completed`, so it is not opened again, and the
+  pieces of one text are joined without the blank line that a string in a JSON answer cannot have.
 - `x_require_prompt_scores` for `/v1/completions` with `echo` and `logprobs`, off by default: a prompt whose tokens
   cannot all be listed, because other requests have the pages of `--kv-pool`, fails the request with 429
   `memory_full`. Without it the list ends early with `finish_reason: "length"`, and `best_of` can choose such an

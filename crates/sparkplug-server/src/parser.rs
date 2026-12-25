@@ -129,6 +129,12 @@ pub trait Reader: Send {
 
     /// Tokens of reasoning: its text and the markup around it.
     fn reasoning_tokens(&self) -> u32;
+
+    /// Whether the model has closed its last thought, also after [`Reader::finish`]. A format whose answers cannot
+    /// be continued need not say.
+    fn thought_closed(&self) -> bool {
+        false
+    }
 }
 
 impl Reader for Parser {
@@ -147,6 +153,9 @@ impl Reader for Parser {
     fn reasoning_tokens(&self) -> u32 {
         self.reasoning_tokens
     }
+    fn thought_closed(&self) -> bool {
+        self.thought_closed
+    }
 }
 
 pub struct Parser {
@@ -159,6 +168,7 @@ pub struct Parser {
     /// Calls announced so far.
     calls: usize,
     reasoning_tokens: u32,
+    thought_closed: bool,
     ids: IdSource,
 }
 
@@ -167,7 +177,17 @@ impl Parser {
     /// `max_calls` tool calls: the model is then in the middle of a call it was not to make, and has
     /// nothing else to say. `seed` feeds the tool-call ids.
     pub fn new(sp: Specials, decoder: Box<dyn StreamDecoder>, start: &Start, max_calls: usize, seed: u64) -> (Parser, Vec<Piece>) {
-        let mut p = Parser { sp, decoder, state: State::Content, max_calls, name: String::new(), calls: 0, reasoning_tokens: 0, ids: IdSource::new(seed) };
+        let mut p = Parser {
+            sp,
+            decoder,
+            state: State::Content,
+            max_calls,
+            name: String::new(),
+            calls: 0,
+            reasoning_tokens: 0,
+            thought_closed: false,
+            ids: IdSource::new(seed),
+        };
         let mut first = vec![];
         match start {
             Start::Content | Start::AnyCall => {}
@@ -265,10 +285,12 @@ impl Parser {
         match self.state {
             State::Content if is(self.sp.think.map(|t| t.0)) => {
                 self.reasoning_tokens += 1;
+                self.thought_closed = false;
                 self.switch(State::Reasoning, out);
             }
             State::Reasoning if is(self.sp.think.map(|t| t.1)) => {
                 self.reasoning_tokens += 1;
+                self.thought_closed = true;
                 self.switch(State::Content, out);
             }
             State::ToolName if is(self.sp.args) => {

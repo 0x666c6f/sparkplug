@@ -1363,6 +1363,7 @@ sampling, cache and usage are those of §6.1 and §6.4.
 | `include`, `top_logprobs` | log-probabilities of the tokens of the texts with `"message.output_text.logprobs"`; the other values of OpenAI's list are accepted and have no effect |
 | sampling, `stream`, `metadata`, `user`, `stop`, `ignore_eos`, `seed`, `x_mtp_k`, `x_cache`, … | as in §6.1 |
 | `prompt_cache_key`, `prompt_cache_retention` | as in §6.1; the response repeats the key |
+| `x_resume_items` | extension, default false: the items of an answer that was cut go on exactly where it was, see below |
 | `store`, `service_tier`, `text.verbosity`, `safety_identifier`, `max_tool_calls` | accepted without effect; `store` is always `false` in the answer |
 
 **Items in**: `message` (roles `user`, `system`, `developer`, `assistant`), `reasoning`,
@@ -1388,6 +1389,13 @@ tools other than functions and namespaces of them, which it would have to run it
 budget or the context ended the answer; its last item is then `incomplete` too. A text or reasoning of the
 assistant at the end of `input` is continued (Mistral's format only), whatever its `status`: a client whose stream broke
 off sends back the items it has whole and asks for the rest.
+
+With `x_resume_items: true` nothing is lost where an answer is cut more than once, or right behind its reasoning
+(Mistral's format only). A thought that the model has closed is `completed`, though the response is `incomplete`: sent
+back, it is not opened again, and what follows is the answer. In `input`, a text or a reasoning directly behind an item
+of its kind that is `incomplete` or `in_progress` is the rest of that item, with nothing between the two. Without the
+option they are two messages with a blank line between them, which a string of a JSON answer cannot have in it. The
+option can change the answer; send it with the first request and with those that go on.
 
 Every `function_call` needs its `function_call_output` before the assistant goes on, also at the end of `input` (Mistral's
 format only). Without it the answer is 400, in OpenAI's words: `No tool output found for function call c1.`
