@@ -2502,8 +2502,10 @@
             "type": "object",
             "properties": {
               "x_exact_schema_numbers": {
-                "type": "boolean",
-                "default": false,
+                "type": [
+                  "boolean",
+                  "null"
+                ],
                 "description": "Keep the original decimal values for structured output and strict tool argument constraints. The prompt still uses ordinary float formatting."
               },
               "max_completion_tokens": {
@@ -3037,8 +3039,10 @@
             ],
             "properties": {
               "x_output_penalties_only": {
-                "type": "boolean",
-                "default": false,
+                "type": [
+                  "boolean",
+                  "null"
+                ],
                 "description": "Count only the continuation for presence and frequency penalties when listing prompt log probabilities. Repetition still includes the prompt."
               },
               "prompt": {
@@ -3824,8 +3828,10 @@
             ],
             "properties": {
               "x_exact_schema_numbers": {
-                "type": "boolean",
-                "default": false,
+                "type": [
+                  "boolean",
+                  "null"
+                ],
                 "description": "Keep the original decimal values for structured output and strict tool argument constraints. The prompt still uses ordinary float formatting."
               },
               "input": {
@@ -6455,8 +6461,10 @@
             ],
             "properties": {
               "x_exact_schema_numbers": {
-                "type": "boolean",
-                "default": false,
+                "type": [
+                  "boolean",
+                  "null"
+                ],
                 "description": "Keep the original decimal values for structured output and strict tool argument constraints. The prompt still uses ordinary float formatting."
               },
               "max_tokens": {
