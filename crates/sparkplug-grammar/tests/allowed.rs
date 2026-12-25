@@ -17,15 +17,6 @@ use std::hint::black_box;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn seed(of: u64) -> Rng {
-    Rng(of + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 /// The control token that ends a text.
 const END: u32 = 2;
 /// The drafts that the engine has room for in a window.
@@ -124,10 +115,10 @@ fn show(tokens: &[u32]) -> String {
 
 #[test]
 fn as_many_tokens_may_come_as_the_drafts_used_to_say() {
-    let mut rng = seed(81);
+    let mut rng = Rng::seed(81);
     let words = index().words();
     let (mut all, mut some, mut replaced) = ([0; 4], [0; 4], [0; 4]);
-    for _ in 0..200 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..200 * Rng::setting("GRAMMAR_FUZZ", 1) {
         for (kind, mut c) in sessions(&mut rng).into_iter().enumerate() {
             let mut so_far = vec![];
             for _ in 0..12 {
@@ -158,7 +149,7 @@ fn as_many_tokens_may_come_as_the_drafts_used_to_say() {
 
 #[test]
 fn drafts_are_cut_as_if_all_the_certain_text_were_there() {
-    let mut rng = seed(82);
+    let mut rng = Rng::seed(82);
     let (mut windows, mut written, mut full) = (0, 0, 0);
     let mut check = |session: &mut SpecGrammarSession, tokens: &[u32]| {
         for room in 0..=ROOM + 1 - tokens.len() {
@@ -171,7 +162,7 @@ fn drafts_are_cut_as_if_all_the_certain_text_were_there() {
             full += (room > 0 && n == now.len()) as usize;
         }
     };
-    for round in 0..300 * setting("GRAMMAR_FUZZ", 1) {
+    for round in 0..300 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let tags = [None, None, Some(Tags::Qwen4), Some(Tags::Muse)][round % 4];
         let mut session = SpecGrammarSession::new(&grammar(&mut rng, tags), index(), &[END]);
         for _ in 0..8 {

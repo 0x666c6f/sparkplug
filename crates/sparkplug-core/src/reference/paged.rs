@@ -15,7 +15,7 @@
 //!
 //! The reference backend comes here for a call whose slot record has a page table ([`dsa_index_tabled`],
 //! [`smqa_attend_tabled`]).
-use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, Matrix};
+use super::common::{fp8_dequant, fp8_quant, invalid, larger_first, layer_norm, read_ctl, selected_rows, slot, Matrix};
 use super::k11::{decode_kv_row, encode_kv_row};
 use super::Mem;
 use crate::backend::{Dev, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK, SPK_KV_PAGE_SHIFT};
@@ -62,13 +62,6 @@ impl<'a> PageMap<'a> {
         }
         Ok(out)
     }
-}
-
-fn slot(m: &Mem, at: Dev, what: &str) -> Result<SpkSlotView, BackendError> {
-    if at == 0 {
-        return invalid(format!("{what} needs the active-slot record"));
-    }
-    Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
 }
 
 /// The page table that a slot record names, as a kernel reads it: an entry for every page of

@@ -56,7 +56,7 @@ def _warn(message: str) -> None:
 
 
 def normalize(text: str) -> str:
-    return " ".join(text.split()).strip()
+    return " ".join(text.split())
 
 
 def prompt_hash(text: str) -> str:

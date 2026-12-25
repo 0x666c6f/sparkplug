@@ -7,6 +7,7 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 
 use crate::checksum::crc32c;
+use crate::header::{u32_at, u64_at};
 use crate::{tokenizer_json, FormatError};
 
 pub const MAGIC: [u8; 8] = *b"SPTOKTAB";
@@ -88,13 +89,6 @@ struct TekkenSpecial {
     rank: u32,
     token_str: String,
     is_control: bool,
-}
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 impl TokTab {

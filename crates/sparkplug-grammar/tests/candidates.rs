@@ -15,15 +15,6 @@ use sparkplug_core::sampler::{draw, kept_candidates, sample_candidates, weight, 
 use sparkplug_grammar::*;
 use std::sync::Arc;
 
-/// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn seed(of: u64) -> Rng {
-    Rng(of + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Params {
     temperature: f32,
@@ -146,10 +137,10 @@ fn check(found: &mut Candidates, row: &[f32], mask: &[u64], p: Params, seed: u64
 
 #[test]
 fn the_sampler_draws_the_same_from_the_candidates_as_from_all_allowed_tokens() {
-    let mut rng = seed(31);
+    let mut rng = Rng::seed(31);
     let mut found = Candidates::new();
     let (mut none, mut less, mut whole) = (0, 0, 0);
-    for case in 0..6_000 * setting("GRAMMAR_FUZZ", 1) as u64 {
+    for case in 0..6_000 * Rng::setting("GRAMMAR_FUZZ", 1) as u64 {
         let tokens = *rng.pick(&[1, 2, 63, 64, 65, 127, 128, 500, 513, 1000]);
         let p = params(&mut rng);
         let (row, mask) = (row(&mut rng, tokens, p), mask(&mut rng, tokens));
@@ -167,7 +158,7 @@ fn the_same_under_the_masks_of_a_grammar() {
     let vocab = bpe::vocabulary(20_000);
     let tokenizer = bpe::Tokenizer::new(&vocab);
     let index = Arc::new(VocabMaskIndex::new(&vocab));
-    let mut rng = seed(32);
+    let mut rng = Rng::seed(32);
     let (mut found, mut mask, mut row) = (Candidates::new(), vec![0; index.words()], vec![0.0; index.tokens()]);
     let mut many = 0;
     for (schema, document) in [(WEATHER_TOOL, WEATHER), (SEARCH_TOOL, SEARCH), (REPORT_SCHEMA, REPORT)] {
@@ -292,7 +283,7 @@ fn all_ways() -> impl Iterator<Item = Params> {
 
 #[test]
 fn tokens_come_as_often_as_the_model_and_the_mask_say() {
-    let mut rng = seed(33);
+    let mut rng = Rng::seed(33);
     let mut found = Candidates::new();
     for (i, p) in all_ways().enumerate() {
         let (row, mask, expected) = loop {
@@ -356,7 +347,7 @@ fn distance(a: &[f64], b: &[f64]) -> f64 {
 
 #[test]
 fn a_refused_token_is_drawn_again_among_the_allowed_ones() {
-    let mut rng = seed(34);
+    let mut rng = Rng::seed(34);
     let everything = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, (1 << 44) - 1];
     let (mut apart, mut skewed) = (0, 0);
     for (i, p) in all_ways().enumerate() {
@@ -417,7 +408,7 @@ fn a_refused_token_is_drawn_again_among_the_allowed_ones() {
 
 #[test]
 fn a_grammar_that_allows_what_the_model_says_changes_nothing() {
-    let mut rng = seed(35);
+    let mut rng = Rng::seed(35);
     let mut found = Candidates::new();
     let (mut kept, mut others) = (0, 0);
     for case in 0..2_000 {

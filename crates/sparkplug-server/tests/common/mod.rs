@@ -4,6 +4,7 @@
 //! another model instead.
 #![allow(dead_code)]
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -969,4 +970,23 @@ pub fn assembled_items(events: &[Value]) -> Vec<Value> {
     }
     assert!(!open || last["type"] == "response.failed", "every item ends");
     items
+}
+
+/// Starts all of these at once, and resolves when they are done.
+pub fn together<T: Send + 'static>(tasks: impl IntoIterator<Item = impl Future<Output = T> + Send + 'static>) -> impl Future<Output = Vec<T>> {
+    let running: Vec<_> = tasks.into_iter().map(tokio::spawn).collect();
+    async move {
+        let mut done = vec![];
+        for task in running {
+            done.push(task.await.unwrap());
+        }
+        done
+    }
+}
+
+/// `fields` with more of them.
+pub fn with(fields: &Value, more: Value) -> Value {
+    let mut all = fields.clone();
+    all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    all
 }

@@ -23,7 +23,7 @@ use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::header;
+use axum::http::{header, HeaderName};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -32,7 +32,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio::time::Instant;
 
 use crate::errors::ApiError;
-use crate::{header_name, Counters, Inner, Subscription};
+use crate::{Counters, Inner, Subscription};
 
 /// Frames a second, at most.
 pub(crate) const FASTEST: u32 = 4;
@@ -53,7 +53,7 @@ pub(crate) fn open(d: &Arc<Inner>, hz: u32) -> Result<Response, ApiError> {
         // It is of no use for another request until the stream has ended, and by then the server is stopping.
         (header::CONNECTION, "close"),
         // nginx would keep events back until it has a few kilobytes of them.
-        (header_name("x-accel-buffering"), "no"),
+        (HeaderName::from_static("x-accel-buffering"), "no"),
     ];
     Ok((headers, Body::from_stream(Events(Some(Box::pin(viewer.next()))))).into_response())
 }

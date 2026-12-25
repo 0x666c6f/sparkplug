@@ -85,7 +85,7 @@ class Core:
         self._connection = connection
         self._address = Address(host, port, tls, limit("connect_timeout", connect_timeout), limit("timeout", timeout), limit("deadline", deadline))
         # None: every request has a connection of its own, and the server closes it after the answer.
-        self._pool = Pool(kept(keep_alive)) if kept(keep_alive) else None
+        self._pool = Pool(keep_alive) if kept(keep_alive) else None
         # OpenAI's clients want the address with `/v1`; here the paths have it.
         self._path = quote(url.path.rstrip("/").removesuffix("/v1").rstrip("/"), safe="/%:@!$&'()*+,;=")
         self.base_url = f"{url.scheme}://{url.netloc}{self._path}"

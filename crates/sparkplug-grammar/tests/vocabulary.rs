@@ -1,17 +1,15 @@
 //! The index over the vocabulary against the automaton, which is asked about every token.
 mod common;
+#[path = "common/finisher.rs"]
+mod finisher;
 #[path = "common/wide.rs"]
 mod wide;
 
 use common::*;
+use finisher::following;
 use serde_json::{json, Value as Schema};
 use sparkplug_grammar::*;
 use wide::wide;
-
-/// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
 
 /// Every way to end what a token does after a quote.
 const AFTER_QUOTE: [&str; 24] = [
@@ -128,9 +126,9 @@ fn show(token: &[u8]) -> String {
 
 #[test]
 fn a_mask_has_exactly_the_tokens_that_can_follow() {
-    let mut rng = Rng(7 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
+    let mut rng = Rng::seed(7);
     let (mut states, mut free, mut limited) = (0, 0, 0);
-    for round in 0..3000 * setting("GRAMMAR_FUZZ", 1) {
+    for round in 0..3000 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let schema = if rng.one_in(12) { wide(&mut rng) } else { document(&mut rng) };
         let options = match round % 3 {
             0 => GrammarOptions::complete(),
@@ -189,7 +187,7 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
 #[test]
 fn a_name_that_an_object_has_does_not_come_again() {
     const LETTERS: [&str; 5] = ["a", "b", "é", "\\n", "😀"];
-    let mut rng = Rng(23 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
+    let mut rng = Rng::seed(23);
     // Every text of up to three letters, alone and with what may follow a name.
     let mut texts = vec![String::new()];
     for from in 0..31 {
@@ -201,7 +199,7 @@ fn a_name_that_an_object_has_does_not_come_again() {
     let mut mask = vec![0; index.words()];
     let (declared, any) = (json!({"properties": {"ab": {}, "ba": {}}}), json!({}));
     let mut refused = 0;
-    for round in 0..300 * setting("GRAMMAR_FUZZ", 1) {
+    for round in 0..300 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let mut state = state(if round % 2 == 0 { &declared } else { &any }, &GrammarOptions::complete());
         // Names in one object, some more in another within it, and a third time in the first.
         let mut object = |state: &mut GrammarState, most: usize| {
@@ -239,23 +237,11 @@ fn a_name_that_an_object_has_does_not_come_again() {
     assert!(refused > 5000, "{refused} names were refused");
 }
 
-/// The bytes that may follow, by asking about each.
-fn following(state: &mut GrammarState) -> Vec<u8> {
-    let here = state.checkpoint();
-    (0..=255)
-        .filter(|b| {
-            let follows = state.advance(&[*b]);
-            state.rollback(&here);
-            follows
-        })
-        .collect()
-}
-
 #[test]
 fn forced_text_is_the_only_text_there_is() {
-    let mut rng = Rng(11 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
+    let mut rng = Rng::seed(11);
     let mut forced = 0;
-    for round in 0..4000 * setting("GRAMMAR_FUZZ", 1) {
+    for round in 0..4000 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let schema = if rng.one_in(12) { wide(&mut rng) } else { document(&mut rng) };
         let options = if round % 4 == 0 { GrammarOptions::complete() } else { GrammarOptions::canonical() };
         let Ok(grammar) = Grammar::json_schema(&schema.to_string(), &options) else { continue };

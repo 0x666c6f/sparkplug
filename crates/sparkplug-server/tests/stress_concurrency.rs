@@ -840,18 +840,6 @@ fn takes() -> Vec<(Scene, Endpoint, bool)> {
     scenes().into_iter().flat_map(on_each).collect()
 }
 
-/// Starts all of these at once, and resolves when they are done.
-fn together<T: Send + 'static>(tasks: impl IntoIterator<Item = impl Future<Output = T> + Send + 'static>) -> impl Future<Output = Vec<T>> {
-    let running: Vec<_> = tasks.into_iter().map(tokio::spawn).collect();
-    async move {
-        let mut done = vec![];
-        for task in running {
-            done.push(task.await.unwrap());
-        }
-        done
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // All of it at once.
 // ---------------------------------------------------------------------------------------------

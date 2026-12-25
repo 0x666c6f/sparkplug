@@ -19,13 +19,6 @@ fn weather() -> Value {
            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}})
 }
 
-/// `fields` with more of them.
-fn with(fields: &Value, more: Value) -> Value {
-    let mut all = fields.clone();
-    all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-    all
-}
-
 /// A response without what differs from one to the next: ids by their kind, no times.
 fn comparable(response: &Value) -> Value {
     let mut r = response.clone();

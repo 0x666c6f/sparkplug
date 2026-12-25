@@ -33,7 +33,7 @@ use crate::parser::Piece;
 use crate::prompt::{Conversation, Prompt};
 use crate::response_format::{hold, is_held};
 use crate::schema::{article, conversation, unanswered, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
-use crate::template::pyjson::{self, Value};
+use crate::template::pyjson::{self, object, string, Value};
 use crate::template::{is_media, Grammar};
 use crate::{guard, AppState};
 
@@ -264,14 +264,6 @@ pub(crate) fn apply_cache_control_hints(hints: &CacheControlHints, caller: Calle
 // ---------------------------------------------------------------------------------------------
 // The conversation: content blocks in, the messages of a chat out.
 // ---------------------------------------------------------------------------------------------
-
-fn object<const N: usize>(members: [(&str, Value); N]) -> Value {
-    Value::Object(members.into_iter().map(|(name, value)| (name.to_owned(), value)).collect())
-}
-
-fn string(text: &str) -> Value {
-    Value::Str(text.to_owned())
-}
 
 /// A text as a part of the content of a chat message.
 fn text_part(text: String) -> Value {
@@ -1201,7 +1193,6 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, Ap
     let named_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
     let mut chat = chat(&mut body, Some(budget), &limits)?;
 
-    // The chat.
     let mut prompt = chat.conversation(&limits)?;
     let Chat { parallel, cache, .. } = chat;
     let max_calls = max_tool_calls(&prompt, parallel);

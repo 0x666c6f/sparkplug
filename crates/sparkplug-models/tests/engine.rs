@@ -15,12 +15,6 @@ use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{CachePolicy, Health, HostStatePool, SamplingParams, StatePool};
 
-/// Pauses on `f` while `armed` is set, so a test can always let the engine run to completion.
-fn armed(flag: &Arc<AtomicBool>, mut f: CallFilter) -> CallFilter {
-    let flag = flag.clone();
-    Box::new(move |c: &KernelCall<'_>| flag.load(Ordering::SeqCst) && f(c))
-}
-
 fn tokens_so_far(g: &mut Generation) -> Vec<TokenId> {
     let mut out = vec![];
     while let Ok(e) = g.events.try_recv() {
@@ -35,11 +29,6 @@ fn checkpoint_positions(r: &Rig) -> Vec<Position> {
     let mut v: Vec<Position> = r.pool.checkpoints(0).iter().map(|c| c.0).collect();
     v.sort_unstable();
     v
-}
-
-fn checkpoint_bytes(r: &Rig, at: Position) -> Vec<u8> {
-    let (_, _, dev) = *r.pool.checkpoints(0).iter().find(|c| c.0 == at).unwrap_or_else(|| panic!("no checkpoint at {at}"));
-    r.backend.read_bytes(dev, r.recurrent_bytes as usize)
 }
 
 /// E-1 (I1) and E-2 (I2): one request between Admitted and Finalizing at a time, admitted in

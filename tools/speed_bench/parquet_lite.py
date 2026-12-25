@@ -211,8 +211,6 @@ def _hybrid(buf, pos, end, width, count):
     nbytes = (width + 7) // 8
     mask = (1 << width) - 1
     while len(out) < count:
-        if pos >= end:
-            raise ParquetError("a run of levels or dictionary indices ends too early")
         head = shift = 0
         while True:
             if pos >= end or shift > 63:

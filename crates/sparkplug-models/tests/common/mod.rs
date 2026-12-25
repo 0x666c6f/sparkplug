@@ -1155,3 +1155,12 @@ impl Constraint for Ruled {
         Box::new(self.clone())
     }
 }
+
+/// Prompts that share nothing, the tokens K = 0 emits behind each, and the two put together.
+pub fn conversations(n: usize, tokens: u32) -> (Vec<GenerateRequest>, Vec<Vec<TokenId>>, Vec<Vec<TokenId>>) {
+    let r = rig();
+    let requests: Vec<_> = (0..n).map(|i| fixed(&r.prompt(&format!("{i}: conversation number {i}")), tokens)).collect();
+    let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&r.run(q.clone()))).collect();
+    let whole = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
+    (requests, want, whole)
+}

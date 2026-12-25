@@ -13,7 +13,7 @@
 //! and `e`, `k̂`, `v'` are numbers it computes on the way. Applying them again in the same order
 //! ([`replay`]) performs the same operations on the same operands, so a stored set of factors and
 //! the state before it stand for the state after it, bit for bit.
-use super::common::{invalid, read_ctl};
+use super::common::{invalid, read_ctl, slot};
 use super::Mem;
 use crate::backend::{SpkGdpDecodeArgs, SpkGdpPrefillArgs, SpkSlotView, SpkStepCtl, SPK_GDP_FACTOR_COMMIT};
 use crate::error::BackendError;
@@ -178,13 +178,6 @@ pub fn committed_state(m: &Mem, sv: &SpkSlotView, ctl: &SpkStepCtl, ring_offset:
     Ok(st)
 }
 
-fn slot_view(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
-    if at == 0 {
-        return invalid("GDP needs the active-slot record");
-    }
-    Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
-}
-
 fn entry_addr(sv: &SpkSlotView, entry: u32, ring_offset: u64) -> Result<u64, BackendError> {
     if entry >= sv.ring_entries {
         return invalid("ring entry out of range");
@@ -205,7 +198,7 @@ pub(super) fn gdp_rows(m: &mut Mem, a: &SpkGdpDecodeArgs, parent: impl Fn(usize)
     let d = a.d_model as usize;
     let w = GdpWeights::load(m, &g, d, a.decay_beta, a.conv, a.decay_params, a.o_norm_weight)?;
     let ctl = read_ctl(m, a.ctl)?;
-    let sv = slot_view(m, a.slot)?;
+    let sv = slot(m, a.slot, "GDP")?;
     let width = (g.conv_channels() + g.o_dim()) as usize;
     let factor = a.flags & SPK_GDP_FACTOR_COMMIT != 0;
     if factor && (a.rows >= sv.ring_entries || ctl.commit_row + 2 > sv.ring_entries) {
@@ -242,7 +235,7 @@ pub fn gdp_prefill(m: &mut Mem, a: &SpkGdpPrefillArgs) -> Result<(), BackendErro
     let g = GdpGeom { heads: a.heads, key_dim: a.key_dim, value_dim: a.value_dim, householder: a.householder };
     let d = a.d_model as usize;
     let w = GdpWeights::load(m, &g, d, a.decay_beta, a.conv, a.decay_params, a.o_norm_weight)?;
-    let sv = slot_view(m, a.slot)?;
+    let sv = slot(m, a.slot, "GDP")?;
     let width = (g.conv_channels() + g.o_dim()) as usize;
     let bitmap: u128 = if a.checkpoint_bitmap != 0 {
         let b = m.read(a.checkpoint_bitmap, 16)?;

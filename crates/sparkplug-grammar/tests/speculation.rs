@@ -12,15 +12,6 @@ use sparkplug_grammar::*;
 use std::sync::Arc;
 use wide::wide;
 
-/// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn seed(of: u64) -> Rng {
-    Rng(of + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 fn grammar(rng: &mut Rng) -> (Schema, Arc<Grammar>) {
     loop {
         let schema = if rng.one_in(6) { wide(rng) } else { document(rng) };
@@ -52,9 +43,9 @@ fn view(state: &mut GrammarState) -> (Vec<u8>, bool) {
 
 #[test]
 fn a_state_is_what_its_text_makes_it_whatever_happened_before() {
-    let mut rng = seed(21);
+    let mut rng = Rng::seed(21);
     let (mut rollbacks, mut commits, mut forks) = (0, 0, 0);
-    for _ in 0..400 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..400 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let (schema, grammar) = grammar(&mut rng);
         let mut state = GrammarState::new(&grammar);
         let mut spare = GrammarState::new(&grammar);
@@ -133,9 +124,9 @@ fn a_state_is_what_its_text_makes_it_whatever_happened_before() {
 /// each comes after many items, and none of the states has made a commit before.
 #[test]
 fn a_commit_changes_nothing_wherever_it_comes() {
-    let mut rng = seed(26);
+    let mut rng = Rng::seed(26);
     let mut places = 0;
-    for round in 0..120 * setting("GRAMMAR_FUZZ", 1) {
+    for round in 0..120 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let mut item = if round % 2 == 0 { wide(&mut rng) } else { document(&mut rng) };
         let definitions = item.as_object_mut().and_then(|item| item.remove("definitions")).unwrap_or(json!({}));
         let schema = json!({"type": "array", "items": item, "definitions": definitions});
@@ -288,13 +279,13 @@ fn draft(rng: &mut Rng, truth: &[u32], at: usize, tokens: usize) -> u32 {
 
 #[test]
 fn speculation_changes_no_token() {
-    let mut rng = seed(31);
+    let mut rng = Rng::seed(31);
     let vocab = bpe::vocabulary(6000);
     let index = Arc::new(VocabMaskIndex::new(&vocab));
     let words = index.words();
     let model = Model::new(&vocab);
     let (mut ended, mut accepted, mut steps, mut dead) = (0, 0, 0, 0);
-    for round in 0..250 * setting("GRAMMAR_FUZZ", 1) {
+    for round in 0..250 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let (schema, grammar) = grammar(&mut rng);
         let start = SpecGrammarSession::new(&grammar, &index, &TERMINATORS);
         let (seed, most) = (rng.next(), 60);
@@ -374,12 +365,12 @@ fn speculation_changes_no_token() {
 
 #[test]
 fn the_mask_of_a_row_is_that_of_a_decoder_that_went_there() {
-    let mut rng = seed(41);
+    let mut rng = Rng::seed(41);
     let vocab = bpe::vocabulary(6000);
     let index = Arc::new(VocabMaskIndex::new(&vocab));
     let words = index.words();
     let (mut live_rows, mut rows_seen) = (0, 0);
-    for _ in 0..150 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..150 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let (schema, grammar) = grammar(&mut rng);
         let mut session = SpecGrammarSession::new(&grammar, &index, &TERMINATORS);
         let mut committed: Vec<u32> = vec![];

@@ -1,16 +1,13 @@
 //! K12 `smqa_attend`: sparse MQA over the selected FP8 KV rows (CUDA_KERNELS.md K12).
-use super::common::{invalid, selected_rows};
+use super::common::{invalid, selected_rows, slot};
 use super::k11::decode_kv_row;
 use super::Mem;
-use crate::backend::{SpkSlotView, SpkSmqaArgs};
+use crate::backend::SpkSmqaArgs;
 use crate::error::BackendError;
 use crate::geometry::kv_row_bytes;
 
 pub fn smqa_attend(m: &mut Mem, a: &SpkSmqaArgs) -> Result<(), BackendError> {
-    if a.slot == 0 {
-        return invalid("SMQA needs the active-slot record");
-    }
-    let sv = SpkSlotView::from_bytes(&m.read(a.slot, SpkSlotView::BYTES)?);
+    let sv = slot(m, a.slot, "SMQA")?;
     if sv.page_table != 0 {
         return super::paged::smqa_attend_tabled(m, a, &sv);
     }

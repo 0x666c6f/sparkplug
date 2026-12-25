@@ -16,14 +16,8 @@
 //! ([`Pictures`]); booleans must be JSON booleans (pydantic also takes `1` and `"true"`).
 use super::pyjson::{self, Value};
 use super::schema;
-use super::{ErrorKind, TemplateError};
+use super::{fail, ErrorKind, Result};
 use crate::pictures::{PicturePart, Pictures};
-
-type Result<T> = std::result::Result<T, TemplateError>;
-
-fn fail<T>(kind: ErrorKind, message: impl Into<String>) -> Result<T> {
-    Err(TemplateError { kind, message: message.into() })
-}
 
 /// One part of a message's content.
 #[derive(Debug, Clone, PartialEq)]

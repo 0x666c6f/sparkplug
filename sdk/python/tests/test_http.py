@@ -2,7 +2,6 @@
 
 Both clients read them with the same code. Here it gets them from a list, without a socket.
 """
-import re
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional

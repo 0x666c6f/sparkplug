@@ -10,13 +10,7 @@ use std::collections::{HashMap, HashSet};
 use super::pyjson::{self, ParseError, Value};
 use super::request::{Chunk, Content, Message, Tool};
 use super::schema;
-use super::{ErrorKind, TemplateError};
-
-type Result<T> = std::result::Result<T, TemplateError>;
-
-fn fail<T>(kind: ErrorKind, message: impl Into<String>) -> Result<T> {
-    Err(TemplateError { kind, message: message.into() })
-}
+use super::{fail, ErrorKind, Result};
 
 /// Text between two messages that are merged.
 const MESSAGE_JOIN: &str = "\n\n";

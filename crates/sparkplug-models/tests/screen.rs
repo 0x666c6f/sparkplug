@@ -11,7 +11,7 @@ mod common;
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, HeadConfig};
+use sparkplug_core::engine::{emitted_tokens, GenerateRequest, HeadConfig};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::telemetry::{HeadFallback, Mode};
 use sparkplug_core::SamplingParams;
@@ -25,17 +25,6 @@ fn screen(margin: f32, cap: u32, audit_every: u32) -> HeadConfig {
 
 fn screened(recipe: RecipeId, head: HeadConfig) -> Rig {
     rig_with(RigOptions { recipe, head, ..Default::default() })
-}
-
-fn mode_of(ev: &[Event]) -> Mode {
-    match ev.last() {
-        Some(Event::Finished { timings, .. }) => timings.mode,
-        other => panic!("{other:?}"),
-    }
-}
-
-fn steps_of(ev: &[Event]) -> Vec<usize> {
-    ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
 }
 
 fn warm(prompt: &[TokenId], n: u32, seed: u64) -> GenerateRequest {
@@ -144,7 +133,7 @@ fn q4_an_overflowing_screen_falls_back_to_the_full_head() {
     script.set(prompt.len(), &want, ALL_RIGHT);
     let ev = k2.run(fixed(&prompt, 50));
     assert_eq!(emitted_tokens(&ev), want);
-    assert_eq!(steps_of(&ev), [vec![1], vec![3; 16], vec![1]].concat());
+    assert_eq!(token_events(&ev), [vec![1], vec![3; 16], vec![1]].concat());
     assert_eq!(k2.engine.telemetry().head_fallbacks(HeadFallback::Overflow), 18);
     // A margin that keeps few candidates does not overflow the same cap.
     let tight = screened(RecipeId::W25_INT4_MXFP8, screen(1.0, 64, 1));
@@ -310,7 +299,7 @@ fn q7_screened_windows_commit_what_the_full_head_commits() {
         let tel = r.engine.telemetry();
         (
             (r.kv(&view, 0, n), r.kv(&view, 1, n), r.gdp_state(&view, &ctl)),
-            steps_of(&ev),
+            token_events(&ev),
             tel.head_candidates(),
             tel.head_audits(),
             tel.head_fallbacks(HeadFallback::Audit),
@@ -336,7 +325,7 @@ fn q7_screened_windows_commit_what_the_full_head_commits() {
         script.set(prompt.len(), &truth, pattern);
         let ev = r.run(warm(&prompt, 61, 8));
         assert_eq!(emitted_tokens(&ev), truth, "{pattern:?}");
-        assert!(steps_of(&ev).contains(&3), "{pattern:?}");
+        assert!(token_events(&ev).contains(&3), "{pattern:?}");
         assert_eq!(r.engine.telemetry().sampler_steps(true), 0, "K14 drew every token, the first included");
     }
 }

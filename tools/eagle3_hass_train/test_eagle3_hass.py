@@ -160,7 +160,6 @@ class TestInventoryAndFormat(unittest.TestCase):
             self.assertEqual(header["__metadata__"]["method"], "eagle3_v7_3tap_hass_onpolicy")
             self.assertEqual(header["__metadata__"]["val_E_L_K3"], "2.3272")
 
-            # Check every tensor name, shape, dtype, and contiguous offset matches file_layout
             file_tensors = []
             for spec, off, end in layout:
                 entry = header[spec.name]

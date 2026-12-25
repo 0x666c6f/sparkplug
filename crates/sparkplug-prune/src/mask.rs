@@ -35,6 +35,7 @@ use crate::bits::{LiveMask, BLOCK};
 use crate::error::{PruneError, Result};
 use crate::payload::{up, FfnGeom, PayloadKind, RecordLayout, ALIGN_SECTION, ALIGN_TENSOR, ALIGN_TILE};
 use crate::plan::{locate, AitEntry, Located, PrunePlan};
+use crate::splug::{u32_at, u64_at};
 
 pub const MAGIC: [u8; 8] = *b"SPPRMASK";
 pub const MAGIC_END: [u8; 8] = *b"SPPRMEND";
@@ -91,14 +92,6 @@ impl Criterion {
             Criterion::External => "external",
         }
     }
-}
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 fn put32(b: &mut [u8], o: usize, v: u32) {

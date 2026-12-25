@@ -5,6 +5,15 @@
 pub struct Rng(pub u64);
 
 impl Rng {
+    /// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
+    pub fn setting(name: &str, default: usize) -> usize {
+        std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
+    }
+
+    pub fn seed(of: u64) -> Rng {
+        Rng(of + 1000 * Self::setting("GRAMMAR_SEED", 0) as u64)
+    }
+
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;

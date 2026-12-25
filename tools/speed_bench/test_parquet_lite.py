@@ -65,8 +65,8 @@ class Files(unittest.TestCase):
     def test_a_damaged_file_fails_with_a_parquet_error_wherever_the_damage_is(self):
         good = fixture_rows.parquet("V1_SNAPPY_DICT")
         size = int.from_bytes(good[-8:-4], "little")
-        # Every byte of the pages and of the metadata in turn, set to another value: an error of this module or
-        # rows, never another exception and never a loop without end.
+        # Every seventh byte of the pages and of the metadata in turn, set to another value: an error of this module
+        # or rows, never another exception and never a loop without end.
         refused = 0
         for at in range(4, len(good) - 8, 7):
             data = bytearray(good)

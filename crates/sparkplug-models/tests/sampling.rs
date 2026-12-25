@@ -38,10 +38,6 @@ fn logprobs_of(ev: &[Event]) -> Vec<TokenLogprobs> {
     out
 }
 
-fn step_sizes(ev: &[Event]) -> Vec<usize> {
-    ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
-}
-
 fn sampled(prompt: &[TokenId], n: u32, sampling: SamplingParams) -> GenerateRequest {
     GenerateRequest { sampling, ..fixed(prompt, n) }
 }
@@ -89,10 +85,10 @@ fn h2_logprobs_are_the_same_at_every_k() {
         assert_eq!(emitted_tokens(&ev), tokens, "{pattern:?}");
         assert_eq!(logprobs_of(&ev), lp, "{pattern:?}");
         if pattern == ALL_RIGHT {
-            assert_eq!(step_sizes(&ev), [vec![1], vec![3; 10]].concat());
+            assert_eq!(token_events(&ev), [vec![1], vec![3; 10]].concat());
         }
         // Every program sampled on the host: the first token and each step.
-        assert_eq!(r.engine.telemetry().sampler_steps(true), step_sizes(&ev).len() as u64);
+        assert_eq!(r.engine.telemetry().sampler_steps(true), token_events(&ev).len() as u64);
         assert_eq!(r.engine.telemetry().sampler_steps(false), 0);
     }
 }
@@ -114,7 +110,7 @@ fn h3_logit_bias_bans_and_forces_tokens() {
     script.set(prompt.len(), &[300; 12], MIXED);
     let ev = k2.run(sampled(&prompt, 12, SamplingParams { logit_bias: vec![(300, 100.0)], ..SamplingParams::greedy() }));
     assert_eq!(emitted_tokens(&ev), vec![300; 12]);
-    assert!(step_sizes(&ev).contains(&3), "{:?}", step_sizes(&ev));
+    assert!(token_events(&ev).contains(&3), "{:?}", token_events(&ev));
 }
 
 /// H-4: penalties count the tokens before each row — the rows of a window included — so a
@@ -147,7 +143,7 @@ fn h4_penalties_are_the_same_at_every_k() {
             let ev = r.run(sampled(&prompt, 40, p.clone()));
             assert_eq!(emitted_tokens(&ev), want, "case {i}, {pattern:?}");
             if pattern == ALL_RIGHT {
-                assert_eq!(step_sizes(&ev), [vec![1], vec![3; 13]].concat(), "case {i}");
+                assert_eq!(token_events(&ev), [vec![1], vec![3; 13]].concat(), "case {i}");
             }
         }
     }
@@ -171,7 +167,7 @@ fn h5_a_large_presence_penalty_never_repeats_a_token() {
     script.set(prompt.len(), &want, ALL_RIGHT);
     let ev = r.run(sampled(&prompt, 60, p));
     assert_eq!(emitted_tokens(&ev), want);
-    assert!(step_sizes(&ev)[1..].iter().all(|&n| n == 3 || n == 2), "{:?}", step_sizes(&ev));
+    assert!(token_events(&ev)[1..].iter().all(|&n| n == 3 || n == 2), "{:?}", token_events(&ev));
     // The repetition penalty reaches the prompt: with a large one the first token changes if the
     // unpenalised choice was a prompt token, and no prompt token is ever emitted.
     let rep = emitted_tokens(&rig().run(sampled(&prompt, 30, SamplingParams { repetition_penalty: 1000.0, ..SamplingParams::greedy() })));
@@ -292,7 +288,7 @@ fn h8_a_draw_that_overflows_k14_is_redone_on_the_host() {
             let (ctl, view) = (r.ctl(&script), r.slot_view(&script));
             let n = ctl.context_len;
             assert_eq!(n as usize, prompt.len() + 60);
-            ((r.kv(&view, 0, n), r.kv(&view, 1, n), r.gdp_state(&view, &ctl)), step_sizes(&ev), r.engine.telemetry().head_fallbacks(HeadFallback::Overflow))
+            ((r.kv(&view, 0, n), r.kv(&view, 1, n), r.gdp_state(&view, &ctl)), token_events(&ev), r.engine.telemetry().head_fallbacks(HeadFallback::Overflow))
         };
         let (reference, windows, redone) = state(None);
         assert_eq!(redone, 0);
@@ -417,8 +413,8 @@ fn c3_a_constrained_text_is_the_same_at_every_k() {
                 assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (want.clone(), Some(FinishReason::Stop)), "{at}");
                 assert!(logprobs.is_none() || logprobs_of(&ev) == logprobs_of(&plain), "{at}");
                 let (s, tel) = (r.engine.stats(), r.engine.telemetry());
-                assert!((s.forced_accepted >= 4 || pattern == ALL_RIGHT) && step_sizes(&ev).len() < want.len(), "{at}: {s:?}");
-                assert!(pattern != ALL_RIGHT || k_policy != KPolicy::Fixed || step_sizes(&ev).contains(&(k as usize + 1)), "{at}: {:?}", step_sizes(&ev));
+                assert!((s.forced_accepted >= 4 || pattern == ALL_RIGHT) && token_events(&ev).len() < want.len(), "{at}: {s:?}");
+                assert!(pattern != ALL_RIGHT || k_policy != KPolicy::Fixed || token_events(&ev).contains(&(k as usize + 1)), "{at}: {:?}", token_events(&ev));
                 accepted[0] += tel.mtp_accepted(0);
                 accepted[1] += s.forced_accepted;
             }

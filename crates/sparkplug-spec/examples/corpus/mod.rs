@@ -4,7 +4,7 @@
 //! Or, in its place, what the model itself wrote ([`texts`]). Each example uses its part of it.
 #![allow(dead_code)]
 use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -894,4 +894,19 @@ fn tokenizers(tekken: Option<&str>) -> Result<Vec<Tok>, String> {
             bpe("tiny", sparkplug_format::fixture::tekken_json().as_bytes())?,
         ],
     })
+}
+
+#[cfg(not(feature = "engine"))]
+pub fn run(_: impl Iterator<Item = String>) -> Result<(), String> {
+    Err("the engine picks the windows: run it with `--features engine`".into())
+}
+
+pub fn finish(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }

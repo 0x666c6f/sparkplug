@@ -16,15 +16,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tagged::*;
 
-/// `GRAMMAR_FUZZ=n` tries n times as much, and `GRAMMAR_SEED` other things.
-fn setting(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
-}
-
-fn seed(of: u64) -> Rng {
-    Rng(of + 1000 * setting("GRAMMAR_SEED", 0) as u64)
-}
-
 const END: u32 = 2;
 /// A control token that divides nothing.
 const OTHER: u32 = 4;
@@ -611,7 +602,7 @@ fn next(rng: &mut Rng, mask: &[u64]) -> u32 {
 fn places(rng: &mut Rng, answers: usize, mut visit: impl FnMut(&mut Rng, &Request, AnswerStart, &mut AnswerSession, &[u32])) -> usize {
     let mut ended = 0;
     let mut mask = vec![0; index().words()];
-    for _ in 0..answers * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..answers * Rng::setting("GRAMMAR_FUZZ", 1) {
         let request = Request::any(rng);
         let start = request.start(rng);
         let mut answer = request.rules.begin(start).unwrap();
@@ -636,9 +627,9 @@ fn places(rng: &mut Rng, answers: usize, mut visit: impl FnMut(&mut Rng, &Reques
 
 #[test]
 fn an_answer_is_right_if_every_part_of_it_is() {
-    let mut rng = seed(61);
+    let mut rng = Rng::seed(61);
     let (mut right, mut wrong, mut unread) = (0, 0, 0);
-    for _ in 0..2000 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..2000 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let request = Request::any(&mut rng);
         let start = request.start(&mut rng);
         let composed = request.compose(&mut rng, start);
@@ -673,7 +664,7 @@ fn an_answer_is_right_if_every_part_of_it_is() {
 
 #[test]
 fn a_mask_has_the_tokens_that_can_come_and_no_other() {
-    let mut rng = seed(62);
+    let mut rng = Rng::seed(62);
     let mut mask = vec![0; index().words()];
     let mut seen = 0;
     let ended = places(&mut rng, 400, |rng, request, _, answer, so_far| {
@@ -700,7 +691,7 @@ fn a_mask_has_the_tokens_that_can_come_and_no_other() {
 
 #[test]
 fn the_rows_of_a_window_are_what_a_decoder_sees_that_goes_there() {
-    let mut rng = seed(63);
+    let mut rng = Rng::seed(63);
     let words = index().words();
     let mut step = StepMasks::new(index(), 2, 6);
     let (mut there, mut not_there) = (0, 0);
@@ -756,7 +747,7 @@ fn the_rows_of_a_window_are_what_a_decoder_sees_that_goes_there() {
 
 #[test]
 fn drafts_are_written_where_only_one_text_can_come() {
-    let mut rng = seed(64);
+    let mut rng = Rng::seed(64);
     let words = index().words();
     let (mut certain, mut control, mut stops) = (0, 0, 0);
     places(&mut rng, 500, |rng, request, _, answer, so_far| {
@@ -1345,9 +1336,9 @@ fn logits(before: &[u32]) -> Vec<f32> {
 
 #[test]
 fn an_engine_writes_the_same_answer_with_and_without_drafts() {
-    let mut rng = seed(65);
+    let mut rng = Rng::seed(65);
     let (mut ended, mut written, mut steps) = ([0; 3], 0, 0);
-    for _ in 0..150 * setting("GRAMMAR_FUZZ", 1) {
+    for _ in 0..150 * Rng::setting("GRAMMAR_FUZZ", 1) {
         let request = Request::any(&mut rng);
         let start = request.start(&mut rng);
         let seed = rng.next();
