@@ -177,7 +177,7 @@ async fn a06_tool_choice_decides_what_is_rendered_and_where_the_output_starts() 
     assert_eq!(rig.show(&rig.source.last().prompt), format!("{head}[TOOL_CALLS]"));
     let call = &message(&v)["tool_calls"][0];
     assert_eq!((call["function"]["name"].as_str(), call["function"]["arguments"].as_str()), (Some("get_weather"), Some(r#"{"city": "Paris"}"#)));
-    assert_eq!((finish(&v), &message(&v)["content"]), ("tool_calls", &Value::Null));
+    assert_eq!((finish(&v), message(&v).get("content")), ("tool_calls", Some(&Value::Null)));
 
     // A named function: [TOOL_CALLS] name [ARGS] is appended, the output is its arguments.
     rig.say(&[&[r#"{"city": "#, r#""Lyon"}"#, "</s>"]]);

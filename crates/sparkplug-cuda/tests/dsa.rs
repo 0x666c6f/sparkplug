@@ -332,6 +332,8 @@ fn the_scan_of_a_prefill_pass_writes_the_scores_of_a_steps_scan() {
         };
         let mut both = [true, false].map(|pass| {
             b.write(args.scores, &unset.repeat(group * STRIDE)).unwrap();
+            let missing = if pass { -2i32 } else { -3 };
+            b.write(args.sel, &missing.to_le_bytes().repeat(rows * TOPK)).unwrap();
             // A step's position comes from the control block, and the rows are counted from there.
             let a = if pass { args } else { SpkDsaIndexArgs { from_ctl: 1, start_position: 0, ..args } };
             b.launch(&KernelCall::DsaIndex(&a)).unwrap();
@@ -410,10 +412,13 @@ fn attention_takes_any_selection_at_any_geometry() {
         let parts = put(&mut b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch);
         let att = SpkSmqaArgs { qkv, sel, out, slot, rows, kv_layer: 0, heads, head_dim: hd, topk, row_sel: SPK_ROWS_ALL, ..Default::default() };
         // One block per row; one block per chunk; and a scratch that only holds two blocks per row.
-        b.launch(&KernelCall::SmqaAttend(&att)).unwrap();
-        b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { parts, parts_floats, ..att })).unwrap();
-        b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { parts, parts_floats: smqa_parts_floats(rows, 2, heads, hd) as u32, ..att })).unwrap();
+        let poison = vec![0xff; out_bytes];
+        for a in [att, SpkSmqaArgs { parts, parts_floats, ..att }, SpkSmqaArgs { parts, parts_floats: smqa_parts_floats(rows, 2, heads, hd) as u32, ..att }] {
+            b.write(out, &poison).unwrap();
+            b.launch(&KernelCall::SmqaAttend(&a)).unwrap();
+        }
         // One row alone, as a decode step launches it.
+        b.write(out, &poison[..out_bytes / rows as usize]).unwrap();
         b.launch(&KernelCall::SmqaAttend(&SpkSmqaArgs { qkv: qkv + qkv_w as u64 * 2, sel: sel + topk as u64 * 4, rows: 1, parts, parts_floats, ..att }))
             .unwrap();
         let got = bf16_slice_to_f32(&read(&mut b, out, out_bytes as u64));

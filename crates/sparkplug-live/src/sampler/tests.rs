@@ -1339,8 +1339,8 @@ fn the_room_for_the_page_is_kept_from_one_reading_to_the_next() {
     assert!(room.len() >= 2 && last.0 == 0 && last.1 >= text, "{room:?} for {text} B");
 }
 
-/// Four slots, two places in the queue, seven requests. An engine that writes the first and the last span of every request shows those
-/// that wait, that are cancelled before they ran and that are refused. One that does not write them only counts what waits.
+/// Four slots, two places in the queue, seven requests. Submission and terminal spans show the requests that wait,
+/// those cancelled before they ran and those refused.
 #[test]
 fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
     let engine = Arc::new(engine_with(|c| (c.queue_capacity, c.default_k) = (2, 1)));
@@ -1355,14 +1355,16 @@ fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
         .find_map(|_| {
             // One after the other: how many may come at once is the queue's affair.
             let begun = |mut g: Generation| {
-                while g.next_blocking().is_none() {}
+                g.next_blocking().expect("generation ended before the first event");
                 g
             };
             let running: Vec<_> = (0..4).map(|_| begun(submit(20, 1_000).unwrap())).collect();
             let (waits, leaves, refused) = (submit(30, 7), submit(40, 9), submit(50, 11));
+            // A concurrent writer may temporarily hide a submission behind an unfinished span.
+            let submitted = engine.telemetry().ring.written();
             w.tick();
             let stats = engine.stats();
-            if (stats.active, stats.queued, refused.is_err()) == (4, 2, true) {
+            if w.probe.cursor >= submitted && (stats.active, stats.queued, refused.is_err()) == (4, 2, true) {
                 return Some((w.s.frame(), running, waits.unwrap(), leaves.unwrap()));
             }
             drop((running, waits, leaves, refused));
@@ -1371,21 +1373,21 @@ fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
         })
         .expect("a moment in which two requests wait");
 
-    let tells = w.s.tells_waiting;
-    println!("the engine tells of requests before they run: {tells}");
-    assert_eq!((f.load.active, f.load.queued, f.requests.len()), (4, 2, if tells { 6 } else { 4 }));
+    assert!(w.s.tells_waiting, "missing submission spans");
+    assert_eq!((f.load.active, f.load.queued, f.requests.len()), (4, 2, 6));
     let (waited, left) = (waits.id.0, leaves.id.0);
-    if let Some(r) = f.requests.iter().find(|r| r.id == waited) {
+    for (id, prompt, tokens) in [(waited, 30, 7), (left, 40, 9)] {
+        let r = f.requests.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("missing queued request {id}"));
         assert_eq!((r.state, r.slot, r.cache.as_deref(), r.kv_bytes, r.ring_bytes), (Phase::Queued, None, None, 0, 0));
-        assert_eq!((r.prompt_tokens, r.max_new_tokens, r.k, r.flags.join(" ").as_str()), (30, 7, 1, "ignore_eos"));
+        assert_eq!((r.prompt_tokens, r.max_new_tokens, r.k, r.flags.join(" ").as_str()), (prompt, tokens, 1, "ignore_eos"));
     }
     drop((leaves, running));
     waits.collect_blocking();
     w.settle();
     let ended = |id: u64| w.s.table.recent().find(|r| r.id == id).and_then(|r| r.finish.as_deref());
-    assert_eq!((ended(waited), ended(left)), (Some("length"), tells.then_some("cancelled")));
+    assert_eq!((ended(waited), ended(left)), (Some("length"), Some("cancelled")));
     let refused: Vec<_> = w.s.table.recent().filter(|r| r.finish.as_deref() == Some("rejected")).map(|r| (r.prompt_tokens, r.output_tokens, r.slot)).collect();
-    assert_eq!(refused.last().copied(), tells.then_some((50, 0, None)), "{refused:?}");
+    assert_eq!(refused.last().copied(), Some((50, 0, None)), "{refused:?}");
 }
 
 /// The engine's log keeps its last 4,096 entries. What it has forgotten goes on all the same, whether it runs or waits, and though one
@@ -1457,7 +1459,7 @@ fn an_engine_that_records_nothing_still_counts() {
     // Once more if the machine was so slow that the request was done before the sampler looked.
     let seen = (0..20).any(|_| {
         let mut g = engine.submit(request(2, 40, 1_000)).unwrap();
-        while g.next_blocking().is_none() {}
+        g.next_blocking().expect("generation ended before the first event");
         w.tick();
         let f = w.s.frame();
         let rings = f.memory.rows.iter().find(|r| r.id == "rings").unwrap();
@@ -1490,7 +1492,7 @@ fn falls_behind(engine: &Arc<Engine>) -> Option<(Watching, u64, Generation)> {
     w.probe.cursor = engine.telemetry().ring.written();
     let mut first = engine.submit(request(1, 100, 400)).unwrap();
     let id = first.id.0;
-    while first.next_blocking().is_none() {}
+    first.next_blocking().expect("generation ended before the first event");
     w.tick();
     let in_time = (w.s.table.rows(), w.s.frame().spans_lost) == (1, 0);
     first.collect_blocking();

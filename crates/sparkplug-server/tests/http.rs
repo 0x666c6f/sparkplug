@@ -163,7 +163,7 @@ async fn a_request_the_device_has_no_memory_for_is_refused_on_every_endpoint() {
     rig.source.manual();
     let why = "no memory for 4096 positions";
     let is_full = |e: &Value| {
-        assert_eq!((&e["code"], &e["type"], &e["param"]), (&json!("memory_full"), &json!("rate_limit_error"), &Value::Null), "{e}");
+        assert_eq!((&e["code"], &e["type"], e.get("param")), (&json!("memory_full"), &json!("rate_limit_error"), Some(&Value::Null)), "{e}");
         assert!(e["message"].as_str().unwrap().contains(why), "{e}");
     };
     let asks =

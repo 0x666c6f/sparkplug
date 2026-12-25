@@ -203,7 +203,7 @@ enum { SPK_M2_W2_MAX_MID = 4096 };
  *
  * A route's sum runs over its active mid rows in increasing order, one FP32 addition each: the
  * order of the reference K08 over all rows, whose skipped terms are zeros. rows <= 16,
- * top_k <= 64, n_mid <= SPK_M2_W2_MAX_MID. */
+ * top_k <= 32, n_mid <= SPK_M2_W2_MAX_MID. */
 SpkStatus spk_m2_mxfp4_w2_sparse(SpkRt*, const SpkExpertArgs*);
 
 /* ---- L4: launch fusion (item 10) ---------------------------------------------------------- */
