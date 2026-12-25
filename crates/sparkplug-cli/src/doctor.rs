@@ -21,6 +21,7 @@ use sparkplug_core::telemetry::MemInfo;
 use sparkplug_core::{ModelArch, WeightStore};
 use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::tables::SECTION_HOT;
+use sparkplug_format::Tekken;
 use sparkplug_ssd_cache::os::OsVfs;
 use sparkplug_ssd_cache::vfs::Vfs;
 
@@ -31,7 +32,7 @@ use crate::files::access;
 use crate::memory::{self, size, step_size, Plan};
 use crate::model::{self, PoolArgs};
 use crate::selfcheck::{self, KnownAnswers};
-use crate::wire::cache::{kv_pool, least_ram_tier, least_ssd_budget};
+use crate::wire::cache::{kv_pool, short_ram_tier, short_ssd_budget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -129,6 +130,9 @@ impl Model {
         let id = model::declared_arch(path)?;
         let opts = OpenOptions { verify_payload: verifies(a), ..OpenOptions::default() };
         let (store, _) = MmapStore::prepare(path, &opts)?;
+        if a.engine.vision.vision {
+            a.engine.vision.check(&store, &Tekken::from_store(&store)?)?;
+        }
         let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
         let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?;
         model::warn_of_forced(&profile);
@@ -183,9 +187,11 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let m = match Model::open(path, a) {
         Ok(m) => m,
         Err(f) => {
+            let vision = f.message.starts_with("--vision:");
             let detail = if f.message.contains(&*path.to_string_lossy()) { f.message } else { format!("{shown}: {}", f.message) };
             let advice = match f.code {
                 IO => "check the path, and that the user `serve` runs as may read the file",
+                INVALID_ARTIFACT if vision => "leave --vision out or convert with --vision using a matching encoder and tokenizer",
                 INVALID_ARTIFACT => "the file is damaged, no artifact, or of another version: copy it again, or write it again with `sparkplug convert`",
                 _ if opens_by_default(path) => "leave --profile and the --router flags out: `serve` takes this artifact with their defaults",
                 _ => "this build cannot run this artifact: build sparkplug from the sources that converted it, or convert it again",
@@ -255,6 +261,9 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
         return Check::new("driver", Status::Fail(USAGE), "--backend shadow needs --residency registered (both backends read the same memory)")
             .advise("leave --residency out: with --backend shadow it is `registered`")
             .data(data);
+    }
+    if choice == BackendChoice::Shadow && e.vision.vision {
+        return fail("--vision: --backend shadow has no image encoder".into()).advise("leave --vision out or use --backend cuda").data(data);
     }
     if loaded.is_none() {
         return fail(found).advise("install the driver or load it (sudo modprobe nvidia); nvidia-smi then lists the GPU").data(data);
@@ -476,7 +485,7 @@ fn memory_in(machine: &Machine, a: &ServeArgs, m: Option<&Model>, chunk: u64) ->
     let detail = needs(&plan, slots, m.max_context, a.kv_pool, reserve, available);
     // The rule of thumb of this check: with less than this left beside the plan, it has something to say.
     let spare = reserve.max(memory::spare(info.total));
-    let data = json!({
+    let mut data = json!({
         "needed_bytes": needed, "available_bytes": available, "total_bytes": info.total, "slots": slots, "max_context": m.max_context,
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
         "ram_tier_bytes": plan.ram_tier, "ssd_cache_bytes": plan.ssd_cache, "scratch_bytes": plan.scratch, "vision_bytes": plan.vision, "reserve_bytes": reserve,
@@ -485,11 +494,11 @@ fn memory_in(machine: &Machine, a: &ServeArgs, m: Option<&Model>, chunk: u64) ->
         "overcommit_bytes": plan.overcommit(info.total, available, spare).map_or(0, |over| over.beyond),
     });
     let fitted = plan.fits(info.total, available, reserve);
-    let least = least_ram_tier(&m.arch.state_geometry());
-    if fitted.is_ok() && (1..least).contains(&plan.ram_tier) {
-        return Check::new(NAME, Status::Fail(USAGE), format!("--ram-tier: {} bytes cannot hold one restore point", plan.ram_tier))
-            .advise(format!("--ram-tier must be at least {least} bytes, or 0 for none"))
-            .data(data);
+    if fitted.is_ok() {
+        if let Some((least, why)) = short_ram_tier(&m.arch.state_geometry(), plan.ram_tier) {
+            data["minimum_bytes"] = least.into();
+            return Check::new(NAME, Status::Fail(USAGE), why).advise(format!("--ram-tier must be at least {least} bytes, or 0 for none")).data(data);
+        }
     }
     let fits = |slots: u32, context: u32, pool: u64| plan_in(m, a, slots, context, pool, chunk).total().saturating_add(spare) <= available;
     if fits(slots, m.max_context, a.kv_pool) {
@@ -582,15 +591,15 @@ fn trace_out(a: &ServeArgs) -> Option<Check> {
 fn ssd_cache(e: &EngineArgs, m: Option<&Model>) -> Option<Check> {
     const NAME: &str = "ssd_cache";
     let (dir, cfg) = e.ssd_cache.config()?;
-    let data = json!({"path": dir});
+    let mut data = json!({"path": dir});
     if let Some(geometry) = m.map(|m| m.arch.state_geometry()) {
-        let least = least_ssd_budget(&geometry);
         if geometry.recurrent_bytes == 0 {
             let check = Check::new(NAME, Status::Warn, "not used, this architecture has no GDP state");
             return Some(check.advise("leave --ssd-cache out: with this artifact, only --ram-tier keeps what the slots lose").data(data));
         }
-        if cfg.budget_bytes < least {
-            let check = Check::new(NAME, Status::Fail(USAGE), format!("--ssd-cache-budget: {} bytes cannot hold one restore point", cfg.budget_bytes));
+        if let Some((least, why)) = short_ssd_budget(&geometry, cfg.budget_bytes) {
+            data["minimum_bytes"] = least.into();
+            let check = Check::new(NAME, Status::Fail(USAGE), why);
             return Some(check.advise(format!("--ssd-cache-budget must be at least {least} bytes")).data(data));
         }
     }
@@ -1035,6 +1044,10 @@ mod tests {
             assert!(c.status == Status::Fail(USAGE) && c.detail.contains("shadow needs") && advised(&c).contains("--residency"), "{tier}: {c:?}");
         }
         assert!(["registered", "auto"].iter().all(|tier| !shadow(tier).detail.contains("shadow needs")));
+        let vision = |tier: &str| check(&machine, &["--backend", "shadow", "--vision", "--residency", tier], tiny);
+        assert_eq!(vision("device").status, Status::Fail(USAGE));
+        let c = vision("registered");
+        assert!(c.status == Status::Fail(DEVICE_UNSUPPORTED) && c.detail.contains("no image encoder") && advised(&c).contains("--vision"), "{c:?}");
         // The files are all there. What CUDA says of them is another matter: this test has none.
         let c = check(&machine, &[], nano);
         assert!(c.detail.starts_with("NVIDIA driver 580.95.05"), "{c:?}");

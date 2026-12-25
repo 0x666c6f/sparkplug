@@ -357,3 +357,34 @@ fn a_bundle_is_read_instead_of_this_machine() {
     let o = run(&["doctor", "--bundle", s(&dir.path().join("nothing"))]);
     assert_eq!((code(&o), stdout(&o).as_str()), (6, ""), "{}", stderr(&o));
 }
+
+#[test]
+fn small_budgets_fail_before_weight_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = &fixture().artifact;
+    for (flag, name) in [("--ram-tier", "memory"), ("--ssd-cache-budget", "ssd_cache")] {
+        let path = dir.path().join(name);
+        let flags = ["--ssd-cache", s(&path), "--log-level", "debug", flag];
+        let with = |bytes| [&flags[..], &[bytes]].concat();
+        let preflight = |bytes| doctor(&[&[s(artifact), "--port", "0"], &with(bytes)[..]].concat());
+        let (exit, v) = preflight("1KiB");
+        let failure = check(&v, name);
+        assert_eq!((exit, failure["status"].as_str()), (2, Some("fail")), "{v}");
+        let least = failure["data"]["minimum_bytes"].as_u64().unwrap();
+        let short = (least - 1).to_string();
+        let (exit, v) = preflight(&short);
+        let (status, log) = Server::try_start_on(artifact, &with(&short)).err().expect("it started");
+        assert_eq!((exit, status), (2, Some(2)), "{v}\n{log}");
+        let why = check(&v, name)["detail"].as_str().unwrap();
+        assert!(why.contains(flag) && why.contains(&format!("{least} bytes")) && log.contains(why), "{v}\n{log}");
+        assert!(!path.exists(), "{log}");
+
+        let enough = least.to_string();
+        assert_eq!(preflight(&enough).0, 0);
+        let server = Server::try_start_on(artifact, &with(&enough)).unwrap_or_else(|(_, log)| panic!("{log}"));
+        for event in ["starting SSD prefix cache worker", "placing weights", "artifact loaded"] {
+            assert!(!log.contains(event), "{log}");
+            assert_eq!(server.log.iter().filter(|l| l.contains(event)).count(), 1, "{:?}", server.log);
+        }
+    }
+}

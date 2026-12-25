@@ -237,6 +237,15 @@ loads no weights and needs no GPU.
 | `port` | `--host` and `--port` |
 | `self_check` | whether there are known answers, and whether they are those of this artifact, these router flags and this `--prefill-fp8` |
 
+With `--vision`, the artifact check also matches the encoder's picture token IDs against the tokenizer.
+Use `convert --vision` with the original checkpoint, or `convert --base FILE --vision-from DIR -o NEW`
+to add a matching encoder to a text artifact. The shadow backend cannot serve images.
+
+A nonzero `--ram-tier` and an enabled `--ssd-cache-budget` each need room for a restore point.
+The minimum depends on the artifact. On failure, `memory` or `ssd_cache` reports the minimum in
+bytes (`data.minimum_bytes` in JSON). The server checks these limits before placing weights or
+starting the SSD worker. Explicit payload verification can still read the weights first.
+
 A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
 is named. A finding comes with one line of advice. The checks run in the order in which `serve` meets what they
 look at, `trace_out` and `port` first. The exit code is that of the first one that fails, which
