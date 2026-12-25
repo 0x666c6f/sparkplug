@@ -151,6 +151,25 @@ pub struct StepShape {
     pub drafter: Drafter,
 }
 
+impl StepShape {
+    /// The shape that stands for all those with this one's program. A part of a step does not read every field, and
+    /// one that it does not read has the same value here whatever it was. The engine captures one graph for each.
+    ///
+    /// This holds [`BoundArch::emit_step`] to it: a program that comes to read one of these fields needs it kept here
+    /// (`sparkplug-models`, tests/step_graphs.rs).
+    pub fn program(self) -> StepShape {
+        match self.part {
+            StepPart::Whole => self,
+            // The trunk leaves a fused drafter its taps, however many drafts that makes of them later.
+            StepPart::TargetOnly if self.drafter == Drafter::Off => self,
+            StepPart::TargetOnly => StepShape { drafter: Drafter::Track, ..self },
+            StepPart::HeadOnly => StepShape { drafter: Drafter::Off, ..self },
+            // The host's tokens are there, and nobody asks which head they came from.
+            StepPart::DraftOnly => StepShape { head: HeadMode::Full, ..self },
+        }
+    }
+}
+
 /// Grid positions (multiples of 64) inside one prefill pass at which a GDP checkpoint is wanted.
 /// 128 bits cover the 8,192 rows of the largest pass. Bit `i` ↔ position `first_grid + 64·i`, where `first_grid` is the first multiple of 64 strictly
 /// greater than the pass start. The checkpoint at `P` is the state after tokens `[0, P)`.

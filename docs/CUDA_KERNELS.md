@@ -64,7 +64,7 @@ operands) works on `sm_121a` and is used by K03.
 8. **Slot-indexed state.** Per-row state — KV rows, indexer keys, GDP ring entries, positions — is
    addressed through the control block and the slot record (`SpkSlotView`) of the row's entry (§1.4); weights and
    scratch are shared by all rows. Slot ids are *data*, never baked into a graph. The number of entries belongs to
-   the step shape, and every shape has a graph of its own.
+   the step shape, and every program has a graph of its own.
 9. **NVTX ranges (not built).** Every launcher was to open an NVTX range named after its family and layer
    (`K03.L17`) when compiled with NVTX (always, in release builds); with no profiler attached an NVTX call is a
    branch on a null callback. No launcher does; `SPARKPLUG_KERNEL_TRACE=1` gives the time of every kernel by name
@@ -119,8 +119,8 @@ the projections below and what M1 measures.
 
 ### 1.4 Graphs, staging and kernel profiling
 
-- **Per-batch-size step graphs.** Every step shape has a graph of its own, captured the first time the
-  shape runs: one for every batch size B = 1 … 16, without padding entries. An entry with fewer drafts than
+- **Per-batch-size step graphs.** Every step program has a graph of its own, captured the first time it
+  runs: one for every batch size B = 1 … 16, without padding entries. An entry with fewer drafts than
   the program's window pads its own rows. The engine picks the number of drafts program by program, up to
   `--mtp-k` (2), from what a step costs, how many drafts are kept and how sure the drafter is of them
   (`SpkStepCtl::draft_confidence`, §3, K13). With `--k-policy fixed`, and for a request that names its K, an

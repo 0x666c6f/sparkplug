@@ -367,6 +367,9 @@ All notable changes to this project are documented in this file. The format is b
   (`--vision-request-budget`, 512 MiB, in the memory plan). A refusal names the option that sets its limit, that of
   a request larger than `--max-body-bytes` too. A picture that the server has seen before is not decoded again, and
   requests with new pictures take turns at the encoder ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.16).
+- Shapes of a step whose programs are the same launch for launch share one CUDA graph. The engine captures fewer of them, so
+  it holds less host memory and fewer steps wait for a capture. The step costs and the telemetry still go by the shape
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3).
 
 ### Fixed
 
@@ -675,6 +678,8 @@ All notable changes to this project are documented in this file. The format is b
   two engines in one process, one could lower it just before the other's launch, which was then refused. A server has one.
 - The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
   `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
+- `deploy/soak/soak.py` and the alert `SparkplugMemoryGrows` leave out what the captured step graphs take of the host's
+  memory (`step_graph_host_bytes`): a new shape of a batch is no leak. A server without that series is judged as before.
 - The live page of a DGX Spark with a remote desktop said for as long as the server ran that it had "started while other
   programs used the GPU". A program that holds a little memory and computes nothing is no load, and no longer counts. The
   warning (`started_under_pressure`) now goes by the share of the GPU that the driver reports for each process: it opens

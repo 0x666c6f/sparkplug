@@ -115,7 +115,7 @@ pub(super) struct Runner {
     pub(super) draft_records: Dev,
     /// Screened steps since the last audited one.
     pub(super) since_audit: u32,
-    /// The step programs captured as graphs, by shape; `None` for a shape the backend could not
+    /// The step programs captured as graphs, by [`StepShape::program`]; `None` for one the backend could not
     /// capture, which runs launch by launch.
     pub(super) graphs: HashMap<StepShape, Option<GraphId>>,
     /// Control blocks and slot records on their way to control memory and back.
@@ -716,24 +716,26 @@ impl Runner {
     }
 
     /// Enqueues the step program of `shape`: the replay of its graph, captured the first time
-    /// the shape runs (ARCHITECTURE.md §9.3), or the same launch list one launch at a time —
+    /// that program runs (ARCHITECTURE.md §9.3), or the same launch list one launch at a time —
     /// with `Precapture::None`, and for a shape the backend did not capture.
     ///
     /// A program is a function of its shape: every pointer in it is an engine-lifetime address,
     /// and what changes from step to step (the window, the position, the slot, the sampling
     /// parameters) reaches the kernels through the control block and the slot record behind
-    /// `ControlAddrs`. That is what lets one capture serve every later step of the shape.
+    /// `ControlAddrs`. That is what lets one capture serve every later step of the shape, and of
+    /// the other shapes with the same program ([`StepShape::program`]).
     fn run_step(&mut self, sh: &Shared, shape: StepShape) -> Result<(), Stop> {
         if self.cfg.precapture == Precapture::None {
             return Ok(self.bound.emit_step(shape, self.backend.as_mut())?);
         }
-        let graph = match self.graphs.get(&shape) {
+        let program = shape.program();
+        let graph = match self.graphs.get(&program) {
             Some(g) => *g,
             None => {
                 let t = Instant::now();
                 let g = self.capture(shape);
                 let us = t.elapsed().as_micros() as u64;
-                self.graphs.insert(shape, g);
+                self.graphs.insert(program, g);
                 self.captured_us += us;
                 let held = self.backend.graph_host_bytes();
                 sh.stat(|s| {
