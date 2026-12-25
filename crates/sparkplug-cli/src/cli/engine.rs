@@ -104,7 +104,8 @@ pub struct EngineArgs {
     /// Runtime profile (ADR-011). Not the kernel profiler: that is `bench --suite kernels`.
     #[arg(long = "profile", env = "SPARKPLUG_PROFILE", default_value = "auto", value_name = "PROFILE")]
     pub runtime_profile: ProfileChoice,
-    /// Tokens per slot, N ≥ 64; taken down to what the model has, 524,288 at most, and to a multiple of 64.
+    /// Tokens per slot, N ≥ 64, rounded down to a multiple of 64. Limited by the model and by
+    /// KV storage. Up to 524,288 with private slots or 1,048,576 with enough pages in --kv-pool.
     #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072, value_parser = clap::value_parser!(u32).range(64..))]
     pub max_context: u32,
     /// Default K (draft tokens per step), the most of them where `--k-policy` is `auto`; 0 is exact

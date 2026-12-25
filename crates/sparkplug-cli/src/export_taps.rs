@@ -157,7 +157,7 @@ fn checked(args: &ExportTapsArgs) -> Result<(TapConfig, f32, Vec<Sequence>)> {
         return Err(Fail::new(INVALID_ARTIFACT, "invalid teacher dimensions or norm_eps"));
     }
     // As the engine will have it, which keeps room for one token of an answer.
-    let (.., max_context) = model::architecture(&store, &args.engine)?;
+    let (.., max_context) = model::architecture(&store, &args.engine, 0)?;
     let tokenizer = store.metadata(MetaKind::TokTab).map(|_| Tekken::from_store(&store)).transpose()?;
     let teacher = Teacher {
         config: TapConfig {

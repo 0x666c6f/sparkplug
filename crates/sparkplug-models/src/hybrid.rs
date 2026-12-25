@@ -19,7 +19,7 @@ use serde_json::Value;
 use sparkplug_core::arch::*;
 use sparkplug_core::backend::lanes::{self, Fork};
 use sparkplug_core::backend::*;
-use sparkplug_core::engine::RouterConfig;
+use sparkplug_core::engine::{RouterConfig, MAX_ARENA_CONTEXT};
 use sparkplug_core::error::ArchError;
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
@@ -30,8 +30,8 @@ use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, We
 
 use crate::{check_layouts, check_tensors, context, fits, scale};
 
-/// The largest context any hybrid model is served at in M0.
-pub const MAX_CONTEXT_CAP: u32 = 524_288;
+/// The largest declared context the hybrid program can serve with a shared pool.
+pub use sparkplug_core::engine::MAX_PAGED_CONTEXT as MAX_CONTEXT_CAP;
 /// Ring entries per slot of the default windows (version 1's): the state before a step, and the
 /// state after each of the `1 + K` rows of its window (K ≤ 2). [`HybridArch::with_window`] sets
 /// longer windows over a longer ring.
@@ -184,7 +184,8 @@ impl HybridDims {
         if int("gdp.n_qk_heads")? != int("gdp.n_v_heads")? {
             return Err(ArchError::Unsupported("GDP with different q/k and v head counts".into()));
         }
-        let (experts, max_context) = (int("moe.num_experts")?, context(&v, MAX_CONTEXT_CAP)?);
+        let cap = if v["max_position_embeddings"].is_null() { MAX_ARENA_CONTEXT } else { MAX_CONTEXT_CAP };
+        let (experts, max_context) = (int("moe.num_experts")?, context(&v, cap)?);
         Ok(HybridDims {
             d_model: int("dim")?,
             vocab: int("vocab_size")?,

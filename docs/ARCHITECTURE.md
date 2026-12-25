@@ -226,7 +226,7 @@ pub struct EngineParts {
 }
 
 pub struct EngineConfig {
-    pub max_context: u32,          // default 131_072; at most 524_288
+    pub max_context: u32,          // default 131_072, up to 524_288 private or 1_048_576 paged
     pub default_k: u8,             // 0..=7, within the model's max_k; default 2
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
     pub step_batch: u32,           // default 16, 1..=16: the most decoding slots one step program advances
@@ -349,7 +349,7 @@ pub struct ArchSpec {
     pub vocab_size: u32,             // 262_144
     pub d_model: u32,                // 3_072
     pub n_blocks: u16,               // 40
-    pub max_context: u32,            // 524_288: max_position_embeddings of params.json (1_048_576), capped
+    pub max_context: u32,            // max_position_embeddings up to 1_048_576, or 524_288 if absent
     pub max_k: u8,                   // 2 by default, up to 7 (WindowLimits, --mtp-k); 0 without a drafter
     pub max_window_k: u8,            // the most drafts a window holds, whoever makes them; at least max_k
     pub bos: TokenId, pub eos: TokenId,
@@ -979,7 +979,7 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | Staging | pinned host buffer (§5.3); as built the engine allocates none | 16,777,216 B | once |
 
 Total ≈ 50.6 GiB of weights (29.6 GiB in `w25-int4-mxfp8`) + ≈ 13.6 GiB of state and scratch `[ESTIMATE: 5.80 + 4.13 + 0.85 + 2.72 + 0.07 GiB]`, against 51.1 GiB of GPU memory
-held by the baseline's engine process `[STUDY §4.1]`. At the 524,288-token maximum a slot's arena is
+held by the baseline's engine process `[STUDY §4.1]`. At the 524,288-token private maximum a slot's arena is
 3,114,270,720 B (2.90 GiB) `[TOOL]`, so a long-context deployment lowers `--slots` (four 524,288-token
 slots are 11.6 GiB of arenas); `--max-concurrency` is then capped by the slot count.
 

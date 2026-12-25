@@ -120,7 +120,7 @@ fn sources(m: &Loaded, a: &ServeArgs, state: &AppState, available_before: Option
     let artifact = a.artifact.as_deref().expect("clap requires it of serve");
     let file_bytes = std::fs::metadata(artifact).map_err(|e| Fail::new(IO, format!("--dashboard: {}: {e}", artifact.display())))?.len();
     // Once more, as for the plan of the start: the engine has the first one.
-    let (arch, ..) = crate::model::architecture(m.store(), &a.engine)?;
+    let (arch, ..) = crate::model::architecture(m.store(), &a.engine, a.kv_pool)?;
     let (engine, tensors, n_blocks) = (&m.engine, m.artifact().tensors(), arch.spec().n_blocks);
     let (slots, on_device) = (a.slots.unwrap_or(a.max_concurrency), !m.plan.comes_with_use);
     let facts = EngineFacts {

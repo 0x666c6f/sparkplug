@@ -694,10 +694,12 @@ fn a_conversation_that_lost_its_slot_resumes_from_the_pool() {
     let page = flat.get("/metrics").1;
     assert_eq!(metric(&page, "sparkplug_kv_pool_pages"), Some(0.0), "there is none: {page}");
     let slots = metric(&page, "sparkplug_memory_plan_bytes{part=\"slots\"}").unwrap();
-    for (positions, pages, stays) in [("8192", 32.0, true), ("768", 3.0, false)] {
+    for (positions, pages, window, stays) in [("8192", 32.0, 1024, true), ("768", 3.0, 768, false)] {
         let srv = Server::start(&["--max-concurrency", "1", "--kv-pool", positions]);
         let plan = srv.log.iter().find(|l| l.contains("memory plan: ")).unwrap();
-        assert!(plan.contains(&format!("state 1 slots of up to 1024 in one pool of {positions} tokens: ")), "{plan}");
+        assert!(plan.contains(&format!("state 1 slots of up to {window} in one pool of {positions} tokens: ")), "{plan}");
+        let models: Value = serde_json::from_str(&srv.get("/v1/models").1).unwrap();
+        assert_eq!(models["data"][0]["max_model_len"], window);
         assert_eq!(chat(&srv, &one), (first.clone(), prompt, 0));
         chat(&srv, &other);
         let (again, _, cached) = chat(&srv, &one);
@@ -714,6 +716,27 @@ fn a_conversation_that_lost_its_slot_resumes_from_the_pool() {
         assert_eq!(planned > slots, positions == "8192", "{planned} against {slots}");
         assert!(planned > kv && kv > 0.0, "{page}");
     }
+}
+
+#[test]
+fn the_native_window_is_advertised_and_keeps_room_for_an_answer() {
+    use sparkplug_format::fixture;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.splug");
+    let mut params: Value = serde_json::from_str(&fixture::params_json()).unwrap();
+    params["max_position_embeddings"] = json!(1_048_576);
+    std::fs::write(&path, fixture::wide::artifact(&params, sparkplug_core::RecipeId::MXFP4, 7).unwrap()).unwrap();
+    let mut c = common::bin();
+    c.args(["serve", s(&path), "--port", "0", "--checkpoint-budget", "64MiB", "--max-context", "1048576", "--kv-pool", "2097152"]);
+    c.env("SPARKPLUG_LOG_LEVEL", "info");
+    let srv = Server::try_start(c).unwrap();
+    let models: Value = serde_json::from_str(&srv.get("/v1/models").1).unwrap();
+    assert_eq!(models["data"][0]["max_model_len"], 1_048_576);
+    let request = format!(r#"{{"model":"nemochonk-nano","prompt":[{}1],"max_tokens":1}}"#, "1,".repeat(1_048_575));
+    let (status, body) = http_post(&srv.addr, "/v1/completions", &request);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "context_length_exceeded");
 }
 
 /// A prompt that the whole pool cannot hold is refused like one that the context cannot.

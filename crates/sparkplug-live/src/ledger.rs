@@ -341,8 +341,8 @@ impl Ledger {
         };
         let fits = |slots, context| self.plan.parts(slots, context).total() + pictures + tier + total / 20 <= free;
         // One conversation has at most the whole pool.
-        let pool = if self.plan.kv_pool > 0 { self.plan.kv_pool } else { u64::MAX };
-        let longest = (self.plan.arch.spec().max_context as u64).min(pool) as u32 / 1024;
+        let limit = sparkplug_core::engine::context_limit(self.plan.kv_pool);
+        let longest = self.plan.arch.spec().max_context.min(limit) / 1024;
         let of_slots = |n: u32| {
             let p = self.plan.parts(n, context);
             p.kv + p.rings
@@ -628,6 +628,18 @@ pub(crate) mod tests {
         let slots = v["fits"]["slots"].as_u64().unwrap() as u32;
         assert!(fits(slots, 131_072) && (slots == 64 || !fits(slots + 1, 131_072)) && slots > 8, "{slots}");
         assert_eq!(v["fits"]["max_context"], 131_072);
+    }
+
+    #[test]
+    fn the_longest_window_that_fits_also_has_to_be_servable() {
+        let longest = |kv_pool| {
+            let arch = Arc::new(Nano(ArchSpec { max_context: 1_048_576, ..nano().spec().clone() }));
+            let l = ledger(MemoryPlan { kv_pool, ..plan(arch, PAYLOAD_SPAN, &DEFAULTS) });
+            let m = l.memory(readings(&Page::default()));
+            let v: Value = serde_json::from_str(&l.json(&m, &[])).unwrap();
+            v["fits"]["max_context"].as_u64().unwrap()
+        };
+        assert_eq!([0, 524_288, 1_048_575].map(longest), [524_288, 524_288, 1_048_576]);
     }
 
     /// `--kv-pool 524288`: 2,048 pages of 256 positions and a page table for each of the eight slots.

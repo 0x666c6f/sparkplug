@@ -485,6 +485,55 @@ mod tests {
         assert!(map.row(24).is_err() && PageMap::of(&pool, 2).is_err());
     }
 
+    #[test]
+    fn native_positions_and_physical_rows_keep_their_high_bits() {
+        use crate::backend::SpkStepCtl;
+
+        let mut table = vec![0; 4096];
+        // Last physical page K12 can name, far beyond the last logical page of a slot.
+        table[4095] = (1 << 23) - 1;
+        let map = PageMap { table: &table, page_shift: SPK_KV_PAGE_SHIFT };
+        let ctl = SpkStepCtl { position: 1_048_575, context_len: 1_048_576, ..Default::default() };
+        let decoded = SpkStepCtl::from_bytes(&ctl.to_bytes());
+        assert_eq!((decoded.position, decoded.context_len), (1_048_575, 1_048_576));
+        let row = map.row(decoded.position).unwrap();
+        assert_eq!(i32::try_from(row), Ok(i32::MAX));
+        assert_eq!((row + 1) * u64::from(kv_row_bytes(256)), 528u64 << 31);
+        assert_eq!((row + 1) * u64::from(index_key_bytes(128)), 132u64 << 31);
+        assert!(map.row(decoded.context_len).is_err());
+    }
+
+    /// Absolute positions are the hybrid model's causal mask. The keys before each sample are zero
+    /// except at earlier samples. Ties still select logical positions, even with the pages reversed.
+    #[test]
+    fn native_window_samples_match_flat_append_selection_and_attention() {
+        const N: u64 = 1_048_576;
+        let mut rig = Rig::new(73);
+        let mut arena = || {
+            let mut view = SpkSlotView { capacity_tokens: N, kv_layers: LAYERS as u32, ..Default::default() };
+            for layer in 0..LAYERS {
+                view.kv_rows[layer] = rig.m.alloc(N * KVB);
+                view.index_keys[layer] = rig.m.alloc(N * IKB);
+            }
+            let at = rig.m.alloc(SpkSlotView::BYTES as u64);
+            rig.m.write(at, &view.to_bytes()).unwrap();
+            (view, at)
+        };
+        let (flat, a) = arena();
+        let (paged, b) = arena();
+        let table: Vec<_> = (0..(N >> SPK_KV_PAGE_SHIFT) as u32).rev().collect();
+        let map = PageMap { table: &table, page_shift: SPK_KV_PAGE_SHIFT };
+        for start in [524_287, N - 2] {
+            let want = rig.window(a, start, &[13, 61], None).unwrap();
+            let got = rig.window(b, start, &[13, 61], Some(&map)).unwrap();
+            same(&want, &got, &format!("window at {start}"));
+            for pos in start..start + 2 {
+                assert_eq!(rig.stored(&flat, pos), rig.stored(&paged, map.row(pos).unwrap()));
+            }
+        }
+        assert!(rig.window(b, N, &[1], Some(&map)).is_err());
+    }
+
     /// Physical pages for `need` logical ones, out of `total`.
     fn assignment(kind: usize, need: u32, total: u32, rng: &mut Rng) -> Vec<u32> {
         match kind {

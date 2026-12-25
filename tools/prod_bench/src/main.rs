@@ -67,7 +67,7 @@ enum Command {
     Gsm8k(Gsm8kArgs),
     /// Needle at 32K: depths 0.1, 0.5 and 0.9 (gate G-A2).
     Needle(NeedleArgs),
-    /// Needle and decode in a context of 524,288 tokens (gate G-L512) or 131,072 (gate G-L128).
+    /// Needle and decode at 131,072, 524,288 or 1,048,576 tokens (G-L128, G-L512, G-L1024).
     Long(LongArgs),
     /// Requests that arrive at random, so many a second, whether the server keeps up or not: TTFT, time between tokens, what
     /// was served and what was refused. With two limits, the highest rate that keeps them; exits 8 if none does.
@@ -260,7 +260,8 @@ struct NeedleArgs {
 struct LongArgs {
     #[command(flatten)]
     target: TargetArgs,
-    /// The context to fill, 131072 or 524288 tokens. The server must allow it (sparkplug serve --max-context).
+    /// The context to fill, 131072, 524288 or 1048576 tokens. For 1048576 use --request-timeout 1800
+    /// and serve with --max-context 1048576 --kv-pool 1048576 or a larger pool.
     #[arg(long, default_value_t = 524_288, value_name = "TOKENS")]
     context: u64,
     /// Decode passes of 256 tokens on the same archives, after the three questions.
@@ -921,7 +922,8 @@ fn run(cli: Cli) -> Result<u8> {
             };
             let t = connect(&a.target)?;
             if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < long.window) {
-                return Err(usage(format!("--context {}: the server takes {max} tokens (sparkplug serve --max-context {})", long.window, long.window)));
+                let pool = if long.window == prompts::NATIVE_WINDOW { " --kv-pool 1048576" } else { "" };
+                return Err(usage(format!("--context {}: the server takes {max} tokens (sparkplug serve --max-context {}{pool})", long.window, long.window)));
             }
             a.outputs.make_room()?;
             let run = Run::start();

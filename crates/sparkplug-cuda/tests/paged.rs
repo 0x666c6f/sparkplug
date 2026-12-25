@@ -683,6 +683,48 @@ fn the_device_and_the_reference_agree_through_a_shuffled_table() {
     }
 }
 
+/// Sample a prefill across the old limit and a step at the native window's last position. Earlier
+/// keys all tie except for the rows appended here. Read back only those rows, in logical order.
+#[test]
+fn the_native_window_reaches_the_last_row_through_a_shuffled_table() {
+    fn sample(b: &mut impl Backend, layout: Layout, rows: u32) -> Outcome {
+        let g = Geo { pages: 4096, score_rows: rows, ..NANO };
+        let mut r = Rig::with_layers(b, g, layout, 1, rows as usize + 1, 73, 1);
+        let last = g.capacity() - 1;
+        // Step first so it sees identical history. The device takes a full tile through k_dsa_scan_rows.
+        // Its first two queries cannot see the rest, so only those need a reference scan.
+        r.step(&[(0, last as u64)], 0, 1);
+        r.fill(0, 1, rows as usize, 524_287, &[1, 2]);
+        let mut out = Outcome {
+            head_w: read(r.b, r.head_w, 3 * g.ih as usize * 4),
+            sel: read(r.b, r.sel, 3 * g.topk as usize * 4),
+            attn: read(r.b, r.attn, 3 * g.attn_row()),
+            attn_split: read(r.b, r.attn_split, 3 * g.attn_row()),
+            ..Default::default()
+        };
+        for (i, pos) in [last, 524_287, 524_288].into_iter().enumerate() {
+            let at = r.tables[0].as_ref().map_or(pos, |t| t[pos / PAGE] as usize * PAGE + pos % PAGE);
+            out.kv_rows.push(read(r.b, r.kv[0][0] + (at * g.kvb()) as u64, g.kvb()));
+            out.index_keys.push(read(r.b, r.keys[0][0] + (at * g.ikb()) as u64, g.ikb()));
+            let selected = out.sel(&g, 3, 0, i);
+            assert!(selected.windows(2).all(|s| s[0] < s[1]));
+            assert!(selected[0] >= 0 && (pos - 2..=pos).contains(&(*selected.last().unwrap() as usize)));
+        }
+        out
+    }
+    let want = sample(&mut ReferenceBackend::new(), Layout::Flat, 2);
+    let flat = sample(&mut CudaBackend::new().expect("backend"), Layout::Flat, 32);
+    let got = sample(&mut CudaBackend::new().expect("backend"), Layout::Shuffled, 32);
+    let differences = differing(&flat, &got);
+    assert!(differences.is_empty(), "{differences:?}");
+    assert!(got.kv_rows == want.kv_rows, "KV rows differ");
+    assert!(got.index_keys == want.index_keys, "indexer keys differ");
+    assert!(got.head_w == want.head_w, "head weights differ");
+    assert!(got.sel == want.sel, "selections differ");
+    let (one, split) = (rel(&got.attn, &want.attn), rel(&got.attn_split, &want.attn));
+    assert!(one <= 1e-4 && split <= 1e-4, "K12 relative error {one:e}, split {split:e}");
+}
+
 /// A float as the key K11's selection orders by (k11_dsa.cu, `okey`).
 fn okey(v: f32) -> u32 {
     let b = v.to_bits();

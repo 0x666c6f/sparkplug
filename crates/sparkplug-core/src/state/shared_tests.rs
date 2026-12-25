@@ -58,6 +58,33 @@ fn a_pool_takes_the_memory_of_its_pages_and_none_for_the_limit_of_a_slot() {
     assert_eq!(b.mem().allocated_bytes(), pool.bytes(&geom()) + 65_536 + s.ring_bytes);
 }
 
+/// The host holds tables for published conversations too. Keep the checkpoint count of the
+/// default budget with tiny records and exercise the last entry of the last device table.
+#[test]
+fn the_native_window_publishes_the_last_table_entry() {
+    let g = StateGeometry { recurrent_bytes: 1, ..geom() };
+    let mut previous = 0;
+    for (capacity_tokens, stride) in [(524_288, 2048u32), (1_048_576, 4096)] {
+        let c = PoolConfig { checkpoint_budget: (4 << 30) / 28_409_856, ..cfg(8, capacity_tokens) };
+        let mut b = ReferenceBackend::new();
+        let mut p = HostStatePool::shared(g, c, KvPoolConfig::of(2_097_152), &mut b).unwrap();
+        let kv = p.pages.as_mut().unwrap();
+        assert_eq!(kv.pages.table_stride(), stride);
+        assert_eq!(kv.pages.slot_tables().len(), (8 + 151 + 1) * stride as usize);
+        let device = KvPoolConfig::table_bytes(8, capacity_tokens);
+        assert_eq!(device, 8 * u64::from(stride) * 4);
+        let allocated = b.mem().allocated_bytes();
+        if previous != 0 {
+            assert_eq!(allocated - previous, 65_536);
+        }
+        previous = allocated;
+        kv.pages.ensure_capacity_for_pos(7, capacity_tokens - 1).unwrap();
+        kv.publish_table(7, &mut b).unwrap();
+        assert_eq!(b.mem().read(kv.table(0) + device - 4, 4).unwrap(), (stride - 1).to_le_bytes());
+        assert!(b.mem().read(kv.table(0) + device, 4).is_err());
+    }
+}
+
 /// A conversation of the model, by the stream its tokens come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Talk {

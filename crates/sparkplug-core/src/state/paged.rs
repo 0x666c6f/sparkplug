@@ -913,6 +913,32 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_pages_reach_the_last_row_of_a_native_window() {
+        for limit in [524_288u64, 524_352, 1_048_576] {
+            let c = PagedPoolConfig::for_context(256, 2 * limit.next_multiple_of(256), 2, limit, 0);
+            let mut p = PagedPool::new(c).unwrap();
+            for page in 0..limit.div_ceil(256) {
+                for slot in 0..2 {
+                    assert_eq!(p.alloc_page(slot).unwrap() as u64, 2 * page + slot as u64);
+                }
+            }
+            for pos in [524_287, 524_288, 524_543, 524_544, limit - 1].into_iter().filter(|&i| i < limit) {
+                let row = p.physical_location(1, pos).unwrap().row(p.page_shift());
+                assert_eq!(row, (pos / 256 * 2 + 1) * 256 + pos % 256);
+                assert!(i32::try_from(row).is_ok());
+            }
+            let rows = 2 * limit.next_multiple_of(256);
+            assert!(p.ensure_capacity_for_pos(1, rows / 2).is_err());
+            assert_eq!(p.free_pages(), 0);
+            if limit == 1_048_576 {
+                let last = p.physical_location(1, limit - 1).unwrap().row(p.page_shift());
+                assert_eq!((last + 1) * 9 * (528 + 132), 12_457_082_880);
+            }
+            p.check();
+        }
+    }
+
+    #[test]
     fn pages_come_lowest_first_and_a_position_is_a_page_and_an_offset() {
         let mut p = pool(64, 6, 2, 4, 1);
         assert_eq!(p.ensure_capacity_for_pos(0, 0), Ok(0..1));

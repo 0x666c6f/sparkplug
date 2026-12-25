@@ -396,18 +396,21 @@ impl Rows {
     fn long(&mut self, of: &str, x: &Value, y: &Value) -> Vec<String> {
         self.answers(of, x, y);
         // The first question pays for the prefill, unless the archives were in the cache already.
-        let cached = |e: &Value| e["results"]["cases"][0]["cached_tokens"].as_u64().unwrap_or(0);
-        if let (Some(a), Some(b)) = (long::cold(x).0, long::cold(y).0) {
+        let cached = |e: &Value| e["results"]["cases"][0]["cached_tokens"].as_u64();
+        if let (Some(a), Some(b)) = (long::first_ttft(x), long::first_ttft(y)) {
             let rel = b / a - 1.0;
             let verdict = match rel {
-                _ if cached(x) != cached(y) => Verdict::NotCompared,
+                _ if cached(x).is_none() || cached(x) != cached(y) => Verdict::NotCompared,
                 r if r > SINGLE_REL => Verdict::Worse,
                 r if r < -SINGLE_REL => Verdict::Better,
                 _ => Verdict::Same,
             };
             let row = self.push(of, "TTFT of the first question, s", (format!("{a:.2}"), format!("{b:.2}")), format!("{:+.2} %", 100.0 * rel), verdict);
             if verdict == Verdict::NotCompared {
-                row.note = format!("{} prompt tokens were cached before, {} after", cached(x), cached(y));
+                row.note = match (cached(x), cached(y)) {
+                    (Some(before), Some(after)) => format!("{before} prompt tokens were cached before, {after} after"),
+                    _ => "missing cached token count for the first question".into(),
+                };
             }
             row.detail = json!({"before": a, "after": b, "rel": rel});
         }
@@ -901,6 +904,8 @@ mod tests {
         assert_eq!(judge(long(&[true, false], 100.0, 0), "Linden, depth 0.5").2, "this question was asked before only");
         assert_eq!([90.5, 109.5, 111.0, 89.0].map(|s| judge(long(&all, s, 0), ttft).0), ["the same", "the same", "worse", "better"]);
         assert_eq!(judge(long(&all, 1.0, 500_000), ttft).2, "0 prompt tokens were cached before, 500000 after");
+        let unknown = with(long(&all, 1.0, 0), "/results/cases/0/cached_tokens", Value::Null);
+        assert_eq!(judge(unknown, ttft).2, "missing cached token count for the first question");
         assert_eq!(judge(long(&all, 100.0, 0), "decode tok/s").0, "the same");
         let broken = with(long(&all, 100.0, 0), "/results/decode", json!({"error": "HTTP 500"}));
         assert_eq!(judge(broken, "decode passes").0, "worse");

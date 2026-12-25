@@ -120,7 +120,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--port N` | `8000` | bind port (the baseline deployment uses 18001 `[STUDY]`) |
 | `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`, one word each; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
 | `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY`; visible ASCII, not empty |
-| `--max-context N` | `131072` | tokens per slot, N ≥ 64; taken down to what the model has, 524,288 at most, and to a multiple of 64 |
+| `--max-context N` | `131072` | tokens per slot, N ≥ 64. Rounded down to a multiple of 64 within the model and storage limits. Private slots allow up to 524,288 tokens. With `--kv-pool`, up to 1,048,576 tokens or the size of the whole pool, whichever is smaller (§6.1) |
 | `--mtp-k N` | `2` | default K, 0 ≤ N ≤ 7, and the most drafts of a step where `--k-policy` is `auto`; 0 is exact decode without the drafter. With greedy drafting the tokens are the same at every K. Above 2 every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4, and a program of B slots makes at most 32 ÷ B − 1 drafts for each. The MTP drafter is fastest at 2 ([M2_NOTES.md](M2_NOTES.md) §12) |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
 | `--step-batch N` | `16` | the most decoding slots one step program advances together, 1 ≤ N ≤ 16; 1 = a program per slot, one after the other. With greedy drafting the tokens are the same either way. Also on `run` and `bench` |
@@ -736,6 +736,12 @@ waits once at most: if it comes back and its state is gone, it goes after `norma
 for a minute. So with more conversations at work than there are slots, those that wait give way, as they do without
 these fields. Give `--slots` for every conversation that is open at a time, the sub-agents counted, or `--kv-pool`, where a
 conversation outlives its slot, and all are kept. `high` does not give way to agents at work.
+
+**The native window** is available with `serve --max-context 1048576 --kv-pool 2097152`. This pool can hold two
+full conversations. A pool of `1048576` positions suffices for one. The artifact must declare the length in
+`max_position_embeddings`. Without it the limit stays at 524,288. Check `max_model_len` in `/v1/models` for the
+effective window. Leave room for at least one answer token, including the chat template in the prompt count.
+Setting only the pool size leaves the default window at 131,072.
 
 **Coding agents with sub-agents** have more conversations open at a time than the server has slots. For them I recommend
 `serve --kv-pool 1048576`. It takes no more memory than the eight slots of the defaults, and a conversation stays when its
