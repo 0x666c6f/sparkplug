@@ -436,3 +436,41 @@ fn answers_that_are_not_meant_for_this_server_are_not_asked_for() {
     refused(&[], 2, "tiny.selfcheck.json: not JSON");
     refused(&["--self-check", "/no/such/file"], 6, "--self-check /no/such/file: ");
 }
+
+#[test]
+fn the_dashboard_reports_a_failed_check_while_the_engine_still_runs() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    let t = recorded();
+    let mut srv = serve(&t, &["--dashboard", "--self-check-interval", "0"]);
+    let mut viewers = vec![];
+    for _ in 0..6 {
+        let mut socket = TcpStream::connect(&srv.addr).unwrap();
+        socket.set_read_timeout(Some(STUCK)).unwrap();
+        write!(socket, "GET /v1/telemetry/stream HTTP/1.1\r\nHost: {}\r\n\r\n", srv.addr).unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "event: hello\n" {
+                break;
+            }
+        }
+        viewers.push(std::thread::spawn(move || {
+            // A connection that is cut off is one without a `bye`, which is what is asked for below.
+            let mut rest = vec![];
+            let _ = reader.read_to_end(&mut rest);
+            String::from_utf8_lossy(&rest).into_owned()
+        }));
+    }
+    turn(&t.artifact);
+    assert_eq!(check_now(&srv).0, 500);
+    assert_found_out(&mut srv, "with viewers");
+    let streams: Vec<_> = viewers.into_iter().map(|viewer| viewer.join().unwrap()).collect();
+    let complete =
+        |s: &&String| s.matches("event: bye\n").count() == 1 && s.contains("event: bye\ndata: {\"reason\":\"failed\"}\n\n") && s.ends_with("0\r\n\r\n");
+    let ends: Vec<_> = streams.iter().map(|s| s.get(s.len().saturating_sub(120)..)).collect();
+    assert_eq!(streams.iter().filter(complete).count(), streams.len(), "{ends:?}");
+}

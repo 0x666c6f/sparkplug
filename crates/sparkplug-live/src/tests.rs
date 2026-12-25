@@ -131,6 +131,24 @@ fn a_frame_is_made_when_it_is_asked_for() {
     until("the goodbye", || viewer.events.try_recv().ok().filter(|e| e.name == "bye"));
 }
 
+/// An engine that gives wrong answers runs on, and says that it is ready. Its server does not.
+#[test]
+fn viewers_hear_that_a_server_has_given_up_a_running_engine() {
+    let engine = Arc::new(engine());
+    let live = Live::with(quick(), sources(&engine), None, None).unwrap();
+    let mut viewer = live.subscribe();
+    assert_eq!(next_frame(&mut viewer).state, EngineState::Ready);
+    live.give_up();
+    let mut late = live.subscribe();
+    for viewer in [&mut viewer, &mut late] {
+        let bye = until("the goodbye", || viewer.events.try_recv().ok().filter(|e| e.name == "bye"));
+        assert_eq!(&*bye.data, "{\"reason\":\"failed\"}");
+    }
+    assert_eq!(engine.health(), Health::Ready);
+    let snapshot: Snapshot = serde_json::from_str(&live.snapshot()).unwrap();
+    assert_eq!((snapshot.frame.state, live.not_ready().len()), (EngineState::Failed, 1));
+}
+
 #[test]
 fn every_page_can_be_read_while_nobody_looks() {
     let engine = Arc::new(engine());

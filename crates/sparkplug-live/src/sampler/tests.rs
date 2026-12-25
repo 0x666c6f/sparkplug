@@ -1023,6 +1023,7 @@ impl Watching {
             pauses: Pauses::default(),
             shares: Shares::default(),
             looks_beside: true,
+            given_up: Arc::default(),
             at: None,
         };
         Watching { s: Sampler::new(fixed), probe, input: Input::new() }
