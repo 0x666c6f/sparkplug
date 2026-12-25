@@ -686,7 +686,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` the
 | `prompt_cache_key` | string | yes | names the requests that belong together, such as the turns of one conversation. It asks for nothing by itself; it bounds what one key can keep (below). It does not decide what a prompt finds in the cache: that is a matter of its tokens |
 | `prompt_cache_retention` | `"in_memory"` \| `"24h"` \| `"30m"` \| `"90s"` … | yes | how long after its end the state of the request is kept in preference to that of others; `"in_memory"` is five minutes. Cut to `--cache-retention-max` |
 | `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention`. 0 asks for nothing, whatever the priority |
-| `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else. Without a time it holds for five minutes |
+| `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else, agents at work included. Without a time it holds for five minutes |
 
 **Keeping the state of a conversation that waits.** While an agent waits for a tool, the sub-agents it started use
 the slots more recently than it did, so it would be the first to lose its own. A request that names a time or a
@@ -694,7 +694,18 @@ priority changes that order: idle state is given up `low` first, then what no re
 with a time that has not run out, then `high`; what runs out first goes first, and otherwise the least recently used.
 This holds for slots, their GDP checkpoints, `--ram-tier` and the conversations of `--kv-pool`; what is on `--ssd-cache` goes by its last use. The time
 begins when the request ends, and the next request that uses the slot replaces what the last one said. It is a
-preference and no reservation: a request gets its slot also when everything idle is kept. All requests of one
+preference and no reservation: a request gets its slot also when everything idle is kept.
+
+What is kept costs the agents that run as little as possible. Of the GDP checkpoints, which share `--checkpoint-budget`,
+a kept conversation keeps those that its next turn goes on from, at the end of its last prompt and of its answer; its
+others, one every `--anchor-interval` tokens, go as if nobody had asked. An earlier point of it, where a message was
+edited, may then have to be read again from a point further back. And a conversation at work loses its slot to one that
+waits once at most: if it comes back and its state is gone, it goes after `normal` from then on, until it has been silent
+for a minute. So with more conversations at work than there are slots, those that wait give way, as they do without
+these fields. Give `--slots` for every conversation that is open at a time, the sub-agents counted, and all are kept.
+`high` does not give way to agents at work.
+
+All requests of one
 `prompt_cache_key` keep half of the slots, half of the pages of `--kv-pool` (one that several conversations have
 counts once) and half of the RAM tier at most, and so do all requests without a key
 together; of more, the lowest priority loses its preference, and of one priority what was used longest ago. What is

@@ -1163,7 +1163,11 @@ from nothing nearer. The tails go only with the slot. Slots themselves are evict
 new slot is needed. A request can change that order for a time after it has ended (`CacheRetention`, API_AND_CLI.md
 §6.1): what it calls `low` goes before everything else, what it asks to keep goes after what nobody asked to keep.
 The hint changes the order only, for slots, checkpoints and the RAM tier alike, and no request ever waits for it to
-run out. For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
+run out. Of a slot's checkpoints it keeps those the next turn goes on from, which are the deepest one before the end
+of the last prompt and all after it; the others go as if there were no hint. And unless its priority is `high`, it does
+not outlast a conversation that came back to find its slot given up and is at work again: one that had a request within
+the last minute.
+For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
 
 How checkpoints are produced:
 

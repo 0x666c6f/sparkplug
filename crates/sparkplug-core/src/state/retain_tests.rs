@@ -376,36 +376,129 @@ fn a_sub_agent_that_shares_the_instructions_does_not_rewind_the_conversation_tha
     }
 }
 
+/// The checkpoints that a kept conversation goes on from outlast all of the others'. What it has beyond them goes when it
+/// is its turn by use, as without a hint.
 #[test]
-fn checkpoints_of_a_kept_conversation_go_after_those_of_others() {
+fn a_hint_keeps_the_checkpoints_that_the_next_turn_needs_and_no_others() {
     for kept in [false, true] {
-        // Twelve records: enough for two long conversations and no third.
-        let mut r = Rig::of(PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 12 * RB, turn_keep: 8 }, RetentionLimits::default(), 0);
+        // Room for two long conversations and no third.
+        let cfg = PoolConfig { slots: 3, capacity_tokens: 4_096, checkpoint_budget: 13 * RB, turn_keep: 8 };
+        let mut r = Rig::of(cfg, RetentionLimits::default(), 0).anchors(256);
         let hinted = if kept { hint(HIGH, 600) } else { NONE };
-        // Three turns each: turn checkpoints at the end of every prompt and every answer.
-        let turns = |r: &mut Rig, id: u32, hint: &CacheRetention| {
-            let mut all = seq(id, 130);
-            let mut slot = 0;
-            for turn in 0..3 {
-                let answer = seq(id + 100 + turn, 70);
-                slot = r.turn(&all, &answer, hint).slot;
-                all = [all, answer, seq(id + 200 + turn, 70)].concat();
-            }
-            slot
-        };
-        let main = turns(&mut r, 1, &hinted);
-        let other = turns(&mut r, 2, &NONE);
-        let before = (r.p.checkpoints(main).len(), r.p.checkpoints(other).len());
-        assert_eq!(before.0 + before.1, 12, "the budget is used up: {before:?}");
-        // A third conversation needs records. They come from the slot that gives way first.
-        r.turn(&seq(3, 500), &seq(4, 100), &NONE);
-        let after = (r.p.checkpoints(main).len(), r.p.checkpoints(other).len());
+        let at = |r: &Rig, slot: SlotId| r.p.checkpoints(slot).iter().map(|c| c.0).collect::<Vec<_>>();
+        // Answers of more than two strips: both tails lie in them, and the next prompt parts from the slot before those.
+        let (main, other) = (seq(1, 1_100), seq(2, 700));
+        let a = r.turn(&main, &seq(101, 200), &hinted).slot;
+        let b = r.turn(&other, &seq(102, 200), &NONE).slot;
+        assert_eq!((at(&r, a), at(&r, b)), (vec![256, 512, 768, 1_024, 1_088, 1_216, 1_280], vec![256, 512, 640, 768, 832, 896]), "the budget is used up");
+        // A third conversation needs records, one after the other.
+        let (third, _) = r.open(&seq(3, 1_600), &NONE);
+        assert_eq!(at(&r, third.slot), [256, 512, 768, 1_024, 1_280, 1_536, 1_600]);
         if kept {
-            assert_eq!(after.0, before.0, "the kept conversation lost none: {before:?} → {after:?}");
-            assert!(after.1 < before.1);
+            // The three that the conversation can spare, and then what the other one has, though it was used later.
+            assert_eq!((at(&r, a), at(&r, b)), (vec![1_024, 1_088, 1_216, 1_280], vec![832, 896]));
         } else {
-            assert!(after.0 < before.0 && after.1 == before.1, "the least recently used lost them: {before:?} → {after:?}");
+            assert_eq!((at(&r, a), at(&r, b)), (vec![1_216, 1_280], vec![512, 768, 832, 896]));
         }
+        r.close(third, &seq(3, 1_600), &seq(103, 10));
+        // The next turn, with an answer other than the slot has.
+        let ran = r.turn(&[main, seq(9, 300)].concat(), &seq(10, 5), &hinted);
+        assert_eq!(ran.restored, if kept { 1_088 } else { 0 });
+    }
+}
+
+/// One user with two agents that each wait for a sub-agent: the long conversations of the agents are kept by a hint, and
+/// their sub-agents call in turns. Every checkpoint that one of these needs is newer than those the agents can spare.
+#[test]
+fn what_is_kept_by_a_hint_leaves_running_agents_their_checkpoints() {
+    let cfg = PoolConfig { slots: 6, capacity_tokens: 16_384, checkpoint_budget: 36 * RB, turn_keep: 8 };
+    let mut r = Rig::of(cfg, RetentionLimits::default(), 0).anchors(256);
+    let mains: Vec<Vec<u32>> = vec![seq(1, 4_400), seq(2, 4_400)];
+    let key = |i: usize| keyed(&format!("conversation {i}"), CachePriority::Normal, 3_600);
+    for (i, main) in mains.iter().enumerate() {
+        r.turn(main, &seq(100 + i as u32, 200), &key(i));
+    }
+    assert!(r.p.stats().checkpoints_evicted > 0, "their anchors alone fill the budget");
+    let mut agents = [seq(3, 900), seq(4, 900)];
+    for turn in 0..6 {
+        for (i, prompt) in agents.iter_mut().enumerate() {
+            r.wait(5);
+            let id = 200 + 10 * turn + i as u32;
+            let ran = r.turn(prompt, &seq(id, 200), &NONE);
+            // It parts from its slot where the answer began, so it goes on from the end of the prompt before.
+            assert_eq!(ran.restored, if turn == 0 { 0 } else { floor64(ran.prompt - 300) }, "agent {i}, turn {turn}");
+            prompt.extend(seq(id + 500, 300));
+        }
+    }
+    for (i, main) in mains.iter().enumerate() {
+        let ran = r.turn(&[main.clone(), seq(900 + i as u32, 300)].concat(), &seq(910, 5), &key(i));
+        assert_eq!(ran.restored, 4_352, "conversation {i}");
+    }
+}
+
+/// More conversations than slots, most of them kept by a hint. The agents that call again and again keep the slots they
+/// work in, and the conversation that has waited longest gives way, as it would without a hint.
+#[test]
+fn a_hint_does_not_have_the_agents_at_work_evict_each_other() {
+    let mut r = Rig::new(4, 64);
+    let mains: Vec<SlotId> = (1..=3).map(|id| r.short(id, &keyed(&format!("conversation {id}"), CachePriority::Normal, 3_600)).slot).collect();
+    r.wait(120);
+    // One slot is left for two agents that call in turns.
+    let mut agents = [seq(10, 200), seq(11, 200)];
+    let mut restored = vec![];
+    for turn in 0..5 {
+        for (i, prompt) in agents.iter_mut().enumerate() {
+            r.wait(5);
+            restored.push(r.turn(prompt, &seq(20 + i as u32, 10), &NONE).restored);
+            prompt.extend(seq(30 + turn, 100));
+        }
+    }
+    // Neither was there, then each took the slot of the other once; from then on both go on from what they had.
+    assert_eq!(restored, [0, 0, 0, 0, 256, 256, 384, 384, 448, 448]);
+    assert_eq!([1, 2, 3].map(|id| r.holds(id)), [false, true, true], "one of the three gave way");
+    // An agent that has not been heard of for a minute is one that waits, too, and goes before what is kept.
+    r.wait(60);
+    r.short(40, &NONE);
+    r.short(41, &NONE);
+    assert_eq!([10, 11].map(|id| r.holds(id)), [false, false]);
+    // And whoever has its slot next is a conversation of its own that has lost nothing.
+    for id in 42..46 {
+        r.short(id, &NONE);
+    }
+    assert_eq!(mains[1..].iter().map(|&slot| r.kept(slot).is_some()).collect::<Vec<_>>(), [true, true]);
+}
+
+/// Sub-agents that end their work and are not heard of again have missed nothing, however lately they called: the
+/// conversation that waits for them stays.
+#[test]
+fn sub_agents_that_come_and_go_do_not_push_out_what_is_kept() {
+    let mut r = Rig::new(3, 64);
+    r.short(1, &keyed("conversation", CachePriority::Normal, 3_600));
+    for id in 10..18 {
+        // Two kinds of them, by turns. When a kind comes again, the slots of all that began like it are gone, and it is new
+        // all the same.
+        let prompt = [seq(100 + id / 2 % 2, 70), seq(id, 200)].concat();
+        r.turn(&prompt, &seq(id + 10, 10), &NONE);
+        r.wait(1);
+        let ran = r.turn(&[prompt, seq(id + 20, 100)].concat(), &seq(id + 10, 10), &NONE);
+        assert_eq!(ran.restored, floor64(ran.prompt - 100), "sub-agent {id}");
+    }
+    assert!(r.holds(1));
+}
+
+/// With a high priority the client says that the conversation matters more than whoever is at work.
+#[test]
+fn a_high_priority_goes_after_agents_at_work() {
+    for (priority, stays) in [(CachePriority::Normal, false), (HIGH, true)] {
+        let mut r = Rig::new(3, 64);
+        r.short(1, &keyed("conversation", priority, 3_600));
+        r.wait(120);
+        for turn in 0..3 {
+            for id in 10..13 {
+                r.turn(&seq(id, 200 + 100 * turn), &seq(id + 10, 10), &NONE);
+            }
+        }
+        assert_eq!(r.holds(1), stays, "{priority:?}");
     }
 }
 

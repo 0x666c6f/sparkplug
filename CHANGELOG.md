@@ -234,6 +234,9 @@ All notable changes to this project are documented in this file. The format is b
   acceptance rate of every draft position, the acceptance length and the decode rate, and `compare_outputs.py` says whether
   two runs gave the same answers. The dataset is downloaded at a pinned revision when a run needs it; none of it is in the
   repository ([tools/speed_bench/README.md](tools/speed_bench/README.md)).
+- `tools/agent_replay.py` asks for `/metrics` every 15 s while a leg runs (`--scrape`), keeps the page before and the one after
+  it, and its table says why the server read tokens again and why streams paused, where the server counts that. Asked only at the
+  end of a leg, a server knew the pauses of the last minute alone.
 
 ### Changed
 
@@ -671,6 +674,13 @@ All notable changes to this project are documented in this file. The format is b
   two engines in one process, one could lower it just before the other's launch, which was then refused. A server has one.
 - The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
   `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
+- Conversations that are kept with `prompt_cache_retention`, `x_cache_ttl_s` or `cache_control` no longer slow down the
+  agents that run beside them. They held on to every GDP checkpoint of their prompts, which filled `--checkpoint-budget`,
+  so agents at work lost those they go on from and had their prompts read again. Now a hint keeps the checkpoints that
+  the next turn of its conversation needs, and an agent that has lost its slot once does not lose it again to a
+  conversation that waits ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.1).
+- `prefix_cache_read_tokens_total` counted a prompt that had been evicted as `unknown` once another one had taken the entry of
+  a single block of it, which a long prompt has hundreds of. Now any later block that is still known tells what was lost.
 
 ## [0.1.0] - 2026-12-22
 
