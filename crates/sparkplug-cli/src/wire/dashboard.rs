@@ -89,8 +89,12 @@ impl Page {
     /// For a server whose connections are closing: says goodbye to the viewers, and after a moment closes the
     /// connections of those who have not left. To be awaited beside the end of the server.
     pub async fn leave(&self) -> Infallible {
-        // The engine has ended, so this frame is the last one, and a `bye` comes behind it.
-        self.live.look_now();
+        // The next frame is the last one, and a `bye` comes behind it: the engine has ended, or it runs on and is not to be trusted.
+        if self.src.state.guard().health() == Health::Failed {
+            self.live.give_up();
+        } else {
+            self.live.look_now();
+        }
         tokio::time::sleep(GOODBYE).await;
         self.aside.break_off();
         std::future::pending().await
@@ -176,6 +180,7 @@ fn settings(m: &Loaded, a: &ServeArgs) -> String {
             "kv_pool": a.kv_pool, "step_batch": cfg.step_batch, "mtp_k": info.effective_k(cfg.default_k), "k_policy": if info.auto_k { "auto" } else { "fixed" },
             "mtp_full_batch": cfg.full_k_batch, "host_drafts": cfg.host_drafts.max_k,
             "max_prefill_rows": cfg.max_prefill_rows, "interleaved_prefill_rows": cfg.interleaved_prefill_rows,
+            "layered_prefill_rows": cfg.layered_prefill_rows,
             "dual_stream": cfg.dual_stream, "reuse_draft_selection": cfg.reuse_draft_selection, "packed_scales": cfg.packed_scales, "expert_ring": cfg.expert_ring,
             "w2_columns": cfg.w2_columns, "prefill_fp8": e.prefill_fp8.to_string(), "on_demand_kv": e.on_demand_kv,
             "head_screen": !e.no_head_screen, "draft_screen": !e.no_draft_screen, "head_audit": e.head_audit,

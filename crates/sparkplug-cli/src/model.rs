@@ -54,6 +54,7 @@ pub struct PoolArgs {
     pub queue_capacity: usize,
     pub max_prefill_rows: u32,
     pub interleaved_prefill_rows: u32,
+    pub layered_prefill_rows: u32,
     pub max_concurrency: u32,
     /// Who picks K unless `--k-policy` says.
     pub k_policy: KPolicyArg,
@@ -79,6 +80,7 @@ impl PoolArgs {
             queue_capacity: 1,
             max_prefill_rows: 8192,
             interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
+            layered_prefill_rows: 0,
             max_concurrency: 1,
             k_policy: KPolicyArg::Fixed,
             profile: false,
@@ -535,6 +537,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
         interleaved_prefill_rows: p.interleaved_prefill_rows,
+        layered_prefill_rows: p.layered_prefill_rows,
         max_concurrency: p.max_concurrency,
         default_k: e.mtp_k,
         router,

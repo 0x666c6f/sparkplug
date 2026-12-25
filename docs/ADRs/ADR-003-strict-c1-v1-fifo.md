@@ -69,7 +69,10 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   request that came first and to the one with the fewest rows left: a short prompt behind a long one
   waits for one pass, and the long one still gets every other. What the prompt whose turn it is leaves of the
   pass goes to the others, shortest first, so several short prompts are read in one pass. A pass costs the
-  time of 192 rows on top of its own, whatever its length `[ESTIMATE]`.
+  time of 192 rows on top of its own, whatever its length `[ESTIMATE]`. With `--layered-prefill-rows N` (off by
+  default) a pass between two tokens may have N rows, cut between the layers into parts that take no longer than
+  such a pass, with a step of every stream after each: what a pass costs whatever its length is then paid once for
+  all of them ([ARCHITECTURE.md](../ARCHITECTURE.md) §7.3).
 - **What several prompts share is read once.** A request takes its slot, and the longest cached prefix with
   it, when it is admitted — unless a request ahead of it is still reading a part that both prompts begin
   with, and that part saves more than the 192 rows a pass costs. Then it waits, without a slot, until the

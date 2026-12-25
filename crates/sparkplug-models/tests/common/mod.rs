@@ -63,6 +63,15 @@ pub fn dense_artifact(variant: Variant) -> Vec<u8> {
     std::fs::read(&report.output).unwrap()
 }
 
+/// An artifact with six blocks in its trunk, two of them with attention: a prefill pass over it can be cut into six
+/// parts, one over the fixture of `artifact` into two.
+pub fn six_blocks(recipe: RecipeId) -> Vec<u8> {
+    let mut params: serde_json::Value = serde_json::from_str(&sparkplug_format::fixture::params_json()).unwrap();
+    let pattern = "M-M*EMEM*E";
+    (params["hybrid_layer_pattern"], params["n_layers"]) = (pattern.into(), pattern.len().into());
+    sparkplug_format::fixture::wide::artifact(&params, recipe, 7).unwrap()
+}
+
 /// Makes another architecture of one.
 pub type WrapArch = fn(Arc<dyn ModelArch>) -> Arc<dyn ModelArch>;
 
@@ -82,6 +91,8 @@ pub struct RigOptions {
     pub max_prefill_rows: u32,
     /// `EngineConfig::interleaved_prefill_rows`; `None` keeps the default.
     pub interleaved_prefill_rows: Option<u32>,
+    /// `EngineConfig::layered_prefill_rows` (default off).
+    pub layered_prefill_rows: u32,
     /// `EngineConfig::queue_capacity`.
     pub queue_capacity: usize,
     pub slots: u32,
@@ -170,6 +181,7 @@ impl Default for RigOptions {
             runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
             interleaved_prefill_rows: None,
+            layered_prefill_rows: 0,
             queue_capacity: 8,
             slots: 1,
             max_concurrency: None,
@@ -346,6 +358,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if let Some(rows) = o.interleaved_prefill_rows {
         cfg.interleaved_prefill_rows = rows;
     }
+    cfg.layered_prefill_rows = o.layered_prefill_rows;
     cfg.telemetry.enabled = o.telemetry;
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool.clone()) };
     let engine = Engine::open_with_drafter(cfg, parts, o.host).unwrap();

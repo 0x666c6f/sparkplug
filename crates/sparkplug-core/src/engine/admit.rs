@@ -3,7 +3,7 @@
 //!
 //! A request takes its slot when it is admitted, unless its prompt shares a long prefix with one that
 //! is still being read: then it waits, and takes the slot when the prefix is there (`prefix`).
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 
@@ -14,7 +14,7 @@ use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
 use super::window::Drafting;
 use super::*;
-use crate::arch::{PassPictures, PrefillPass, PrefillRows, PrefillSegment};
+use crate::arch::{PassParts, PassPictures, PrefillPass, PrefillRows, PrefillSegment};
 use crate::backend::{SpkSlotView, SpkStepCtl, CTL_IN_DRAFT_CONFIDENCE};
 use crate::engine::fifo::Queued;
 use crate::error::StateError;
@@ -86,6 +86,24 @@ impl Wait {
             }
             !read
         });
+    }
+}
+
+/// A prefill pass that runs in parts, a round for each while anything decodes (`EngineConfig::layered_prefill_rows`).
+/// Whoever it reads for stays active until it has ended, even if the client has left: its launches write to the slot.
+pub(super) struct CutPass {
+    prompts: SmallVec<[PrefillRows; 16]>,
+    /// Whose prompts they are, and where the next one that waits for each of them wants a pass to end.
+    readers: SmallVec<[(RequestId, Option<Position>); 16]>,
+    parts: u32,
+    done: u32,
+    /// What the parts have taken so far.
+    took: Duration,
+}
+
+impl CutPass {
+    pub(super) fn reads_for(&self, id: RequestId) -> bool {
+        self.readers.iter().any(|r| r.0 == id)
     }
 }
 
@@ -363,9 +381,13 @@ impl Runner {
         Ok(true)
     }
 
-    /// One pass per round. Every stream waits for the entire pass, so all segments
-    /// share the shorter interleaved budget while anything decodes.
+    /// One pass per round, or a part of one. Every stream waits for all of it, so while anything decodes
+    /// all segments share the shorter interleaved budget, or the pass is cut into parts that take no longer.
     pub(super) fn read_prompts(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
+        if self.cut.is_some() {
+            self.read_on(sh, active)?;
+            return Ok(true);
+        }
         // For each request, the prompt length its rows are needed for first, and where the next one that
         // waits for it wants its passes to end. Whoever waits comes after the one it waits for, and
         // hands on what those who wait for it need.
@@ -377,7 +399,13 @@ impl Runner {
                 stop[reader] = Some(stop[reader].map_or(upto, |s| s.min(upto)));
             }
         }
-        let share = active.iter().any(|a| a.phase == Phase::Decode).then_some(self.cfg.max_prefill_rows.min(self.cfg.interleaved_prefill_rows));
+        let most = self.cfg.max_prefill_rows;
+        let between = most.min(self.cfg.interleaved_prefill_rows);
+        let streams = active.iter().any(|a| a.phase == Phase::Decode);
+        // Not beside an image encoder: its turns come between two passes.
+        let cuts = if streams && self.desk.is_none() { self.bound.prefill_parts() } else { 1 };
+        let layered = if cuts > 1 { most.min(self.cfg.layered_prefill_rows) } else { 0 };
+        let share = streams.then_some(between.max(layered));
         // How far the pictures let each of them read.
         let upto: SmallVec<[Option<Position>; 16]> = active.iter().map(|a| self.readable(a)).collect();
         let reading = active.iter().enumerate().filter(|(i, a)| a.phase == Phase::Prefill && upto[*i].is_some());
@@ -425,21 +453,62 @@ impl Runner {
             self.place(indices.iter().map(|&i| &active[i]), false)?;
             let t = Instant::now();
             self.stage_prefill(pass, &indices, active)?;
-            self.bound.emit_prefill_pass(pass, self.backend.as_mut())?;
-            self.backend.sync()?;
-            sh.stat(|s| s.prefill_passes += 1);
-            for (&i, segment) in indices.iter().zip(pass.segments()) {
-                self.commit_segment(sh, &mut active[i], segment, stop[i], t)?;
+            // As many parts as there would be passes: none takes longer than one of those.
+            let parts = if layered > between { pass.rows().div_ceil(between).min(cuts) } else { 1 };
+            if parts > 1 {
+                let readers = indices.iter().map(|&i| (active[i].q.id, stop[i])).collect();
+                self.cut = Some(CutPass { prompts, readers, parts, done: 0, took: t.elapsed() });
+                self.read_on(sh, active)?;
+            } else {
+                self.bound.emit_prefill_pass(pass, self.backend.as_mut())?;
+                self.backend.sync()?;
+                sh.stat(|s| s.prefill_passes += 1);
+                for (&i, segment) in indices.iter().zip(pass.segments()) {
+                    self.commit_segment(sh, &mut active[i], segment, stop[i], (t, Duration::ZERO))?;
+                }
             }
         }
         // Last, and from the back: until here the others are found by their places.
+        let read = !indices.is_empty();
         let ended = !starving.is_empty();
         starving.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
         for (i, e) in starving {
             let a = active.remove(i);
             self.starve(sh, a, &e);
         }
-        Ok(!prompts.is_empty() || ended)
+        Ok(read || ended)
+    }
+
+    /// The next part of the pass that is cut, or all that is left of it if nothing decodes any more. Behind the
+    /// last one its rows are the slots'.
+    fn read_on(&mut self, sh: &Shared, active: &mut [Active]) -> Result<(), EngineError> {
+        let Some(mut cut) = self.cut.take() else { return Ok(()) };
+        let t = Instant::now();
+        let place = |id| active.iter().position(|a| a.q.id == id).expect("a request stays until its pass has ended");
+        let indices: SmallVec<[usize; 16]> = cut.readers.iter().map(|r| place(r.0)).collect();
+        let pass = PrefillPass::new(&cut.prompts)?;
+        // The step before had its own slot records there.
+        self.place(indices.iter().map(|&i| &active[i]), false)?;
+        let streams = active.iter().any(|a| a.phase == Phase::Decode);
+        let end = if streams { cut.done + 1 } else { cut.parts };
+        self.bound.emit_prefill_parts(pass, PassParts { first: cut.done, end, of: cut.parts }, self.backend.as_mut())?;
+        self.backend.sync()?;
+        if end < cut.parts {
+            // The streams waited for these prompts. The rows are counted with the last part.
+            for &i in &indices {
+                let a = &active[i];
+                sh.tel.span(SpanKind::PrefillChunk, a.mode(self.lossy), a.q.id.0, a.slot, t, t.elapsed(), [a.read, 0, a.tr.chunks.len() as u64, 0]);
+            }
+            cut.done = end;
+            cut.took += t.elapsed();
+            self.cut = Some(cut);
+            return Ok(());
+        }
+        sh.stat(|s| s.prefill_passes += 1);
+        for ((&i, segment), reader) in indices.iter().zip(pass.segments()).zip(&cut.readers) {
+            self.commit_segment(sh, &mut active[i], segment, reader.1, (t, cut.took))?;
+        }
+        Ok(())
     }
 
     /// Up to where the prompt of `a` can be read now: to its last token, if no picture is in the way.
@@ -481,7 +550,15 @@ impl Runner {
         Ok(())
     }
 
-    fn commit_segment(&mut self, sh: &Shared, a: &mut Active, segment: PrefillSegment, stop: Option<Position>, t: Instant) -> Result<(), EngineError> {
+    /// `t` is when the pass began, or its last part; the parts before that took `before`.
+    fn commit_segment(
+        &mut self,
+        sh: &Shared,
+        a: &mut Active,
+        segment: PrefillSegment,
+        stop: Option<Position>,
+        (t, before): (Instant, Duration),
+    ) -> Result<(), EngineError> {
         let PrefillRows { start, len, checkpoints, ring_out, .. } = segment.prompt;
         let end = start as usize + len as usize;
         let last = a.q.req.prompt.len() as Position - 1;
@@ -497,7 +574,7 @@ impl Runner {
         a.base = ring_out;
         a.read = end as Position;
         let dur = t.elapsed();
-        let us = dur.as_micros() as u64;
+        let us = (before + dur).as_micros() as u64;
         a.tr.chunks.push(ChunkRecord { start, rows: len, dur_us: us });
         if sh.tel.enabled() {
             sh.tel.prefill_chunk.observe(us);

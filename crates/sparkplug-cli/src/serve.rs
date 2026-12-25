@@ -201,6 +201,7 @@ pub fn pool_args(a: &ServeArgs) -> PoolArgs {
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
         interleaved_prefill_rows: a.interleaved_prefill_rows,
+        layered_prefill_rows: a.layered_prefill_rows,
         k_policy: KPolicyArg::Auto,
         profile: false,
         verify_payload: a.verify_payload,

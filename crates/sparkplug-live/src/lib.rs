@@ -33,7 +33,7 @@ mod watch;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -129,6 +129,7 @@ struct Shared {
     frames: latest::Sender<Arc<str>>,
     events: broadcast::Sender<Event>,
     viewers: Arc<AtomicUsize>,
+    given_up: Arc<AtomicBool>,
     alarm: Mutex<Alarm>,
     woken: Condvar,
 }
@@ -185,8 +186,10 @@ fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn state(h: Health) -> EngineState {
+/// `given_up`: [`Live::give_up`].
+fn state(h: Health, given_up: &AtomicBool) -> EngineState {
     match h {
+        _ if given_up.load(SeqCst) => EngineState::Failed,
         Health::Starting => EngineState::Starting,
         Health::Ready => EngineState::Ready,
         Health::Busy => EngineState::Busy,
@@ -206,6 +209,7 @@ impl Shared {
             frames: latest::Sender::new("".into()),
             events: broadcast::Sender::new(256),
             viewers: Arc::default(),
+            given_up: Arc::default(),
             alarm: Mutex::default(),
             woken: Condvar::new(),
             engine,
@@ -254,6 +258,7 @@ impl Live {
             pauses: Pauses::default(),
             shares: Shares::default(),
             looks_beside: true,
+            given_up: shared.given_up.clone(),
             at: None,
         };
         let theirs = shared.clone();
@@ -274,6 +279,13 @@ impl Live {
         let viewer = Viewer { frames: self.shared.frames.subscribe(), events: self.shared.events.subscribe(), guard };
         self.shared.wake(|a| a.look = true);
         viewer
+    }
+
+    /// The server has failed, whatever the engine says of itself: one that gives wrong answers, or stands still, does not know.
+    /// Every frame from here on says so, the next one now, and viewers hear that it is over.
+    pub fn give_up(&self) {
+        self.shared.given_up.store(true, SeqCst);
+        self.look_now();
     }
 
     /// Has the thread make its next frame now. After the engine has ended, viewers hear so with it, and not up to a quarter of a second later.
@@ -351,7 +363,7 @@ impl Live {
     pub fn not_ready(&self) -> Vec<String> {
         let sampler = self.shared.sampler();
         let bad = [Kind::EngineStuck, Kind::HeadScreenWrong, Kind::WeightsDamaged].into_iter().filter(|k| sampler.is_open(*k));
-        let state = match state(self.shared.engine.health()) {
+        let state = match state(self.shared.engine.health(), &self.shared.given_up) {
             EngineState::Ready | EngineState::Busy => None,
             other => Some(other),
         };
@@ -426,7 +438,7 @@ impl Shared {
             if pace != Pace::Asleep && catch_unwind(AssertUnwindSafe(|| tick(watched))).is_err() {
                 lock(&self.series.text).clear();
                 if watched {
-                    self.goodbye(state(self.engine.health()));
+                    self.goodbye(state(self.engine.health(), &self.given_up));
                 }
             }
             let sleep = until_next(if watched { cfg.frame_every } else { cfg.idle_every }, unix_ms());
@@ -490,6 +502,8 @@ struct Probe {
     shares: Shares,
     /// Whether it still matters what other programs compute on the GPU.
     looks_beside: bool,
+    /// [`Live::give_up`].
+    given_up: Arc<AtomicBool>,
     /// The second of the last tick.
     at: Option<u64>,
 }
@@ -498,7 +512,7 @@ impl Probe {
     /// Fills `input` and returns the time.
     fn gather(&mut self, input: &mut Input, watched: bool, verdicts: &watch::Verdicts) -> u64 {
         let telemetry = self.engine.telemetry();
-        (input.unix_ms, input.state) = (unix_ms(), state(self.engine.health()));
+        (input.unix_ms, input.state) = (unix_ms(), state(self.engine.health(), &self.given_up));
         self.spans.clear();
         input.lost = telemetry.ring.read_from(&mut self.cursor, &mut self.spans);
         let now = telemetry.now_us();

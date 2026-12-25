@@ -244,6 +244,11 @@ All notable changes to this project are documented in this file. The format is b
 - `--mtp-reuse-selection`, off by default: the drafter's passes after the first attend to what the first pass selected
   and to the drafts since, instead of scoring the whole context again. The drafts may differ, the emitted tokens do not
   ([docs/P1_P2_P3_PREP.md](docs/P1_P2_P3_PREP.md) §4).
+- `--layered-prefill-rows N`, off by default: a pass over long prompts beside running streams may have N rows in place of
+  the 1,024 of `--interleaved-prefill-rows`, cut between the layers of the model into parts of about the same length as
+  before. The streams have a step after each part, so they pause no longer at a time, and the prompts are read in less
+  time altogether, because each layer's weights are read once for all of these rows. The answers do not change
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7.3).
 - `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
   reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
   answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
@@ -733,6 +738,9 @@ All notable changes to this project are documented in this file. The format is b
   read, the driver waited for memory that the file's pages held, the kernel took pages of the file just before they were
   copied, and the thread that copies also unlocked pages. `doctor` no longer calls small pages slow where the weights are copied into
   device memory.
+- The dashboard says that the server has failed when it was a self-check, or an engine that stands still, that ended
+  it. Its viewers only lost the connection, because the engine itself still said it was ready. A failure also stays on
+  the page while the server cannot be reached, and goes when a new one answers.
 
 ## [0.1.0] - 2026-12-22
 
