@@ -1205,6 +1205,13 @@ fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
     };
     let asks = (first..first + more).map(|i| next(i, &mut r)).collect();
     settled.extend(settle(asks, &mut r));
+    if case % 2 == 1 {
+        // A hint keeps every conversation, and a request that continues one leaves it in its slot.
+        for (i, (a, _)) in settled.iter_mut().enumerate() {
+            a.request.retention.ttl = Some(Duration::from_secs(300));
+            a.request.fork_parent = i >= first;
+        }
+    }
     let (asks, alone) = settled.into_iter().unzip();
     (s, asks, alone)
 }

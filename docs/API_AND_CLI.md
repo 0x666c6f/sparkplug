@@ -142,6 +142,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
+| `--fork-sub-agents` | off | a sub-agent of `/v1/messages` that begins with a whole conversation kept by a cache hint takes another idle slot, and leaves that conversation where it is (§6.14) |
 | `--cache-retention-max SECS` | `3600` | the longest a request can have its state kept in preference to that of others after it has ended (§6.1, `prompt_cache_retention`); 0 ignores what requests say about it |
 | `--queue-capacity N` | `8` | requests that may wait beside the active ones, N ≥ 1. A request gets 429 only when there is one for every slot and N more wait ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3) |
 | `--queue-timeout SECS` | `0` | how long a request may wait there before it gets 503 `queue_timeout`; 0 is as long as its client waits |
@@ -1569,6 +1570,12 @@ sub-agents have it. What follows from that:
 
 - The main conversation keeps its slot while its sub-agents run, as long as its next request comes within the `ttl` and
   there is another idle slot to take. The default is five minutes; for longer waits set `ENABLE_PROMPT_CACHING_1H=1` for Claude Code.
+- That is so for a sub-agent with a prompt of its own. One that begins with the whole main conversation goes on in that
+  conversation's slot: the hint ends there, and so do the checkpoints behind the point where the two part. With
+  `--fork-sub-agents` it takes another idle slot instead, as long as the hint holds, if the checkpoint and the pages (`--kv-pool`)
+  it needs there are free or belong to conversations that are given up before the main one. With `--on-demand-kv` the memory
+  has to be free. Use it with `--kv-pool`: without, the conversation that waits holds a slot that its sub-agents would have
+  had, and they may read more again than it saves.
 - Its sub-agents are not protected, neither from one another nor from other clients.
 - Requests of Claude Code that are not a sub-agent's and are marked count as the main conversation's.
 - A proxy in between has to pass the header on. Without it, and with other clients that mark sub-agents and main

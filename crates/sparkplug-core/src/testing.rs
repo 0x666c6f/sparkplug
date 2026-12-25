@@ -851,7 +851,18 @@ impl<P: StatePool> StatePool for SharedPool<P> {
         self.inner.lock().unwrap().picture(id, digest)
     }
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-        self.inner.lock().unwrap().acquire_for(prompt, policy, drafts, sink)
+        self.acquire_with(prompt, policy, drafts, false, sink)
+    }
+
+    fn acquire_with(
+        &mut self,
+        prompt: &[TokenId],
+        policy: CachePolicy,
+        drafts: bool,
+        fork_parent: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<SlotLease, StateError> {
+        self.inner.lock().unwrap().acquire_with(prompt, policy, drafts, fork_parent, sink)
     }
     fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
         self.inner.lock().unwrap().beyond_slots(prompt, at, drafts)
@@ -986,7 +997,18 @@ impl StatePool for PageTabledPool {
         self.inner.picture(id, digest)
     }
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-        self.inner.acquire_for(prompt, policy, drafts, sink)
+        self.acquire_with(prompt, policy, drafts, false, sink)
+    }
+
+    fn acquire_with(
+        &mut self,
+        prompt: &[TokenId],
+        policy: CachePolicy,
+        drafts: bool,
+        fork_parent: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<SlotLease, StateError> {
+        self.inner.acquire_with(prompt, policy, drafts, fork_parent, sink)
     }
     fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
         self.inner.beyond_slots(prompt, at, drafts)

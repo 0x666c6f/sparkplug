@@ -1776,3 +1776,24 @@ async fn the_other_endpoints_are_as_they_were() {
     assert_eq!(status, StatusCode::OK);
     assert!(serde_json::from_str::<Value>(&text).unwrap()["paths"].get(CHAT).is_some());
 }
+
+#[tokio::test]
+async fn a_full_history_sub_agent_only_requests_a_fork_when_enabled() {
+    for enabled in [false, true] {
+        let rig = scripted(ServerConfig { fork_sub_agents: enabled, ..server_config() });
+        let mut messages = user(&"Check the changes in this file. ".repeat(20));
+        let body = |messages: &Value| message(json!({"messages":messages, "cache_control":{"type":"ephemeral"}, "metadata":{"user_id":"session"}}));
+        let (status, _, text) = call(&rig.app, sent(PATH, &[VERSION], &body(&messages))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let parent = rig.source.last();
+        assert!(!parent.fork_parent && parent.retention.asks());
+        messages.as_array_mut().unwrap().extend([json!({"role":"assistant","content":"I will check."}), json!({"role":"user","content":"Review the tests."})]);
+        let (status, _, text) = call(&rig.app, sent(PATH, &[VERSION, SUB_AGENT], &body(&messages))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let child = rig.source.last();
+        assert!(child.prompt.starts_with(&parent.prompt));
+        assert_eq!(child.fork_parent, enabled);
+        assert_eq!(child.retention.key, parent.retention.key);
+        assert!(!child.retention.asks());
+    }
+}

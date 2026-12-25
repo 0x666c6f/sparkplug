@@ -369,9 +369,20 @@ impl StatePool for Watched {
     }
 
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        self.acquire_with(prompt, policy, drafts, false, sink)
+    }
+
+    fn acquire_with(
+        &mut self,
+        prompt: &[TokenId],
+        policy: CachePolicy,
+        drafts: bool,
+        fork_parent: bool,
+        sink: &mut dyn Backend,
+    ) -> Result<SlotLease, StateError> {
         let number = self.book.lock().unwrap().requests.len();
         self.at(Moment::Admits(number));
-        let lease = self.pool.acquire_for(prompt, policy, drafts, sink)?;
+        let lease = self.pool.acquire_with(prompt, policy, drafts, fork_parent, sink)?;
         let seen = Seen { slot: lease.slot, restored: lease.restored_to, view: self.pool.slot_view(&lease), ..Default::default() };
         let mut book = self.book.lock().unwrap();
         book.requests.push(seen);

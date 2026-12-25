@@ -271,6 +271,8 @@ All notable changes to this project are documented in this file. The format is b
   meet a later choice before an earlier one ([SDK](docs/SDK.md)).
 - [Coding agents](docs/CODING_AGENTS.md) shows a Pi provider for `/v1/responses` whose thinking levels map to efforts
   that the default server accepts.
+- `serve --fork-sub-agents`, off by default: a sub-agent of `/v1/messages` that begins with the whole conversation of its parent
+  takes another idle slot, as long as a cache hint keeps the parent's. The parent's next request finds its state where it left it.
 
 ### Changed
 

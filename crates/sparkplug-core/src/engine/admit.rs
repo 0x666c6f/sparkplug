@@ -314,13 +314,13 @@ impl Runner {
             let longest = self.offer(a).longest();
             let mut less = prompt.clone();
             less[shown] = TokenId::MAX;
-            let lease = self.pool.acquire_for(&less, a.q.req.cache, a.speculates, self.backend.as_mut());
+            let lease = self.pool.acquire_with(&less, a.q.req.cache, a.speculates, a.q.req.fork_parent, self.backend.as_mut());
             lease.map(|mut lease| {
                 lease.known.iter_mut().for_each(|k| k.at_least(longest));
                 lease
             })
         } else {
-            self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())
+            self.pool.acquire_with(prompt, a.q.req.cache, a.speculates, a.q.req.fork_parent, self.backend.as_mut())
         };
         let lease = match lease {
             Err(StateError::NoPages { .. }) if others_run => {

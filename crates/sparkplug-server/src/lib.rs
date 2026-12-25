@@ -157,6 +157,8 @@ pub struct ServerConfig {
     pub instruction_updates: bool,
     /// `--strict-requests`: unknown request fields are errors.
     pub strict_requests: bool,
+    /// `--fork-sub-agents`: a Messages sub-agent leaves a conversation that a hint keeps in its slot, and takes another.
+    pub fork_sub_agents: bool,
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling. Zero: none.
     pub keep_alive: Duration,
     /// `--client-timeout`: a client that takes nothing for this long while there is something for
@@ -204,6 +206,7 @@ impl Default for ServerConfig {
             stream_granularity: StreamGranularity::Step,
             instruction_updates: false,
             strict_requests: false,
+            fork_sub_agents: false,
             keep_alive: Duration::from_secs(15),
             client_timeout: Some(Duration::from_secs(30)),
             queue_timeout: None,
