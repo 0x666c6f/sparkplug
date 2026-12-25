@@ -1,5 +1,6 @@
 //! Memory figures from `/proc`: of the machine (GB10: one physical pool shared by CPU and GPU), and
-//! of this process. Read at scrape time and at admission, never on the engine thread.
+//! of this process. Read at scrape time and at admission, and on the engine thread only around the
+//! capture of a step graph.
 
 /// Calls `take` with every `Key:   value` line of a file under `/proc`, the value in bytes.
 fn for_each(text: &str, mut take: impl FnMut(&str, u64)) {

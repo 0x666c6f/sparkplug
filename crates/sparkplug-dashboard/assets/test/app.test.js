@@ -705,6 +705,8 @@ test('who took the memory that is short', () => {
   assert.match(app.tookMost(m(-2e9, 4e8, 7e9))[0], /written to the disk/);
   assert.match(app.tookMost(m(null, null, 7e9))[0], /written to the disk/, 'what cannot be known here is left out');
   assert.equal(app.tookMost({ ...m(-1, null, 0), rows: [] }), null);
+  const graphs = m(9e8, 4e8, 1e6);
+  assert.deepEqual(app.tookMost({ ...graphs, rows: [...graphs.rows, { id: 'step_graphs', used_bytes: 1e9 }] }), ['captured step graphs', 1e9]);
 });
 
 test('the work of the head', () => {

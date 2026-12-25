@@ -253,6 +253,7 @@ impl Live {
             spans: Vec::with_capacity(1024),
             pauses: Pauses::default(),
             shares: Shares::default(),
+            looks_beside: true,
             at: None,
         };
         let theirs = shared.clone();
@@ -443,6 +444,7 @@ impl Shared {
         let now = probe.gather(input, watched, &self.verdicts);
         let mut sampler = self.sampler();
         sampler.tick(now, input, &|id| probe.ending(id));
+        probe.looks_beside = sampler.looks_beside();
         if input.second {
             text.clear();
             sampler.export(text);
@@ -486,6 +488,8 @@ struct Probe {
     /// The streams at their last tokens.
     pauses: Pauses,
     shares: Shares,
+    /// Whether it still matters what other programs compute on the GPU.
+    looks_beside: bool,
     /// The second of the last tick.
     at: Option<u64>,
 }
@@ -534,7 +538,7 @@ impl Probe {
                 ],
                 machine: self.host.machine().unwrap_or_default(),
                 process: self.host.process().unwrap_or_default(),
-                sensors: self.sensor.as_mut().map(Sensor::read),
+                sensors: self.sensor.as_mut().map(|s| s.read(self.looks_beside)),
                 verdicts: of_streams,
             };
         }

@@ -55,6 +55,7 @@ void p1_emu_rounding(int mode) { p1::emu_rounding = mode; }
 SpkStatus p1_emu_prefill(SpkRt* rt, const SpkExpertArgs* a, const SpkP1Scratch* s) {
   /* The padding kernel's shared array first; the GEMM's region is set by the launch that needs it. */
   emu::shared_region(sm, kRegion);
+  emu::weights(a->experts.dev, a->experts.bytes);
   return spk_p1_mxfp4_prefill(rt, a, s);
 }
 

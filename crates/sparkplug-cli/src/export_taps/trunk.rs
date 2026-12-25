@@ -221,6 +221,9 @@ impl Backend for TapBackend {
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         self.inner.demand_memory_stats()
     }
+    fn graph_host_bytes(&self) -> u64 {
+        self.inner.graph_host_bytes()
+    }
     fn free(&mut self, buf: Buf) {
         self.inner.free(buf)
     }

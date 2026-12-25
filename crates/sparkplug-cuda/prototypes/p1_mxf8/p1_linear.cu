@@ -288,7 +288,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_mxf8_gemm(GemmP p) {
   wt.open(p.w + (uint64_t)(live ? tile : 0u) * p.stride, lane, G, live);
   /* Both are read after the first barrier below. A row past the last has the unit for a scale. */
   if (FMT == W_I4 && tid < p8::kInt4Tables) ((uint32_t*)lut)[tid] = p8::int4_table(tid);
-  if (tid < X::Tail) tail[tid] = tid < rows ? __ldg(p.q + (uint64_t)(m0 + tid) * qs + p.k) : (uint8_t)p8::kUnit;
+  if (tid < X::Tail) tail[tid] = tid < rows ? p.q[(uint64_t)(m0 + tid) * qs + p.k] : (uint8_t)p8::kUnit;
 
   float tot[NB][4];
 #pragma unroll

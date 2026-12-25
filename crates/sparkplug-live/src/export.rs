@@ -66,7 +66,7 @@ pub(crate) fn render(out: &mut String, m: &Memory, sensors: Option<&Sensors>, p:
         series(out, "sparkplug_gpu_clock_hertz", GAUGE, "Clocks of the GPU.", clocks);
         let reasons = reasons.iter().map(|r| (format!("{{reason=\"{r}\"}}"), g.throttle.as_ref().map(|now| now.iter().any(|n| n == r) as u8)));
         series(out, "sparkplug_gpu_throttled", GAUGE, "1 while the GPU holds its clock down for this reason.", reasons);
-        series(out, "sparkplug_gpu_other_processes", GAUGE, "Other programs that compute on the GPU.", one(g.other_processes));
+        series(out, "sparkplug_gpu_other_processes", GAUGE, "Other programs that can compute on the GPU, idle or not.", one(g.other_processes));
     }
 
     // No process has no memory: `/proc` could not be read.
@@ -115,7 +115,7 @@ mod tests {
         let mut s = sensor(&fake);
         let p = Process { resident: 7, threads: 3, cpu_s: 1.25, open_fds: Some(11), ..Default::default() };
         let mut out = weights(&crate::model::tests::weights());
-        render(&mut out, &memory(), Some(&s.read()), &p, &Rules::default());
+        render(&mut out, &memory(), Some(&s.read(false)), &p, &Rules::default());
         let mut page = Page::default();
         page.read(&out);
         assert_eq!(page.len(), out.lines().filter(|l| !l.starts_with('#')).count());

@@ -467,6 +467,9 @@ impl Sampler {
             machine: Some(self.sensed.machine),
             leak: self.ledger.leak(),
             gpu: self.sensed.sensors.as_ref().map(|s| &s.gpu),
+            beside: self.sensed.sensors.as_ref().and_then(|s| s.beside),
+            programs: self.sensed.sensors.as_ref().map_or(&[], |s| &s.programs),
+            works: running > 0 || !self.steps.paces().is_empty(),
             // The memory of the machine says nothing about a GPU that has its own.
             tight_start: self.ledger.tight_start(self.sensed.machine.total, &self.page).filter(|_| vram.is_none()),
             totals,
@@ -615,6 +618,11 @@ impl Sampler {
     /// Samples of `/metrics` that have changed since the last call.
     pub fn changed(&mut self) -> BTreeMap<&str, f64> {
         self.page.changed()
+    }
+
+    /// Whether the next look at the GPU should say what other programs compute.
+    pub fn looks_beside(&self) -> bool {
+        self.rules.looks_beside()
     }
 
     /// Warnings that opened, ended or got worse, and requests that ended, since the last call.

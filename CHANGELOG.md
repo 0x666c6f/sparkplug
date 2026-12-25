@@ -234,6 +234,10 @@ All notable changes to this project are documented in this file. The format is b
   acceptance rate of every draft position, the acceptance length and the decode rate, and `compare_outputs.py` says whether
   two runs gave the same answers. The dataset is downloaded at a pinned revision when a run needs it; none of it is in the
   repository ([tools/speed_bench/README.md](tools/speed_bench/README.md)).
+- `/metrics` says how many step programs the engine keeps as CUDA graphs (`step_graphs`) and what they take of the host's
+  memory (`step_graph_host_bytes`): an estimate, by what the process grew while each was captured. The dashboard shows
+  both with the memory, and their growth no longer counts as a leak there. There are at most as many graphs as shapes of
+  a step ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3).
 - `tools/agent_replay.py` asks for `/metrics` every 15 s while a leg runs (`--scrape`), keeps the page before and the one after
   it, and its table says why the server read tokens again and why streams paused, where the server counts that. Asked only at the
   end of a leg, a server knew the pauses of the last minute alone.
@@ -674,6 +678,13 @@ All notable changes to this project are documented in this file. The format is b
   two engines in one process, one could lower it just before the other's launch, which was then refused. A server has one.
 - The workspace builds with all its tests on Rust 1.85 again, the oldest that `Cargo.toml` promises. Four test programs, of
   `sparkplug-server`, `sparkplug-format` and `sparkplug-cuda`, only compiled with a newer one. CI checks it now.
+- The live page of a DGX Spark with a remote desktop said for as long as the server ran that it had "started while other
+  programs used the GPU". A program that holds a little memory and computes nothing is no load, and no longer counts. The
+  warning (`started_under_pressure`) now goes by the share of the GPU that the driver reports for each process: it opens
+  when others have had more than 13 % of it, names the process with the most, and ends once steps have been timed without
+  them. From then on `step_slow` tells what another program costs. While the server computes, the driver counts too little
+  for others, so that they have stopped shows only when they end, or when the server has no work for half a minute. Where
+  the driver does not report shares, a note says so until the first steps have been timed.
 - Conversations that are kept with `prompt_cache_retention`, `x_cache_ttl_s` or `cache_control` no longer slow down the
   agents that run beside them. They held on to every GDP checkpoint of their prompts, which filled `--checkpoint-budget`,
   so agents at work lost those they go on from and had their prompts read again. Now a hint keeps the checkpoints that

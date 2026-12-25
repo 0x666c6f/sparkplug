@@ -170,7 +170,9 @@ speculative or lossy ones.
   server's own memory (committed, anonymous, file, swap), read when the page is asked for;
   `sparkplug_memory_plan_bytes{part}` is what it said at the start that it would take. Gate G-S1 compares the
   two. On a GPU the plan is taken in one piece at the start, so growth means a leak, in the process or, on the
-  device, in the machine's available memory. With `--on-demand-kv` the KV rows and indexer keys of the slots are
+  device, in the machine's available memory. The captured step graphs are no leak: they come as new shapes of a step
+  run, `sparkplug_step_graphs` counts them, and `sparkplug_step_graph_host_bytes` is an estimate of the process's memory
+  that they take. With `--on-demand-kv` the KV rows and indexer keys of the slots are
   the exception: `sparkplug_memory_plan_on_demand_bytes` is the part of the plan that the start only reserves,
   `sparkplug_kv_on_demand_reserved_bytes` and `sparkplug_kv_on_demand_mapped_bytes` are the address space the
   device holds for it and the memory mapped behind it now, and `sparkplug_kv_out_of_memory_total` counts the

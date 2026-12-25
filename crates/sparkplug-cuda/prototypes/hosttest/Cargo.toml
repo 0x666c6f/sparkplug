@@ -1,5 +1,6 @@
 # CPU tests of the prototypes beside this directory. They run the prototypes' own kernel source under
-# emu/cuda_emu.h: no GPU, no CUDA runtime. Not a member of the workspace; ../check.sh runs them.
+# emu/cuda_emu.h: no GPU, nothing of the CUDA toolkit. Not a member of the workspace; ../check.sh runs them,
+# and so does the stage `kernels` of tools/ci/ci.sh. `cargo update --workspace` after sparkplug-core got a dependency.
 [package]
 name = "sparkplug-prototype-tests"
 version = "0.0.0"

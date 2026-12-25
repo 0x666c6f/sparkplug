@@ -14,7 +14,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
 | `msrv` | `cargo check` of the workspace and its tests on [the oldest Rust that is promised](#the-oldest-rust), with the default features and with all of them |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
-| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc, which it looks for where `build.rs` does: `NVCC`, then `CUDA_HOME` or `CUDA_PATH`, then `/usr/local/cuda`. Without nvcc it says what it leaves out. Then [the expert kernels on the CPU](#kernels-on-the-cpu), for which it needs g++ and rustc |
+| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc, which it looks for where `build.rs` does: `NVCC`, then `CUDA_HOME` or `CUDA_PATH`, then `/usr/local/cuda`. Without nvcc it says what it leaves out. Then [kernels on the CPU](#kernels-on-the-cpu), for which it needs g++ and Rust, and nothing of CUDA |
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
 | `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models |
 | `tools` | [what Python alone can test in seconds](#the-tools-stage): the files in `deploy/` and the fixtures of the tokenizer, the Kernel Lab, the prototypes of P4 and P5, `step_sim`, the SPEED-Bench runner, the eval harness, the drafter trainer's suites without NumPy or PyTorch, the scripts in `tools/`, `ci.sh` itself; and every row of the [ledger](../prod_bench/ledger.py) |
@@ -64,11 +64,30 @@ installed with `python3 -m unittest discover -s tools/eagle3_hass_train`.
 
 ## Kernels on the CPU
 
-`tools/p4_p5_proto/proto.py test --quick` is the last part of `kernels`: it transpiles the expert kernels of the crate and
+Two parts of `kernels` do that. `tools/p4_p5_proto/proto.py test --quick` transpiles the expert kernels of the crate and
 the prototypes of P4 and P5, compiles several builds of them with g++, and runs them in an emulator, bit for bit against
 each other ([P4_P5_SPECS.md](../../docs/P4_P5_SPECS.md)). `CARGO_BUILD_JOBS` processes run at a time. Without `--quick` the
 same tests are larger: run that by hand after a change to a kernel that the prototypes translate, and `proto.py mutants`
 after a change to the tests. `test_proto.py`, in `tools`, tests the script itself.
+
+The other part is [prototypes/hosttest](../../crates/sparkplug-cuda/prototypes/hosttest), a cargo workspace of its own that
+compiles kernel files with g++ as they are, under a second emulator. From nothing it took 64 s with one job on a DGX Spark
+where other builds ran, 7 s of it the tests `[MEASURED-CPU]`. It covers:
+
+- **`k_linear_decode`** of the crate's `k03_linear.cu` over an MXFP8 matrix: its sums against the reference backend's, what
+  each epilogue makes of them, and the bits of the prototype `k03_small_m`. INT4 matrices, the prefill of the same file and
+  the other kernels of K03 and K04 are not covered.
+- **The prototype `p1_mxf4`**, MXFP4 experts on the FP4 tensor core: every operand against the reference's decode, whole
+  windows within the bound of the device tests, and each row with the bits it has alone. `p1_mxf8` has no test there.
+- **The emulated FP32 and FP16 instructions**, bit for bit: one rounding of a fused multiply-add on ties, subnormals and
+  overflow, also on a machine that has no such instruction.
+- **Loads**: `__ldg` of anything but the call's weights stops the process, since another kernel may have written it
+  ([common.cuh](../../crates/sparkplug-cuda/kernels/common.cuh), "launch plumbing"). So does PTX that the emulator lacks.
+
+A kernel header that begins to use an intrinsic the emulator lacks fails to build here. The emulator then gets it, in
+`emu/arith.h` with a test if it computes something. That workspace has a `Cargo.lock` of its own, which a new dependency of
+`sparkplug-core` makes out of date: `cargo update --workspace --manifest-path
+crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml` mends it.
 
 ## Skipping is a failure
 
