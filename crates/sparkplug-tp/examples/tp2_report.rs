@@ -23,9 +23,44 @@ use std::time::Duration;
 const MB: f64 = 1e6;
 const SHAPES: [StepShape; 3] = [StepShape::C1_K2, StepShape::C1_K0, StepShape::C8_K0];
 
+/// Only calculate the size of the registered window. There is no adapter discovery.
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+fn budgets() {
+    use sparkplug_tp::rankview::{NanoBudget, NanoRecipe};
+    use sparkplug_tp::verbs::window::Layout;
+
+    println!("# Nano decode budgets per rank [MEASURED-CPU]\n");
+    println!("Mapped bytes for w25-int4-mxfp8 = {}, mxfp4 = {}.\n", NanoRecipe::W25.mapped_bytes(), NanoRecipe::Mxfp4.mapped_bytes());
+    println!("AsRun, 16 slots, up to 16 entries and 32 rows, two rails, sealed banks and mirror channels.");
+    println!("Excludes scratch, prefill, KV, checkpoints and allocator rounding. The tiny decoder stops at K = 2.\n");
+    println!("| Drafts | K ceiling | Ring entries | Points | Registered bytes or protocol error |");
+    println!("|---|---:|---:|---:|---|");
+    for k in 0..=7 {
+        for (source, mtp, host) in [("MTP", k, 0), ("Host", 0, k)] {
+            let b = NanoBudget::new(16, mtp, host).unwrap();
+            let window = match b.mailboxes() {
+                Ok(channels) => Layout::new(&channels, 2).unwrap().bytes().to_string(),
+                Err(error) => error.to_string(),
+            };
+            println!("| {source} | {k} | {} | {} | {window} |", b.ring_entries, b.capacities().len());
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if args.len() == 1 && args[0] == "--budget" {
+            return budgets();
+        }
+        eprintln!("usage: tp2_report [--budget] (the registered layout requires Linux and --features rdma)");
+        std::process::exit(2);
+    }
     let plan = Plan::nemochonk_nano();
     println!("# TP = 2 report: NemoChonk-Nano-95B-A7B at 2 ranks\n");
+    println!("Historical w25-int4-mxfp8 tables. Section 3 assumes two drafts and the original unsealed exchanges.");
+    println!("For both recipes and the AsRun layout, use --features rdma --example tp2_report -- --budget.\n");
     println!("plan digest {:016x}; MoE split {:?}\n", plan.digest(), plan.moe);
     tensors(&plan);
     ledger(&plan);

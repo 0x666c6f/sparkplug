@@ -773,6 +773,9 @@ All notable changes to this project are documented in this file. The format is b
   that is `/v1` is taken off.
 - `/v1/completions` with `echo`, `logprobs` and `ignore_eos` answers a prompt of a single token. It was refused with
   400, and as a later prompt of a request it ended the answers to the others with 500.
+- `sparkplug-tp` labels the historical 2.25-bit study and reports the mapped file and registered window for
+  both Nano recipes with `tp2_report --budget`. It flags windows beyond the wire limit. The tiny CPU decoder
+  returns an error when asked for more drafts than it supports.
 
 ## [0.1.0] - 2026-12-22
 
