@@ -1864,7 +1864,7 @@
               "string",
               "null"
             ],
-            "description": "Names the requests that belong together, such as the turns of one conversation. It bounds what one key can keep; what a prompt finds in the cache is a matter of its tokens."
+            "description": "Names the requests that belong together, such as the turns of one conversation. It bounds what one key can keep. The prompt's tokens determine what it finds in the cache. The optional replica proxy can use this key for affinity. Its X-Sparkplug-Session header takes precedence and has no effect on a direct server."
           },
           "prompt_cache_retention": {
             "type": [
