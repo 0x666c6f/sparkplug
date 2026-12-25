@@ -736,6 +736,9 @@ All notable changes to this project are documented in this file. The format is b
 - The dashboard says that the server has failed when it was a self-check, or an engine that stands still, that ended
   it. Its viewers only lost the connection, because the engine itself still said it was ready. A failure also stays on
   the page while the server cannot be reached, and goes when a new one answers.
+- `--otlp-endpoint` reads the number of refused spans from `partialSuccess` in the collector's answer. It took the
+  first `rejectedSpans` anywhere in it, also one in a message or in another object, so `trace_export_spans_total`
+  could be wrong.
 
 ## [0.1.0] - 2026-12-22
 

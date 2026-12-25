@@ -203,10 +203,6 @@ fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     fields.find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
-fn find(b: &[u8], what: &[u8]) -> Option<usize> {
-    b.windows(what.len()).position(|w| w == what)
-}
-
 impl Reply {
     /// Takes in the next bytes of it.
     fn take(&mut self, mut bytes: &[u8]) {
@@ -319,8 +315,8 @@ impl Reply {
         }
         match self.status {
             200..=299 => {
-                let rejected = rejected_spans(&self.body);
-                Answer::Taken { rejected, note: (rejected > 0 || has_message(&self.body)).then_some(text) }
+                let (rejected, warning) = partial_success(&self.body);
+                Answer::Taken { rejected, note: (rejected > 0 || warning).then_some(text) }
             }
             408 | 429 | 502 | 503 | 504 => Answer::Later { why, after: self.retry_after() },
             status => Answer::Refused { status, why },
@@ -373,24 +369,32 @@ fn unix_time(date: &str) -> Option<u64> {
     Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
-/// What follows `"key":` in a JSON text.
-fn value_of<'a>(json: &'a [u8], key: &str) -> Option<&'a [u8]> {
-    let key = format!("\"{key}\"");
-    let after = &json[find(json, key.as_bytes())? + key.len()..];
-    after.iter().position(|c| !b" \t\r\n:".contains(c)).map(|i| &after[i..])
-}
-
-/// `partialSuccess.rejectedSpans` of an answer, 0 if it has none. JSON of 64-bit integers is a
-/// string or a number.
-fn rejected_spans(body: &[u8]) -> u64 {
-    let digits = value_of(body, "rejectedSpans").unwrap_or_default().iter().skip_while(|c| **c == b'"').take_while(|c| c.is_ascii_digit());
-    digits.fold(0u64, |n, d| n.saturating_mul(10).saturating_add((d - b'0') as u64))
-}
-
-/// Whether there is a `partialSuccess.errorMessage`. A collector may send one with a warning although
-/// it took every span.
-fn has_message(body: &[u8]) -> bool {
-    value_of(body, "errorMessage").is_some_and(|v| v.starts_with(b"\"") && !v.starts_with(b"\"\""))
+/// Only the collector's partial success can reject spans or carry a warning. Skip unknown fields,
+/// including extensions with names like those in this object.
+fn partial_success(body: &[u8]) -> (u64, bool) {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(rename = "partialSuccess")]
+        partial: Option<Partial>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Partial {
+        rejected_spans: Option<Box<serde_json::value::RawValue>>,
+        error_message: Option<String>,
+    }
+    let Ok(Response { partial: Some(partial) }) = serde_json::from_slice(body) else { return (0, false) };
+    // OTLP accepts a string or a number. Read the digits even when the count overflows.
+    let raw = partial.rejected_spans.as_ref().map_or("", |n| n.get());
+    let decoded;
+    let digits = if raw.starts_with('"') {
+        decoded = serde_json::from_str::<String>(raw).unwrap_or_default();
+        decoded.as_str()
+    } else {
+        raw
+    };
+    let rejected = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) { digits.parse().unwrap_or(u64::MAX) } else { 0 };
+    (rejected, partial.error_message.is_some_and(|s| !s.is_empty()))
 }
 
 #[cfg(test)]
@@ -702,6 +706,23 @@ mod tests {
         // It took everything, and has something to say.
         let body = "{\"partialSuccess\": {\"errorMessage\": \"use the other port\"}}";
         assert_eq!(meaning(&format!("HTTP/1.1 202 Accepted\r\n\r\n{body}\r\n")), taken(0, Some(body)));
+    }
+
+    #[test]
+    fn only_the_count_inside_partial_success_matters() {
+        let cases = [
+            (r#"{"partialSuccess":{"errorMessage":"rejectedSpans","rejectedSpans":"4"}}"#, 4, true),
+            (r#"{"extension":{"rejectedSpans":"9"},"partialSuccess":{"rejectedSpans":"4"}}"#, 4, true),
+            (r#"{"partialSuccess":{"rejectedSpans":"\u0034"}}"#, 4, true),
+            (r#"{"extension":{"rejectedSpans":9,"errorMessage":"ignored"}}"#, 0, false),
+            (r#"{"partialSuccess":{"errorMessage":"rejectedSpans"}}"#, 0, true),
+            (r#"{"partialSuccess":{"rejectedSpans":99999999999999999999999}}"#, u64::MAX, true),
+            ("non-JSON", 0, false),
+        ];
+        let read = |body: &str| meaning(&format!("HTTP/1.1 200 OK\r\n\r\n{body}"));
+        let got = cases.map(|(body, _, _)| read(body));
+        let want = cases.map(|(body, n, note)| taken(n, note.then_some(body)));
+        assert_eq!(got, want);
     }
 
     /// The specification's list: these and no other failures may be tried again.

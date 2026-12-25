@@ -255,12 +255,21 @@ fn a_refused_request_is_not_sent_again() {
 
 #[test]
 fn a_partial_success_counts_what_was_rejected_and_ends_there() {
-    let c = Collector::start(|_| answer("200 OK", "", "{\"partialSuccess\":{\"rejectedSpans\":\"4\",\"errorMessage\":\"too old\"}}"));
-    let t = Arc::new(Telemetry::default());
-    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
-    serve(&t, 1, 3, None);
-    x.finish(GRACE);
-    assert_eq!((c.posts().len(), counts(&t)), (1, (spans_of(3) - 4, 4, 0, 0)));
+    for (body, rejected) in [
+        (r#"{"partialSuccess":{"rejectedSpans":"4","errorMessage":"too old"}}"#, 4),
+        (r#"{"partialSuccess":{"errorMessage":"rejectedSpans","rejectedSpans":"4"}}"#, 4),
+        (r#"{"extension":{"rejectedSpans":"9"},"partialSuccess":{"rejectedSpans":4}}"#, 4),
+        (r#"{"partialSuccess":{"rejectedSpans":"\u0034"}}"#, 4),
+        (r#"{"partialSuccess":{"errorMessage":"warning"}}"#, 0),
+        (r#"{"extension":{"rejectedSpans":"9"}}"#, 0),
+    ] {
+        let c = Collector::start(move |_| answer("200 OK", "", body));
+        let t = Arc::new(Telemetry::default());
+        let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+        serve(&t, 1, 3, None);
+        x.finish(GRACE);
+        assert_eq!((c.posts().len(), counts(&t)), (1, (spans_of(3) - rejected, rejected, 0, 0)), "{body}");
+    }
 }
 
 /// With nobody listening, traces wait in a queue of bounded size: the newest stay.
