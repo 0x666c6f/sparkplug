@@ -73,6 +73,8 @@ pub struct EngineStats {
     pub step_graphs: u64,
     pub graph_programs: u64,
     pub graph_capture_us: u64,
+    /// The host memory that these graphs take, as the backend estimates it ([`Backend::graph_host_bytes`](crate::backend::Backend::graph_host_bytes)).
+    pub step_graph_host_bytes: u64,
     /// What `EngineConfig::packed_scales` did when the engine started.
     pub packed_scales: PackedScales,
     /// What `EngineConfig::w2_columns` did when the engine started.

@@ -166,6 +166,8 @@ pub struct InterposedBackend<B: Backend> {
     window_rows: Option<u32>,
     program_rows: Option<u32>,
     expert_ring: Option<ExpertRing>,
+    graph_bytes: Option<u64>,
+    captured: u64,
 }
 
 impl<B: Backend> InterposedBackend<B> {
@@ -183,7 +185,14 @@ impl<B: Backend> InterposedBackend<B> {
             window_rows: None,
             program_rows: None,
             expert_ring: None,
+            graph_bytes: None,
+            captured: 0,
         }
+    }
+    /// Says that every captured graph takes `bytes` of host memory, whatever `inner` says.
+    pub fn graph_bytes(mut self, bytes: u64) -> Self {
+        self.graph_bytes = Some(bytes);
+        self
     }
     /// Says that K07 has the ring `ring`, whatever `inner` says.
     pub fn expert_ring(mut self, ring: ExpertRing) -> Self {
@@ -414,7 +423,12 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {
         self.side = false;
-        self.inner.end_graph()
+        let graph = self.inner.end_graph()?;
+        self.captured += 1;
+        Ok(graph)
+    }
+    fn graph_host_bytes(&self) -> u64 {
+        self.graph_bytes.map_or_else(|| self.inner.graph_host_bytes(), |bytes| bytes * self.captured)
     }
     fn abort_graph(&mut self) {
         self.side = false;
@@ -672,6 +686,9 @@ impl<B: Backend> Backend for DemandBackend<B> {
     }
     fn demand_memory_stats(&self) -> DemandMemoryStats {
         self.memory.stats()
+    }
+    fn graph_host_bytes(&self) -> u64 {
+        self.inner.graph_host_bytes()
     }
     fn pages_named(&mut self, arrays: &[Buf], names: &[u32]) {
         self.inner.pages_named(arrays, names)

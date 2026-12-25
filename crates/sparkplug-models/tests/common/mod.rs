@@ -153,6 +153,8 @@ pub struct RigOptions {
     pub max_new_pictures: u32,
     /// The slots share a pool of KV pages like this, in place of memory of their own (ADR-017).
     pub kv_pool: Option<KvPoolConfig>,
+    /// The host memory that the backend says a captured graph takes.
+    pub graph_bytes: Option<u64>,
 }
 
 impl Default for RigOptions {
@@ -206,6 +208,7 @@ impl Default for RigOptions {
             on_demand: None,
             max_new_pictures: EngineConfig::default().max_new_pictures,
             kv_pool: None,
+            graph_bytes: None,
         }
     }
 }
@@ -286,6 +289,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     if let Some(ring) = o.expert_ring {
         ib = ib.expert_ring(ring);
+    }
+    if let Some(bytes) = o.graph_bytes {
+        ib = ib.graph_bytes(bytes);
     }
     let gate = ib.gate.clone();
     let (mut backend, memory): (Box<dyn Backend>, _) = match o.on_demand {

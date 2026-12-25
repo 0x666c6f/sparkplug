@@ -234,6 +234,10 @@ All notable changes to this project are documented in this file. The format is b
   acceptance rate of every draft position, the acceptance length and the decode rate, and `compare_outputs.py` says whether
   two runs gave the same answers. The dataset is downloaded at a pinned revision when a run needs it; none of it is in the
   repository ([tools/speed_bench/README.md](tools/speed_bench/README.md)).
+- `/metrics` says how many step programs the engine keeps as CUDA graphs (`step_graphs`) and what they take of the host's
+  memory (`step_graph_host_bytes`): an estimate, by what the process grew while each was captured. The dashboard shows
+  both with the memory, and their growth no longer counts as a leak there. There are at most as many graphs as shapes of
+  a step ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3).
 
 ### Changed
 

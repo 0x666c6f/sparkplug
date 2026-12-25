@@ -233,6 +233,11 @@ impl Ledger {
                 out.push(row(id, Place::Host, most, used));
             }
         }
+        // The captured step graphs lie there, too.
+        if let Some(used) = r.page.get(STEP_GRAPHS).map(bytes).filter(|b| *b > 0) {
+            host = host.saturating_sub(used);
+            out.push(row("step_graphs", Place::Host, 0, Some(used)));
+        }
         out.push(row("host_anon", Place::Host, 0, (r.process != Process::default()).then_some(host)));
         for (id, place, [budget, used]) in [("prefix_ram", place, RAM_TIER), ("prefix_ssd", Place::Ssd, SSD_TIER)] {
             if let Some(budget) = r.page.get(budget).filter(|b| *b > 0.0) {
@@ -288,9 +293,9 @@ impl Ledger {
         }
         (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
         // The rows of pictures that are kept come with use, up to a budget, and so does what requests hold of pictures: they
-        // are no growth either.
-        let pictures = PICTURES.iter().filter_map(|used| r.page.get(used)).map(bytes).fold(0, u64::saturating_add);
-        let host = r.process.anonymous.saturating_sub(pictures);
+        // are no growth either. Nor is the graph of a step whose shape had not run before: there are only so many shapes.
+        let known = PICTURES.iter().chain([&STEP_GRAPHS]).filter_map(|used| r.page.get(used)).map(bytes).fold(0, u64::saturating_add);
+        let host = r.process.anonymous.saturating_sub(known);
         self.trend.push(host as f64, self.unexplained(r).map(|b| b as f64), worked);
     }
 
@@ -364,6 +369,9 @@ const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkpl
 const PICTURES: [&str; 2] = ["sparkplug_picture_cache_bytes", "sparkplug_picture_request_bytes"];
 /// The rows of the plan for them.
 const PICTURE_ROWS: [&str; 2] = ["picture_rows", "picture_requests"];
+
+/// What the captured step graphs take of the process's memory, by the engine's estimate.
+const STEP_GRAPHS: &str = "sparkplug_step_graph_host_bytes";
 
 /// Pages of the pool of `--kv-pool` that hold something.
 const KV_POOL_USED: &str = "sparkplug_kv_pool_pages_used";
@@ -898,6 +906,32 @@ pub(crate) mod tests {
         };
         assert_eq!(run(0), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
         assert_eq!(run(3 << 20).half_hour, Some((90.0 * MIB, true)));
+    }
+
+    /// The graphs of steps lie in the memory of the process, have a row of their own, and come as new shapes run.
+    #[test]
+    fn step_graphs_have_a_row_and_are_no_leak() {
+        let mut l = ledger(nano_plan(8));
+        let used = |m: &Memory, id: &str| m.rows.iter().find(|r| r.id == id).map(|r| (r.place, r.reserved_bytes, r.used_bytes));
+        let none = l.memory(readings(&Page::default()));
+        assert_eq!(used(&none, "step_graphs"), None, "a server that says nothing of them, or has none yet");
+        for minute in 0..75u64 {
+            let (graphs, leaked) = ((minute * 7) << 20, (minute.saturating_sub(40) * 8) << 20);
+            let mut page = Page::default();
+            page.read(&format!("sparkplug_step_graphs {minute}\nsparkplug_step_graph_host_bytes {graphs}\n"));
+            let now = || Readings {
+                machine: Machine { available: (70 << 30) - graphs - leaked, ..readings(&page).machine },
+                process: Process { anonymous: (400 << 20) + graphs + leaked, ..Default::default() },
+                ..readings(&page)
+            };
+            let m = l.memory(now());
+            assert_eq!(used(&m, "step_graphs"), (graphs > 0).then_some((Place::Host, 0, Some(graphs))), "minute {minute}");
+            assert_eq!(used(&m, "host_anon"), Some((Place::Host, 0, Some((400 << 20) + leaked))), "each byte is in one row");
+            assert_eq!(m.unexplained_bytes, none.unexplained_bytes, "the process has them");
+            l.second(minute * 60 * SECOND, &now(), true);
+            assert!(minute > 40 || l.leak().since_first == Some(0.0), "minute {minute}: {:?}", l.leak());
+        }
+        assert_eq!(l.leak().since_first, Some(34.0 * 8.0 * MIB), "what is no graph still counts");
     }
 
     #[test]

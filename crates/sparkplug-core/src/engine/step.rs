@@ -735,7 +735,9 @@ impl Runner {
                 let us = t.elapsed().as_micros() as u64;
                 self.graphs.insert(shape, g);
                 self.captured_us += us;
+                let held = self.backend.graph_host_bytes();
                 sh.stat(|s| {
+                    s.step_graph_host_bytes = held;
                     s.step_graphs += g.is_some() as u64;
                     s.graph_capture_us += us;
                 });

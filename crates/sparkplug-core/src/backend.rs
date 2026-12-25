@@ -1692,6 +1692,11 @@ pub trait Backend: Send {
         let _ = self.end_graph();
     }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError>;
+    /// Host memory of the graphs that [`Backend::end_graph`] has returned, all of which the backend keeps until it is
+    /// dropped. An estimate: what the process grew by while each was captured. 0 from a backend that does not measure it.
+    fn graph_host_bytes(&self) -> u64 {
+        0
+    }
     fn sync(&mut self) -> Result<(), BackendError>;
     /// M0 addition: host write into backend memory (control block, id buffers, state reset).
     /// Ordered after previously enqueued work.

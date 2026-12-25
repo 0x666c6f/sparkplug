@@ -356,6 +356,9 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn run_graph(&mut self, g: sparkplug_core::backend::GraphId) -> Result<(), BackendError> {
         self.inner.run_graph(g)
     }
+    fn graph_host_bytes(&self) -> u64 {
+        self.inner.graph_host_bytes()
+    }
     fn sync(&mut self) -> Result<(), BackendError> {
         self.inner.sync()
     }

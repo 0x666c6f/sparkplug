@@ -239,6 +239,12 @@ pub fn render(s: &AppState) -> String {
         "Physical device memory currently mapped for on-demand KV and indexer arenas (--on-demand-kv).",
         st.kv_on_demand_mapped_bytes,
     );
+    p.gauge("step_graphs", "Step programs captured as CUDA graphs: one for each shape of a step that ran. All are kept until the end.", st.step_graphs);
+    p.gauge(
+        "step_graph_host_bytes",
+        "Host memory of the captured step graphs. An estimate: what the process grew by while each was captured. 0 on the reference backend.",
+        st.step_graph_host_bytes,
+    );
     // A server that takes no pictures does not speak of them.
     if s.engine().info().pictures.is_some() {
         p.counter(

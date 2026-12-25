@@ -1012,6 +1012,7 @@ impl World {
             rows.push(row("picture_rows", Place::Host, 0.25 * GIB, Some(self.series_of("picture_cache_bytes"))));
             rows.push(row("picture_requests", Place::Host, 0.513 * GIB, Some(self.series_of("picture_request_bytes"))));
         }
+        rows.push(row("step_graphs", Place::Host, 0.0, Some(self.series_of("step_graph_host_bytes"))));
         rows.push(row("host_anon", Place::Host, 0.0, Some(host)));
         rows.push(row("artifact_cache", Place::PageCache, if dense { 8.99e9 } else { 31_794_925_568.0 }, None));
         if !dense {
@@ -1106,6 +1107,7 @@ impl World {
             "ssd_prefix_cache_live_bytes" => 58.3 * GIB,
             "picture_cache_bytes" => 14.0 * 8_411_136.0,
             "picture_request_bytes" => 1_843_200.0,
+            "step_graph_host_bytes" => 333_447_168.0,
             _ => 0.0,
         }
     }
@@ -1135,6 +1137,8 @@ impl World {
         set("active_requests", f64::from(f.load.active));
         set("max_concurrency", 8.0);
         set("streams_stalled_total", 1.0);
+        set("step_graphs", 56.0);
+        set("step_graph_host_bytes", self.series_of("step_graph_host_bytes"));
         let (restored, computed) = (self.counter("prefix_cache_restored_tokens_total"), self.counter("prefix_cache_recomputed_tokens_total"));
         set("prefix_cache_token_hit_ratio", restored / (restored + computed).max(1.0));
         let records = self.play != Play::NoTelemetry;

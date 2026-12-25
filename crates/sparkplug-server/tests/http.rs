@@ -966,6 +966,8 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("kv_out_of_memory_total", "counter"),
         ("kv_on_demand_reserved_bytes", "gauge"),
         ("kv_on_demand_mapped_bytes", "gauge"),
+        ("step_graphs", "gauge"),
+        ("step_graph_host_bytes", "gauge"),
         ("kv_pool_pages", "gauge"),
         ("kv_pool_pages_free", "gauge"),
         ("kv_pool_pages_used", "gauge"),
