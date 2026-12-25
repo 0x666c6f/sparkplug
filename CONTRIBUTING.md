@@ -43,6 +43,19 @@ The [README](README.md#requirements) lists the CUDA toolkits.
 
 ## Testing
 
+For a focused CPU check in a fresh checkout, select a test target before filtering by name.
+A name filter alone still builds the other test binaries of the crate.
+
+```bash
+cargo test --profile quick -p sparkplug-core --lib engine::fifo::
+cargo test --profile quick -p sparkplug-core --test image_sizes
+```
+
+`quick` keeps test assertions and overflow checks and skips optimization and debug symbols.
+Execution can take longer. Use the usual test profile for timing checks and the full suite.
+If the usual profile is already built, omit `--profile quick` to reuse it. Cargo stores the two
+profiles separately.
+
 Run these before you open a pull request. None of them needs a GPU or the CUDA toolkit.
 
 ```bash

@@ -13,7 +13,7 @@ Description=sparkplug serve: OpenAI-compatible inference for NemoChonk-Nano on G
 Documentation=file:/opt/sparkplug/share/doc/OPS_DEPLOY.md
 After=network-online.target nvidia-persistenced.service
 Wants=network-online.target
-# Restarts are bounded: a third failed start within 5 minutes leaves the unit failed.
+# A fourth start in this window is refused. For repeated readiness timeouts see slow-start-limit.conf.
 StartLimitIntervalSec=300
 StartLimitBurst=3
 

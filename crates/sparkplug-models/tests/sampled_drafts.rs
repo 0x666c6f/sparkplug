@@ -339,15 +339,25 @@ fn sd6_the_tokens_are_distributed_as_those_of_k0() {
     let sample =
         |r: &Rig, temperature: f32| -> Vec<Vec<TokenId>> { (0..SEEDS).map(|seed| tokens(r, hot(&prompt, N as u32, 1_000 + seed, temperature))).collect() };
     let at = |s: &[Vec<TokenId>], i: usize| s.iter().map(|t| t[i]).collect::<Vec<_>>();
-    let k0 = sample(&base, T);
-    let control = sample(&base, 0.8 * T);
+    // Each drafting rule has its own engine. Sample those alongside the baseline, keeping the
+    // order of requests within each engine (including the colder control on the baseline).
+    let (k0, control, samples) = std::thread::scope(|s| {
+        let rules = [("K = 2, scale 0.8", 2, RESIDUAL), ("K = 1, scale 1.0", 1, DraftRule::Residual { scale: 1.0 })];
+        let workers = rules.map(|(what, k, rule)| {
+            s.spawn(move || {
+                let r = rig_k(k, rule, screened());
+                let got = sample(&r, T);
+                assert!(r.engine.telemetry().mtp_accepted(0) > 0, "{what}: no draft was kept");
+                (what, got)
+            })
+        });
+        (sample(&base, T), sample(&base, 0.8 * T), workers.map(|w| w.join().unwrap()))
+    });
     let over = |(stat, df): (f64, usize)| df > 0 && stat >= chi2_limit(df);
     let noticed = (0..N).filter(|&i| over(chi2(&at(&control, i), &at(&k0, i)))).count() + (0..BEHIND).filter(|&i| over(chi2_behind(&control, &k0, i))).count();
     assert_eq!(noticed, N + BEHIND, "the test did not tell temperature {} from {T} at every place", 0.8 * T);
     let mut same = 0;
-    for (what, r) in [("K = 2, scale 0.8", rig_k(2, RESIDUAL, screened())), ("K = 1, scale 1.0", rig_k(1, DraftRule::Residual { scale: 1.0 }, screened()))] {
-        let got = sample(&r, T);
-        assert!(r.engine.telemetry().mtp_accepted(0) > 0, "{what}: no draft was kept");
+    for (what, got) in samples {
         same += got.iter().zip(&k0).filter(|(a, b)| a == b).count();
         for i in 0..N {
             let (stat, df) = chi2(&at(&got, i), &at(&k0, i));

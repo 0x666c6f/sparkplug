@@ -8,8 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-tokio = { workspace = true }
+# The engine needs only channels and notifications, including when built for the CUDA build script.
+tokio = { version = "1", features = ["sync"] }
 smallvec = { workspace = true }
 blake3 = { workspace = true }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt", "time"] }

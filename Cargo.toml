@@ -69,3 +69,13 @@ opt-level = 2
 
 [profile.test]
 opt-level = 1
+
+# For a short CPU test loop in a fresh checkout. Keep the usual test assertions and overflow checks.
+[profile.quick]
+inherits = "test"
+opt-level = 0
+debug = 0
+
+# Override the dependency optimization inherited from dev as well.
+[profile.quick.package."*"]
+opt-level = 0
