@@ -917,7 +917,7 @@ pub struct HostSampler {
     /// How many leading tokens of the emitted history belong to the prompt for penalties.
     pub(crate) dictated: usize,
     params: SamplingParams,
-    /// Per token: whether it is in the prompt, and how often it was emitted. Kept across steps
+    /// Per token: whether repetition counts it in the prompt, and how often it was emitted. Kept across steps
     /// (a request's history only grows) so a step costs its new tokens, not the whole context.
     seen: HashMap<TokenId, Seen>,
     prompt_len: usize,
@@ -947,8 +947,11 @@ impl HostSampler {
     fn sync(&mut self, h: History<'_>) {
         if h.prompt.len() != self.prompt_len || h.emitted.len() < self.emitted_len || (self.prompt_len == 0 && self.emitted_len == 0) {
             self.seen.clear();
-            for &t in h.prompt {
-                self.seen.entry(t).or_default().prompt = 1;
+            // Only repetition applies to the prompt. Presence and frequency count emitted tokens alone.
+            if self.params.repetition_penalty != 1.0 {
+                for &t in h.prompt {
+                    self.seen.entry(t).or_default().prompt = 1;
+                }
             }
             (self.prompt_len, self.emitted_len) = (h.prompt.len(), 0);
         }
@@ -1323,6 +1326,7 @@ mod tests {
         // after it, as it will be once committed.
         let mut s = host(p.clone());
         assert_eq!(pick(&mut s, &row.repeat(3), 3, &[9], &[]), vec![0, 1, 2]);
+        assert!(s.seen.is_empty(), "presence keeps neither the prompt nor uncommitted draws");
         // Nothing of a window stays counted: the engine commits what verification keeps, and that
         // comes back in the next history.
         assert_eq!(pick(&mut s, &row.repeat(3), 3, &[9], &[]), vec![0, 1, 2]);

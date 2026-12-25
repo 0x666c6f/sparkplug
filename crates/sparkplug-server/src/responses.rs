@@ -243,7 +243,7 @@ impl Responses {
         let mut data = Json::object([("type", name.into()), ("sequence_number", self.events.into())]);
         fields.into_iter().for_each(|(field, value)| data.insert(field, value));
         self.events += 1;
-        out.push(Bytes::from(format!("event: {name}\ndata: {}\n\n", data.compact())));
+        out.push(crate::chat::frame(Some(name), &data));
     }
 
     /// Writes an event about what is in the item that began last.
@@ -304,10 +304,10 @@ impl Shape for Responses {
     }
 
     fn open(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
-        for name in ["response.created", "response.in_progress"] {
-            let response = self.response(run, Status::InProgress, vec![], None);
-            self.event(name, [("response", response)], out);
-        }
+        // Both events carry the same response, including the tools and their schemas.
+        let response = Json::Written(self.response(run, Status::InProgress, vec![], None).compact());
+        self.event("response.created", [("response", response.clone())], out);
+        self.event("response.in_progress", [("response", response)], out);
     }
 
     fn pieces(&mut self, run: &mut Run, i: usize, pieces: &[Piece], out: &mut Vec<Bytes>) {
@@ -446,7 +446,13 @@ fn reasoning(item: &mut Fields) -> Result<String, ApiError> {
         match item.take(name) {
             None => {}
             Some(Value::Array(parts)) if parts.is_empty() => {}
-            Some(Value::Array(parts)) => return Ok(texts(name, parts)?.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")),
+            Some(Value::Array(parts)) => {
+                let mut parts = texts(name, parts)?;
+                if let [Value::Str(text)] = parts.as_mut_slice() {
+                    return Ok(std::mem::take(text));
+                }
+                return Ok(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n"));
+            }
             Some(other) => return invalid(format!("`{name}` must be an array of parts, not {}", article(&other))),
         }
     }
@@ -620,7 +626,8 @@ fn messages(body: &mut Fields, pictures: bool) -> Result<Messages, ApiError> {
 // ---------------------------------------------------------------------------------------------
 
 /// A function at `at` in `tools`, as a chat has it and as the response repeats it.
-fn tool(at: &str, tool: &Value) -> Result<(Value, Json), ApiError> {
+/// The flat name and the namespace description belong to the chat alone.
+fn tool(at: &str, tool: &Value, flat: Option<&str>, intro: Option<&str>) -> Result<(Value, Json), ApiError> {
     let invalid = |message: String| Err(ApiError::invalid_value("tools", message));
     match tool.get("type").and_then(Value::as_str) {
         Some("function") => {}
@@ -638,7 +645,15 @@ fn tool(at: &str, tool: &Value) -> Result<(Value, Json), ApiError> {
         return invalid(format!("`{at}.strict` must be a boolean"));
     }
     let members = ["name", "description", "parameters", "strict"];
-    let function = members.into_iter().filter_map(|name| Some((name.to_owned(), member(name)?.clone())));
+    let function = members.into_iter().filter_map(|name| {
+        let value = match (name, flat, intro, member(name)) {
+            ("name", Some(flat), _, _) => string(flat),
+            ("description", _, Some(intro), Some(Value::Str(text))) => Value::Str(format!("{intro}\n\n{text}")),
+            ("description", _, Some(intro), None) => string(intro),
+            (_, _, _, value) => value?.clone(),
+        };
+        Some((name.to_owned(), value))
+    });
     let of_a_chat = object([("type", string("function")), ("function", Value::Object(function.collect()))]);
     let mut echo = Json::object([("type", "function".into())]);
     members.into_iter().for_each(|name| echo.insert(name, member(name).into()));
@@ -660,21 +675,10 @@ fn namespace(at: &str, space: &Value) -> Result<(Vec<(Value, Spaced)>, Json), Ap
     let list = space.get("tools").and_then(Value::as_array).ok_or_else(|| invalid("tools", "an array of functions"))?;
     let mut echo = vec![];
     let function = |(j, function): (usize, &Value)| {
-        echo.push(tool(&format!("{at}.tools[{j}]"), function)?.1); // It is one, or this says where it is not.
         let spaced = Spaced::new(own, function.get("name").and_then(Value::as_str).unwrap_or_default());
-        let mut function = function.clone();
-        if let Value::Object(members) = &mut function {
-            members.iter_mut().filter(|(name, _)| name == "name").for_each(|(_, name)| *name = string(&spaced.flat));
-            if let Some(of_all) = of_all.take() {
-                match members.iter_mut().find(|(name, _)| name == "description") {
-                    Some((_, Value::Str(text))) => *text = format!("{of_all}\n\n{text}"),
-                    Some((_, none @ Value::Null)) => *none = string(of_all),
-                    Some(_) => {} // Not a text: the chat refuses it.
-                    None => members.push(("description".to_owned(), string(of_all))),
-                }
-            }
-        }
-        Ok((tool(at, &function)?.0, spaced))
+        let (chat, repeated) = tool(&format!("{at}.tools[{j}]"), function, Some(&spaced.flat), of_all.take())?;
+        echo.push(repeated);
+        Ok((chat, spaced))
     };
     let functions = list.iter().enumerate().map(function).collect::<Result<_, ApiError>>()?;
     let members = [("type", "namespace".into()), ("name", own.into()), ("description", space.get("description").into()), ("tools", Json::Array(echo))];
@@ -726,7 +730,7 @@ fn tools(body: &mut Fields) -> Result<(Value, Json, Vec<Spaced>), ApiError> {
             spaced.extend(names);
             echo.push(repeated);
         } else {
-            let (function, repeated) = tool(&at, t)?;
+            let (function, repeated) = tool(&at, t, None, None)?;
             told_apart(&mut known, at, t.get("name").and_then(Value::as_str).unwrap_or_default(), None)?;
             of_a_chat.push(function);
             echo.push(repeated);

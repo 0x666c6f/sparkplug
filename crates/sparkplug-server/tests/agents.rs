@@ -504,6 +504,9 @@ async fn a_namespace_that_is_wrong_says_where() {
     assert!(!prompt.contains("goals"), "{prompt}");
     let prompt = prompt_of(&rig, RESPONSES, &codex(json!("q"), space(json!({"description": null})))).await;
     assert!(prompt.contains("{\"name\": \"goals__f\", \"description\": \"Is f.\""), "{prompt}");
+    let tools = space(json!({"tools": [{"type": "function", "name": "f", "description": null}]}));
+    let prompt = prompt_of(&rig, RESPONSES, &codex(json!("q"), tools)).await;
+    assert!(prompt.contains("{\"name\": \"goals__f\", \"description\": \"x\""), "{prompt}");
     // The response repeats of one what the server knows, as it does of a function.
     let function = json!({"type": "function", "name": "f", "unknown": 1});
     let mut request = codex(json!("q"), space(json!({"unknown": 1, "tools": [function]})));

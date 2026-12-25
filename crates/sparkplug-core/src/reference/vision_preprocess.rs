@@ -347,11 +347,22 @@ pub fn preprocess_rgb(cfg: &VisionPreprocessConfig, rgb: &[u8], width: usize, he
         return Err(format!("{} bytes are not {width} by {height} pixels of RGB", rgb.len()));
     }
     let (w, h) = (counts.resized_width, counts.resized_height);
-    let resized = resize_area_f32(rgb, width, height, w, h);
+    // At the original size each area average is one byte with weight one.
+    let chw = if (w, h) == (width, height) {
+        let mut chw = Vec::with_capacity(rgb.len());
+        for c in 0..3 {
+            let (mean, std) = (cfg.mean[c] as f32, cfg.std[c] as f32);
+            chw.extend(rgb.chunks_exact(3).map(|px| (f32::from(px[c]) / 255.0 - mean) / std));
+        }
+        chw
+    } else {
+        let resized = resize_area_f32(rgb, width, height, w, h);
+        normalize_clip_chw(&resized, w, h, cfg.mean, cfg.std)
+    };
     Ok(PreprocessedImage {
         width: w,
         height: h,
-        chw: normalize_clip_chw(&resized, w, h, cfg.mean, cfg.std),
+        chw,
         counts,
         tokens: build_image_tokens(&counts, cfg.image_token_id, cfg.image_break_token_id, cfg.image_end_token_id),
     })
@@ -516,6 +527,19 @@ mod tests {
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!((g - w).abs() <= tol, "value {i}: {g} is not {w}");
         }
+    }
+
+    #[test]
+    fn a_picture_already_at_size_keeps_every_channel_bit() {
+        let cfg = VisionPreprocessConfig::nemochonk_nano();
+        let (w, h) = (56, 28);
+        let rgb: Vec<u8> = (0..=255).cycle().take(w * h * 3).collect();
+        let p = preprocess_rgb(&cfg, &rgb, w, h).unwrap();
+        assert_eq!((p.width, p.height), (w, h));
+        let resized = resize_area_f32(&rgb, w, h, w, h);
+        let want = normalize_clip_chw(&resized, w, h, cfg.mean, cfg.std);
+        assert_eq!(p.chw.len(), want.len());
+        assert!(p.chw.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     #[test]

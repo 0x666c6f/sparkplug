@@ -180,7 +180,8 @@ impl Rendered {
         for segment in &self.segments {
             let Segment::Picture(p) = segment else { continue };
             // No text has the token, so the next one is the next picture's.
-            let Some(at) = tokens[from..].iter().position(|&id| tokenizer.special("[IMG]") == Some(id)) else { break };
+            let Some(image) = tokenizer.special("[IMG]") else { break };
+            let Some(at) = tokens[from..].iter().position(|&id| id == image) else { break };
             pictures.push(Picture { at: from + at, image: p.image.clone() });
             from += at + run_tokens((p.rows, p.columns));
         }
@@ -333,7 +334,9 @@ impl MistralV15 {
         let empty_reasoning = self.empty_reasoning && request.reasoning_effort.as_deref() == Some("none");
         let mut out = Rendered::default();
         out.special("<s>");
-        for (at, message) in messages.iter().enumerate() {
+        let mut last_is_assistant = false;
+        for (at, message) in messages.into_iter().enumerate() {
+            last_is_assistant = matches!(message, Agg::Assistant { .. });
             match message {
                 Agg::System { content } => {
                     out.special("[SYSTEM_PROMPT]");
@@ -351,19 +354,19 @@ impl MistralV15 {
                         }
                     }
                     out.special("[INST]");
-                    content_segments(&mut out, picture_first(content).as_ref().unwrap_or(content), false);
+                    content_segments(&mut out, picture_first(content), false);
                     out.special("[/INST]");
                 }
                 Agg::Assistant { content, tool_calls, prefix } => {
-                    if empty_reasoning && !has_reasoning(content) {
+                    if empty_reasoning && !has_reasoning(&content) {
                         out.wrapped("[THINK]", "", "[/THINK]");
                     }
-                    content_segments(&mut out, content, *prefix);
+                    content_segments(&mut out, content, prefix);
                     for call in tool_calls {
                         out.special("[TOOL_CALLS]");
-                        out.text(call.name.as_str());
+                        out.text(call.name);
                         out.special("[ARGS]");
-                        out.text(call.arguments.as_str());
+                        out.text(call.arguments);
                     }
                     // A prefix is left open for the model to continue.
                     if !prefix {
@@ -372,14 +375,14 @@ impl MistralV15 {
                 }
                 Agg::Tool { content, .. } => {
                     out.special("[TOOL_RESULTS]");
-                    content_segments(&mut out, picture_first(content).as_ref().unwrap_or(content), false);
+                    content_segments(&mut out, picture_first(content), false);
                     out.special("[/TOOL_RESULTS]");
                 }
             }
         }
 
         // An answer that the client has begun has its section already.
-        if empty_reasoning && !matches!(messages.last(), Some(Agg::Assistant { .. })) {
+        if empty_reasoning && !last_is_assistant {
             out.wrapped("[THINK]", "", "[/THINK]");
         }
         // A forced call is the start of the call the model would have written by itself.
@@ -406,18 +409,23 @@ impl MistralV15 {
 
 /// A message's content: a string is one text, a list is its parts in order. Only the string of a
 /// prefix loses its trailing spaces (`_encode_normal_content_assistant_message`); a list is left alone.
-fn content_segments(out: &mut Rendered, content: &Content, prefix: bool) {
+fn content_segments(out: &mut Rendered, content: Content, prefix: bool) {
     match content {
-        Content::Text(text) => out.text(if prefix { text.trim_end_matches(' ') } else { text.as_str() }),
+        Content::Text(mut text) => {
+            if prefix {
+                text.truncate(text.trim_end_matches(' ').len());
+            }
+            out.text(text);
+        }
         Content::Chunks(chunks) => {
             for chunk in chunks {
                 match chunk {
-                    Chunk::Text(text) => out.text(text.as_str()),
-                    Chunk::Picture(p) => out.segments.push(Segment::Picture(p.clone())),
+                    Chunk::Text(text) => out.text(text),
+                    Chunk::Picture(p) => out.segments.push(Segment::Picture(p)),
                     Chunk::Think { thinking, closed } => {
                         out.special("[THINK]");
-                        out.text(thinking.as_str());
-                        if *closed {
+                        out.text(thinking);
+                        if closed {
                             out.special("[/THINK]");
                         }
                     }
@@ -431,27 +439,32 @@ fn has_reasoning(content: &Content) -> bool {
     matches!(content, Content::Chunks(chunks) if chunks.iter().any(|c| matches!(c, Chunk::Think { .. })))
 }
 
-/// `_maybe_put_image_first`: a message that is text and then one picture has the picture in front. `None`: it stays
-/// as it is.
-fn picture_first(content: &Content) -> Option<Content> {
-    let Content::Chunks(chunks) = content else { return None };
-    let (last @ Chunk::Picture(_), texts) = chunks.split_last()? else { return None };
-    let all_text = !texts.is_empty() && texts.iter().all(|c| matches!(c, Chunk::Text(_)));
-    all_text.then(|| Content::Chunks(std::iter::once(last).chain(texts).cloned().collect()))
+/// `_maybe_put_image_first`: a message that is text and then one picture has the picture in front.
+fn picture_first(content: Content) -> Content {
+    let Content::Chunks(mut chunks) = content else { return content };
+    if matches!(chunks.split_last(), Some((Chunk::Picture(_), texts)) if texts.iter().all(|c| matches!(c, Chunk::Text(_)))) {
+        chunks.rotate_right(1);
+    }
+    Content::Chunks(chunks)
 }
 
 /// `json.dumps([tool.model_dump(exclude strict) …], ensure_ascii=False)`.
 fn tools_json(tools: &[&Tool]) -> String {
-    let field = |k: &str, v: Value| (k.to_owned(), v);
-    let dumped = tools.iter().map(|tool| {
-        let function = vec![
-            field("name", Value::Str(tool.name.clone())),
-            field("description", Value::Str(tool.description.clone())),
-            field("parameters", tool.parameters.clone()),
-        ];
-        Value::Object(vec![field("type", Value::Str("function".into())), field("function", Value::Object(function))])
-    });
-    pyjson::dumps(&Value::Array(dumped.collect()))
+    let mut out = String::from("[");
+    for (i, tool) in tools.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(r#"{"type": "function", "function": {"name": "#);
+        pyjson::write_str(&mut out, &tool.name);
+        out.push_str(r#", "description": "#);
+        pyjson::write_str(&mut out, &tool.description);
+        out.push_str(r#", "parameters": "#);
+        pyjson::write_value(&mut out, &tool.parameters, false);
+        out.push_str("}}");
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(test)]
@@ -615,6 +628,16 @@ mod tests {
         assert_eq!(reference().render(&bare).unwrap_err().kind, ErrorKind::InvalidRequest);
         let empty = request(r#"{"messages": [{"role": "user", "content": "a"}], "tools": [], "tool_choice": "required"}"#);
         assert_eq!(reference().render(&empty).unwrap_err().kind, ErrorKind::InvalidRequest);
+    }
+
+    #[test]
+    fn tool_descriptions_and_schema_values_keep_their_json_spelling() {
+        let parameters = pyjson::parse(r#"{"default": 1.50, "title": "a\\b"}"#).unwrap();
+        let tool = Tool { name: "f".into(), description: "é\"\n".into(), parameters, strict: true, deferred: false };
+        assert_eq!(
+            tools_json(&[&tool]),
+            r#"[{"type": "function", "function": {"name": "f", "description": "é\"\n", "parameters": {"default": 1.5, "title": "a\\b"}}}]"#
+        );
     }
 
     #[test]

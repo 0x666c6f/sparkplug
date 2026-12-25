@@ -94,29 +94,42 @@ pub fn token_text(t: &dyn Tokenizer, id: TokenId) -> String {
     if t.is_special(id) {
         control_token_name(t, id).map_or_else(|| format!("<special_{id}>"), str::to_owned)
     } else {
-        String::from_utf8_lossy(&t.token_bytes(id)).into_owned()
+        let bytes = t.token_bytes(id);
+        if bytes.len() == 1 && !bytes[0].is_ascii() {
+            return "\u{fffd}".to_owned();
+        }
+        String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 
 /// Token ids as a text to read, control tokens by name. Between them, characters can go over several
 /// tokens.
 pub fn text_of(t: &dyn Tokenizer, ids: &[TokenId]) -> String {
-    text_and_begins(t, ids).0
+    decode(t, ids, false).0
 }
 
 /// [`text_of`] and, in characters, where each token begins in it: where the first character does that has
 /// bytes of it. Behind the last of them, where the text ends.
 pub fn text_and_begins(t: &dyn Tokenizer, ids: &[TokenId]) -> (String, Vec<u32>) {
+    decode(t, ids, true)
+}
+
+fn decode(t: &dyn Tokenizer, ids: &[TokenId], offsets: bool) -> (String, Vec<u32>) {
     let (mut text, mut decoder) = (String::new(), t.decode_stream());
-    let (mut begins, mut chars) = (Vec::with_capacity(ids.len() + 1), 0);
+    let mut begins = if offsets { Vec::with_capacity(ids.len() + 1) } else { Vec::new() };
+    let mut chars = 0;
     for &id in ids {
-        begins.push(chars);
         let new = if t.is_special(id) { decoder.finish() + &token_text(t, id) } else { decoder.push(id) };
-        chars += new.chars().count() as u32;
+        if offsets {
+            begins.push(chars);
+            chars += new.chars().count() as u32;
+        }
         text.push_str(&new);
     }
     let rest = decoder.finish();
-    begins.push(chars + rest.chars().count() as u32);
+    if offsets {
+        begins.push(chars + rest.chars().count() as u32);
+    }
     text.push_str(&rest);
     (text, begins)
 }
@@ -528,6 +541,16 @@ pub(crate) mod tests {
         assert_eq!(Specials::of(&tekken_like(), &[2, 11, 12]).ends, [2, 11, 12]);
         assert_eq!(control_token_name(&muse, 5), Some("<|eot|>"));
         assert_eq!((control_token_name(&qwen4, 2), control_token_name(&qwen4, 3)), (Some("<|im_end|>"), Some("<think>")));
+    }
+
+    #[test]
+    fn token_text_shows_each_token_on_its_own() {
+        let t = tekken_like();
+        assert_eq!(token_text(&t, 3), "[INST]");
+        assert_eq!(token_text(&t, 1000 + u32::from(b'x')), "x");
+        for byte in "é".bytes() {
+            assert_eq!(token_text(&t, 1000 + u32::from(byte)), "\u{fffd}");
+        }
     }
 
     #[test]

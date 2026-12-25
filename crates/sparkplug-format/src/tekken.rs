@@ -6,7 +6,8 @@
 //! of Hugging Face's `tokenizers` (`tests/tokenizer_json.rs`). Two things are done differently, so
 //! that a prompt costs time in proportion to its length whatever it is made of:
 //!
-//! - a piece of [`LARGE_PIECE`] bytes or more is merged with a heap, O(n log n), where the scan of
+//! - for a piece of [`LARGE_PIECE`] bytes or more, equal pairs in a run of one byte can merge
+//!   together. Otherwise a heap does the merges in O(n log n), where the scan of
 //!   tiktoken's small-piece routine is O(n²) (a megabyte of letters without a space: minutes);
 //! - the split patterns of the models this engine knows ([`KNOWN`]) are not given to the backtracking
 //!   regex engine ([`Split`]). That engine walks every loop of a pattern with one stack entry per
@@ -505,6 +506,9 @@ impl Tekken {
             out.push(self.inner.first + r);
             return;
         }
+        if n >= LARGE_PIECE && piece[1..] == piece[..n - 1] && self.bpe_run(piece, out) {
+            return;
+        }
         // The part that starts at `s` ends where the next one starts, at `next[s]`; the last ends at `n`.
         let mut next: Vec<u32> = (1..=n as u32).collect();
         let mut prev: Vec<u32> = (0..n as u32).map(|s| s.wrapping_sub(1)).collect();
@@ -546,6 +550,45 @@ impl Tekken {
             out.push(self.id(&piece[s..end]));
             s = end;
         }
+    }
+
+    /// A piece of one repeated byte, such as a long run of spaces. Keep the leading equal
+    /// parts as a count and their width. Each round of pairing can leave one more part at the
+    /// end. These few parts compete for merges by rank and position as in the heap.
+    fn bpe_run(&self, piece: &[u8], out: &mut Vec<TokenId>) -> bool {
+        let rank = |n| piece.get(..n).and_then(|bytes| self.inner.rank(bytes)).unwrap_or(Ranks::NONE);
+        let mut copies = piece.len();
+        let mut widths = vec![1];
+        loop {
+            let w = widths[0];
+            let pair = if copies > 1 { rank(2 * w) } else { Ranks::NONE };
+            let (other, at) = widths.windows(2).enumerate().map(|(i, p)| (rank(p[0] + p[1]), i)).min().unwrap_or((Ranks::NONE, 0));
+            if pair == Ranks::NONE && other == Ranks::NONE {
+                break;
+            }
+            if pair <= other {
+                // In a left-to-right pass the only new neighbours before the last pair are
+                // a double beside a single or two doubles. If either could go first, use the heap.
+                if rank(3 * w) < pair || rank(4 * w) < pair {
+                    return false;
+                }
+                if copies % 2 == 1 {
+                    widths.insert(0, w);
+                }
+                widths[0] *= 2;
+                copies /= 2;
+            } else if at == 0 && copies > 1 {
+                // The last copy joins the first part after it.
+                copies -= 1;
+                widths[1] += w;
+            } else {
+                let right = widths.remove(at + 1);
+                widths[at] += right;
+            }
+        }
+        out.extend(std::iter::repeat_n(self.id(&piece[..widths[0]]), copies));
+        out.extend(widths[1..].iter().map(|&w| self.id(&piece[..w])));
+        true
     }
 
     /// A run of numerals, cut in groups by the pattern's rule and merged group by group.
@@ -744,6 +787,27 @@ mod tests {
                     t.bpe_large(piece.as_bytes(), &mut heap);
                     assert_eq!(heap, scan, "{piece:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn runs_merge_in_rank_order_even_across_the_last_pair() {
+        // A shorter tail can win a merge. A newly made pair can also take priority over
+        // equal pairs still to its right, in which case the heap must take over.
+        for lengths in [&[2, 5, 4, 3][..], &[2, 4, 8, 7, 3], &[3, 2], &[4, 2, 3]] {
+            let mut tab = tiny().toktab().clone();
+            for &n in lengths {
+                tab.bytes.extend(std::iter::repeat_n(b'x', n));
+                tab.offsets.push(tab.bytes.len() as u32);
+            }
+            let t = Tekken::from_toktab(tab).unwrap();
+            for n in LARGE_PIECE..LARGE_PIECE + 16 {
+                let piece = vec![b'x'; n];
+                let (mut scan, mut large) = (Vec::new(), Vec::new());
+                t.bpe_small(&piece, &mut Parts::default(), &mut scan);
+                t.bpe_large(&piece, &mut large);
+                assert_eq!(large, scan, "{n} bytes, ranks {lengths:?}");
             }
         }
     }

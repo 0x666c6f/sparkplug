@@ -408,6 +408,14 @@ All notable changes to this project are documented in this file. The format is b
   selection of the attention index (`k_dsa_scan_step`, `k_dsa_select_step`). At 129,939 tokens a step of one stream takes 20.55 ms
   instead of 22.06 with the 4-bit experts, which is 103.3 tok/s instead of 96.3. At 522,013 tokens it is 81.8 tok/s instead of
   59.2, and at 6,000 as much as before `[MEASURED]` ([docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md), K11).
+- The server remembers how far each stop string has matched. When a long run of repeated text almost
+  matches a stop, the server can release the text without searching it again at every position.
+- The tokenizer can merge equal pairs together in a long run of the same byte, such as spaces.
+  It keeps the same token IDs and avoids allocating a heap entry for every pair in the run.
+- The server skips resizing pictures that already have the dimensions the encoder needs. It normalizes
+  their bytes directly, saving a full copy of the pixels in floating point.
+- With a presence or frequency penalty alone, the host sampler skips counting the prompt before the first draw.
+  A repetition penalty still counts both the prompt and the answer.
 
 ### Fixed
 
