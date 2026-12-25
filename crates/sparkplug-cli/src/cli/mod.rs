@@ -18,7 +18,7 @@ pub use doctor::DoctorArgs;
 pub use engine::{BackendChoice, EngineArgs, Mlock, PrecaptureArg, Residency};
 pub use export_taps::ExportTapsArgs;
 pub use run::{ReasoningEffort, RunArgs};
-pub use serve::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
+pub use serve::{EffortNoneArg, ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 
 pub const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),

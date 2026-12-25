@@ -252,6 +252,11 @@ All notable changes to this project are documented in this file. The format is b
 - `x_named_tool_only` for chats, `/v1/responses` and `/v1/messages`, off by default: with a function named in
   `tool_choice`, every call of the answer is of that function. Without it only the first one is, and those behind it
   can be of any tool of the request.
+- `serve --effort-none hold`: an answer to `reasoning_effort: "none"` has no reasoning. NemoChonk-Nano has no such effort and
+  reasons all the same if a prompt only leaves it out, so a short `max_tokens` could end before the first word of the
+  answer. With the flag the prompt ends in an empty reasoning section, and the answer cannot open another. That also goes
+  for requests to `/v1/messages` that do not turn `thinking` on. It is off by default (`ask`), since answers without
+  reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
 
 ### Changed
 

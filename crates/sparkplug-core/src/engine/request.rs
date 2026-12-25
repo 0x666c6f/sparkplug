@@ -49,7 +49,8 @@ pub struct GenerateRequest {
     /// Do not stop at the architecture's EOS (fixed-budget benchmarks; `stop_token_ids` still apply).
     pub ignore_eos: bool,
     /// What the text may be, for structured output. It ends with a stop token, where the constraint
-    /// allows one, so `ignore_eos` does not go with it, except behind a text that is `dictated`.
+    /// allows one, so `ignore_eos` does not go with it, except behind a text that is `dictated` and with a
+    /// constraint that [has no end](Constraint::has_an_end).
     pub constraint: Option<Box<dyn Constraint>>,
     /// If the constraint is a [`Dictation`](super::Dictation): how many tokens it dictates. They are a part of
     /// `max_new_tokens`, and rows of the slot like those of a prompt. The answer behind them is free. 0: it is another

@@ -274,12 +274,16 @@ pub struct MistralV15 {
     /// too deeply to be read are rendered as text, like arguments that are not JSON. And the name of a
     /// tool may have up to 128 characters. `mistral_common` refuses all four.
     pub own_answers: bool,
+    /// sparkplug's extension (API_AND_CLI.md §6.4): where a request asks for the effort `none`, the reasoning of the
+    /// answer is over before it begins. The prompt ends in an empty `[THINK][/THINK]`, and so does what comes before
+    /// each of the earlier answers that have no reasoning: the next turn begins like this one.
+    pub empty_reasoning: bool,
 }
 
 impl MistralV15 {
     /// The template exactly as `mistral_common` renders it with this settings builder.
     pub fn reference(settings: SettingsBuilder) -> Self {
-        MistralV15 { settings, effort_none: false, own_answers: false }
+        MistralV15 { settings, effort_none: false, own_answers: false, empty_reasoning: false }
     }
 
     /// The model settings as the JSON text of the `[MODEL_SETTINGS]` block, if there is any setting
@@ -326,6 +330,7 @@ impl MistralV15 {
         normalize::validate_tools(declared, self.own_answers)?;
 
         let first_user = messages.iter().position(|m| matches!(m, Agg::User { .. }));
+        let empty_reasoning = self.empty_reasoning && request.reasoning_effort.as_deref() == Some("none");
         let mut out = Rendered::default();
         out.special("<s>");
         for (at, message) in messages.iter().enumerate() {
@@ -350,6 +355,9 @@ impl MistralV15 {
                     out.special("[/INST]");
                 }
                 Agg::Assistant { content, tool_calls, prefix } => {
+                    if empty_reasoning && !has_reasoning(content) {
+                        out.wrapped("[THINK]", "", "[/THINK]");
+                    }
                     content_segments(&mut out, content, *prefix);
                     for call in tool_calls {
                         out.special("[TOOL_CALLS]");
@@ -370,6 +378,10 @@ impl MistralV15 {
             }
         }
 
+        // An answer that the client has begun has its section already.
+        if empty_reasoning && !matches!(messages.last(), Some(Agg::Assistant { .. })) {
+            out.wrapped("[THINK]", "", "[/THINK]");
+        }
         // A forced call is the start of the call the model would have written by itself.
         match &request.tool_choice {
             ToolChoice::Auto | ToolChoice::None => {}
@@ -413,6 +425,10 @@ fn content_segments(out: &mut Rendered, content: &Content, prefix: bool) {
             }
         }
     }
+}
+
+fn has_reasoning(content: &Content) -> bool {
+    matches!(content, Content::Chunks(chunks) if chunks.iter().any(|c| matches!(c, Chunk::Think { .. })))
 }
 
 /// `_maybe_put_image_first`: a message that is text and then one picture has the picture in front. `None`: it stays
@@ -520,6 +536,37 @@ mod tests {
         req.reasoning_effort = None;
         req.response_format = ResponseFormat::Text;
         assert_eq!(lenient.render(&req).unwrap().to_string(), format!("<s>[MODEL_SETTINGS]{HIGH}[/MODEL_SETTINGS][INST]hi[/INST]"));
+    }
+
+    /// With `empty_reasoning` every answer of a conversation without an effort has a section: an empty one, if it has no other.
+    #[test]
+    fn an_answer_without_an_effort_can_have_an_empty_section() {
+        let held = MistralV15 { effort_none: true, empty_reasoning: true, ..reference() };
+        let ask = |effort: &str, rest: &str| {
+            let tools = r#""tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]"#;
+            request(&format!(r#"{{"reasoning_effort": "{effort}", {tools}, "messages": [{{"role": "user", "content": "a"}}{rest}}}"#))
+        };
+        let call = r#"{"role": "assistant", "tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}"#;
+        let result = r#"{"role": "tool", "tool_call_id": "abcdefghi", "content": "1"}"#;
+        let thought = r#"{"role": "assistant", "content": [{"type": "thinking", "thinking": "why"}, {"type": "text", "text": "c"}]}"#;
+        let user = r#"{"role": "user", "content": "b"}"#;
+        for (rest, laid_out) in [
+            ("]".to_owned(), "[THINK][/THINK]"),
+            (format!(r#", {call}, {result}]"#), "[THINK][/THINK][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]1[/TOOL_RESULTS][THINK][/THINK]"),
+            (format!(r#", {{"role": "assistant", "content": "c"}}, {user}]"#), "[THINK][/THINK]c</s>[INST]b[/INST][THINK][/THINK]"),
+            (format!(r#", {thought}, {user}]"#), "[THINK]why[/THINK]c</s>[INST]b[/INST][THINK][/THINK]"),
+            (r#", {"role": "assistant", "content": "c", "prefix": true}]"#.to_owned(), "[THINK][/THINK]c"),
+            (r#"], "tool_choice": "required""#.to_owned(), "[THINK][/THINK][TOOL_CALLS]"),
+        ] {
+            let text = |template: &MistralV15, effort: &str| template.render(&ask(effort, &rest)).unwrap().to_string();
+            let (_, behind) = text(&held, "none").split_once("[INST]a[/INST]").map(|(a, b)| (a.to_owned(), b.to_owned())).unwrap();
+            assert_eq!(behind, laid_out);
+            // It is all that is new, and only there.
+            assert_eq!(text(&held, "none").replace("[THINK][/THINK]", ""), text(&MistralV15 { empty_reasoning: false, ..held.clone() }, "none"));
+            for effort in ["low", "high", "max"] {
+                assert_eq!(text(&held, effort), text(&reference(), effort));
+            }
+        }
     }
 
     #[test]

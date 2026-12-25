@@ -51,6 +51,7 @@ mod inbox;
 pub mod json;
 mod messages;
 pub mod metrics;
+mod no_reasoning;
 mod openapi;
 mod outbox;
 mod panics;
@@ -96,6 +97,16 @@ impl ReasoningField {
     }
 }
 
+/// `--effort-none`: what `reasoning_effort: "none"` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffortNone {
+    /// The prompt names no effort. The model may reason all the same.
+    #[default]
+    Ask,
+    /// The prompt also closes the reasoning before it begins, and the answer cannot have any.
+    Hold,
+}
+
 /// `--stream-granularity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamGranularity {
@@ -135,6 +146,7 @@ pub struct ServerConfig {
     pub default_min_p: f32,
     /// `--default-reasoning-effort`; `None` renders no model settings for a request without one.
     pub default_reasoning_effort: Option<ReasoningEffort>,
+    pub effort_none: EffortNone,
     pub reasoning_field: ReasoningField,
     pub stream_granularity: StreamGranularity,
     /// `--strict-requests`: unknown request fields are errors.
@@ -179,6 +191,7 @@ impl Default for ServerConfig {
             default_top_p: 1.0,
             default_min_p: 0.005,
             default_reasoning_effort: Some(ReasoningEffort::High),
+            effort_none: EffortNone::Ask,
             reasoning_field: ReasoningField::Reasoning,
             stream_granularity: StreamGranularity::Step,
             strict_requests: false,
@@ -323,7 +336,10 @@ impl AppState {
         let info = engine.info();
         let ends: Vec<TokenId> = std::iter::once(info.eos).chain(cfg.end_tokens.iter().copied()).collect();
         let specials = Specials::of(tokenizer.as_ref(), &ends);
-        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort).with_format(cfg.format.clone());
+        let empty_reasoning = cfg.effort_none == EffortNone::Hold && specials.think.is_some();
+        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort)
+            .with_format(cfg.format.clone())
+            .with_empty_reasoning(empty_reasoning);
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
         let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
         let inbox = inbox::Inbox::new(LARGE_BODIES, cfg.max_body_bytes, cfg.client_timeout);
