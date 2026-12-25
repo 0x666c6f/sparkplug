@@ -357,6 +357,15 @@
             "$ref": "#/components/parameters/anthropic-version"
           },
           {
+            "name": "anthropic-beta",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "example": "thinking-token-count-2026-05-13",
+            "description": "Include `thinking-token-count-2026-05-13` for the thinking count in the final usage. Accepts comma-separated names and repeated headers."
+          },
+          {
             "$ref": "#/components/parameters/traceparent"
           },
           {
@@ -6658,6 +6667,20 @@
           "output_tokens": {
             "type": "integer",
             "minimum": 0
+          },
+          "output_tokens_details": {
+            "type": "object",
+            "required": [
+              "thinking_tokens"
+            ],
+            "properties": {
+              "thinking_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Part of `output_tokens`, including the thinking delimiters the model generated."
+              }
+            },
+            "description": "Only with the thinking-token-count beta, in the whole answer or the final message_delta."
           }
         },
         "description": "The first three add up to the tokens of the prompt: what came from the prefix cache is `cache_read_input_tokens`, and the rest `cache_creation_input_tokens` if the request has a `cache_control`, else `input_tokens`."
@@ -7050,6 +7073,9 @@
               "output_tokens": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "output_tokens_details": {
+                "$ref": "#/components/schemas/MessagesUsage/properties/output_tokens_details"
               }
             }
           }
