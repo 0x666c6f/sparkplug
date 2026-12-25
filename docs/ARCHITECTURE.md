@@ -1189,6 +1189,17 @@ not outlast a conversation that came back to find its slot given up and is at wo
 the last minute.
 For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
 
+A request still in the queue has no claim on a slot. The engine can lease a slot to a cold prompt
+before it looks up the next prompt in the same admission loop (§7.3). If that slot held the only copy
+of the next prompt and the pool discards it, the repeat can itself start cold and displace another
+conversation.
+
+Looking ahead for exact repeats alone can increase the number of rows read. Consider a pool with
+private KV and no other copies. All slots are idle and hold unrelated prompts of equal priority.
+The least recently used slot holds a short prompt and the next oldest a long one. A cold request
+arrives, followed by a continuation of the long prompt and a repeat of the short one. LRU keeps
+the long prefix for the continuation. Evicting it to protect the repeat saves only the short prefix.
+
 How checkpoints are produced:
 
 - **In prefill**, `gdp_prefill_scan` writes the positions `StatePool::wanted_checkpoints` asks for
