@@ -1742,7 +1742,7 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     }
     // G-S1.
     let limit = growth_limit(&m.info, m.plan_bytes, memory.first);
-    let outside = m.info.withheld(off_protocol(a, m.k));
+    let outside = m.info.withheld_in_either_recipe(off_protocol(a, m.k));
     let mut criteria = vec![
         Criterion::new("errors", inner.errors as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
         Criterion::new("invariant violations", inner.violations as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),

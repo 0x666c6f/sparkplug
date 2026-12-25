@@ -219,6 +219,9 @@ class Budget(Files):
     def test_the_budget_of_a_checkpoint(self):
         status, out, err = run(byte_budget, self.root)
         self.assertEqual((status, err), (0, ""))
+        self.assertIn(f"TOTAL    {54_303_415_742:>15,d} B", out)
+        status, out, err = run(byte_budget, self.root, "--recipe", "w25-int4-mxfp8")
+        self.assertEqual((status, err), (0, ""))
         self.assertIn(f"TOTAL    {31_754_837_438:>15,d} B", out)
         self.assertIn("'n_regular': 3, 'n_special': 2, 'token_bytes_total': 6, 'token_bytes_max': 3", out)
         with open(self.root / self.SHARD, "r+b") as f:

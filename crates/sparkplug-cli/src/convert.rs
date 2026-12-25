@@ -12,7 +12,7 @@ use sparkplug_format::convert::{stage, Staged};
 use sparkplug_format::{dry_run, verify_with_drafter, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
-use crate::fail::{print, Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
+use crate::fail::{print, say, Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
 
 /// `--verify` failures are gate failures (8); a file that cannot be read stays an I/O error (6).
 fn verification(e: FormatError) -> Fail {
@@ -56,14 +56,21 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     if out.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(Fail::usage(format!("output {} must end in .splug", out.display())));
     }
-    let recipe = match a.recipe.as_str() {
-        "auto" => sparkplug_format::convert::default_recipe(&ckpt)?,
+    let (recipe, why) = match a.recipe.as_str() {
+        "auto" => match sparkplug_format::convert::default_recipe(&ckpt, a.w25.is_some())? {
+            r @ RecipeId::W25_INT4_MXFP8 => (r, "--w25 names a file with its routed experts, at 2.25 bits per weight"),
+            r @ RecipeId::MXFP4 => (r, "the default, with the checkpoint's own routed experts at 4 bits; --w25 FILE makes the smaller w25-int4-mxfp8"),
+            r => (r, "the default for this checkpoint"),
+        },
         name => RecipeId::from_name(name)
-            .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, packed-int4, fp8, nvfp4 or int4-fp8)")))?,
+            .map(|r| (r, "--recipe names it"))
+            .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, mxfp4, w25-int4-mxfp8, int4, packed-int4, fp8, nvfp4 or int4-fp8)")))?,
     };
     if a.w25.is_some() && recipe == RecipeId::MXFP4 {
         return Err(Fail::usage("--w25 holds the experts of recipe w25-int4-mxfp8: mxfp4 takes those of the checkpoint"));
     }
+    // Before the minutes a conversion takes, and on stderr: stdout may be the plan in JSON.
+    say(format_args!("recipe {}: {why}", recipe.name()));
     let mut o = ConvertOptions::new(&ckpt, &out);
     o.drafter = a.drafter.clone();
     o.w25 = a.w25.clone();

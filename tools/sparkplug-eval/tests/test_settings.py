@@ -37,7 +37,7 @@ class FilesTest(unittest.TestCase):
 
     def test_which_recipes_are_judged(self):
         judged = {one.name: [*one.recipes["stock"]] for one in model_settings.every()}
-        self.assertEqual(judged, {"nemochonk-nano": ["w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8", "nvfp4"]})
+        self.assertEqual(judged, {"nemochonk-nano": ["mxfp4", "w25-int4-mxfp8"], "muse-glimmer": ["packed-int4"], "qwen4": ["fp8", "nvfp4"]})
         qwen = model_settings.named("qwen4")
         self.assertIsNone(qwen.not_judged("fp8"))
         self.assertIsNone(qwen.not_judged("nvfp4"))
@@ -180,7 +180,7 @@ class DocumentTest(HarnessTest):
             for name, expected in (
                 ("File", f"`{one.name}.json`"),
                 ("Judged recipe", ", ".join(f"`{name}`" for name in one.recipes["stock"]) or "none yet"),
-                ("For reference only", ", ".join(f"`{name}`" for name in one.recipes["reference_only"])),
+                ("For reference only", ", ".join(f"`{name}`" for name in one.recipes["reference_only"]) or "none"),
                 ("Makers' sampling", ", ".join(f"{name} {value}" for name, value in one.sampling.items())),
                 ("`reasoning_effort`", efforts),
                 ("In the suites", reasoning["suites"]),

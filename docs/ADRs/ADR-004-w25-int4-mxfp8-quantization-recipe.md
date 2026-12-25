@@ -1,6 +1,7 @@
 # ADR-004: Default recipe — W25 routed experts, INT4-g32 and MXFP8 dense trunk
 
-**Status:** accepted (2026-12-20)
+**Status:** accepted (2026-12-20). [ADR-018](ADR-018-mxfp4-experts-by-default.md) (2026-12-25) changes its default: `convert`
+now makes `mxfp4` unless it is given a W25 file. Where the text below says "default", it is that of its date.
 
 The default recipe, `w25-int4-mxfp8`, stores routed experts in W25 (2.25 bpw), GDP projections, dense
 MLPs, shared experts, the LM head and the draft head in INT4-g32 (4.625 bpw, asymmetric, MSE-clipped),

@@ -32,8 +32,8 @@ it, and benchmarking it against the vLLM baseline with
   `CUDA_HOME` set (for the build). Spark A shows 121 GiB of unified memory to the OS `[MEASURED:
   free -h in <baseline-run>/evidence/serving.md]`.
 - **Toolchain.** Rust 1.85 or newer (rustup).
-- **Disk.** Room for the artifact: 31.756 GB of payload `[MEASURED: M0_NOTES.md, tiers]`, plus the
-  checkpoint it is converted from.
+- **Disk.** Room for the artifact, 54 GB in the default recipe `mxfp4` and 32 GB in `w25-int4-mxfp8`
+  ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.4), plus the checkpoint it is converted from, 63 GB.
 - **Exclusive GPU.** Nothing else on the GPU while benchmarking. See §8.
 
 ## 2. Build and convert
@@ -50,9 +50,12 @@ target/release/sparkplug --version                          # must say cuda=on
 Convert the weights once. This step needs no GPU:
 
 ```sh
-target/release/sparkplug convert --from-safetensors <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin> \
-    --shortlist <shortlist.json> -o nemochonk-nano.splug
+target/release/sparkplug convert --from-safetensors <checkpoint-dir> --shortlist <shortlist.json> -o nemochonk-nano.splug
 ```
+
+That is recipe `mxfp4`, with the checkpoint's own experts at 4 bits. With `--w25 <moe_wht64_ldlq_225.bin>` it is
+`w25-int4-mxfp8`, with experts at 2.25 bits: 21 GiB less memory and more tokens a second, for many streams or where other
+programs need the memory ([README](../README.md#which-recipe)). Either serves with the same flags.
 
 It verifies the artifact before it gives it its name. The [README](../README.md#where-the-inputs-come-from) says where the
 inputs come from.
@@ -407,8 +410,9 @@ From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
   about to copy, 2 GiB at a time, and only where memory is short, as with the 54 GB of recipe `mxfp4`. If they leave
   memory before they are copied, the start is slow, and beside a busy drive and another program on the GPU it can fail
   with `an illegal memory access` and Xid 109 in the kernel log (WEIGHT_FORMAT.md §7.6).
-- **Page cache.** The cold-start gate (< 3 s, SPEC G-C3) is defined with the artifact in the page
-  cache. Large file copies, other big models and `drop_caches` evict it. The next start then reads
+- **Page cache.** The cold-start gate (< 3 s, SPEC G-C3) is defined with an artifact of recipe
+  `w25-int4-mxfp8` in the page cache. No start with the default recipe, whose file is 1.7
+  times as large, has met it. Large file copies, other big models and `drop_caches` evict it. The next start then reads
   from disk.
 - **Transparent huge pages.** The loader's mapping asks for huge pages (`MADV_HUGEPAGE`), which
   needs THP mode `madvise` or `always`. Check with `cat /sys/kernel/mm/transparent_hugepage/enabled`.
@@ -470,6 +474,10 @@ prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
 prod-bench compare --baseline "$R/vllm" --candidate "$R/sparkplug" \
   --out-md "$R/compare.md" --out-json "$R/compare.json"
 ```
+
+**The artifact of the candidate** has to be one of recipe `w25-int4-mxfp8` (§2, with `--w25`): the baseline has those weights,
+and the gates of speed were set on them ([SPEC.md](SPEC.md) §10). On the default recipe the suite measures the same and
+judges only G-I1 and G-A2.
 
 **Pairing.** G-Q1 pairs against the baseline's per-item results. Pairing against the same-session
 control (as above) is the study's G3 practice. The baseline's reference rows (289 / 300 correct

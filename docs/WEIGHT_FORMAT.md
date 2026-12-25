@@ -4,7 +4,8 @@ Status: as built on `main` at `359a852`. Projections made before there was a mea
 GB10 measured since is in §7.6. Date: 2026-12-23.
 Terms in **bold** on first use are defined in [GLOSSARY.md](GLOSSARY.md). The decision to have a
 dedicated format is recorded in [ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md); the
-quantization recipe in [ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md).
+quantization recipes in [ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md) and
+[ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md), which made `mxfp4` the default.
 
 ## 0. Sources and tags
 
@@ -302,7 +303,7 @@ The W25 file's directory lists exactly the 28 latent-MoE mixer sublayers
 
 ### 4.3 Formats per role, per recipe
 
-| Role | Recipe `w25-int4-mxfp8` (default) | Recipe `mxfp4` | Baseline runtime format `[STUDY §2.1]` |
+| Role | Recipe `w25-int4-mxfp8` | Recipe `mxfp4` (default) | Baseline runtime format `[STUDY §2.1]` |
 |---|---|---|---|
 | `GDP_WQKV_GATE`, `GDP_OPROJ` | `INT4G32_T16` | same | INT4 g32 |
 | `MLP_W1/W2`, `MOE_SHARED_W1/W2` | `INT4G32_T16` | same | INT4 g32 |
@@ -1328,7 +1329,7 @@ changes in this section:
 | Drafter | `--drafter DIR` | nothing | The checkpoint of Muse-Glimmer's DFlash-2 drafter (§4.5): `config.json`, `packed_quant_config.json`, `*.safetensors`. Without it the artifact has no drafter. `--verify` compares an artifact's drafter with it when it is given beside `--from-safetensors`. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
 | Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it a hybrid's artifact has no draft head and the engine runs it at K = 0, whatever `--mtp-k` says; Qwen4's draft layer then drafts from the whole vocabulary (§4.6). |
-| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `packed-int4` for Muse-Glimmer's INT4 release, `fp8` or `nvfp4` for Qwen4 MoE, whichever the checkpoint is in, `w25-int4-mxfp8` for the hybrid), `w25-int4-mxfp8`, `mxfp4`, `int4` (dense GQA only, §4.4), `packed-int4` (Muse-Glimmer only, §4.5), or `fp8`, `nvfp4` or `int4-fp8` (Qwen4 MoE only, §4.6). |
+| Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `packed-int4` for Muse-Glimmer's INT4 release, `fp8` or `nvfp4` for Qwen4 MoE, whichever the checkpoint is in; for the hybrid `mxfp4`, or `w25-int4-mxfp8` where there is a W25 file), `mxfp4`, `w25-int4-mxfp8`, `int4` (dense GQA only, §4.4), `packed-int4` (Muse-Glimmer only, §4.5), or `fp8`, `nvfp4` or `int4-fp8` (Qwen4 MoE only, §4.6). |
 | EAGLE-3 drafter | `--eagle3 FILE.safetensors` | nothing | Not a source of a conversion: it is grafted onto a finished artifact, `--base FILE.splug`, in the place of its MTP block (§4.1, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.6). |
 
 | Image encoder | `--vision`, or `--vision-from DIR` with `--base` | nothing | `--vision` also writes the encoder of the checkpoint (§4.7). `--base FILE.splug --vision-from DIR -o OUT.splug` copies a finished artifact and puts the encoder of a directory of SafeTensors behind its sections: of the directory only the encoder's tensors and `params.json` are read, and the parameters of the encoder have to be the artifact's. The new file has a `uuid` of its own. |

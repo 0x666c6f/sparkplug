@@ -176,9 +176,11 @@ fn verification_reads_the_parameters_of_the_checkpoint_again() {
 fn dry_runs_and_default_recipes_follow_the_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let (ck, r) = build(dir.path(), Variant::HF);
-    assert_eq!(default_recipe(&ck).unwrap(), RecipeId::INT4);
+    assert_eq!(default_recipe(&ck, false).unwrap(), RecipeId::INT4);
     let hybrid = fixture::write_checkpoint(dir.path(), 7).unwrap();
-    assert_eq!(default_recipe(&hybrid.checkpoint).unwrap(), RecipeId::W25_INT4_MXFP8);
+    assert_eq!(default_recipe(&hybrid.checkpoint, false).unwrap(), RecipeId::MXFP4);
+    assert_eq!(default_recipe(&hybrid.checkpoint, true).unwrap(), RecipeId::W25_INT4_MXFP8);
+    assert_eq!(default_recipe(&ck, true).unwrap(), RecipeId::INT4, "a W25 file is refused where a dense checkpoint is converted, not here");
     let mut o = ConvertOptions::new(&ck, dir.path().join("unused.splug"));
     o.recipe = RecipeId::INT4;
     let plan = dry_run(&o).unwrap();

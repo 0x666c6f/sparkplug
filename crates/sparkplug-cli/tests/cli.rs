@@ -205,10 +205,59 @@ fn convert_writes_the_same_artifact_as_the_library() {
     assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
     let dir = tempfile::tempdir().unwrap();
     let mut o = ConvertOptions::new(&f.paths.checkpoint, dir.path().join("library.splug"));
-    (o.w25, o.shortlist) = (Some(f.paths.w25.clone()), Some(f.paths.shortlist.clone()));
+    (o.recipe, o.w25, o.shortlist) = (RecipeId::W25_INT4_MXFP8, Some(f.paths.w25.clone()), Some(f.paths.shortlist.clone()));
     (o.reproducible, o.git_sha) = (true, revision());
     let lib = sparkplug_format::convert(&o).unwrap();
     assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
+}
+
+/// ADR-018. `auto` takes the checkpoint's own experts, and those of a W25 file where one is named; `--recipe` wins over
+/// that, and what does not go together is refused as before. Which recipe it is and why is one line, and not on stdout:
+/// that has the plan.
+#[test]
+fn convert_picks_the_recipe_from_what_it_is_given_and_says_why() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.splug");
+    let base = ["convert", "--from-safetensors", s(&f.paths.checkpoint), "--shortlist", s(&f.paths.shortlist), "-o", s(&new)];
+    let w25 = ["--w25", s(&f.paths.w25)];
+    let default = "recipe mxfp4: the default, with the checkpoint's own routed experts at 4 bits; --w25 FILE makes the smaller w25-int4-mxfp8\n";
+    let of_the_file = "recipe w25-int4-mxfp8: --w25 names a file with its routed experts, at 2.25 bits per weight\n";
+    for (flags, recipe, says) in [
+        (vec![], "mxfp4", default),
+        (vec!["--recipe", "auto"], "mxfp4", default),
+        (w25.to_vec(), "w25-int4-mxfp8", of_the_file),
+        ([&w25[..], &["--recipe", "auto"]].concat(), "w25-int4-mxfp8", of_the_file),
+        (vec!["--recipe", "mxfp4"], "mxfp4", "recipe mxfp4: --recipe names it\n"),
+        ([&w25[..], &["--recipe", "w25-int4-mxfp8"]].concat(), "w25-int4-mxfp8", "recipe w25-int4-mxfp8: --recipe names it\n"),
+    ] {
+        let dry = run(&[&base[..], &flags, &["--dry-run", "--json"]].concat());
+        assert_eq!((code(&dry), stderr(&dry)), (0, says.to_string()), "{flags:?}");
+        let plan: Value = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(plan["recipe"], recipe, "{flags:?}");
+        assert!(!new.exists());
+
+        let o = run(&[&base[..], &flags].concat());
+        assert_eq!((code(&o), stderr(&o)), (0, says.to_string()), "{flags:?}");
+        assert!(stdout(&o).contains("verified:"), "{}", stdout(&o));
+        let (artifact, _) = sparkplug_format::Artifact::open(&new).unwrap();
+        assert_eq!(artifact.recipe().name(), recipe, "{flags:?}");
+        assert_eq!(Some(std::fs::metadata(&new).unwrap().len()), plan["file_bytes"].as_u64(), "{flags:?}");
+        std::fs::remove_file(&new).unwrap();
+    }
+
+    // The 2.25-bit recipe without its file has a plan, and no artifact.
+    let bare = [&base[..], &["--recipe", "w25-int4-mxfp8"]].concat();
+    let dry = run(&[&bare[..], &["--dry-run"]].concat());
+    assert!(code(&dry) == 0 && stdout(&dry).contains("recipe w25-int4-mxfp8"), "{}", stderr(&dry));
+    let o = run(&bare);
+    assert!(code(&o) == 7 && stderr(&o).contains("recipe w25-int4-mxfp8 needs --w25 FILE"), "exit {}: {}", code(&o), stderr(&o));
+    // The file without its recipe has neither, and no line of a choice before the error.
+    for more in [&[][..], &["--dry-run"]] {
+        let o = run(&[&base[..], &w25, &["--recipe", "mxfp4"], more].concat());
+        assert!(code(&o) == 2 && stderr(&o).starts_with("sparkplug: --w25 holds the experts of recipe w25-int4-mxfp8"), "exit {}: {}", code(&o), stderr(&o));
+    }
+    assert!(!new.exists());
 }
 
 #[test]

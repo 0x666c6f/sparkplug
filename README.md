@@ -4,7 +4,7 @@
 
 `sparkplug` runs released open-weight checkpoints with zero-KL engine-side optimizations: a memory-mapped `.splug` weight layout ordered for kernel streaming, full-step CUDA Graphs, Multi-Token Prediction (MTP) speculative decoding, prefix caching, and an OpenAI-compatible HTTP server with a zero-dependency Python client.
 
-> **Status:** Active development (`v0.1.0`). Verified end-to-end on a single **NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory)** running `NemoChonk-Nano-95B-A7B` with its routed experts quantized to 2.25 bits per weight (W25). CPU-only builds and the scalar reference backend run on any Linux host without a GPU.
+> **Status:** Active development (`v0.1.0`). Verified end-to-end on a single **NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory)** running `NemoChonk-Nano-95B-A7B`, with its routed experts at 4 bits per weight as released (the default) and at 2.25 bits (W25). CPU-only builds and the scalar reference backend run on any Linux host without a GPU.
 
 ---
 
@@ -22,44 +22,50 @@
 
 ## Verified Benchmarks
 
-All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B` with its routed experts quantized to 2.25 bits per weight (recipe `w25-int4-mxfp8`; CUDA 13.0.88, commit `6562d82`, except `c16`, measured on `baffcc4`, and cold prefill, measured on #121):
+All figures below are `[MEASURED]` on one **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B`, with CUDA 13.0.88 and the kernels of commit `51221117`, on 2026-12-25. They are medians of five runs, with the lowest and the highest in brackets. Both recipes ran in turns with the same build.
+
+### The default: the checkpoint's own experts at 4 bits (`mxfp4`)
 
 | Workload | Configuration | Result | Latency / Notes |
 |---|---|---:|---|
-| **Decode `c1`** (G-D1) | `K = 2`, single stream | **118.02 tok/s** | ITL p50 **17.96 ms** (`K = 4`: **118.45 tok/s**; `K = 7`: **98.10 tok/s**) |
-| **Decode `c4`** | 4 concurrent streams, `K = 1`, `T = 0` | **258.6 tok/s** | Aggregate; ITL p50 **25.97 ms** |
-| **Decode `c8`** | 8 concurrent streams, `K = 1`, `T = 0` | **362.5 tok/s** | Aggregate; ITL p50 **37.18 ms** (24-row `--mtp-full-batch 8`: **347.8 tok/s**) |
-| **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **430.3 tok/s** | Aggregate; ITL p50 **62.97 ms** |
-| **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate decode throughput |
-| **Cold prefill** | G-P1 / G-P2 (#121) | **4,426 / 4,423 tok/s** | 5,960 tokens in **1.35 s**, 8,139 in **1.84 s**; gate ≥ 3,500 tok/s |
+| **Decode `c1`** | One stream, `K = 2` | **112.9 tok/s** (112.8–113.7) | ITL p50 **18.96 ms** |
+| **Decode `c4`** | 4 streams, `K = 1` | **235.1 tok/s** (223.6–236.2) | ITL p50 **28.37 ms** |
+| **Decode `c8`** | 8 streams, `K = 1` | **315.9 tok/s** (313.2–316.7) | ITL p50 **42.21 ms** |
+| **Decode `c16`** | 16 streams, `K = 1` | **397.2 tok/s** (378.3–398.8) | ITL p50 **67.93 ms** |
+| **Cold prefill** | Never-seen prompt of 5,960 tokens | **4,315 tok/s** | First token after **1.38 s** (1.376–1.385) |
+| **Cold prefill** | Never-seen prompt of 8,139 tokens | **4,349 tok/s** | First token after **1.87 s** (1.867–1.879) |
+| **Memory** | Weights in device memory | **50.6 GiB** | Artifact of 54 GB |
 
-The rates of `c1` and `prod-bench` include the time to the first token; those of `c4`, `c8` and `c16` are of the decode alone.
+### Which recipe
 
-**Verification gates on `6562d82` `[MEASURED]`:**
+- **`mxfp4`, the default, when the answers matter most.** It keeps the routed experts as they were released. Of 240 questions that ask for strict JSON it got 225 right and the other recipe 197, with none right only there; 17 of the 28 are variants of one question. Tool calls (239 of 240) and quotes from a long text (240 of 240) came out level `[MEASURED]`.
+- **`w25-int4-mxfp8` for many streams at once, or when other programs need the memory.** `convert --w25 FILE` makes it.
+- **The price of 4 bits:** 21 GiB more memory, and about 4 to 6 % less speed with one stream and 10 to 12 % with eight. A start takes longer too: 19 to 38 s with 20 to 52 % of the file in the page cache, against 7 to 8 s for the smaller file with 21 % of it or less.
+
+[ADR-018](docs/ADRs/ADR-018-mxfp4-experts-by-default.md) has all that was measured for and against.
+
+### The option: experts at 2.25 bits (`w25-int4-mxfp8`)
+
+| Workload | Configuration | Result | Latency / Notes |
+|---|---|---:|---|
+| **Decode `c1`** | One stream, `K = 2` | **117.9 tok/s** (117.6–118.3) | ITL p50 **18.13 ms** |
+| **Decode `c4`** | 4 streams, `K = 1` | **255.9 tok/s** (254.9–256.8) | ITL p50 **26.15 ms** |
+| **Decode `c8`** | 8 streams, `K = 1` | **355.7 tok/s** (354.3–357.3) | ITL p50 **37.83 ms** |
+| **Decode `c16`** | 16 streams, `K = 1` | **438.1 tok/s** (435.7–441.0) | ITL p50 **62.20 ms** |
+| **Cold prefill** | Never-seen prompt of 5,960 tokens | **4,498 tok/s** | First token after **1.33 s** (1.319–1.340) |
+| **Cold prefill** | Never-seen prompt of 8,139 tokens | **4,503 tok/s** | First token after **1.81 s** (1.801–1.826) |
+| **Memory** | Weights in device memory | **29.6 GiB** | Artifact of 32 GB |
+
+- **How it was measured:** with `prod-bench decode --prompts suite` against `serve --max-concurrency 16`, one warm-up and five warm passes a run, every stream with a prompt of its own, at `T = 0`, 256 tokens an answer with one stream and 128 with more. The rates are of the decode alone; `c4` to `c16` are of all streams together. Cold prefill is `bench --suite prefill` (G-P1, G-P2), the median of 4 prompts a run.
+- **The figures that stood here before**, from 22 and 23 December (`6562d82`, `baffcc4`, #121), were 118.4, 258.6, 362.5 and 430.3 tok/s, and 1.35 and 1.84 s. So one to eight streams are now 0.5 to 2 % slower, and 16 streams and cold prompts 2 % faster. Part of the difference is the client: the old figures of `c4` and `c8` come from another one.
+- **With `K` chosen by the engine**, which is what `serve` does unless told otherwise: 112.4, 249.1 and 340.7 tok/s with 1, 4 and 8 streams, and 107.7, 225.5 and 305.7 with `mxfp4`. These are of commit `9896308`, with 256 tokens an answer and another prompt at one stream; the first three are of a single run.
+- **Other settings**, on `6562d82`, with the time to the first token: 118.45 tok/s at `K = 4` and 98.10 at `K = 7` with one stream, and 505 tok/s with 8 streams that share one prompt.
+
+**Verification gates on `6562d82`, with this recipe `[MEASURED]`:**
 - Numerical parity: **5,542 / 5,542** comparisons passed (0 failures).
 - Long-context retrieval (Needle 32K, G-A2): **3 / 3** pass (31,729–31,730 prompt tokens per case).
 - Cross-build determinism: **1,768** identical generated texts across `K`, batch sizes, and 7 builds.
 - Test suite: **727** CPU tests and **156** GPU tests passing, `clippy` clean.
-
-### With the checkpoint's own experts
-
-Recipe `mxfp4` keeps the routed experts as the checkpoint has them, at 4.25 bits per weight. That costs memory and time to load, and it is slower. Both artifacts below were measured the same way on commit `9896308` `[MEASURED]`:
-
-| | `w25-int4-mxfp8` (above) | `mxfp4` |
-|---|---:|---:|
-| Decode, one stream, `K = 2` | 113.4 tok/s | 106.9 tok/s |
-| Decode, one stream, `K` chosen by the engine | 112.4 tok/s | 107.7 tok/s |
-| Decode, 4 streams, `K` chosen by the engine | 249.1 tok/s | 225.5 tok/s |
-| Decode, 8 streams, `K` chosen by the engine | 340.7 tok/s | 305.7 tok/s |
-| Cold prompt of 4,096 tokens | 0.961 s | 1.030 s |
-| Cold prompt of 8,192 tokens | 1.851 s | 1.936 s |
-| Cold prompt of 32,768 tokens | 7.784 s | 8.128 s |
-| Weights in device memory | 29.576 GiB | 50.576 GiB |
-| Size of the artifact | 32 GB | 54 GB |
-| From start to ready | 2.606 and 8.663 s (two starts) | 6.761 to 31.538 s (four starts) |
-
-- **Speed:** medians of four runs for `mxfp4`, and a single run for the default recipe. The rates are of the decode alone, with 256 tokens per answer at `T = 0`. A cold prompt is a whole request that asks for one token. Prompts and `K` differ from the table above, so compare within this table only.
-- **Start:** how much of a file was already in the page cache was not controlled, so take these times as examples. The 8.663 s are of the commit before, `cb8c845`; the start of 2.606 s came right after it, on the same file.
 
 ---
 
@@ -128,16 +134,21 @@ export PYTHONPATH="$PWD/sdk/python"
 # Dry run: inspect the layout plan and byte budget without writing a file
 sparkplug convert \
   --from-safetensors /path/to/nemochonk-nano \
-  --w25 /path/to/moe_wht64_ldlq_225.bin \
   --shortlist /path/to/shortlist.json \
   -o nemochonk-nano.splug --dry-run
 
-# Convert and verify checksums
+# Convert and verify checksums: 54 GB, with the checkpoint's own experts at 4 bits
+sparkplug convert \
+  --from-safetensors /path/to/nemochonk-nano \
+  --shortlist /path/to/shortlist.json \
+  -o nemochonk-nano.splug
+
+# Or the smaller and faster artifact, 32 GB, with the experts at 2.25 bits (see "Which recipe" above)
 sparkplug convert \
   --from-safetensors /path/to/nemochonk-nano \
   --w25 /path/to/moe_wht64_ldlq_225.bin \
   --shortlist /path/to/shortlist.json \
-  -o nemochonk-nano.splug
+  -o nemochonk-nano-w25.splug
 
 # Inspect or verify an existing artifact at any time
 sparkplug convert --inspect nemochonk-nano.splug
@@ -149,18 +160,17 @@ sparkplug convert --verify nemochonk-nano.splug
 | Input | Source |
 |---|---|
 | Checkpoint, 63 GB | `hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir DIR` |
-| `--w25`: the routed experts at 2.25 bits per weight, 25 GB | `hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir DIR`. The author of [spark.cu](https://github.com/andginja/spark.cu) made it and publishes it, not this project; it falls under the licence of the weights. `convert` imports such a file and cannot make one |
 | `--shortlist`: the tokens that the drafter may draft | A JSON array of token ids, strictly increasing, its length a multiple of 256. The benchmarks above used a list of 44,800, which this project has not published |
+| `--w25`, only for the recipe with 2.25 bits: the routed experts, 25 GB | `hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir DIR`. The author of [spark.cu](https://github.com/andginja/spark.cu) made it and publishes it, not this project; it falls under the licence of the weights. `convert` imports such a file and cannot make one |
 
-- **To check the W25 file:** on 2026-12-22 Hugging Face lists it with 25,367,181,120 bytes and the SHA-256 `d58c8434686697d03febe30220b7c1012bd8f3db1103b4fa64bef95a345beadc`.
-- **Without a W25 file**, `--recipe mxfp4` keeps the checkpoint's own experts at 4.25 bits. The artifact then has 54 GB, not 32, and decodes more slowly: [the figures](#with-the-checkpoints-own-experts).
+- **To check the W25 file,** if you use it: on 2026-12-22 Hugging Face lists it with 25,367,181,120 bytes and the SHA-256 `d58c8434686697d03febe30220b7c1012bd8f3db1103b4fa64bef95a345beadc`.
 - **Without a shortlist**, the artifact supports `K = 0` only: no speculative decoding. A list decides which tokens can be drafted, and so how often a draft is right, but never the text. For a start, take the first 44,800 ids: the special tokens and the lowest ranks of the tokenizer. How often its drafts are accepted has not been measured.
 
   ```bash
   python3 -c 'import json; print(json.dumps(list(range(44800))))' > shortlist.json
   ```
 
-> Use `--recipe` to select `auto` (default), `w25-int4-mxfp8`, `mxfp4`, `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, `nvfp4` (Qwen4's NVFP4 release), or `int4-fp8`.
+> `--recipe auto`, the default, takes `mxfp4` for NemoChonk-Nano, or `w25-int4-mxfp8` when `--w25` names a file; `convert` says which one it took and why. The other values are `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, `nvfp4` (Qwen4's NVFP4 release), or `int4-fp8`.
 
 ### 2. Preflight Check (`doctor`)
 
@@ -342,11 +352,12 @@ cargo test --workspace
 ### GPU Gate Suites (DGX Spark)
 
 ```bash
-# Run individual or all SPEC §10 gate suites
-sparkplug bench nemochonk-nano.splug --suite decode --gate
-sparkplug bench nemochonk-nano.splug --suite prefill --gate
+# Run individual or all SPEC §10 gate suites. Those with a speed or a time (decode, prefill, cold-start) are judged on an
+# artifact of recipe w25-int4-mxfp8, which their limits were set on; with the default one they only measure.
+sparkplug bench nemochonk-nano-w25.splug --suite decode --gate
+sparkplug bench nemochonk-nano-w25.splug --suite prefill --gate
 sparkplug bench nemochonk-nano.splug --suite exactness --gate
-sparkplug bench nemochonk-nano.splug --suite all --gate --report-md bench-report.md
+sparkplug bench nemochonk-nano-w25.splug --suite all --gate --report-md bench-report.md
 ```
 
 Available `--suite` values: `decode`, `prefill`, `cold-start`, `kernels`, `parity`, `residency`, `soak`, `exactness`, `all`.

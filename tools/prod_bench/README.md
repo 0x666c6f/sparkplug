@@ -51,7 +51,8 @@ kill %1
 ```
 
 A real run of every gate against a server on port 8000. A sparkplug server needs
-`--max-concurrency 16` for G-B16:
+`--max-concurrency 16` for G-B16, and for the gates of speed, G-Q1 and G-Q2 an artifact of recipe
+`w25-int4-mxfp8` (`sparkplug convert --w25 FILE`):
 
 ```sh
 prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
@@ -508,7 +509,8 @@ A gate never passes on something else than what it is defined on. A decode gate 
   `top_k`. A field of the protocol itself (`temperature`, `max_tokens`, …) is refused outright.
 
 The quality gates ask the same of the server's model and of `--extra-body` (where `min_tokens` counts
-as a change). The mock server says it runs the model `mock`, so a dry run is never judged.
+as a change). G-I1, G-A2, G-L128 and G-L512 hold no speed and no answers of the baseline against the server, so they
+are judged on `mxfp4` too, the recipe that `sparkplug convert` makes by default. The mock server says it runs the model `mock`, so a dry run is never judged.
 
 ## Comparing two servers
 

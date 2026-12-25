@@ -183,8 +183,8 @@ unknown or a missing setting is refused.
 | | NemoChonk-Nano | Muse-Glimmer-1.5-30B | Qwen4-35B-A3B |
 |---|---|---|---|
 | File | `nemochonk-nano.json` | `muse-glimmer.json` | `qwen4.json` |
-| Judged recipe | `w25-int4-mxfp8` | `packed-int4` | `fp8`, `nvfp4` |
-| For reference only | `mxfp4` | `int4` | `int4-fp8` |
+| Judged recipe | `mxfp4`, `w25-int4-mxfp8` | `packed-int4` | `fp8`, `nvfp4` |
+| For reference only | none | `int4` | `int4-fp8` |
 | Makers' sampling | temperature 1.0, top_p 1.0, min_p 0.005 | temperature 1.0, top_p 0.95, top_k 64 | temperature 1.0, top_p 0.95, top_k 20 |
 | `reasoning_effort` | low, high, max; default high | low, medium, high, xhigh; default xhigh | off, low, high, xhigh; default high |
 | In the suites | low | low | low |
@@ -199,7 +199,7 @@ The sources of each figure are in the files. An answer that has one of the model
 
 ### 4.1 Which recipes are judged
 
-Those in the table's row "Judged recipe": the project's own for NemoChonk, the released forms of the others. Every
+Those in the table's row "Judged recipe": the two that `convert` makes of NemoChonk, the released forms of the others. Every
 recipe in the row is a quantized one. In the files the row is the key `recipes.stock`, which keeps its name for the
 files there are and does not say that the weights are the original ones. Any other is refused: exit code 2, before
 the first question.
@@ -210,7 +210,11 @@ the first question.
 - **Muse-Glimmer `int4`** is one too: sparkplug's converter made it from the BF16 release, and refuses to now. The one
   that is judged is `packed-int4`, the INT4 release of its makers with every number unchanged ([MUSE_W7](MUSE_W7.md) §1).
   `k` needs their drafter in the artifact (`convert --drafter`); without it the server says K = 0, and `k` is not judged.
-- **NemoChonk `mxfp4`** is another quantization than the baseline's, to which G-Q1 and G-Q2 are held.
+- **NemoChonk has two**, `mxfp4`, the default ([ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)), and
+  `w25-int4-mxfp8`. This harness compares answers of one artifact with one another, so either is judged. With an
+  earlier report (`--before`) of the other recipe it compares the two recipes, and not the engine then and now; the
+  report names both. prod-bench's G-Q1 and G-Q2 are judged in `w25-int4-mxfp8` only: the baseline they are paired with
+  has those weights.
 
 ### 4.2 G-QW4: `int4-fp8` against the released form
 

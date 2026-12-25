@@ -337,7 +337,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
-| `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
+| `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it: those with a speed or a time in them are judged in recipe `w25-int4-mxfp8` only, G-X1 and G-S1 in the default `mxfp4` too, [SPEC.md](SPEC.md) §10); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-max-new-pictures`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
@@ -503,10 +503,10 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 |---|---|---|
 | `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer the INT4 release, whose tokenizer is its `tokenizer.json`, §4.5; for Qwen4 MoE a quantized release, Qwen's FP8 or NVIDIA's NVFP4, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--drafter DIR` | none | checkpoint directory of Muse-Glimmer's DFlash-2 drafter, which then is a part of the artifact; with `--verify` and `--from-safetensors`, what the artifact's drafter is compared with ([MUSE_W7.md](MUSE_W7.md)) |
-| `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
+| `--w25 FILE` | none | CHW25V01 file with the routed experts at 2.25 bits per weight. `--recipe auto` then picks `w25-int4-mxfp8`, which needs it; with `--recipe mxfp4` it is refused |
 | `--shortlist FILE.json` | none | the tokens that are drafted. Without it a hybrid's artifact supports only K = 0, and Qwen4's draft layer drafts from the whole vocabulary |
 | `--vision` | off | also write the image encoder of the checkpoint, for `serve --vision`: 3.3 GB behind everything else in the file ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7). Without it the artifact is byte for byte what it was before there was the option |
-| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|packed-int4\|fp8\|nvfp4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `packed-int4` for Muse-Glimmer's INT4 release, the release's own type for Qwen4 MoE (`fp8` or `nvfp4`), `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused, and Qwen4's `int4-fp8` is converted but not run ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6) |
+| `--recipe auto\|mxfp4\|w25-int4-mxfp8\|int4\|packed-int4\|fp8\|nvfp4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `packed-int4` for Muse-Glimmer's INT4 release, the release's own type for Qwen4 MoE (`fp8` or `nvfp4`), and for the hybrid `mxfp4`, with the checkpoint's own routed experts at 4 bits ([ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)), or `w25-int4-mxfp8` where `--w25` names a file with others; a name wins over all of that. A line on stderr says which recipe it is and why. A recipe of another model is refused, and Qwen4's `int4-fp8` is converted but not run ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6) |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
@@ -521,8 +521,10 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 
 ```
 sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
+    --shortlist shortlist_union_fr_44800.json -o nemochonk-nano.splug          # mxfp4, 54 GB
+sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
     --w25 ~/spark-cu/moe_wht64_ldlq_225.bin --shortlist shortlist_union_fr_44800.json \
-    -o nemochonk-nano.splug
+    -o nemochonk-nano-w25.splug                                                # w25-int4-mxfp8, 32 GB
 sparkplug convert --from-safetensors ~/hf/Muse-Glimmer-1.5-30B-INT4 \
     --drafter ~/hf/Muse-Glimmer-1.5-30B-INT4-assistant -o muse-glimmer.splug
 ```
@@ -1002,7 +1004,7 @@ other requests.
 {"object": "list", "data": [{
   "id": "nemochonk-nano", "object": "model", "created": 1797724800, "owned_by": "sparkplug",
   "max_model_len": 131072,
-  "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
+  "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "mxfp4",
                   "artifact_uuid": "3f9a1c2e-…", "mtp_k": "auto", "residency": "device",
                   "max_concurrency": 8,
                   "runtime_profile": "moe", "runtime_profile_requested": "auto"}

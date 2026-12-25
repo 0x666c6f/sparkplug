@@ -538,6 +538,7 @@ def mxfp4_batch(g, rows, maxg):
 
 
 K08_COLUMNS_ROWS = 600  # kPassRows of k08_columns.cu: beyond them W2 by column has its GEMM
+K08_COLUMNS_SMEM = 98304  # kColSmemLimit of the same file: what its launchers opt in to, however little a call needs
 
 
 def w2_columns(g, rows, line, maxg, crowded, behind):
@@ -549,12 +550,12 @@ def w2_columns(g, rows, line, maxg, crowded, behind):
         routes, columns, warps = 64, 256, 16
         words = max(columns * 32 + routes * columns // 2, warps * 8 * 68) + columns // 32 * 64 + routes + K08_GEMM_CTL + 2 * (maxg + 1)
         worst = (maxg + rows * g.top_k // routes) * (g.expert_latent // 256)
-        return launch("k_w2_columns_gemm", min(worst, g.sm_count), warps * 32, 4 * words, 4 * words)
+        return launch("k_w2_columns_gemm", min(worst, g.sm_count), warps * 32, 4 * words, K08_COLUMNS_SMEM)
     steps, routes = (16, 1) if line else (32, 2)
     kernel = f"k_w2_columns<{'0,4' if line else '1,2'},{int(crowded)}>"
     smem = 4 * (2 * steps * 8 * 17 + 4 * 8 * 64 + maxg + 2) + routes * 8192 + 128 * steps * 2 + 2 * steps
     held = g.sm_count * max(blocks_per_sm(compiled(kernel)["registers"], 128, smem), 1)
-    return launch(kernel, min(ceil_div(rows * g.top_k, routes) * (g.expert_latent // 256), held), 128, smem, smem)
+    return launch(kernel, min(ceil_div(rows * g.top_k, routes) * (g.expert_latent // 256), held), 128, smem, K08_COLUMNS_SMEM)
 
 
 def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False, columns=0):

@@ -4,11 +4,10 @@
   "served_as": ["nemochonk", "spark"],
   "recipes": {
     "stock": {
+      "mxfp4": "the default (ADR-018): the routed experts as the checkpoint has them, at 4 bits",
       "w25-int4-mxfp8": "the project's baseline (ADR-004), whose answers G-Q1 and G-Q2 are held to"
     },
-    "reference_only": {
-      "mxfp4": "another quantization of the same weights, not the baseline's"
-    }
+    "reference_only": {}
   },
   "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
   "reasoning": {

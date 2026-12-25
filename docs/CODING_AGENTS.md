@@ -88,7 +88,7 @@ It warns that it has no "model metadata" for the name and takes its defaults. Th
 
 ## With the model
 
-Both clients repaired the same two small Python programs with the experts at 4 bits (recipe `mxfp4`), one client at a
+Both clients repaired the same two small Python programs with the experts at 4 bits (recipe `mxfp4`, the default), one client at a
 time, with the settings above: in the first one line was wrong, the second was a package with four faults, and a file with
 notes was to be written. Both solved both, at the first try. Every tool call was well formed, none was repeated for nothing,
 and each client said at the end what the check had printed. That is four sessions, too few to say how often it goes well.

@@ -39,6 +39,9 @@ pub const GATE_K: u64 = 2;
 /// What a sparkplug server must run, as `/v1/models` names it.
 pub const GATE_ARCH: &str = "nemochonk_nano";
 pub const GATE_RECIPE: &str = "w25-int4-mxfp8";
+/// What `sparkplug convert` makes by default (ADR-018). A gate that holds neither a speed nor the baseline's answers
+/// against a server is judged on it too: G-I1, G-A2 and those of the long contexts.
+pub const DEFAULT_RECIPE: &str = "mxfp4";
 /// The gates of a batch, `(id, streams, tok/s incl. TTFT)`: every stream on a suite prompt of its own,
 /// against the baseline's rates in the study's table. The baseline was never measured at c16: until
 /// it is, sixteen streams must reach what it gave eight.
@@ -181,13 +184,23 @@ fn settings_of(e: &Value, c: usize, temperature: f64) -> Vec<&Value> {
 
 /// Why a result's server is not what the gates are defined on. Only sparkplug says what it runs.
 pub(crate) fn off_model(e: &Value) -> Option<String> {
+    off_recipes(e, &[GATE_RECIPE])
+}
+
+/// [`off_model`] for a gate that is judged in the default recipe too.
+pub(crate) fn off_model_in_either_recipe(e: &Value) -> Option<String> {
+    off_recipes(e, &[GATE_RECIPE, DEFAULT_RECIPE])
+}
+
+fn off_recipes(e: &Value, recipes: &[&str]) -> Option<String> {
     let t = &e["target"];
     if t["server"] != "sparkplug" {
         return None;
     }
     let name = |k: &str| t["x_sparkplug"][k].as_str().unwrap_or("?");
     let (arch, recipe) = (name("arch"), name("recipe"));
-    ((arch, recipe) != (GATE_ARCH, GATE_RECIPE)).then(|| format!("the server runs {arch} / {recipe}, the gate is defined on {GATE_ARCH} / {GATE_RECIPE}"))
+    let on_it = arch == GATE_ARCH && recipes.contains(&recipe);
+    (!on_it).then(|| format!("the server runs {arch} / {recipe}, the gate is defined on {GATE_ARCH} / {}", recipes.join(" or ")))
 }
 
 /// The K a setting asked for: the sweep's, else the one in `--extra-body`, else the server's own.
@@ -404,6 +417,8 @@ pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<St
 fn batch_gates(e: &Value) -> Vec<Gate> {
     let mut out = vec![];
     let (mut streams, mut differing, mut first, mut off) = (0, 0, None, vec![]);
+    // G-I1 promises no speed, so that the recipe of the speed gates is no condition of it.
+    let of_the_rates = off_model(e).filter(|_| off_model_in_either_recipe(e).is_none());
     for (id, c, floor) in G_B {
         let ran = settings_of(e, c, 0.0);
         if ran.is_empty() {
@@ -412,7 +427,7 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
         }
         for s in &ran {
             for w in off_batch_protocol(e, s, c) {
-                if !off.contains(&w) {
+                if !off.contains(&w) && of_the_rates.as_ref() != Some(&w) {
                     off.push(w);
                 }
             }
@@ -599,7 +614,7 @@ fn needle_gates(e: &Value) -> Vec<Gate> {
         why.push("the server does not say how many tokens it read: not known to be a 32K context".into());
     }
     why.extend(off_fields(e, 0.0, false));
-    why.extend(off_model(e));
+    why.extend(off_model_in_either_recipe(e));
     let (verdict, reason) = if !why.is_empty() {
         (Verdict::NotJudged, Some(why.join("; ")))
     } else if passed == G_A2_CASES {
@@ -1526,6 +1541,16 @@ mod tests {
             (g[3].verdict, g[3].value.as_str(), g[3].reason.as_deref()),
             (Fail, "1 of 336 streams differ", Some("c8 at K = 0 pass 0 stream 3 leaves …"))
         );
+        // In the default recipe (ADR-018) the rates have no floor of their own, and isolation is promised all the same.
+        let mxfp4 = with(&slow_exact, &[("/target/x_sparkplug/recipe", json!(DEFAULT_RECIPE))]);
+        let g = gates(&mxfp4);
+        assert_eq!(verdicts(&g), [("G-B4", NotJudged), ("G-B8", NotJudged), ("G-B16", NotJudged), ("G-I1", Pass)]);
+        assert!(
+            g[0].reason.as_ref().unwrap().contains("the server runs nemochonk_nano / mxfp4, the gate is defined on nemochonk_nano / w25-int4-mxfp8"),
+            "{g:?}"
+        );
+        let g = gates(&with(&slow_exact, &[("/target/x_sparkplug/recipe", json!("int4"))]));
+        assert!(g[3].verdict == NotJudged && g[3].reason.as_ref().unwrap().contains("/ int4"), "{g:?}");
         // Without the gates' K the rates are not judged, and the isolation still is.
         e["results"]["settings"] = json!(of_k(1, 0.99, "speculative"));
         assert_eq!(verdicts(&gates(&e)), [("G-B4", NotJudged), ("G-B8", NotJudged), ("G-B16", NotJudged), ("G-I1", Pass)]);
@@ -1698,6 +1723,11 @@ mod tests {
         assert_eq!(gates(&good)[0].verdict, Verdict::Pass);
         assert_eq!(gates(&env(&[true, false, true]))[0].verdict, Verdict::Fail);
         assert_eq!(gates(&env(&[true]))[0].verdict, Verdict::NotJudged);
+        // Whether a fact is found in a long text is asked of sparkplug's default recipe too, and of no third one.
+        for (recipe, verdict) in [(DEFAULT_RECIPE, Verdict::Pass), (GATE_RECIPE, Verdict::Pass), ("int4", Verdict::NotJudged)] {
+            let target = json!({"server": "sparkplug", "x_sparkplug": {"arch": GATE_ARCH, "recipe": recipe}});
+            assert_eq!(gates(&with(&good, &[("/target", target)]))[0].verdict, verdict, "{recipe}");
+        }
         assert_eq!(
             gates(&with(&env(&[true, true, false]), &[("/results/cases/2/error", json!("HTTP 500"))]))[0].reason.as_deref(),
             Some("1 request(s) failed")
