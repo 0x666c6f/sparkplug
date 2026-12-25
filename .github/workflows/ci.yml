@@ -1,4 +1,4 @@
-# The stages of tools/ci/ci.sh, one job each. See tools/ci/README.md.
+# The stages of tools/ci/ci.sh. See tools/ci/README.md.
 name: ci
 
 on:
@@ -15,7 +15,37 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  RUST: 1.100.1
+  CARGO_INCREMENTAL: 0
+
 jobs:
+  cpu:
+    name: CPU ${{ matrix.shard }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [units, features, cli, server, models-a, models-b, models-c, other]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt && rustup default "$RUST"
+      # The tests of sparkplug-tp's `rdma` feature hold its declarations against <infiniband/verbs.h>.
+      - if: matrix.shard == 'features'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libibverbs-dev
+      - run: tools/ci/ci.sh --no-model-files test --shard=${{ matrix.shard }}
+
+  # Keep the existing required check. A failed, cancelled or skipped matrix must fail it.
+  test:
+    needs: cpu
+    if: always()
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: test "${{ needs.cpu.result }}" = success
+
   stage:
     name: ${{ matrix.stage }}
     runs-on: ubuntu-24.04-arm # aarch64, like the GB10
@@ -23,10 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [fmt, clippy, cuda, msrv, test, kernels, sdk, tools, hygiene, soak]
-    env:
-      RUST: 1.100.1
-      CARGO_INCREMENTAL: 0
+        stage: [fmt, clippy, cuda, msrv, kernels, sdk, tools, hygiene, soak]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -39,8 +66,5 @@ jobs:
       # The oldest Rust that Cargo.toml promises.
       - if: matrix.stage == 'msrv'
         run: rustup toolchain install "$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)" --profile minimal
-      # The tests of sparkplug-tp's `rdma` feature hold its declarations against <infiniband/verbs.h>.
-      - if: matrix.stage == 'test'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libibverbs-dev
       # A hosted runner has no model: the tests that read released model files may skip there, and are listed.
       - run: tools/ci/ci.sh --no-model-files ${{ matrix.stage }}

@@ -2,7 +2,7 @@
 # What has to pass on a machine without a GPU. Every stage runs, also after one has failed, and so does every file of
 # Python tests in a stage.
 #
-#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [msrv] [test] [kernels] [sdk] [tools] [hygiene] [soak]      (no stage named: all)
+#   tools/ci/ci.sh [--no-model-files] [--shard=NAME] [fmt] [clippy] [cuda] [msrv] [test] [kernels] [sdk] [tools] [hygiene] [soak]      (no stage named: all)
 #
 # See tools/ci/README.md.
 set -uo pipefail
@@ -21,9 +21,9 @@ suite_args=()
 for arg in "$@"; do
   case $arg in
     fmt | clippy | cuda | msrv | test | kernels | sdk | tools | hygiene | soak) stages+=("$arg") ;;
-    --no-model-files) suite_args+=("$arg") ;;
+    --no-model-files | --shard=*) suite_args+=("$arg") ;;
     *)
-      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [msrv] [test] [kernels] [sdk] [tools] [hygiene] [soak]" >&2
+      echo "usage: tools/ci/ci.sh [--no-model-files] [--shard=NAME] [fmt] [clippy] [cuda] [msrv] [test] [kernels] [sdk] [tools] [hygiene] [soak]" >&2
       exit 2
       ;;
   esac

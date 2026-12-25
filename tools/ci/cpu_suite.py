@@ -2,7 +2,7 @@
 """The CPU test suite, with skipping turned into failure (stdlib only, no GPU).
 
 Usage:
-    python3 -I tools/ci/cpu_suite.py [--no-model-files]
+    python3 -I tools/ci/cpu_suite.py [--no-model-files] [--shard NAME]
 
 libtest knows no "skipped": a test that does not find its input prints a line, returns, and counts as
 passed. This runs the tests of the workspace with the output of the passing ones shown, and fails when
@@ -168,6 +168,43 @@ def opt_in(metadata):
     return {crate: (name, features) for crate, (name, features) in crates.items() if features}
 
 
+def shards(metadata):
+    """Split by target, keeping --workspace so Cargo unifies the same dependency features.
+
+    --test NAME selects every target of that name, even in different packages. Give each name to
+    one job. Keep the CLI and server builds together within their jobs and spread the slower model
+    tests across three. New targets and packages need no entry here.
+    """
+    names = {}
+    units = [*WORKSPACE, "--lib", "--bins"]
+    for package in metadata["packages"]:
+        tests = names[package["name"]] = set()
+        for target in package["targets"]:
+            if not target["test"]:
+                continue
+            if target["kind"] == ["test"]:
+                tests.add(target["name"])
+            elif target["kind"] in (["example"], ["bench"]):
+                # Cargo also runs examples and benchmarks marked test = true.
+                units.extend(["--" + target["kind"][0], target["name"]])
+
+    cli = names["sparkplug-cli"] | names["sparkplug-cuda"] | names["sparkplug-diag"]
+    server = (names["sparkplug-server"] | names["sparkplug-dashboard"] | names["sparkplug-tp"]) - cli
+    models = sorted(names["sparkplug-models"] - cli - server)
+    other = set.union(*names.values()) - cli - server - set(models)
+    groups = {"cli": cli, "server": server, "models-a": models[::3], "models-b": models[1::3], "models-c": models[2::3], "other": other}
+    parts = {
+        "units": [units, [*WORKSPACE, "--doc"]],
+        "features": [["-p", name, "--features", ",".join(features)] for name, features in opt_in(metadata).values()],
+    }
+    for key, group in groups.items():
+        args = WORKSPACE.copy()
+        for name in sorted(group):
+            args.extend(["--test", name])
+        parts[key] = [args]
+    return parts
+
+
 def cargo_test(what, *rest):
     return ["cargo", "test", "--locked", *what, *rest]
 
@@ -183,7 +220,8 @@ def build(what):
 
 def run(what, may_skip, once_more={}):
     """Builds and runs the tests of `what` and judges them; `once_more` are the crates of [`opt_in`]."""
-    built = build(what)
+    # --doc has no integration test executables and Cargo rejects --doc --no-run.
+    built = {} if "--doc" in what else build(what)
     files = {exe: src for exe, (_, src) in built.items() if src}
     device = {exe for exe, src in files.items() if DEVICE_TESTS in src.read_text().splitlines()}
     must_run = {exe: src.relative_to(ROOT) for exe, src in files.items() if exe not in device}
@@ -203,20 +241,37 @@ def run(what, may_skip, once_more={}):
 def main():
     p = argparse.ArgumentParser(description="The CPU test suite, with skipping turned into failure.")
     p.add_argument("--no-model-files", action="store_true", help="the tests that read released model files may skip")
+    p.add_argument("--shard", help="run just this part of the suite, as in ci.yml")
     args = p.parse_args()
     os.environ["CARGO_TERM_COLOR"] = "never"
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     may_skip = WAIVED | NEED_MODEL_FILES if args.no_model_files else WAIVED
 
     metadata = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version=1", "--locked"], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
-    once_more = opt_in(json.loads(metadata.stdout))
-    problems, excused, passed, device = run(WORKSPACE, may_skip, once_more)
-    counts = [f"{passed} tests passed"]
-    for name, features in once_more.values():
-        what = ["-p", name, "--features", ",".join(features)]
-        more, also_excused, passed, _ = run(what, may_skip)
-        counts.append(f"{passed} with {' '.join(what)}")
-        problems += [f"{e} ({' '.join(what)})" for e in more]
+    workspace = json.loads(metadata.stdout)
+    once_more = opt_in(workspace)
+    parts = shards(workspace)
+    if args.shard is None:
+        commands = [WORKSPACE, *parts["features"]]
+    else:
+        if args.shard not in parts:
+            p.error(f"choose a shard from {', '.join(parts)}")
+        commands = parts[args.shard]
+        if args.shard == "units":
+            # With explicit target selection Cargo no longer checks that the examples build.
+            subprocess.run(["cargo", "build", "--locked", "--workspace", "--examples", "--profile", "test"], cwd=ROOT, check=True)
+
+    problems, excused, counts, device = [], [], [], 0
+    for what in commands:
+        default = "--workspace" in what
+        more, also_excused, passed, files = run(what, may_skip, once_more if default else {})
+        if default:
+            device += files
+            counts.append(f"{passed} doc tests passed" if "--doc" in what else f"{passed} tests passed")
+            problems += more
+        else:
+            counts.append(f"{passed} with {' '.join(what)}")
+            problems += [f"{e} ({' '.join(what)})" for e in more]
         excused += [e for e in also_excused if e not in excused]
 
     print(f"\ncpu suite: {'; '.join(counts)}; {device} files of device tests need the `cuda` feature and were not run")

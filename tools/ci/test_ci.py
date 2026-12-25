@@ -325,6 +325,12 @@ class Replies(unittest.TestCase):
         status, out = self.ci("tool")
         self.assertEqual((status, out.startswith("usage: ")), (2, True), out)
 
+    def test_a_shard_still_runs_the_judge_and_gets_the_model_policy(self):
+        status, out = self.ci("--no-model-files", "test", "--shard=units")
+        self.assertEqual(status, 0, out)
+        self.assertIn("-- tools/ci/test_cpu_suite.py: Ran 1 test", out)
+        self.assertIn("the suite ran --no-model-files --shard=units", out)
+
 
 class Workflow(unittest.TestCase):
     def test_every_stage_has_a_job_and_a_line_in_the_readme(self):
@@ -334,9 +340,15 @@ class Workflow(unittest.TestCase):
             "the head of ci.sh": re.findall(r"\[(\w+)\]", re.search(r"^#   tools/ci/ci\.sh (.*)$", script, re.M)[1]),
             "its usage": re.findall(r"\[(\w+)\]", re.search(r'echo "usage: (.*)" >&2$', script, re.M)[1]),
             "its arguments": re.search(r"^ +(fmt .*)\) stages\+=", script, re.M)[1].split(" | "),
-            "ci.yml": re.search(r"^ +stage: \[(.*)\]$", (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), re.M)[1].split(", "),
         }.items():
             self.assertEqual(there, stages, where)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        matrix = re.search(r"^ +stage: \[(.*)\]$", workflow, re.M)[1].split(", ")
+        self.assertIn("test", stages)
+        self.assertEqual(matrix, [stage for stage in stages if stage != "test"])
+        self.assertIn("tools/ci/ci.sh --no-model-files test --shard=${{ matrix.shard }}", workflow)
+        self.assertIn("  test:\n    needs: cpu\n    if: always()", workflow)
+        self.assertIn('test "${{ needs.cpu.result }}" = success', workflow)
         table = (CI.parent / "README.md").read_text(encoding="utf-8").split("\n| Stage |")[1].split("\n\n")[0]
         self.assertEqual(sorted(re.findall(r"^\| `(\w+)` \|", table, re.M)), sorted(stages))
 
