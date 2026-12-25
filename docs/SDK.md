@@ -319,8 +319,12 @@ A client opens a connection for each request, and a request may take as long as 
 
 ## The official `openai` package
 
-**Not tried.** The package is not installed on the machine on which this was written, so nothing in this section
-has been run. It follows from the README of the package, as of 2026-12-22, and from what the server accepts.
+For `client.chat.completions.stream()` with several choices, start the server with `--ordered-choice-roles`.
+The Python helper builds a list of choices by index. Without the option, a later choice can arrive first
+and the helper can raise `IndexError`. The option orders the empty roles while allowing each answer to
+stream as soon as its tokens are ready.
+
+The example below uses `create` and is untested.
 
 ```python untested
 from openai import OpenAI

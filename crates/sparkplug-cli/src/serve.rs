@@ -135,6 +135,7 @@ pub fn server_config(a: &ServeArgs) -> ServerConfig {
         max_body_bytes: a.max_body_bytes as usize,
         picture_budget: a.engine.vision.vision_request_budget,
         git_sha: env!("SPARKPLUG_GIT_SHA").into(),
+        ordered_choice_roles: a.ordered_choice_roles,
         tcp_nodelay: !a.no_tcp_nodelay,
         max_concurrency: a.max_concurrency,
         default_temperature: a.default_temperature,

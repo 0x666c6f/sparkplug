@@ -194,6 +194,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--otlp-endpoint ADDR` | none | send a trace of each request to the OpenTelemetry collector at `HOST[:PORT]` or `http://HOST[:PORT][/BASE]`: OTLP over HTTP with JSON, port 4318, `POST /v1/traces`. No TLS: run a collector on the same machine and let that one use it. A collector that is slow or gone does not slow serving. Not with `--no-telemetry` |
 | `--dashboard` | off | serve a live page at `/dashboard`, and the figures behind it (§6.15): speed, pauses and their causes, requests, memory. It answers only to this machine, whatever `--host` says; with `--api-key` the figures need the key. One thread more, and nothing new in a step. Without it the server has none of these routes. Also `SPARKPLUG_DASHBOARD` |
 | `--dashboard-allow-other-machines` | off | with `--dashboard`: other machines may see the page too, as far as `--host` lets them reach the server, and whoever comes through a proxy on this one. The page goes over the network without encryption; without `--api-key`, `serve` warns that everybody sees it. Without `--dashboard` it exits 2. Also `SPARKPLUG_DASHBOARD_ALLOW_OTHER_MACHINES` |
+| `--ordered-choice-roles` | off | send the role chunks of Chat in index order for streaming clients (§6.3) |
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
 
@@ -820,6 +821,9 @@ data: [DONE]
 - The first chunk (role) is sent when the request is admitted and its first decode step has produced the first token.
 - With `n > 1` the chunks of the answers come as they are generated, told apart by `index`. Each answer
   begins with its role and ends with its `finish_reason`.
+  With `serve --ordered-choice-roles`, the server introduces choices in index order. The empty role chunk
+  of a slower choice may arrive before generation begins for it. Text, tool calls and finish reasons still
+  arrive as generated. This option is off by default.
 - With `--stream-granularity step` (default) one chunk carries all text of one step (1 to 1 + K tokens);
   a step whose tokens span reasoning and content yields two chunks.
 - Text is flushed only at complete UTF-8 sequences; a stop-string match holds back at most

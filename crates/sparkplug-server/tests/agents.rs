@@ -1,6 +1,5 @@
-//! What coding agents send. Each request has the shape of one that Claude Code 2.1.354 (`/v1/messages`) or Codex CLI
-//! 0.178.0 (`/v1/responses`) made to this server: its headers, its fields, and the kinds of its blocks and items. The
-//! texts are not theirs.
+//! Request shapes from Claude Code 2.1.354 (`/v1/messages`), Codex CLI 0.178.0 and Pi 1.11.0 (`/v1/responses`).
+//! The texts are not theirs.
 mod common;
 
 use axum::body::Body;
@@ -354,6 +353,70 @@ async fn the_request_of_claude_code_for_a_summary_begins_with_the_prompt_before_
     let summary = prompt_of(&rig, MESSAGES, &claude_code(json!(messages), tools)).await;
     let common = before.strip_suffix("[/INST]").unwrap();
     assert!(summary.starts_with(common), "{before}\n{summary}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pi.
+// ---------------------------------------------------------------------------------------------
+
+/// Pi sends the selected effort on every call. It restores a saved medium as high with this model's map.
+#[tokio::test]
+async fn pi_keeps_its_effort_and_tool_history() {
+    let guide = include_str!("../../../docs/CODING_AGENTS.md");
+    let section = guide.split_once("## Pi with Responses").unwrap().1;
+    let example = section.split_once("```json\n").unwrap().1.split_once("\n```").unwrap().0;
+    let config: Value = serde_json::from_str(example).unwrap();
+    let provider = &config["providers"]["sparkplug"];
+    assert_eq!(provider["api"], "openai-responses");
+    let model = &provider["models"][0];
+    assert_eq!(model["reasoning"], true);
+    let levels = &model["thinkingLevelMap"];
+    assert_eq!(levels, &json!({"off":"none","minimal":null,"low":"low","medium":null,"high":"high","xhigh":null,"max":"max"}));
+
+    let rig = rig();
+    let mut input = vec![
+        json!({"role":"developer","content":"Read files on request."}),
+        json!({"role":"user","content":[{"type":"input_text","text":"Inspect the project."}]}),
+    ];
+    let request = |effort: &str, history: &[Value]| {
+        let mut ask = json!({
+            "model":model["id"], "input":history, "stream":true, "prompt_cache_key":"s", "store":false, "max_output_tokens":model["maxTokens"],
+            "tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],
+            "reasoning":{"effort":effort,"summary":"auto"}, "include":["reasoning.encrypted_content"]
+        });
+        if effort == "none" {
+            ask["reasoning"] = json!({"effort":"none"});
+            ask.as_object_mut().unwrap().remove("include");
+        }
+        ask.to_string()
+    };
+    assert_eq!(rig.refusal(RESPONSES, &request("medium", &input)).await, (400, "invalid_value".into(), Some("reasoning.effort".into())));
+    for level in ["off", "low", "high", "max"] {
+        let effort = levels[level].as_str().unwrap();
+        rig.say(&[&["Done.", "</s>"]]);
+        let events = response_events(&rig.stream_of(RESPONSES, &request(effort, &input)).await);
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+        assert_eq!(events.last().unwrap()["response"]["reasoning"]["effort"], effort);
+    }
+
+    let read = ["[THINK]", "Read once.", "[/THINK]", "[TOOL_CALLS]", "read", "[ARGS]", r#"{"path": "issue.txt"}"#, "</s>"];
+    rig.say(&[&read]);
+    let first = response_events(&rig.stream_of(RESPONSES, &request("high", &input)).await);
+    let items = assembled_items(&first);
+    let [thought, call] = &items[..] else { panic!("{items:?}") };
+    assert_eq!(thought["content"][0]["text"], "Read once.");
+    assert_eq!(call["name"], "read");
+    let mut expected = rig.source.last().prompt;
+    expected.extend(rig.ids(&read));
+    expected.extend(rig.ids(&["[TOOL_RESULTS]", "Issue text\n", "[/TOOL_RESULTS]"]));
+    input.extend([thought.clone(), call.clone(), json!({"type":"function_call_output","call_id":call["call_id"],"output":"Issue text\n"})]);
+    rig.say(&[&["Done.", "</s>"]]);
+    let last = response_events(&rig.stream_of(RESPONSES, &request(levels["high"].as_str().unwrap(), &input)).await);
+    assert_eq!(rig.source.last().prompt, expected);
+    assert_eq!(last.last().unwrap()["type"], "response.completed");
+    let answer = assembled_items(&last);
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0]["content"][0]["text"], "Done.");
 }
 
 // ---------------------------------------------------------------------------------------------

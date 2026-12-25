@@ -266,6 +266,11 @@ All notable changes to this project are documented in this file. The format is b
   reasoning are weaker ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.4).
 - [Optional replica proxy](docs/OPS_DEPLOY.md#one-address-for-independent-replicas) for agent sessions. It
   prefers the server that handled the conversation and skips unavailable or full servers before dispatch.
+- `serve --ordered-choice-roles`, off by default: a Chat stream sends the role chunk of its choices in index order, so a
+  streaming client that stores choices by index, such as `client.chat.completions.stream()` of OpenAI Python, does not
+  meet a later choice before an earlier one ([SDK](docs/SDK.md)).
+- [Coding agents](docs/CODING_AGENTS.md) shows a Pi provider for `/v1/responses` whose thinking levels map to efforts
+  that the default server accepts.
 
 ### Changed
 

@@ -109,6 +109,9 @@ pub struct ServeArgs {
     /// Run one decode step before reporting ready (the warm-up step of the cold-start budget).
     #[arg(long, env = "SPARKPLUG_WARMUP", value_parser = boolean())]
     pub warmup: bool,
+    /// Announce Chat choices in index order for clients that assemble snapshots by index.
+    #[arg(long, env = "SPARKPLUG_ORDERED_CHOICE_ROLES", value_parser = boolean())]
+    pub ordered_choice_roles: bool,
     /// Leave Nagle's algorithm on for accepted sockets (TCP_NODELAY is on by default).
     #[arg(long, env = "SPARKPLUG_NO_TCP_NODELAY", value_parser = boolean())]
     pub no_tcp_nodelay: bool,
