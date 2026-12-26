@@ -451,6 +451,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- A start that finds two different checksum failures on successive device copies now reports a device fault (exit 9),
+  allowing the bounded systemd restart policy. Identical failures still return invalid artifact (exit 3). Neither
+  failure permits serving damaged weights.
+
 - A device that runs out of memory or fails while weights are placed is no longer reported as an error of the file.
 - `convert --verify` calls an artifact whose tokenizer does not parse an invalid artifact, and a W25 file that is cut
   short no W25 file, instead of an I/O error.
