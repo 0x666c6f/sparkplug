@@ -467,6 +467,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- `prod-bench matrix` refuses report paths that alias one another or a reference before connecting.
+  An explicit refresh may still read and write the same reference.
 - In an explicitly enabled shared KV pool, published conversations no longer fill the checkpoint budget that
   working slots need. Older histories may be evicted sooner; the shared pool remains off by default.
 - SPEED-Bench saved answers keep token count provenance; estimated or legacy unknown counts cannot establish exact equality

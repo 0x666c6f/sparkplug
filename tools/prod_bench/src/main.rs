@@ -33,6 +33,8 @@ use prod_bench::prompts;
 use prod_bench::real_bench::{self, RealBenchConfig};
 use prod_bench::report::{self, Control, Gate, Run, Verdict};
 
+mod matrix_paths;
+
 const FAILURE: u8 = 1;
 const USAGE: u8 = 2;
 const NOT_JUDGED: u8 = 4;
@@ -766,6 +768,7 @@ fn diff_code(d: &Diff) -> u8 {
 }
 
 fn run_matrix(a: MatrixArgs) -> Result<u8> {
+    matrix_paths::check(&a)?;
     let mut cfg = pass_config(&a.passes, PromptSet::Suite, matrix::CONCURRENCY.to_vec(), extra_body(&a.target)?)?;
     let mut reference = a.reference.as_deref().map(matrix::load).transpose().map_err(usage)?.unwrap_or_else(matrix::built_in);
     let t = connect(&a.target)?;
@@ -785,18 +788,22 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
 
     let name = label(&a.target, &t);
     let (e, d) = matrix::run(&t, &cfg, &reference, &sweep_envelope(&t, &name, &cfg), &mut log).map_err(failure)?;
-    let md = matrix::markdown(&reference, &e, &d);
+    emit_matrix(&a, &reference, &e, &d)
+}
+
+fn emit_matrix(a: &MatrixArgs, reference: &Value, e: &Value, d: &Diff) -> Result<u8> {
+    let md = matrix::markdown(reference, e, d);
     let mut tried = vec![];
     if let Some(p) = &a.out {
-        tried.push(write_json(p, &e));
+        tried.push(write_json(p, e));
     }
     if let Some(p) = &a.out_md {
         tried.push(write_file(p, &md));
     }
     tried.push(print(&format!("{md}\n")));
-    let mut code = diff_code(&d);
+    let mut code = diff_code(d);
     if let Some(p) = &a.write_reference {
-        code = match matrix::reference_of(&e) {
+        code = match matrix::reference_of(e) {
             Ok(r) => {
                 let written = write_file(p, &matrix::text(&r));
                 if written.is_ok() {
@@ -815,7 +822,7 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
             }
         };
     } else if !d.after_only.is_empty() {
-        log(format!("no reference for {}: record one with --write-reference", matrix::without_reference(&d).join(", ")));
+        log(format!("no reference for {}: record one with --write-reference", matrix::without_reference(d).join(", ")));
         code = code.max(NOT_JUDGED);
     }
     all_tried(tried).map(|()| code)
