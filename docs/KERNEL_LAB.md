@@ -6,7 +6,7 @@ Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
 [ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md).
 
-Five tools in `tools/kernel_lab` answer questions about the CUDA kernels without a GPU, so that kernel work
+Seven tools in `tools/kernel_lab` answer questions about the CUDA kernels without a GPU, so that kernel work
 can be planned, and partly checked, while the device is busy. They need Python 3 and its standard library.
 
 | Question | Tool | Also needs |
@@ -16,9 +16,11 @@ can be planned, and partly checked, while the device is busy. They need Python 3
 | Which kernels does a step launch, and how many bytes do they load? | `plan.py` | an nsys export for `--check` |
 | Where did a step's time go, by lane and by kernel? | `anatomy.py` | an nsys export |
 | In which order may a kernel add up an expert's output? | `k06_order.py` | g++ for its test |
+| Can K11 select from a few thousand kept scores and still be exact? | `certified_select.py` | g++ for three of its tests |
+| In which order may K11 score the keys, and how short can it write a position or a threshold? | `scan_order.py` | g++ for seven of its tests |
 
 Nothing here ran on the GPU. `[MEASURED]` marks what the tools measured offline: the compiler's numbers, the
-launchers run on the CPU, times in nsys exports that existed already, and the CPU model of K06. Device
+launchers run on the CPU, times in nsys exports that existed already, and the CPU models of K06 and K11. Device
 measurements made by others name their source. `[ESTIMATE]` marks projections. A step is written streams × rows
 of a stream's window: 8 × 2 is eight streams, each with a sampled token and one draft.
 
@@ -144,7 +146,21 @@ It models `k_expert_line`, which runs up to four rows and the drafter's experts,
 as expressions: which column sits where in which MMA, and what is added to what. Equal expressions give equal
 bits. To try another design, change `batch_kernel`: exit status 1 means that its sums are not the line kernel's.
 
-### 1.6 Tests
+### 1.6 `certified_select.py` and `scan_order.py`: K11's selection and scan order for long prefill
+
+```sh
+python3 -IB tools/kernel_lab/certified_select.py    # eligible rows by prompt length, and pilot miss bounds
+python3 -IB tools/kernel_lab/scan_order.py          # key bytes from an ideal 24 MiB L2 cache, by scan order
+```
+
+`certified_select.py` models a two-stage long-prefill top-2,048 selector: pilot sampling, survivor compaction into an
+8,192-entry arena, fail-closed certification (exact visible coverage, survivor count in `[2048, 8192]`, and distinct
+in-range stored positions), compact multi-pass bucket + Merge-Path ranked selection (and tiled ranked Merge-Path
+reduction), and exact full-row repair for uncertified rows. `scan_order.py` models key-major (`by_keys`)
+vs row-group (`by_groups`) item traversal of `k_dsa_scan_rows`, 16-bit local/lane position offsets, and single-float
+prefiltering with flush-coupled coverage accounting.
+
+### 1.7 Tests
 
 ```sh
 for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # about 80 s; side by side, 30
@@ -160,6 +176,12 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
   for the CUDA built-ins and runs it on the CPU. It compares every sum of the line kernel with the model, and
   every value of the batch kernels with the line kernel's. It also looks for fused operations in the machine code,
   with nvcc and cuobjdump.
+- `test_certified_select.py` and `test_scan_order.py` hold the K11 models to an independent float full sort, mutate
+  each invariant (`Broken`, `ThresholdBoundaries`, `TieOrdering`, `MergePath`, `Offset`, `Filter`, `Selection`), check
+  all $2^{32}$ FP32 patterns against `filter_for`,
+  and compile `k11_dsa.cu` with g++ through `prototypes/hosttest` to check `k_dsa_scan_rows` (both traversal orders),
+  `k_dsa_select`, `k_dsa_select_step` and `spk_k_dsa_index` (including `start_position = 65,536` with shuffled and
+  unmapped pages) bit for bit.
 - `test_l2_hints.py` looks at the machine code of K03, K05, K06, K08, K12 and K13: which L2 hint each kernel's loads
   have, how many eviction policies it makes, and which loads are in front of the launch's wait. With g++ it also
   compares K12's two ways to copy KV rows.

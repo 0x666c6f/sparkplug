@@ -44,7 +44,7 @@ It needs Python, git and `patch`, no Rust, no model and no network but the loopb
 | Suites | Of |
 |---|---|
 | [`tests/test_*.py`](../../tests) | [deploy/observability](../../deploy/observability), [deploy/soak](../../deploy/soak) and [deploy/systemd](../../deploy/systemd) against the Rust source, and the [golden files of the tokenizer](../../tests/golden/ttok) |
-| [`tools/kernel_lab/test_*.py`](../kernel_lab) | the [Kernel Lab](../../docs/KERNEL_LAB.md), here without nvcc and without recordings, on every machine alike. `test_k06_order.py`, which takes half a minute, and `test_l2_hints.py`, which needs a compiler for each of its tests, are in `kernels` only; that stage has them all |
+| [`tools/kernel_lab/test_*.py`](../kernel_lab) | the [Kernel Lab](../../docs/KERNEL_LAB.md), here without nvcc and without recordings, on every machine alike. `test_k06_order.py`, `test_certified_select.py` and `test_scan_order.py`, which take half a minute each, and `test_l2_hints.py`, which needs a compiler for each of its tests, are in `kernels` only; that stage has them all |
 | [`tools/p4_p5_proto/test_*.py`](../p4_p5_proto) | the [prototypes](../../docs/P4_P5_SPECS.md) of P4 and P5: what runs them, the translation of their kernels for the CPU, the tables of what they save |
 | [`tools/sparkplug-eval/tests/test_*.py`](../sparkplug-eval) | the eval harness: its suites, model settings, harness and paired runs |
 | [`tools/agent_eval/test_*.py`](../agent_eval) | offline checks of the coding task runner and graders, with a stand-in for the agent |
