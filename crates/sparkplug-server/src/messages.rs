@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use sparkplug_core::engine::GenerateRequest;
-use sparkplug_core::{CacheKey, CachePolicy};
+use sparkplug_core::{CacheKey, CachePolicy, CacheRetention};
 
 use crate::chat::{answer, json_response, max_tool_calls, read, unless_left, Asked, Choice, Item, Reading, Received, Run, Shape, UsageOut};
 use crate::errors::ApiError;
@@ -248,8 +248,7 @@ pub(crate) struct Caller<'a> {
     pub sub_agent: bool,
 }
 
-/// The one place where the cache hints of a request reach the engine's request, as its
-/// [`CacheRetention`](sparkplug_core::CacheRetention).
+/// Apply the same retention hints to grammar lookup and the engine's request.
 ///
 /// - [`CacheControlHints::longest`] is how long the state of the request is kept in preference to that of others,
 ///   once it has ended. The pool cuts it to `--cache-retention-max`. The priority stays the normal one, and a
@@ -262,8 +261,7 @@ pub(crate) struct Caller<'a> {
 ///
 /// What the request says in the server's own fields (`x_cache_ttl_s`, `prompt_cache_key` and the others) is more
 /// exact and stays. Its `x_cache` still decides whether anything is stored at all.
-pub(crate) fn apply_cache_control_hints(hints: &CacheControlHints, caller: Caller<'_>, request: &mut GenerateRequest) {
-    let kept = &mut request.retention;
+pub(crate) fn apply_cache_control_hints(hints: &CacheControlHints, caller: Caller<'_>, kept: &mut CacheRetention) {
     kept.key = kept.key.or_else(|| caller.user_id.map(|id| CacheKey::of(id.as_bytes())));
     let asked = hints.longest.filter(|_| !caller.sub_agent).map(|ttl| match ttl {
         Ttl::FiveMinutes => Duration::from_secs(300),
@@ -1274,6 +1272,7 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_tur
 
     let mut prompt = chat.conversation(&limits)?;
     let Chat { parallel, cache, .. } = chat;
+    apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut common.retention);
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls, named_only).map_err(renamed)?;
@@ -1281,7 +1280,6 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_tur
 
     let to_the_end = budget > s.engine().info().max_context - tokens.len() as u32;
     let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
-    apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
     generate.fork_parent = sub_agent && s.config().fork_sub_agents;
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, count_thinking, begun: 0, open: None, blanks: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
@@ -1318,7 +1316,7 @@ async fn count_tokens(headers: HeaderMap, Received { s, conn, body }: Received) 
 
 #[cfg(test)]
 mod tests {
-    use sparkplug_core::{CachePriority, CacheRetention};
+    use sparkplug_core::CachePriority;
 
     use super::*;
 
@@ -1526,10 +1524,9 @@ mod tests {
     fn a_mark_is_a_lifetime_and_what_the_request_says_itself_is_more_exact() {
         let secs = |n| Some(Duration::from_secs(n));
         let marked = |longest| CacheControlHints { longest, ..Default::default() };
-        let applied = |hints: &CacheControlHints, caller: Caller<'_>, own: CacheRetention| {
-            let mut request = GenerateRequest { retention: own, ..GenerateRequest::greedy(vec![1], 1) };
-            apply_cache_control_hints(hints, caller, &mut request);
-            request.retention
+        let applied = |hints: &CacheControlHints, caller: Caller<'_>, mut own: CacheRetention| {
+            apply_cache_control_hints(hints, caller, &mut own);
+            own
         };
         let (main, sub) = (Caller::default(), Caller { sub_agent: true, ..Default::default() });
         let none = CacheRetention::default();

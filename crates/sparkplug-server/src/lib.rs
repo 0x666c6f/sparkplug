@@ -67,6 +67,13 @@ pub mod stop;
 pub mod template;
 mod tokenize;
 
+// Use the same scripted HTTP fixture for unit tests that inspect private server state.
+#[cfg(test)]
+extern crate self as sparkplug_server;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_rig;
+
 pub use aside::Aside;
 pub use conn::configure_socket;
 pub use errors::ApiError;
@@ -159,6 +166,8 @@ pub struct ServerConfig {
     pub strict_requests: bool,
     /// `--fork-sub-agents`: a Messages sub-agent leaves a conversation that a hint keeps in its slot, and takes another.
     pub fork_sub_agents: bool,
+    /// `--cache-grammars` reuses validated grammars by cache group. Enable only for trusted traffic.
+    pub cache_grammars: bool,
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling. Zero: none.
     pub keep_alive: Duration,
     /// `--client-timeout`: a client that takes nothing for this long while there is something for
@@ -207,6 +216,7 @@ impl Default for ServerConfig {
             instruction_updates: false,
             strict_requests: false,
             fork_sub_agents: false,
+            cache_grammars: false,
             keep_alive: Duration::from_secs(15),
             client_timeout: Some(Duration::from_secs(30)),
             queue_timeout: None,
@@ -310,6 +320,7 @@ struct Inner {
     places: places::Places,
     /// Made when it is first asked for ([`AppState::vocabulary`]).
     vocabulary: OnceLock<Arc<VocabMaskIndex>>,
+    grammars: Option<response_format::Grammars>,
 }
 
 /// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
@@ -365,6 +376,7 @@ impl AppState {
             tokenizer,
             specials,
             renderer,
+            grammars: cfg.cache_grammars.then(Default::default),
             cfg,
             started,
             conn,

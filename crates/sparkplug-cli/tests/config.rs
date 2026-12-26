@@ -223,3 +223,47 @@ fn a_file_that_is_not_a_configuration_exits_2() {
         assert!(stderr(&o).contains(says) && stderr(&o).contains(s(&path)), "{}", stderr(&o));
     }
 }
+
+#[test]
+fn grammar_cache_is_opt_in_in_the_debug_flags() {
+    const ENV: &str = "SPARKPLUG_CACHE_GRAMMARS";
+    let dir = tempfile::tempdir().unwrap();
+    for (setting, variable, typed, expected) in [
+        ("", None, false, false),
+        ("cache_grammars = true", None, false, true),
+        ("cache_grammars = false", None, false, false),
+        ("cache_grammars = false", Some("1"), false, true),
+        ("cache_grammars = true", Some("0"), false, false),
+        ("cache_grammars = false", Some("0"), true, true),
+    ] {
+        let file = write(dir.path(), &format!("[serve]\n{setting}\n"));
+        let mut command = bin();
+        command.env_remove(ENV).env_remove("SPARKPLUG_FORK_SUB_AGENTS").args([
+            "serve",
+            s(&fixture().artifact),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--max-context",
+            "1024",
+            "--checkpoint-budget",
+            "64MiB",
+            "--dashboard",
+            "--config",
+            s(&file),
+        ]);
+        if let Some(value) = variable {
+            command.env(ENV, value);
+        }
+        if typed {
+            command.arg("--cache-grammars");
+        }
+        let server = Server::try_start(command).unwrap();
+        let (status, text) = server.get("/debug/config");
+        assert_eq!(status, 200, "{text}");
+        let debug: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(debug["flags"]["cache_grammars"].as_bool(), Some(expected), "{setting}, {variable:?}, {typed}");
+        assert_eq!(debug["flags"]["fork_sub_agents"].as_bool(), Some(false));
+    }
+}

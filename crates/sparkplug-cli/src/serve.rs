@@ -164,6 +164,7 @@ pub fn server_config(a: &ServeArgs) -> ServerConfig {
         instruction_updates: a.instruction_updates,
         strict_requests: a.strict_requests,
         fork_sub_agents: a.fork_sub_agents,
+        cache_grammars: a.cache_grammars,
         client_timeout: (a.client_timeout > 0).then(|| Duration::from_secs(a.client_timeout)),
         queue_timeout: (a.guard.queue_timeout > 0).then(|| Duration::from_secs(a.guard.queue_timeout)),
         ..ServerConfig::default()

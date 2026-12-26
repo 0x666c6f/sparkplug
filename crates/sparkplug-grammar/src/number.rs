@@ -20,6 +20,10 @@ pub(crate) struct Digits {
 }
 
 impl Digits {
+    pub fn heap_bytes(&self) -> usize {
+        crate::grammar::reserved(&self.flat) + crate::grammar::reserved(&self.start)
+    }
+
     pub fn new(numbers: impl Iterator<Item = Decimal>) -> Digits {
         let mut all: Vec<Vec<u8>> = numbers.filter(|d| !d.is_zero()).map(|d| d.digits().to_vec()).collect();
         all.sort();

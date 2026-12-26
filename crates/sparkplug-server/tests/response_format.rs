@@ -1058,3 +1058,56 @@ async fn parallel_repeats_keep_distinct_call_ids_and_the_chosen_name() {
     let (status, _, reply) = call(&model.app, to(CHAT, &ask(&fields))).await;
     assert_eq!(status.as_u16(), 400, "{reply}");
 }
+
+#[tokio::test]
+async fn cached_grammars_give_the_same_masks_as_fresh_ones() {
+    let uncached = scripted(server_config());
+    let rig = scripted(ServerConfig { cache_grammars: true, ..server_config() });
+    let words = (rig.engine.info().vocab_size as usize).div_ceil(64);
+    let response = |schema: &str| format!(r#""response_format": {}"#, format_of(schema));
+    let ab = r#"{"type":"object","properties":{"a":{"const":1},"b":{"const":2}},"required":["a","b"]}"#;
+    let ba = r#"{"type":"object","properties":{"b":{"const":2},"a":{"const":1}},"required":["a","b"]}"#;
+    let bound = |min| response(&format!(r#"{{"type":"integer","minimum":{min},"maximum":2}}"#));
+    let tool = |name| {
+        let tools = format!(r#"[{{"type":"function","function":{{"name":"{name}","strict":true,"parameters":{ab}}}}}]"#);
+        format!(r#""tools":{tools},"tool_choice":{{"type":"function","function":{{"name":"{name}"}}}},"x_named_tool_only":true"#)
+    };
+    let prefix = r#",{"role":"assistant","content":"{\"b\":2,"}"#;
+    for (tail, fields, pieces) in [
+        ("", r#""response_format":{"type":"json_object"}"#.to_owned(), vec!["{}"]),
+        ("", response(ab), vec![r#"{"a": 1, "b": 2}"#]),
+        ("", response(ba), vec![r#"{"b": 2, "a": 1}"#]),
+        (prefix, format!(r#""continue_final_message":true, {}"#, response(ab)), vec![r#""a":1}"#]),
+        ("", bound("1.0000000000000001"), vec!["2"]),
+        ("", bound("1.0"), vec!["1"]),
+        ("", tool("read"), vec![r#"{"a": 1, "b": 2}"#]),
+        ("", tool("again"), vec![r#"{"a": 1, "b": 2}"#, "[TOOL_CALLS]", "again", "[ARGS]", r#"{"a": 1, "b": 2}"#]),
+    ] {
+        let body = format!(r#"{{"model":"spark","messages":[{{"role":"user","content":"hi"}}{tail}],"x_exact_schema_numbers":true,{fields}}}"#);
+        rig.complete(&body).await;
+        rig.complete(&body).await;
+        let warm = rig.source.last();
+        uncached.complete(&body).await;
+        let fresh = uncached.source.last();
+        assert_eq!(warm.prompt, fresh.prompt);
+        let (mut warm, mut fresh) = (warm.constraint.unwrap(), fresh.constraint.unwrap());
+        let mut ids = rig.ids(&pieces);
+        ids.push(rig.tok_id("</s>"));
+        for (i, &id) in ids.iter().enumerate() {
+            let drafts = &ids[i..ids.len().min(i + 2)];
+            let mut a = vec![0; words * (1 + drafts.len())];
+            let mut b = a.clone();
+            warm.masks(drafts, &mut a);
+            fresh.masks(drafts, &mut b);
+            assert_eq!(a, b, "{fields}, token {i}");
+            assert!(sparkplug_grammar::mask_has(&a, id));
+            warm.commit(&[id]);
+            fresh.commit(&[id]);
+        }
+    }
+    let strict = response(r#"{"type":"string","format":"email"}"#);
+    rig.complete(&ask(&strict.replace("true", "false"))).await;
+    let refusal = uncached.post(&ask(&strict)).await;
+    assert_eq!(refusal.0.as_u16(), 400);
+    assert_eq!(rig.post(&ask(&strict)).await, refusal);
+}

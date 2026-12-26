@@ -150,6 +150,9 @@ pub struct ServeArgs {
     /// Reject unknown request fields instead of ignoring them.
     #[arg(long, env = "SPARKPLUG_STRICT_REQUESTS", value_parser = boolean())]
     pub strict_requests: bool,
+    /// Reuse validated JSON and strict tool grammars in host memory. Enable only for trusted traffic.
+    #[arg(long, env = "SPARKPLUG_CACHE_GRAMMARS", value_parser = boolean())]
+    pub cache_grammars: bool,
     /// Send a trace of each request to the OpenTelemetry collector at HOST[:PORT] or an http:// URL
     /// (OTLP over HTTP with JSON, port 4318). A collector that is slow or gone does not slow serving.
     #[arg(long, env = "SPARKPLUG_OTLP_ENDPOINT", value_name = "ADDR", conflicts_with = "no_telemetry")]
