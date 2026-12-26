@@ -13,9 +13,9 @@
  * a pattern, and a pattern behind the launch's size must be intact at the end of every block.
  *
  * It stops the process, with a message, on: a warp instruction not all 32 lanes take part in, lanes at
- * different instructions, a barrier only some threads reach, shared addresses out of bounds or not
- * aligned as the instruction asks, an __ldg of anything but the call's weights. It does not model time, L2 or
- * the memory order of the device. */
+ * different instructions, threads missing a block barrier or reaching different ones, shared addresses out
+ * of bounds or not aligned as the instruction asks, an __ldg of anything but the call's weights. It does not
+ * model time, L2 or the memory order of the device. */
 #ifndef SPARKPLUG_CUDA_EMU_H
 #define SPARKPLUG_CUDA_EMU_H
 
@@ -110,6 +110,7 @@ struct Fiber {
   State state = DONE;
   uint3 tid;
   WarpFn fn = nullptr;
+  const void* barrier = nullptr;
   Lane lane;
   std::vector<Copy> copies;
   uint32_t group = 0; /* cp.async groups committed so far */
@@ -135,6 +136,11 @@ extern thread_local Block B;
 void shared_region(void* base, size_t capacity);
 void run_grid(dim3 grid, dim3 dims, size_t smem, std::function<void()> body);
 void yield(State s);
+
+inline void block_sync(const void* site) {
+  B.cur->barrier = site;
+  yield(BLOCK);
+}
 
 /* p … p + n lies in the launch's shared memory, at a multiple of `align`. */
 inline void check_shared(const void* p, size_t n, size_t align, const char* what) {
@@ -264,7 +270,12 @@ SpkRt* runtime(int sms);
 #define blockIdx (emu::B.idx)
 #define gridDim (emu::B.grid)
 #define blockDim (emu::B.dims)
-#define __syncthreads() emu::yield(emu::BLOCK)
+/* Each expansion has its own address, shared by every fiber at that site. */
+#define __syncthreads()            \
+  ([] {                          \
+    static const char site = 0;   \
+    emu::block_sync(&site);       \
+  }())
 #define __syncwarp() ((void)emu::warp_op(emu::sync_warp, nullptr, 0))
 #define __shfl_xor_sync(mask, v, o) emu::shuffle<0>((mask), (v), (uint32_t)(o))
 #define __shfl_up_sync(mask, v, o) emu::shuffle<1>((mask), (v), (uint32_t)(o))

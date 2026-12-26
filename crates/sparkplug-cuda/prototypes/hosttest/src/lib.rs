@@ -1,8 +1,8 @@
 //! What the tests share: the emulated kernels' entry points, line-aligned buffers, synthetic records and
 //! routes, and the reference backend on the same memory.
 use sparkplug_core::backend::{
-    Backend, Dev, KernelCall, SpkDsaIndexArgs, SpkExpertArgs, SpkLinearArgs, SpkSlotView, SpkStepCtl, SpkWeight, SPK_DSA_TOPK, SPK_EPI_F32, SPK_ROWS_ALL,
-    SPK_ROWS_COMMIT,
+    Backend, Dev, KernelCall, SpkColumnsStats, SpkDsaIndexArgs, SpkExpertArgs, SpkLinearArgs, SpkSlotView, SpkStepCtl, SpkWeight, SPK_DSA_TOPK, SPK_EPI_F32,
+    SPK_ROWS_ALL, SPK_ROWS_COMMIT,
 };
 use sparkplug_core::geometry::GroupsLayout;
 use sparkplug_core::layouts::{mxfp8_stride, ExpertGeom};
@@ -56,6 +56,13 @@ extern "C" {
     pub fn k03_emu_code_pair(codes: u32) -> u32;
     fn k11_emu_index(rt: *mut SpkRt, a: *const SpkDsaIndexArgs) -> c_int;
     fn k11_emu_select(of_a_step: c_int, scores: *const f32, stride: u32, rows: u32, ctl: *const SpkStepCtl, slot: *const SpkSlotView, topk: u32, sel: *mut i32);
+    pub fn k08_emu_moe(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
+    pub fn k08_emu_line(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
+    pub fn k08_emu_batch_w1(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
+    pub fn k08_emu_w2_columns(rt: *mut SpkRt, w: *const SpkWeight, image: *mut u8, image_bytes: u64, out: *mut SpkColumnsStats) -> c_int;
+    pub fn k08_emu_decode_pair(byte: u32, out_fp4_pair: *mut u32, out_code_pair: *mut u32);
+    pub fn k08_emu_e8m0_bits(e: u32, out_k06: *mut u32, out_batch: *mut u32);
+    pub fn k08_emu_columns_e2m1_pair(byte: u32) -> u32;
     pub fn emu_fma(a: u32, b: u32, c: u32) -> u32;
     pub fn emu_fmaf(a: u32, b: u32, c: u32) -> u32;
     pub fn emu_mul_add(a: u32, b: u32, c: u32) -> u32;
@@ -64,6 +71,7 @@ extern "C" {
     pub fn emu_half2float(h: u16) -> u32;
     pub fn emu_pack_f16(lo: u32, hi: u32) -> u32;
     pub fn emu_pack_bf16(lo: u32, hi: u32) -> u32;
+    pub fn emu_barrier_fixture(split: bool);
 }
 
 /// # Safety
@@ -101,6 +109,9 @@ impl Buf {
     }
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.lines.as_mut_ptr() as *mut u8, self.len) }
+    }
+    pub fn u16s(&self) -> Vec<u16> {
+        self.bytes().chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect()
     }
     pub fn f32s(&self) -> Vec<f32> {
         self.bytes().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -188,6 +199,24 @@ pub struct Window {
 pub struct Out {
     pub y: Vec<f32>,
     pub out: Vec<f32>,
+}
+
+/// Full bit-level outputs of a K08 call (`h` FP16 bits, `y` FP32 values/bits, `out` BF16 bits + f32).
+#[derive(Clone, Debug)]
+pub struct K08Out {
+    pub h: Vec<u16>,
+    pub y: Vec<f32>,
+    pub y_bits: Vec<u32>,
+    pub out: Vec<f32>,
+    pub out_bits: Vec<u16>,
+}
+
+impl K08Out {
+    fn from_bufs(h: &Buf, y: &Buf, out: &Buf) -> Self {
+        let y_vals = y.f32s();
+        let y_bits = y_vals.iter().map(|v| v.to_bits()).collect();
+        K08Out { h: h.u16s(), y: y_vals, y_bits, out: bf16s(out), out_bits: out.u16s() }
+    }
 }
 
 impl Window {
@@ -281,6 +310,99 @@ impl Window {
         }
         Ok(Out { y: y.f32s(), out: bf16s(&out) })
     }
+
+    fn run_k08(
+        &self,
+        rt: *mut SpkRt,
+        records: &Buf,
+        aux: u64,
+        flags: u32,
+        rec_offset: usize,
+        call: unsafe extern "C" fn(*mut SpkRt, *const SpkExpertArgs) -> c_int,
+    ) -> Result<K08Out, String> {
+        let (a, g, mut h, mut y, mut out, norm) = self.buffers();
+        h.bytes_mut().fill(0x55);
+        y.bytes_mut().fill(0x55);
+        out.bytes_mut().fill(0x55);
+        let shifted;
+        let rec_dev = if rec_offset == 0 {
+            records.dev()
+        } else {
+            let mut b = Buf::new(records.bytes().len() + rec_offset);
+            b.bytes_mut()[rec_offset..].copy_from_slice(records.bytes());
+            shifted = b;
+            shifted.dev() + rec_offset as u64
+        };
+        let mut args = self.args(&a, &g, &h, &y, &out, &norm);
+        args.experts.dev = rec_dev;
+        args.experts.aux = aux;
+        args.flags = flags;
+        if unsafe { call(rt, &args) } != 0 {
+            return Err(unsafe { last_error(rt) });
+        }
+        for (name, b) in [("a", &a), ("groups", &g), ("h", &h), ("y", &y), ("out", &out), ("norm", &norm)] {
+            assert!(b.intact(), "a write past `{name}`");
+        }
+        Ok(K08Out::from_bufs(&h, &y, &out))
+    }
+
+    /// Production K08 (`spk_k_mxfp4_moe`) on `sms` emulated SMs.
+    pub fn k08_moe(&self, sms: i32, flags: u32) -> Result<K08Out, String> {
+        let rt = unsafe { emu_runtime(sms) };
+        self.run_k08(rt, &self.records, 0, flags, 0, k08_emu_moe)
+    }
+
+    /// Production K08 on an existing runtime, with optional `aux`, `flags`, and byte offset for `records`.
+    ///
+    /// # Safety
+    /// `rt` must be a valid runtime from `emu_runtime`.
+    pub unsafe fn k08_moe_on(&self, rt: *mut SpkRt, records: &Buf, aux: u64, flags: u32, rec_offset: usize) -> Result<K08Out, String> {
+        self.run_k08(rt, records, aux, flags, rec_offset, k08_emu_moe)
+    }
+
+    /// Forced `k_expert_line` W1/W2 path (`k08_emu_line`) for bit-for-bit comparison with `k08_batch.cu`.
+    pub fn k08_line(&self, sms: i32, aux: u64) -> Result<K08Out, String> {
+        let rt = unsafe { emu_runtime(sms) };
+        self.run_k08(rt, &self.records, aux, 0, 0, k08_emu_line)
+    }
+
+    /// Reference backend outputs with exact `h`, `y`, and `out` bits.
+    pub fn reference_k08(&self) -> K08Out {
+        let (a, g, h, y, out, norm) = self.buffers();
+        let mut b = ReferenceBackend::new();
+        for x in [&a, &g, &h, &y, &out, &norm, &self.records] {
+            b.adopt(HostRegion { addr: x.dev(), bytes: x.bytes().len() as u64 }, false).unwrap();
+        }
+        b.launch(&KernelCall::Mxfp4Moe(&self.args(&a, &g, &h, &y, &out, &norm))).unwrap();
+        K08Out::from_bufs(&h, &y, &out)
+    }
+}
+
+/// Runs production `spk_rt_w2_columns` (`k08_columns.cu`) on a fresh copy of `records`.
+pub fn k08_reorder_w2_columns(experts: u32, geom: ExpertGeom, records: &Buf, at_once: usize) -> Result<(Buf, SpkColumnsStats), String> {
+    let (so, stride) = geom.mxfp4_sub_offsets();
+    let copy = Buf::of(records.bytes());
+    let w2_bytes = (geom.n_mid * geom.k_lat / 2 + geom.k_lat * (geom.n_mid / 32)) as usize;
+    let mut image = Buf::new(at_once.max(1) * w2_bytes);
+    image.bytes_mut().fill(0x5A);
+    let w = SpkWeight {
+        dev: copy.dev(),
+        bytes: stride * experts as u64,
+        format: TensorFormat::Mxfp4 as u32,
+        n: geom.n_mid as u32,
+        k: geom.k_lat as u32,
+        stride_bytes: stride,
+        sub_offsets: so,
+        ..Default::default()
+    };
+    let mut stats = SpkColumnsStats::default();
+    let rt = unsafe { emu_runtime(48) };
+    let st = unsafe { k08_emu_w2_columns(rt, &w, image.bytes_mut().as_mut_ptr(), (at_once * w2_bytes) as u64, &mut stats) };
+    assert!(copy.intact() && image.intact(), "a write past W2 columns buffer");
+    if st != 0 {
+        return Err(unsafe { last_error(rt) });
+    }
+    Ok((copy, stats))
 }
 
 fn bf16s(b: &Buf) -> Vec<f32> {

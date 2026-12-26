@@ -132,7 +132,15 @@ void run_grid(dim3 grid, dim3 dims, size_t smem, std::function<void()> body) {
           for (uint32_t t = 0; t < threads; t++) (B.fibers[t]->state == BLOCK ? waiting : done)++;
           if (waiting == 0) break;
           if (done != 0) stop("some threads left the kernel, others wait at a barrier");
-          for (uint32_t t = 0; t < threads; t++) B.fibers[t]->state = RUN;
+          const void* site = B.fibers[0]->barrier;
+          for (uint32_t t = 0; t < threads; t++) {
+            Fiber* f = B.fibers[t].get();
+            if (f->barrier != site) {
+              B.cur = f;
+              stop("threads of a block are at different barriers");
+            }
+            f->state = RUN;
+          }
         }
         for (size_t i = 0; i < kGuard; i++)
           if (B.sm[smem + i] != 0x5A) stop("a write past the block's shared memory");
