@@ -94,6 +94,45 @@ A kernel header that begins to use an intrinsic the emulator lacks fails to buil
 `sparkplug-core` makes out of date: `cargo update --workspace --manifest-path
 crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml` mends it.
 
+## Selecting a backend for DSA verification
+
+From a clean Linux checkout with offline Cargo dependencies, an external Cargo target directory and the
+reviewed runner, invoke one or more exact test IDs. Save stdout outside the checkout as the hardware queue
+and test report. Ignored files and index entries marked assume-unchanged or skip-worktree invalidate
+the source check. This example only considers the simulator.
+
+```bash
+python3 -IB tools/ci/verify_cuda.py --backend simulator --capabilities /path/to/capabilities.json \
+  dsa::the_scores_of_the_scan_are_the_references_sums
+```
+
+- `auto` (default) tries an exclusive nonblocking lock on the existing `/tmp/sp-gpu.lock` for each DSA
+  test. Only a busy lock selects the simulator. A missing lock, launch error or failed CUDA test fails the
+  check. Run this mode only on a host authorized for GPU work.
+- `gpu` requires the same lease and queues busy cases. CUDA runs the exact release test under that lease.
+- `simulator` never opens the lock or probes CUDA. Only the K11 scan fixture has a hosttest adapter here.
+  The host and device tests share their input generator and scalar assertions. The runner compares all
+  907,200 raw score bytes by SHA-256, including signed zeros and untouched sentinel bits. A normal hosttest
+  pass alone establishes no device coverage.
+
+SIM-DIFF-CI schema 1 supplies `source_sha` (HEAD), `simulator_version` (hosttest Git tree) and `tests`.
+Each row has `test_id`, `coverage`, `bytes`, `ledger_sha256`, `device_sha256` and `reference_sha256`.
+The ledger hash covers the sibling `proofs/<suite>/<name>.json` with matching row and source fields, backend
+`simulator` and status `PASS` for an exact mapping. Independently review the complete input roster, adapter,
+reference, and actual device capture before adding a proof digest to `REVIEWED` in a separately pinned
+runner. Run that runner by absolute path from the tested revision. There are currently **no** approved
+digests. A capabilities file cannot authorize itself. External simulator overrides are disabled for this
+in-tree adapter. In simulator mode, `linear::` IDs can also be audited against their own capabilities
+file. They stay queued because there is no corresponding exact adapter.
+
+The JSON report lists the backend, reason, hashes and pending queue. `covered` counts only simulator
+traces matched against reviewed bytes. `total` counts all requested tests. A successful device test
+increments `gpu_passed` and leaves `bitwise_parity` false, even when it records a trace. Exit 75 means
+`DEFERRED_GPU`, exit 1 means failure (including mixed failure and deferral), and only exit 0 passes.
+Unsupported IDs, partial coverage and stale or missing device proof stay queued. Timing, memory usage,
+device ordering, and release gates still require hardware. CI uses private lock fixtures in `tools` and
+the real CPU oracle in `kernels`. Neither stage requests a GPU.
+
 ## Skipping is a failure
 
 libtest counts a test that finds its input missing and returns as passed. `cpu_suite.py` reads the output
