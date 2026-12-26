@@ -208,12 +208,13 @@ inline void ldmatrix_warp(Lane* const l[32]) {
     uint64_t p;
     memcpy(&p, l[i]->in, 8);
     row[i] = (const uint8_t*)(uintptr_t)p;
-    check_shared(row[i], 16, 16, "ldmatrix: a row is outside shared memory or not aligned");
   }
   for (uint32_t i = 0; i < 32; i++)
     for (uint32_t r = 0; r < 4; r++) memcpy(&l[i]->out[r], row[8 * r + i / 4] + 4 * (i % 4), 4);
 }
 inline void ldmatrix_x4(uint32_t r[4], const void* p) {
+  /* Check before yielding, while the current fiber is the lane supplying this row. */
+  check_shared(p, 16, 16, "ldmatrix: a row is outside shared memory or not aligned");
   const uint64_t a = (uint64_t)(uintptr_t)p;
   uint32_t in[2];
   memcpy(in, &a, 8);
