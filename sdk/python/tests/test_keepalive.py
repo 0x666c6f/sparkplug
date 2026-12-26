@@ -412,6 +412,74 @@ class Deadlines(unittest.TestCase):
             self.assertEqual(len(stub.received), 2)  # After 0.5 to 0.625 s the second; the third would be 1 s later.
 
     @both
+    async def test_retry_deadline_is_one_cutoff_even_at_equality(self, kind, do):
+        """The real retry loop and deadline check, without a socket or wall-clock sleep."""
+        full = reply(429, {"error": {"message": "full", "code": "queue_full"}}, Retry_After=0)
+        for deadline, jitter, oversleep, sends, sleeps, outcome in (
+            (0.9, 1.0, 0.0, 2, [0.5], "retry"),
+            (1.5, 1.0, 0.0, 2, [0.5], "retry"),
+            (1.501, 1.0, 0.0, 3, [0.5, 1.0], "success"),
+            (0.9, 1.0, 0.3, 2, [0.5], "retry"),
+            (0.9, 1.25, 0.3, 1, [0.625], "connection"),
+        ):
+            with self.subTest(deadline=deadline, jitter=jitter, oversleep=oversleep):
+                now = 10.0
+                delays = []
+                sent = []
+                cutoffs = []
+                answers = iter([full, full, ANSWER])
+                clock = mock.Mock()
+                clock.monotonic.side_effect = lambda: now
+                client = kind("http://server.invalid", model=MODEL, retries=5, deadline=deadline, keep_alive=0)
+
+                class Wire:
+                    def __init__(self):
+                        self.answer = next(answers)
+
+                    async def send(self, request):
+                        sent.append(request)
+
+                    async def receive(self):
+                        answer, self.answer = self.answer, b""
+                        return answer
+
+                    def close(self):
+                        pass
+
+                async def connect(address, until):
+                    cutoffs.append(until)
+                    _net.wait_of(address, "connect to", address.connect_timeout, until)
+                    return Wire()
+
+                async def sleep(seconds):
+                    nonlocal now
+                    delays.append(seconds)
+                    now += seconds + oversleep
+
+                try:
+                    with (mock.patch.object(_core, "time", clock), mock.patch.object(_net, "time", clock),
+                          mock.patch.object(_core.random, "uniform", return_value=jitter),
+                          mock.patch.object(client._core._connection, "open", side_effect=connect),
+                          mock.patch.object(client._core._connection, "sleep", side_effect=sleep)):
+                        if outcome == "success":
+                            self.assertEqual((await do(client, "chat", "Hi")).text, "Hi.")
+                        else:
+                            with self.assertRaises(DeadlineExceeded) as raised:
+                                await do(client, "chat", "Hi")
+                            if outcome == "retry":
+                                self.assertIsInstance(raised.exception.__cause__, QueueFullError)
+                                self.assertIn("cannot be sent again", str(raised.exception))
+                            else:
+                                self.assertIsNone(raised.exception.__cause__)
+                                self.assertIn("could not connect to", str(raised.exception))
+                    self.assertEqual(len(sent), sends)
+                    self.assertEqual(delays, sleeps)
+                    self.assertEqual(cutoffs, [10.0 + deadline] * (sends + (outcome == "connection")))
+                    self.assertEqual(len(set(sent)), 1)
+                finally:
+                    client.close()
+
+    @both
     async def test_it_covers_an_answer_that_does_not_come(self, kind, do):
         def answer(connection: socket.socket, seen: Seen) -> Optional[bytes]:
             connection.sendall(ANSWER[:-10])
