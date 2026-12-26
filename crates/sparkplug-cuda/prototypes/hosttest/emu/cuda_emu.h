@@ -41,6 +41,7 @@ static inline float __uint_as_float(uint32_t v) { return emu::bits<float>(v); }
 static inline uint32_t __float_as_uint(float f) { return emu::bits<uint32_t>(f); }
 static inline float __fmul_rn(float a, float b) { return emu::mul_rn(a, b); }
 static inline float __fadd_rn(float a, float b) { return emu::add_rn(a, b); }
+static inline float __fdiv_rn(float a, float b) { return emu::div_rn(a, b); }
 static inline float __fmaf_rn(float a, float b, float c) { return emu::fma_rn(a, b, c); }
 #define fmaf __fmaf_rn /* the same instruction to nvcc, and whatever the C library has here */
 static inline int __float2int_rn(float x) { return emu::int_rn(x); }

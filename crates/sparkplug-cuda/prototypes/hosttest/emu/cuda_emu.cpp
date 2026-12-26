@@ -163,6 +163,7 @@ extern "C" const char* emu_last_error(const SpkRt* rt) { return rt->err; }
 
 /* The scalar instructions by the names the kernels call them by, FP32 as its bits (tests/arith.rs). */
 extern "C" {
+uint32_t emu_div(uint32_t a, uint32_t b) { return __float_as_uint(__fdiv_rn(__uint_as_float(a), __uint_as_float(b))); }
 uint32_t emu_fma(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(__fmaf_rn(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c))); }
 uint32_t emu_fmaf(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(fmaf(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c))); }
 uint32_t emu_mul_add(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(__fadd_rn(__fmul_rn(__uint_as_float(a), __uint_as_float(b)), __uint_as_float(c))); }

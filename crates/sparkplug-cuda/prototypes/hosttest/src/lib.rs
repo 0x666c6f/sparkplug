@@ -552,3 +552,91 @@ fn status_on(sms: i32, f: impl FnOnce(*mut SpkRt) -> c_int) -> Result<(), String
         Err(unsafe { last_error(rt) })
     }
 }
+
+#[cfg(test)]
+mod division {
+    extern "C" {
+        fn emu_div(a: u32, b: u32) -> u32;
+    }
+
+    const SIGN: u32 = 0x8000_0000;
+    const ONE: u32 = 0x3f80_0000;
+    const INF: u32 = 0x7f80_0000;
+    const NAN: u32 = 0x7fff_ffff; // emu::kNan, a host convention
+
+    fn check(a: u32, b: u32, magnitude: u32) {
+        for x in [a, a | SIGN] {
+            for y in [b, b | SIGN] {
+                let expected = if magnitude == NAN { NAN } else { magnitude | ((x ^ y) & SIGN) };
+                // SAFETY: the C++ adapter accepts arbitrary FP32 bit patterns.
+                assert_eq!(unsafe { emu_div(x, y) }, expected, "{x:#010x} / {y:#010x}");
+            }
+        }
+    }
+
+    #[test]
+    fn signs_and_invalid_operations() {
+        for (a, b, q) in [(0, 0, NAN), (INF, INF, NAN), (ONE, 0, INF), (INF, 0, INF), (INF, ONE, INF), (0, ONE, 0), (0, INF, 0), (ONE, INF, 0)] {
+            check(a, b, q);
+        }
+        for nan in [INF + 1, 0x7fc1_2345] {
+            for v in [0, ONE, INF, nan] {
+                check(nan, v, NAN);
+                check(v, nan, NAN);
+            }
+        }
+    }
+
+    #[test]
+    fn one_rounding_even_at_underflow() {
+        let two = 2f32.to_bits();
+        check(5f32.to_bits(), 3f32.to_bits(), 0x3fd5_5555); // 5 * rounded(1/3) ends in 56
+        check(1, 1, ONE);
+        check(1, two + 1, 0);
+        check(1, two, 0);
+        check(1, two - 1, 1);
+        check(3, two, 2);
+        check(5, two, 2);
+        check(0x00ff_ffff, two, 0x0080_0000); // tie between last subnormal and first normal
+        check(INF - 1, ONE, INF - 1);
+        check(INF - 1, ONE - 1, INF);
+    }
+
+    // Find the two neighbours of positive a/b without division. The larger neighbour at overflow
+    // represents 2^128. Even the midpoint times b needs only 25 + 24 bits and fits exactly in FP64.
+    fn nearest(a: u32, b: u32) -> u32 {
+        let wide = |x| f64::from(f32::from_bits(x));
+        let (a, b) = (wide(a), wide(b));
+        let (mut lo, mut hi) = (0, INF);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if wide(mid) * b <= a {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let upper = if hi == INF { 2f64.powi(128) } else { wide(hi) };
+        let boundary = (wide(lo) + upper) * 0.5 * b;
+        if a > boundary || (a == boundary && lo & 1 != 0) {
+            hi
+        } else {
+            lo
+        }
+    }
+
+    #[test]
+    fn every_finite_exponent_pair_against_exact_products() {
+        let mut state = 1u32;
+        let mut operand = |exp| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (exp << 23) | (state >> 9).max(1)
+        };
+        for ea in 0u32..255 {
+            for eb in 0u32..255 {
+                let (a, b) = (operand(ea), operand(eb));
+                check(a, b, nearest(a, b));
+            }
+        }
+    }
+}

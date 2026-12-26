@@ -39,6 +39,10 @@ inline float result(float v) { return v != v ? bits<float>(kNan) : v; }
 inline float mul_rn(float a, float b) { return result(a * b); }
 inline float add_rn(float a, float b) { return result(a + b); }
 
+/* __fdiv_rn in sampler_math.cuh needs one FP32 rounding. Multiplying by a rounded reciprocal already differs at 5/3.
+ * Like add_rn and mul_rn, use the host's default nearest-even mode with gradual underflow. */
+inline float div_rn(float a, float b) { return result(a / b); }
+
 /* a · b + c, rounded once, to nearest, ties to even: fma.rn.f32.
  *
  * The product is exact in FP64: 48 bits, and exponents of FP32 cannot leave its range. The sum is not, and rounding
