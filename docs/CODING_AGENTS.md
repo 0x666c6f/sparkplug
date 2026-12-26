@@ -116,6 +116,23 @@ enabled = false
 plugins = false
 ```
 
+For a text-only server (without `serve --vision`), add `view_image = false` to the same `[features]`
+table in a fresh Codex thread. A successful `view_image` call puts an image in the next request, which a
+text-only server refuses. Disabling the tool does not prevent the user from attaching a picture, or remove
+pictures already in the thread. Keep it enabled if the server accepts images.
+
+For a one-off edit and test that does not need a persistent goal, add `goals = false` separately. That keeps
+`create_goal`, `get_goal` and `update_goal` out of the tools. Leave goals enabled for persistent work.
+
+Both settings were checked independently and together with Codex CLI 0.178.0, using disposable profiles and
+scripted Responses over loopback (17 cases, 32 fresh/resumed invocations, 72 requests). The tool lists stayed
+fixed across requests and resume; 15 model-issued file reads succeeded. With the image tool enabled, the
+text-only stand-in refused the next request with HTTP 400; with it disabled, the tool call was refused within
+the client and the text read went on. A vision-accepting stand-in accepted the image. With goals enabled,
+two scripted goals went from creation to completion; disabled goal calls were refused while text tools
+still worked. This checks client behavior, not model quality or vision inference. Deferred tool discovery
+was not exercised because this profile did not offer `tool_search`. [MEASURED-CPU]
+
 The Plan preset requests `medium`, which the default server refuses. To keep the default effort in Plan, set
 `plan_mode_reasoning_effort = "high"` above the provider table. A server started with `--openai-effort-aliases`
 also takes `medium` as `high`. This translates the effort only. The history must still have a supported order
