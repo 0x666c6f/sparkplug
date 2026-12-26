@@ -1,8 +1,10 @@
 //! Chats with Qwen4-35B-A3B: its tokenizer and its chat format as an artifact has them, against the release's
 //! own encoder and parser, and whole conversations through the engine.
+#[path = "common/chat.rs"]
+mod chat;
 mod common;
 
-use common::chat::*;
+use chat::*;
 use common::dense::same_bits;
 use common::qwen4::{fp8, Reference, SEED};
 use common::slots::{Options, Seen};
