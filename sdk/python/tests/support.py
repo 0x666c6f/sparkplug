@@ -48,6 +48,8 @@ def built() -> Dict[str, str]:
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     command = [cargo, "build", "--locked", "-p", "sparkplug-cli", "-p", "sparkplug-format", "--bin", "sparkplug", "--example", "loadprobe"]
     command += ["--example", "fixture_checkpoint"] if NEW else []
+    if os.environ.get("SPARKPLUG_TEST_QUICK") == "1":
+        command += ["--profile", "quick"]
     done = subprocess.run([*command, "--message-format=json"], cwd=REPOSITORY, stdout=subprocess.PIPE, text=True, check=True)
     messages = map(json.loads, done.stdout.splitlines())
     return {m["target"]["name"]: m["executable"] for m in messages if m.get("executable")}
