@@ -785,6 +785,12 @@ UTF-8 JSON, at most 512 KiB, with at least:
 of the checkpoint's directory; an artifact with a drafter (§4.5) has `sources.drafter` in the same form. `quantization`
 is empty for the recipes `fp8`, `nvfp4` and `packed-int4`, which quantize nothing.
 
+For `--shortlist FILE.json`, `sources.shortlist.blake3` covers the input file. For `--shortlist-first N`,
+`sources.shortlist` contains `method` (`first`), `version` (1), `rows` (N) and `ids_le_blake3`. That digest
+covers the ascending IDs from the checkpoint tokenizer, starting at zero, encoded as little-endian u32 values.
+For `first` version 1, `convert --verify` checks the stored shortlist's row count, digest and literal sequence from
+0 through N−1.
+
 Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 
 ---
@@ -1378,7 +1384,7 @@ changes in this section:
 | Checkpoint directory | `--from-safetensors DIR` | every conversion | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both); Muse-Glimmer (§4.5) is converted from its INT4 release and has a `tokenizer.json` instead of the `tekken.json`, and Qwen4 MoE's two quantized releases (§4.6) a `tokenizer-compat/tokenizer.json`. Only headers are parsed up front; tensors are read by `pread`, one at a time in each worker (§8.2 step 3). |
 | Drafter | `--drafter DIR` | nothing | The checkpoint of Muse-Glimmer's DFlash-2 drafter (§4.5): `config.json`, `packed_quant_config.json`, `*.safetensors`. Without it the artifact has no drafter. `--verify` compares an artifact's drafter with it when it is given beside `--from-safetensors`. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
-| Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it a hybrid's artifact has no draft head and the engine runs it at K = 0, whatever `--mtp-k` says; Qwen4's draft layer then drafts from the whole vocabulary (§4.6). |
+| Shortlist | `--shortlist FILE.json` or `--shortlist-first N` for a hybrid | MTP (`K > 0`) | The file supplies a JSON array of token IDs. Both forms give strictly increasing IDs and a positive multiple of 256 rows. Without either a hybrid's artifact has no draft head and the engine runs it at K = 0, whatever `--mtp-k` says; Qwen4's draft layer then drafts from the whole vocabulary (§4.6). |
 | Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `packed-int4` for Muse-Glimmer's INT4 release, `fp8` or `nvfp4` for Qwen4 MoE, whichever the checkpoint is in; for the hybrid `mxfp4`, or `w25-int4-mxfp8` where there is a W25 file), `mxfp4`, `w25-int4-mxfp8`, `int4` (dense GQA only, §4.4), `packed-int4` (Muse-Glimmer only, §4.5), or `fp8`, `nvfp4` or `int4-fp8` (Qwen4 MoE only, §4.6). |
 | EAGLE-3 drafter | `--eagle3 FILE.safetensors` | nothing | Not a source of a conversion: it is grafted onto a finished artifact, `--base FILE.splug`, in the place of its MTP block (§4.1, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.6). |
 

@@ -54,6 +54,26 @@ fn a_setup_that_works_passes_every_check() {
     assert!(text.ends_with("serve would start\n"), "{text}");
 }
 
+#[test]
+fn a_draft_layer_without_its_head_only_warns_when_asked_to_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.splug");
+    let o = run(&["convert", "--from-safetensors", s(&fixture().paths.checkpoint), "-o", s(&path)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    for (model, k, max, status) in [(&path, "2", 0, "warn"), (&path, "0", 0, "ok"), (&fixture().artifact, "2", 2, "ok")] {
+        let (exit, v) = doctor(&[s(model), "--port", "0", "--mtp-k", k]);
+        assert_eq!(exit, 0, "{v}");
+        let a = check(&v, "artifact");
+        assert_eq!(a["data"]["requested_mtp_k"], k.parse::<u8>().unwrap());
+        assert_eq!(a["data"]["max_mtp_k"], max);
+        assert_eq!(a["status"], status, "{a}");
+        if status == "warn" {
+            assert!(a["detail"].as_str().unwrap().contains("K = 0"));
+            assert!(a["advice"].as_str().unwrap().contains("--shortlist-first"));
+        }
+    }
+}
+
 /// Nothing but the machine: no artifact, and in a build without CUDA no GPU either.
 #[test]
 fn doctor_runs_without_an_artifact() {

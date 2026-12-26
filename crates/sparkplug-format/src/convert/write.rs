@@ -309,6 +309,10 @@ fn provenance(
     }
     if let (Some(ids), Some(p)) = (&inp.shortlist, &opts.shortlist) {
         sources["shortlist"] = serde_json::json!({"rows": ids.len(), "blake3": hash_file(p)?.1});
+    } else if let Some(ids) = &inp.shortlist {
+        sources["shortlist"] = serde_json::json!({
+            "method": "first", "version": 1, "rows": ids.len(), "ids_le_blake3": hex(&blake3(&raw::u32_bytes(ids))),
+        });
     }
     let mut notes: Vec<String> = Vec::new();
     if let Some(dd) = &plan.dims.dense {
@@ -451,12 +455,18 @@ fn pool(threads: Option<usize>) -> Result<rayon::ThreadPool, FormatError> {
 
 /// Steps 1 to 4 of §8.2: the sealed artifact, under a temporary name.
 pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
+    stage_with_plan(opts, |_| {})
+}
+
+/// Like [`stage`], reporting the checked plan before creating any output file.
+pub fn stage_with_plan(opts: &ConvertOptions, report: impl FnOnce(&Plan)) -> Result<Staged, FormatError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
     }
     // Asked again when the artifact is published; minutes of work earlier, here.
     may_write(&opts.output, opts.force, opts.verify)?;
     let (inp, plan) = prepare(opts, false)?;
+    report(&plan);
     let pool = pool(opts.threads)?;
     let (staged, file) = staged::Staged::create(&opts.output, opts.force)?;
     let tmp = staged.path().to_path_buf();

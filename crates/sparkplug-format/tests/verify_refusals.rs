@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use sparkplug_core::weights::{MetaKind, TensorDesc, TensorRole, WeightStore};
 use sparkplug_core::{ArchId, RecipeId};
+use sparkplug_format::checksum::{blake3, hex};
 use sparkplug_format::fixture::{self, Unsealed};
 use sparkplug_format::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN};
 use sparkplug_format::tables::SectionKind;
@@ -129,6 +130,7 @@ fn the_two_optional_pairs_are_there_or_not_as_a_whole() {
     (o.recipe, o.q2_screen) = (RecipeId::MXFP4, false);
     assert_eq!(convert(&o).unwrap().tensors, 53 - 4);
     MmapStore::open(&o.output, ResidencyPolicy::Auto).unwrap();
+    verify(&o.output, None).unwrap();
 
     let good = Unsealed::read(&build(dir.path(), RecipeId::MXFP4)).unwrap();
     let mut u = good.clone();
@@ -232,6 +234,45 @@ fn verify_checks_the_end_of_a_section_and_the_shortlist() {
     let last = ids.len() - 4;
     ids[last..].copy_from_slice(&512u32.to_le_bytes());
     assert_eq!(check(dir.path(), u), Err(FormatError::Invalid("shortlist id 512 ≥ vocab 512".into())));
+}
+
+#[test]
+fn verify_checks_generated_shortlist_provenance_against_the_stored_ids() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    // The older explicit fixture stores a valid non-prefix list and its matching draft head.
+    let (paths, report) = fixture::build_artifact(dir.path(), 7, RecipeId::MXFP4).unwrap();
+    let mut explicit = Unsealed::read(&report.output).unwrap();
+    check(dir.path(), explicit.clone()).unwrap();
+    let mut opts = ConvertOptions::new(&paths.checkpoint, dir.path().join("first.splug"));
+    opts.shortlist_first = Some(fixture::SHORTLIST as u64);
+    opts.threads = Some(2);
+    convert(&opts).unwrap();
+    verify(&opts.output, None).unwrap();
+    let mut first = Unsealed::read(&opts.output).unwrap();
+
+    let changed = |mut u: Unsealed, rows: usize, digest: String, reason: &str| {
+        let i = u.sections.iter().position(|s| s.kind() == Some(SectionKind::MetaProvenance)).unwrap();
+        let (start, end) = (u.sections[i].offset as usize, (u.sections[i].offset + u.sections[i].bytes) as usize);
+        let mut provenance: Value = serde_json::from_slice(&u.bytes[start..end]).unwrap();
+        provenance["sources"]["shortlist"] = json!({"method": "first", "version": 1, "rows": rows, "ids_le_blake3": digest});
+        let updated = serde_json::to_vec(&provenance).unwrap();
+        let limit = u.sections.iter().filter(|s| s.offset > u.sections[i].offset).map(|s| s.offset).min().unwrap_or(u.header.payload_offset);
+        assert!(start + updated.len() <= limit as usize);
+        u.bytes[start..end].fill(0);
+        u.bytes[start..start + updated.len()].copy_from_slice(&updated);
+        u.sections[i].bytes = updated.len() as u64;
+        let (verified, opened) = judge(dir.path(), u);
+        opened.expect("the checksums and serving inventory agree");
+        assert_eq!(verified.unwrap_err(), FormatError::Invalid(format!("META_PROVENANCE shortlist (first version 1): {reason}")));
+    };
+
+    let first_digest = hex(&blake3(first.data("mtp.shortlist_ids")));
+    let explicit_digest = hex(&blake3(explicit.data("mtp.shortlist_ids")));
+    changed(first.clone(), fixture::VOCAB, first_digest, "rows does not match the stored ID count");
+    changed(first, fixture::SHORTLIST, "0".repeat(64), "ids_le_blake3 does not match the stored ID bytes");
+    changed(explicit, fixture::SHORTLIST, explicit_digest, "stored IDs must be the consecutive sequence starting at 0");
 }
 
 /// The tokenizer file of an artifact is the artifact's own, as its parameters are: one that is no tokenizer file is

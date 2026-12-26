@@ -232,7 +232,7 @@ loads no weights and needs no GPU.
 | Check | Looks at |
 |---|---|
 | `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
-| `artifact` | the header and the tables; the payload with `--verify-payload` |
+| `artifact` | the header and tables, plus the payload with `--verify-payload`. For NemoChonk-Nano, `requested_mtp_k` and `max_mtp_k` show the request and the architecture's limit for these flags. A missing draft head warns when K is positive |
 | `page_cache` | how much of the weights is cached. Only the owner of the file, whoever may write it, and root can see it |
 | `huge_pages` | the transparent huge page mode, and how much of the cached weights sits in 2 MiB folios |
 | `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
@@ -506,7 +506,7 @@ spawns check their own start as `serve` does.
 ## 5. `sparkplug convert`
 
 ```
-sparkplug convert --from-safetensors DIR [--drafter DIR] [--w25 FILE] [--shortlist FILE.json] [--recipe NAME] -o OUT.splug [flags]
+sparkplug convert --from-safetensors DIR [--drafter DIR] [--w25 FILE] [--shortlist FILE.json | --shortlist-first N] [--recipe NAME] -o OUT.splug [flags]
 sparkplug convert --base BASE.splug --eagle3 DRAFTER.safetensors -o OUT.splug [--eagle3-fc F] [--eagle3-taps L0,L1,LAST] [flags]
 sparkplug convert --base BASE.splug --vision-from DIR -o OUT.splug [flags]
 sparkplug convert --verify  FILE.splug
@@ -521,13 +521,14 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 | `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer the INT4 release, whose tokenizer is its `tokenizer.json`, §4.5; for Qwen4 MoE a quantized release, Qwen's FP8 or NVIDIA's NVFP4, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--drafter DIR` | none | checkpoint directory of Muse-Glimmer's DFlash-2 drafter, which then is a part of the artifact; with `--verify` and `--from-safetensors`, what the artifact's drafter is compared with ([MUSE_W7.md](MUSE_W7.md)) |
 | `--w25 FILE` | none | CHW25V01 file with the routed experts at 2.25 bits per weight. `--recipe auto` then picks `w25-int4-mxfp8`, which needs it; with `--recipe mxfp4` it is refused |
-| `--shortlist FILE.json` | none | the tokens that are drafted. Without it a hybrid's artifact supports only K = 0, and Qwen4's draft layer drafts from the whole vocabulary |
+| `--shortlist FILE.json` | none | a JSON array of strictly increasing token IDs in the vocabulary. For a hybrid the length must be a positive multiple of 256. Without a file or generated list a hybrid supports only K = 0, and Qwen4's draft layer drafts from the whole vocabulary |
+| `--shortlist-first N` | off | generate IDs 0 through N−1 in the checkpoint's tokenizer order, including special tokens. Requires a hybrid with a draft layer. N must be a positive multiple of 256 within the vocabulary. Cannot be combined with a list file or `--shortlist-rows` |
 | `--vision` | off | also write the image encoder of the checkpoint, for `serve --vision`: 3.3 GB behind everything else in the file ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.7). Without it the artifact is byte for byte what it was before there was the option |
 | `--recipe auto\|mxfp4\|w25-int4-mxfp8\|int4\|packed-int4\|fp8\|nvfp4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `packed-int4` for Muse-Glimmer's INT4 release, the release's own type for Qwen4 MoE (`fp8` or `nvfp4`), and for the hybrid `mxfp4`, with the checkpoint's own routed experts at 4 bits ([ADR-018](ADRs/ADR-018-mxfp4-experts-by-default.md)), or `w25-int4-mxfp8` where `--w25` names a file with others; a name wins over all of that. A line on stderr says which recipe it is and why. A recipe of another model is refused, and Qwen4's `int4-fp8` is converted but not run ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6) |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
-| `--shortlist-rows N` | 44,800 for NemoChonk-Nano | with `--dry-run` and without `--shortlist`: plan for a shortlist of N rows |
+| `--shortlist-rows N` | 44,800 for NemoChonk-Nano | with `--dry-run` only, budget for N rows without selecting any IDs |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
 | `--no-verify` | off | skip the verification pass; refused together with `--force` when the output exists |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
@@ -536,11 +537,17 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
 | `--json` | off | JSON output for `--inspect`, `--dry-run` and `--eagle3` |
 
+For NemoChonk-Nano, a dry run without a list still shows the reference budget. In JSON, `file_bytes`,
+`shortlist_rows` and the tensor table describe that budget. When `shortlist_assumed` is true the rows are
+hypothetical. Use `actual_file_bytes`, `actual_shortlist_rows` and `mtp_drafting` to see what the conversion
+would write with the supplied inputs. Without a list, `convert` warns on stderr before writing. The artifact
+keeps the draft layer but lacks the draft head, so serving uses MTP K = 0 even if you request a higher K.
+
 ```
-sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
-    --shortlist shortlist_union_fr_44800.json -o nemochonk-nano.splug          # mxfp4, 54 GB
-sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
-    --w25 ~/spark-cu/moe_wht64_ldlq_225.bin --shortlist shortlist_union_fr_44800.json \
+sparkplug convert --from-safetensors ./checkpoint \
+    --shortlist-first 44800 -o nemochonk-nano.splug          # mxfp4, 54 GB
+sparkplug convert --from-safetensors ./checkpoint \
+    --w25 ./moe_wht64_ldlq_225.bin --shortlist-first 44800 \
     -o nemochonk-nano-w25.splug                                                # w25-int4-mxfp8, 32 GB
 sparkplug convert --from-safetensors ~/hf/Muse-Glimmer-1.5-30B-INT4 \
     --drafter ~/hf/Muse-Glimmer-1.5-30B-INT4-assistant -o muse-glimmer.splug

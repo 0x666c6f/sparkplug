@@ -6,8 +6,20 @@ use clap::{ArgGroup, Args};
 /// What only a graft uses, and what only a command that makes an artifact does. clap forgets what a flag `requires` once
 /// that conflicts with another one: each conflict has to be said.
 const GRAFT: [&str; 6] = ["eagle3", "vision_from", "base", "eagle3_fc", "eagle3_taps", "drop_base_cache"];
-const MAKE: [&str; 11] =
-    ["output", "recipe", "shortlist", "shortlist_rows", "threads", "dry_run", "reproducible", "no_verify", "no_q2_screen", "vision", "force"];
+const MAKE: [&str; 12] = [
+    "output",
+    "recipe",
+    "shortlist",
+    "shortlist_first",
+    "shortlist_rows",
+    "threads",
+    "dry_run",
+    "reproducible",
+    "no_verify",
+    "no_q2_screen",
+    "vision",
+    "force",
+];
 
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("onto_base").args(["eagle3", "vision_from"]))]
@@ -23,10 +35,14 @@ pub struct ConvertArgs {
     /// without it.
     #[arg(long, value_name = "FILE")]
     pub w25: Option<PathBuf>,
-    /// The tokens that are drafted. Without it a hybrid's artifact supports only K = 0, and Qwen4's draft
+    /// Token IDs to draft. Without a file or --shortlist-first a hybrid supports only K = 0. Without a file Qwen4's draft
     /// layer drafts from the whole vocabulary.
     #[arg(long, value_name = "FILE.json")]
     pub shortlist: Option<PathBuf>,
+    /// Draft from the first N tokenizer IDs, starting at zero. For NemoChonk-Nano try 44800.
+    /// N must be a positive multiple of 256 within the vocabulary.
+    #[arg(long, value_name = "N", conflicts_with_all = ["shortlist", "shortlist_rows", "drafter"], conflicts_with_all = GRAFT)]
+    pub shortlist_first: Option<u64>,
     /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
     #[arg(long, value_name = "N", requires = "dry_run", conflicts_with = "shortlist")]
     pub shortlist_rows: Option<u64>,
@@ -116,10 +132,13 @@ mod tests {
         let commands = [
             ("--inspect a.splug", "json"),
             ("--verify a.splug --from-safetensors ck", "drafter w25"),
-            ("--from-safetensors ck -o b.splug", "drafter w25 shortlist recipe threads dry-run reproducible no-verify no-q2-screen vision force json"),
+            (
+                "--from-safetensors ck -o b.splug",
+                "drafter w25 shortlist shortlist-first recipe threads dry-run reproducible no-verify no-q2-screen vision force json",
+            ),
             (
                 "--from-safetensors ck -o b.splug --dry-run",
-                "drafter w25 shortlist shortlist-rows recipe threads reproducible no-verify no-q2-screen vision force json",
+                "drafter w25 shortlist shortlist-first shortlist-rows recipe threads reproducible no-verify no-q2-screen vision force json",
             ),
             ("--base a.splug --eagle3 d.st -o b.splug", "eagle3-fc eagle3-taps drop-base-cache threads dry-run reproducible no-verify force json"),
             ("--base a.splug --vision-from ck -o b.splug", "threads reproducible no-verify force"),
@@ -138,7 +157,7 @@ mod tests {
                     continue;
                 }
                 let value = match long {
-                    "threads" | "shortlist-rows" => "2",
+                    "threads" | "shortlist-first" | "shortlist-rows" => "2",
                     "eagle3-fc" => "int4",
                     "eagle3-taps" => "0,1,2",
                     _ => "x",
@@ -154,9 +173,11 @@ mod tests {
             taken.sort_unstable();
             assert_eq!(taken, uses, "{command}");
         }
-        let both = "--from-safetensors ck -o b.splug --dry-run --shortlist a.json --shortlist-rows 2";
-        let e = Cli::try_parse_from(["sparkplug", "convert"].into_iter().chain(both.split(' '))).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::ArgumentConflict, "the plan is for the one or the other");
+        for both in ["--shortlist a.json --shortlist-rows 2", "--shortlist-first 256 --shortlist a.json", "--shortlist-first 256 --shortlist-rows 256"] {
+            let args = ["sparkplug", "convert", "--from-safetensors", "ck", "-o", "b.splug", "--dry-run"];
+            let e = Cli::try_parse_from(args.into_iter().chain(both.split(' '))).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::ArgumentConflict, "{both}");
+        }
         // What a conversion has to say it says in words. This is known before it looks for its checkpoint, which is not there.
         let Command::Convert(a) = Cli::parse_from(["sparkplug", "convert", "--from-safetensors", "/nonexistent", "-o", "b.splug", "--json"]).command else {
             panic!()

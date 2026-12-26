@@ -22,7 +22,7 @@
 
 ## Verified Benchmarks
 
-All figures below are `[MEASURED]` on one **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B`, with CUDA 13.0.88 and the kernels of commit `51221117`, on 2026-12-25. They are medians of five runs, with the lowest and the highest in brackets. Both recipes ran in turns with the same build.
+All figures below are `[MEASURED]` on one **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B`, with CUDA 13.0.88 and the kernels of commit `51221117`, on 2026-12-25. They are medians of five runs, with the lowest and the highest in brackets. Both recipes ran in turns with the same build. These runs used an unpublished shortlist of 44,800 IDs. Draft acceptance and speed can differ with the public tokenizer prefix below.
 
 ### The default: the checkpoint's own experts at 4 bits (`mxfp4`)
 
@@ -130,70 +130,67 @@ export PYTHONPATH="$PWD/sdk/python"
 
 ### 1. Convert a Checkpoint to `.splug` (CPU only)
 
+Either build can convert and verify on the CPU. For GPU inference, use the CUDA build above and check that `--version` says `cuda=on`. Both builds write to the same path. Allow about 118 GB [ESTIMATE] for the checkpoint and one converted file, plus build and temporary space.
+
 ```bash
-# Dry run: inspect the layout plan and byte budget without writing a file
-sparkplug convert \
-  --from-safetensors /path/to/nemochonk-nano \
-  --shortlist /path/to/shortlist.json \
-  -o nemochonk-nano.splug --dry-run
+SP=./target/release/sparkplug
+"$SP" --version
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./checkpoint
+```
 
-# Convert and verify checksums: 54 GB, with the checkpoint's own experts at 4 bits
-sparkplug convert \
-  --from-safetensors /path/to/nemochonk-nano \
-  --shortlist /path/to/shortlist.json \
-  -o nemochonk-nano.splug
+To opt into speculative decoding, give the same shortlist option to both commands. `--shortlist-first 44800` uses the public checkpoint's tokenizer IDs 0 through 44,799, including special tokens. It needs no separate list or training data.
 
-# Or the smaller and faster artifact, 32 GB, with the experts at 2.25 bits (see "Which recipe" above)
-sparkplug convert \
-  --from-safetensors /path/to/nemochonk-nano \
-  --w25 /path/to/moe_wht64_ldlq_225.bin \
-  --shortlist /path/to/shortlist.json \
-  -o nemochonk-nano-w25.splug
+```bash
+# Plan the conversion, then write and verify the artifact
+"$SP" convert --from-safetensors ./checkpoint --shortlist-first 44800 -o nemochonk-nano.splug --dry-run
+"$SP" convert --from-safetensors ./checkpoint --shortlist-first 44800 -o nemochonk-nano.splug
 
-# Inspect or verify an existing artifact at any time
-sparkplug convert --inspect nemochonk-nano.splug
-sparkplug convert --verify nemochonk-nano.splug
+# Optional checks on an existing artifact
+"$SP" convert --inspect nemochonk-nano.splug
+"$SP" convert --verify nemochonk-nano.splug
 ```
 
 #### Where the inputs come from
 
-| Input | Source |
-|---|---|
-| Checkpoint, 63 GB | `hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir DIR` |
-| `--shortlist`: the tokens that the drafter may draft | A JSON array of token ids, strictly increasing, its length a multiple of 256. The benchmarks above used a list of 44,800, which this project has not published |
-| `--w25`, only for the recipe with 2.25 bits: the routed experts, 25 GB | `hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir DIR`. The author of [spark.cu](https://github.com/andginja/spark.cu) made it and publishes it, not this project; it falls under the licence of the weights. `convert` imports such a file and cannot make one |
+- The checkpoint includes the tokenizer and routed experts. The default recipe keeps the experts at their released precision.
+- If you have your own list, replace `--shortlist-first 44800` with `--shortlist FILE.json`. Supply a JSON array of strictly increasing token IDs in the vocabulary. The length must be a positive multiple of 256.
+- **Omit both options and the artifact runs with MTP K = 0.** The dry run still budgets for an assumed shortlist for comparison and shows the actual file size separately. `--shortlist-rows` changes the budget only. To enable drafting later, convert again with a list. A serving flag cannot supply the missing draft head.
 
-- **To check the W25 file,** if you use it: on 2026-12-22 Hugging Face lists it with 25,367,181,120 bytes and the SHA-256 `d58c8434686697d03febe30220b7c1012bd8f3db1103b4fa64bef95a345beadc`.
-- **Without a shortlist**, the artifact supports `K = 0` only: no speculative decoding. A list decides which tokens can be drafted, and so how often a draft is right, but never the text. For a start, take the first 44,800 ids: the special tokens and the lowest ranks of the tokenizer. How often its drafts are accepted has not been measured.
+#### Optional smaller recipe
 
-  ```bash
-  python3 -c 'import json; print(json.dumps(list(range(44800))))' > shortlist.json
-  ```
+For W25, download the routed experts with `hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir .`. The author of [spark.cu](https://github.com/andginja/spark.cu) publishes this file under the licence of the weights. Sparkplug can import it but cannot make it.
+
+On 2026-12-22 Hugging Face lists it with 25,367,181,120 bytes and the SHA-256 `d58c8434686697d03febe30220b7c1012bd8f3db1103b4fa64bef95a345beadc`.
+
+```bash
+"$SP" convert --from-safetensors ./checkpoint --shortlist-first 44800 \
+  --w25 ./moe_wht64_ldlq_225.bin -o nemochonk-nano-w25.splug
+```
 
 > `--recipe auto`, the default, takes `mxfp4` for NemoChonk-Nano, or `w25-int4-mxfp8` when `--w25` names a file; `convert` says which one it took and why. The other values are `int4`, `packed-int4` (Muse-Glimmer's INT4 release), `fp8`, `nvfp4` (Qwen4's NVFP4 release), or `int4-fp8`.
 
 ### 2. Preflight Check (`doctor`)
 
-Verify system settings, memory, and flags before loading weights (needs no GPU):
+Check system settings and memory before loading weights. The artifact line shows the requested and maximum MTP K. A maximum of zero means the model cannot draft.
 
 ```bash
-sparkplug doctor nemochonk-nano.splug
+"$SP" doctor nemochonk-nano.splug --mtp-k 2
 ```
 
 ### 3. Run Directly in the Terminal
 
 ```bash
 # One-shot prompt
-sparkplug run nemochonk-nano.splug --prompt "Explain CUDA Graphs in three sentences." --stats
+"$SP" run nemochonk-nano.splug --prompt "Explain CUDA Graphs in three sentences." --stats
 
 # Interactive chat session
-sparkplug run nemochonk-nano.splug -i
+"$SP" run nemochonk-nano.splug -i
 ```
 
 ### 4. Start the OpenAI-Compatible Server
 
 ```bash
-sparkplug serve nemochonk-nano.splug \
+"$SP" serve nemochonk-nano.splug \
   --host 127.0.0.1 \
   --port 8000 \
   --served-model-name nemochonk-nano \
