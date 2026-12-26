@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use sparkplug_core::constraint::Constraint;
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::{ChatDialect, Tokenizer};
+use sparkplug_core::{CachePolicy, ChatDialect, Tokenizer};
 use sparkplug_grammar::{AnswerRules, AnswerStart, Grammar, GrammarOptions, Layout, Marks, Reason, SchemaError, VocabMaskIndex, Whitespace};
 
 use crate::errors::ApiError;
@@ -24,6 +24,10 @@ use crate::schema::{template_error, Common};
 use crate::template::pyjson::{self, Value};
 use crate::template::{self, Chunk, Content, Message, ResponseFormat, ToolChoice};
 use crate::AppState;
+
+mod cache;
+pub(crate) use cache::Grammars;
+use cache::{Compiler, Kind};
 
 /// JSON as the templates write it, which is how the models have learned to.
 const OWN: GrammarOptions = GrammarOptions::canonical();
@@ -192,9 +196,11 @@ pub(crate) fn hold(
         Start::ToolArgs { name } => AnswerStart::Arguments(name),
     };
     let begun = begun(s, conversation, &prompt.tokens);
+    let cache = s.0.grammars.as_ref().filter(|_| common.cache == CachePolicy::UseAndStore && !common.retention.ttl.is_some_and(|t| t.is_zero()));
     // A message that is to be continued may have been begun in another way than the model's.
     for options in [OWN, ANY] {
-        let (mut rules, strict) = rules(s.vocabulary(), marks.clone(), &wanted, &options)?;
+        let compiler = Compiler { cache, group: common.retention, options };
+        let (mut rules, strict) = rules(s.vocabulary(), marks.clone(), &wanted, compiler)?;
         if let (true, Start::ToolArgs { name }) = (named_only, &prompt.start) {
             rules = rules.only_tool(name);
         }
@@ -240,15 +246,14 @@ fn begun(s: &AppState, conversation: &Conversation, prompt: &[TokenId]) -> Strin
 /// The rules for the answers to a request, and what the arguments of its strict tools are held to.
 type Rules = (AnswerRules, Vec<(String, Arc<Grammar>)>);
 
-fn rules(vocabulary: &Arc<VocabMaskIndex>, marks: Marks, wanted: &Wanted<'_>, options: &GrammarOptions) -> Result<Rules, ApiError> {
+fn rules(vocabulary: &Arc<VocabMaskIndex>, marks: Marks, wanted: &Wanted<'_>, compiler: Compiler<'_>) -> Result<Rules, ApiError> {
     let tags = marks.layout.tags();
     let rules = AnswerRules::new(vocabulary, marks);
     let mut rules = match wanted.format {
         ResponseFormat::Text => rules,
-        ResponseFormat::JsonObject => rules.text(Arc::new(Grammar::json_object(options))),
+        ResponseFormat::JsonObject => rules.text(compiler.grammar(Kind::Object, String::new(), "the JSON object")?),
         ResponseFormat::JsonSchema { schema, strict } => {
-            let grammar = Grammar::json_schema(&pyjson::dumps_schema(schema), options);
-            rules.text(kept(grammar, *strict, "response_format", "the schema of `response_format`")?)
+            rules.text(compiler.grammar(Kind::Schema { strict: *strict }, pyjson::dumps_schema(schema), "the schema of `response_format`")?)
         }
     };
     if wanted.a_call {
@@ -271,11 +276,7 @@ fn rules(vocabulary: &Arc<VocabMaskIndex>, marks: Marks, wanted: &Wanted<'_>, op
                 nothing if nothing == "{}" => r#"{"additionalProperties": false}"#.to_owned(),
                 parameters => parameters,
             };
-            let grammar = match tags {
-                None => Grammar::tool_arguments(&parameters, options),
-                Some(tags) => Grammar::tagged_arguments(&parameters, options, tags),
-            };
-            kept(grammar, true, "tools", &format!("the `parameters` of the strict tool {name:?}"))
+            compiler.grammar(Kind::Tool(tags), parameters, &format!("the `parameters` of the strict tool {name:?}"))
         });
         let grammar = grammar.transpose()?;
         held.extend(grammar.iter().map(|grammar| ((*name).to_owned(), grammar.clone())));
@@ -292,7 +293,7 @@ fn rules(vocabulary: &Arc<VocabMaskIndex>, marks: Marks, wanted: &Wanted<'_>, op
 /// The grammar, or why no answer is promised to keep to it: `what` is the schema, `param` the field it
 /// comes from. Draft 7 has words that a schema may say without holding anybody to them (`format`) or that it
 /// does not know. Of a schema that is said to be `strict` they are refused as well.
-fn kept(grammar: Result<Grammar, SchemaError>, strict: bool, param: &str, what: &str) -> Result<Arc<Grammar>, ApiError> {
+fn kept(grammar: Result<Arc<Grammar>, SchemaError>, strict: bool, param: &str, what: &str) -> Result<Arc<Grammar>, ApiError> {
     let refused = |e: &SchemaError| {
         let message = format!("{what} cannot be enforced: {e}");
         match e.reason {
@@ -318,7 +319,7 @@ fn kept(grammar: Result<Grammar, SchemaError>, strict: bool, param: &str, what: 
             tracing::info!("the answer is not held to all words of {what}: {}", words.join(", "));
         }
     }
-    Ok(Arc::new(grammar))
+    Ok(grammar)
 }
 
 /// Whether this is what the engine says of a request whose constraint allows no token where its text stands
@@ -396,7 +397,7 @@ mod tests {
     #[test]
     fn a_schema_is_kept_or_refused_with_the_word_and_its_place() {
         let schema = |schema: &str, strict: bool| {
-            kept(Grammar::json_schema(schema, &OWN), strict, "response_format", "the schema").map(drop).map_err(|e| (e.code, e.message))
+            kept(Grammar::json_schema(schema, &OWN).map(Arc::new), strict, "response_format", "the schema").map(drop).map_err(|e| (e.code, e.message))
         };
         let property = |word: &str| format!(r#"{{"type": "object", "properties": {{"a": {{"type": "string", {word}}}}}}}"#);
         assert_eq!(schema(&property(r#""maxLength": 3"#), true), Ok(()));
@@ -421,5 +422,20 @@ mod tests {
                 assert!(got == code && message.contains(said), "{wrong}: {got}, {message}");
             }
         }
+    }
+
+    #[test]
+    fn the_same_parameters_share_a_grammar_even_when_the_name_changes() {
+        let t = crate::prompt::tests::tekken_like();
+        let vocabulary = Arc::new(index(&t, &Specials::of(&t, &[2]), t.vocab_size()));
+        let marks = Marks { ends: vec![2], layout: Layout::Mistral { think: None, call: Some((9, 32)) } };
+        let schema = pyjson::parse(r#"{"type": "object", "properties": {"x": {"type": "string"}}}"#).unwrap();
+        let cache = Grammars::default();
+        let for_name = |name| {
+            let wanted = Wanted { format: &ResponseFormat::Text, tools: vec![(name, Some(&schema))], a_call: false };
+            let compiler = Compiler { cache: Some(&cache), group: Default::default(), options: OWN };
+            rules(&vocabulary, marks.clone(), &wanted, compiler).unwrap().1.remove(0).1
+        };
+        assert!(Arc::ptr_eq(&for_name("first"), &for_name("second")));
     }
 }

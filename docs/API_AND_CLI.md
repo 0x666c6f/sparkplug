@@ -202,6 +202,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--no-tcp-nodelay` | off | keep Nagle's algorithm on accepted sockets (`TCP_NODELAY` is set by default) |
 | `--instruction-updates` | off | accept system and developer messages after a completed reply or tool results (§6.4) |
 | `--strict-requests` | off | reject unknown request fields instead of ignoring them |
+| `--cache-grammars` | off | reuse compiled JSON response and strict tool grammars in host memory for trusted traffic (§6.5). Also `SPARKPLUG_CACHE_GRAMMARS` and `[serve].cache_grammars` |
 
 The configuration is checked before the artifact is read. One that would come up and then answer every
 request with an error (an empty API key, a default no request could ask for, a body limit no request fits)
@@ -714,7 +715,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11). With `--dashboard` the
 | `response_format` | `{"type":"text"}` \| `{"type":"json_object"}` \| `{"type":"json_schema","json_schema":{name, schema, strict}}` | yes | the content is JSON that conforms, or the request is refused (§6.5) |
 | `user`, `metadata`, `store` | | accepted, ignored | |
 | `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6). A request with drafts reuses nothing that only requests at 0 have computed |
-| `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
+| `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy. Only `"use_and_store"` can participate in optional grammar reuse (§6.5) |
 | `prompt_cache_key` | string | yes | names the requests that belong together, such as the turns of one conversation. It asks for nothing by itself; it bounds what one key can keep (below). It does not decide what a prompt finds in the cache: that is a matter of its tokens |
 | `prompt_cache_retention` | `"in_memory"` \| `"24h"` \| `"30m"` \| `"90s"` … | yes | how long after its end the state of the request is kept in preference to that of others; `"in_memory"` is five minutes. Cut to `--cache-retention-max` |
 | `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention`. 0 asks for nothing, whatever the priority |
@@ -1109,6 +1110,22 @@ other requests.
 - The answer to `ignore_eos` is 400 `invalid_value`, also for a call that is held to the names of the tools: with
   `tool_choice: "required"`, and with a named function unless `parallel_tool_calls` is `false`. So is that to `stop` with a
   JSON format.
+
+Enable `serve --cache-grammars` only for trusted traffic. It is off by default. All groups on one
+server compete for the same 32 entries. Each entry is charged up to 64 KiB, including its schema
+text and compiled tables. Valid larger entries compile each time. The least recently used entry
+goes first. Each request binds its own tool names, call limits and parser state.
+
+A hit requires the same normalized schema text, grammar kind, compiler options and cache group.
+The group uses the hashed request key, cache priority and requested lifetime before prefix limits.
+On Messages, `metadata.user_id` and `cache_control` supply missing key and lifetime hints (§6.14).
+Requests with no key share the same unkeyed group when the other hints match. Clients can supply
+matching or colliding keys, so this grouping provides no authenticated tenant isolation.
+
+Only `x_cache: "use_and_store"` (the default) with a lifetime other than zero can read or write this
+cache. Both `"use_only"` and `"bypass"` skip grammar reuse. The server may retain actual schema text
+until eviction or shutdown. Positive lifetimes govern prefix retention without expiring grammar
+entries. Setting `--cache-retention-max 0` alone leaves grammar reuse available.
 
 ### 6.6 `GET /v1/models`
 

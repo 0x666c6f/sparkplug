@@ -1916,7 +1916,7 @@
               "bypass",
               null
             ],
-            "description": "What the request does with the prefix cache: read and store (the default), only read, or neither.",
+            "description": "Prefix-cache policy: use_and_store (default) reads and stores, use_only reads, and bypass does neither. When the server enables grammar reuse, only use_and_store with a lifetime other than zero can read or populate that cache.",
             "x-sparkplug-extension": true
           },
           "prompt_cache_key": {
@@ -1924,7 +1924,7 @@
               "string",
               "null"
             ],
-            "description": "Names the requests that belong together, such as the turns of one conversation. It bounds what one key can keep. The prompt's tokens determine what it finds in the cache. The optional replica proxy can use this key for affinity. Its X-Sparkplug-Session header takes precedence and has no effect on a direct server."
+            "description": "Names the requests that belong together, such as the turns of one conversation. It bounds what one key can keep in the prefix cache. The prompt's tokens determine which prefixes match. It also groups requests for optional grammar reuse, without authenticating a tenant. The optional replica proxy can use this key for affinity. Its X-Sparkplug-Session header takes precedence and has no effect on a direct server."
           },
           "prompt_cache_retention": {
             "type": [
@@ -1932,7 +1932,7 @@
               "null"
             ],
             "pattern": "^(in_memory|in-memory|[0-9]+[smhd])$",
-            "description": "How long after its end the state of the request is kept in preference to that of others: `in_memory` (five minutes), or a whole number with `s`, `m`, `h` or `d`, such as `24h`. The server cuts it to its own limit."
+            "description": "How long after its end the state of the request is kept in preference to that of others: `in_memory` (five minutes), or a whole number with `s`, `m`, `h` or `d`, such as `24h`. The server cuts prefix retention to its own limit. A positive lifetime does not expire grammar entries."
           },
           "x_cache_priority": {
             "type": [
@@ -1954,7 +1954,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "`prompt_cache_retention` in seconds. It wins over that field. 0 asks for nothing, whatever the priority.",
+            "description": "`prompt_cache_retention` in seconds. It wins over that field. Zero asks for no prefix retention and skips grammar cache reads and writes.",
             "x-sparkplug-extension": true
           }
         },

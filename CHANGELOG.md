@@ -292,6 +292,8 @@ All notable changes to this project are documented in this file. The format is b
 - `convert --shortlist-first N` enables MTP drafting from the first N tokenizer IDs of NemoChonk-Nano, without
   a list file. It is off by default. The plan distinguishes assumed rows from actual output, conversion warns
   before omitting the draft head, and `doctor` reports the requested and maximum MTP K.
+- `serve --cache-grammars` reuses compiled response schemas and strict tool parameters across requests in the same
+  cache group. It is off by default and intended for trusted traffic ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.5).
 
 ### Changed
 

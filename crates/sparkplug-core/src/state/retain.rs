@@ -46,9 +46,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Names a group of requests that belong together, such as the turns of one conversation or everything
-/// one client sends. Only whether two keys are equal matters, so it is a hash of whatever the protocol
-/// calls it ([`CacheKey::of`]); two names that collide share one allowance
-/// ([`RetentionLimits::max_slots_per_key`]) and nothing else.
+/// one client sends. This hash of the protocol key ([`CacheKey::of`]) is for grouping, without
+/// authenticating a client. Collisions count as the same group, including for the prefix allowance
+/// ([`RetentionLimits::max_slots_per_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CacheKey(pub u64);
 

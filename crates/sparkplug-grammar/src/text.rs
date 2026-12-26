@@ -287,6 +287,11 @@ pub(crate) struct Strings {
 pub(crate) const ROOT: u32 = 0;
 
 impl Strings {
+    pub fn heap_bytes(&self) -> usize {
+        use crate::grammar::reserved;
+        reserved(&self.children) + reserved(&self.chars) + reserved(&self.below) + reserved(&self.ends) + reserved(&self.ahead)
+    }
+
     /// `sorted` strings, each once.
     pub fn new(sorted: &[&str]) -> Strings {
         debug_assert!(sorted.windows(2).all(|w| w[0] < w[1]));

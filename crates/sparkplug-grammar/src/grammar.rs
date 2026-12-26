@@ -4,7 +4,7 @@
 //! as its formula says, where a `oneOf` could not be decided while compiling). A leaf is a
 //! conjunction and holds for each kind of value what that value may be. Containers refer to the
 //! nodes of their items and members.
-use crate::error::SchemaError;
+use crate::error::{Reason, SchemaError};
 use crate::number::{Digits, Interval, Num, Point};
 use crate::options::GrammarOptions;
 use crate::schema::Ignored;
@@ -16,6 +16,11 @@ use crate::NONE;
 /// begin. No schema that is meant to be used comes near: this keeps a step from taking long, and a
 /// state from growing, when a schema was made to multiply its alternatives.
 pub(crate) const MAX_LEVEL: usize = 1 << 16;
+
+/// Bytes reserved by a table, including space left over when it grew.
+pub(crate) fn reserved<T>(table: &Vec<T>) -> usize {
+    table.capacity() * size_of::<T>()
+}
 
 /// A part of one of the lists of a grammar.
 pub(crate) type Span = (u32, u32);
@@ -258,6 +263,42 @@ impl Grammar {
         self.obstacle.as_ref()
     }
 
+    /// Bytes of the grammar and its owned buffers, including spare capacity. Excludes allocator
+    /// overhead and anything a caller adds, such as the reference counts of an `Arc`.
+    pub fn storage_bytes(&self) -> usize {
+        let members = self
+            .objects
+            .iter()
+            .map(|o| reserved(&o.names) + reserved(&o.nodes) + reserved(&o.required) + reserved(&o.open) + reserved(&o.order) + reserved(&o.place));
+        let obstacle = self.obstacle.as_ref().map_or(0, |e| {
+            e.pointer.capacity()
+                + match &e.reason {
+                    Reason::Malformed { keyword, .. } | Reason::Unsupported(keyword) | Reason::Reference(keyword) | Reason::Unwritable(keyword) => {
+                        keyword.capacity()
+                    }
+                    _ => 0,
+                }
+        });
+        size_of::<Self>()
+            + reserved(&self.nodes)
+            + reserved(&self.leaves)
+            + reserved(&self.formulas)
+            + reserved(&self.intervals)
+            + reserved(&self.points)
+            + reserved(&self.lengths)
+            + reserved(&self.constants)
+            + reserved(&self.arrays)
+            + self.arrays.iter().map(|a| reserved(&a.prefix)).sum::<usize>()
+            + reserved(&self.objects)
+            + members.sum::<usize>()
+            + self.tagged.as_ref().map_or(0, |t| reserved(&t.kinds))
+            + self.digits.heap_bytes()
+            + self.strings.heap_bytes()
+            + reserved(&self.ignored)
+            + self.ignored.iter().map(|word| word.pointer.capacity() + word.keyword.capacity()).sum::<usize>()
+            + obstacle
+    }
+
     /// How many of the leaves are for arrays, and how many for objects.
     pub(crate) fn containers(&self, leaves: Span) -> (usize, usize) {
         let leaves = part(&self.leaves, leaves);
@@ -398,6 +439,18 @@ pub(crate) fn insert(bits: &mut [u32], i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_counts_spare_capacity_inside_a_table() {
+        let schema = r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#;
+        let mut grammar = Grammar::json_schema(schema, &GrammarOptions::canonical()).unwrap();
+        let before = grammar.storage_bytes();
+        let names = &mut grammar.objects[0].names;
+        let old = names.capacity();
+        names.reserve(old + 1);
+        let extra = (names.capacity() - old) * size_of::<u32>();
+        assert_eq!(grammar.storage_bytes(), before + extra);
+    }
 
     #[test]
     fn a_range_of_bits_has_one_or_none() {
