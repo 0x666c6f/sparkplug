@@ -784,6 +784,120 @@ fn an_agents_conversation_is_resumed_instead_of_read_again() {
     assert!(shared.hits == 0 && shared.restored_tokens <= 7 * 1_216, "{shared:?}");
 }
 
+/// A client omits the answer from each subsequent prompt and periodically shortens its history.
+/// Compare all restore positions with separate slots, even after many other conversations.
+#[test]
+fn old_conversations_take_nothing_from_the_one_at_work() {
+    let run = |records: u64, old: u32, pool: bool| {
+        let cfg = PoolConfig { slots: 8, capacity_tokens: 65_536, checkpoint_budget: records * RB, turn_keep: 8 };
+        let positions = u64::from(cfg.slots) * cfg.capacity_tokens;
+        let mut r = if pool { Rig::shared(cfg, positions) } else { Rig::of(cfg, RetentionLimits::default(), 0) };
+        for id in 0..old {
+            r.turn(&seq(100 + id, 1_500), &seq(500 + id, 200), &NONE);
+        }
+        let published = r.p.stats().pages.published;
+        let mut talk = seq(1, 20_000);
+        let mut found = vec![];
+        for turn in 0..16 {
+            found.push(r.turn(&talk, &seq(1_000 + turn, 300), &NONE).restored);
+            if turn % 6 == 5 {
+                talk.truncate(10_000);
+            }
+            talk.extend(seq(1_100 + turn, 900));
+            r.turn(&seq(1_200 + turn, 700), &seq(1_300 + turn, 100), &NONE);
+        }
+        (found, published)
+    };
+    // Each of these old conversations needs its prompt end and two tails. With eight slots the
+    // allowances are 100, 35 and 0 records. Check every cell even when the first warm case fails.
+    let (mut restores, mut counts) = (vec![], vec![]);
+    for (records, most) in [(151, 33), (75, 11), (37, 0)] {
+        for old in [0, 40, 80, 160] {
+            let (own, separate) = run(records, old, false);
+            let (shared, published) = run(records, old, true);
+            assert_eq!(separate, 0);
+            assert_eq!((own[0], own[1]), (0, 19_968));
+            assert!(own[1..].iter().all(|&at| at > 8_000), "{own:?}");
+            let expected = old.saturating_sub(8).min(most);
+            if shared != own {
+                restores.push((records, old, own, shared));
+            }
+            if published != expected {
+                counts.push((records, old, expected, published));
+            }
+        }
+    }
+    assert!(restores.is_empty(), "(records, old, separate, shared) {restores:?}");
+    assert!(counts.is_empty(), "(records, old, expected published, actual) {counts:?}");
+}
+
+/// The first conversation needs only 1024, 1088 and two tails out of seven records. With room for
+/// exactly four it survives publication. Adding another costs one whole history.
+#[test]
+fn the_published_limit_counts_only_what_the_next_turn_needs() {
+    let cfg = PoolConfig { slots: 1, capacity_tokens: 4_096, checkpoint_budget: 9 * RB, turn_keep: 8 };
+    let prompt = seq(1, 1_100);
+    // Without room for the deepest earlier anchor, even this one history is over the limit.
+    let mut tight = Rig::shared(PoolConfig { checkpoint_budget: 8 * RB, ..cfg }, 65_536).anchors(256);
+    tight.turn(&prompt, &seq(101, 200), &NONE);
+    tight.short(2, &NONE);
+    assert_eq!(tight.p.stats().pages.published, 0);
+    for (first, second, keeps_first) in [(NONE, NONE, false), (hint(HIGH, 600), NONE, true), (NONE, hint(LOW, 600), true)] {
+        let mut r = Rig::shared(cfg, 65_536).anchors(256);
+        let a = r.turn(&prompt, &seq(101, 200), &first);
+        assert_eq!(r.p.checkpoints(a.slot).len(), 7);
+        r.short(2, &second);
+        assert_eq!(r.p.stats().pages.published, 1);
+        assert_eq!(r.p.beyond_slots(&prompt, 0, true), Some(1_088));
+        r.short(3, &NONE);
+        let pages = r.p.stats().pages;
+        assert_eq!((pages.published, pages.evicted), (1, 1));
+        assert_eq!(r.p.beyond_slots(&prompt, 0, true), keeps_first.then_some(1_088));
+        assert_eq!(r.p.beyond_slots(&seq(2, 200), 0, true), (!keeps_first).then_some(192));
+    }
+}
+
+/// Even when the budget leaves no room behind the slot, the source of a fork must live
+/// until the new conversation has its checkpoint and its own end page.
+#[test]
+fn a_tiny_budget_trims_the_published_source_only_after_the_fork() {
+    let cfg = PoolConfig { slots: 1, capacity_tokens: 4_096, checkpoint_budget: 4 * RB, turn_keep: 8 };
+    let mut r = Rig::shared(cfg, 65_536);
+    let prompt = seq(1, 1_025);
+    r.turn(&prompt, &[42], &NONE);
+    let edit = [&prompt[..960], &seq(2, 129)].concat();
+    let (lease, ran) = r.open(&edit, &NONE);
+    let s = r.p.stats();
+    assert_eq!((ran.restored, s.forks, s.pages.copies), (960, 1, 1));
+    // The slot has five of its sixteen pages, including the private end page of the fork.
+    assert_eq!((s.pages.published, s.pages.shared, s.pages.reserved), (0, 0, 11));
+    assert!(r.p.find(ran.slot, 960).is_some());
+    assert!(r.p.records.iter().filter_map(|r| r.owner).all(|o| o.slot == ran.slot));
+    r.close(lease, &edit, &[43]);
+    assert_eq!(r.p.stats().pages.reserved, 0);
+    assert_eq!(r.turn(&edit, &[44], &NONE).restored, 1_088);
+}
+
+/// A running request keeps its checkpoints and reserved pages as the other slot changes hands.
+#[test]
+fn trimming_publications_leaves_a_live_slots_reservation_alone() {
+    let cfg = PoolConfig { slots: 2, capacity_tokens: 4_096, checkpoint_budget: 12 * RB, turn_keep: 8 };
+    let mut r = Rig::shared(cfg, 65_536);
+    let prompt = seq(1, 1_025);
+    let (lease, ran) = r.open(&prompt, &NONE);
+    let before = r.p.checkpoints(ran.slot);
+    let reserved = r.p.stats().pages.reserved;
+    assert!(!before.is_empty() && reserved > 0);
+    for id in 2..=4 {
+        r.short(id, &NONE);
+    }
+    let s = r.p.stats();
+    assert_eq!((s.slots_leased, s.pages.published, s.pages.evicted, s.pages.reserved), (1, 1, 1, reserved));
+    assert_eq!(r.p.checkpoints(ran.slot), before);
+    r.close(lease, &prompt, &[42]);
+    assert_eq!(r.turn(&prompt, &[43], &NONE).restored, 1_024);
+}
+
 fn pct(f: &Found) -> f64 {
     100.0 * f.restored_tokens as f64 / f.prompt_tokens as f64
 }
