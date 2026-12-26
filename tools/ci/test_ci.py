@@ -44,7 +44,9 @@ SUITES = subprocess.run(
 NOT_IN_TOOLS = {
     "tools/ci/test_cpu_suite.py": "test",
     "tools/ci/test_hygiene.py": "hygiene",
+    "tools/kernel_lab/test_certified_select.py": "kernels",  # g++, and half a minute of selections in Python
     "tools/kernel_lab/test_k06_order.py": "kernels",  # half a minute of g++ and what it makes
+    "tools/kernel_lab/test_scan_order.py": "kernels",  # g++, and all 2^32 scores
     "tools/kernel_lab/test_l2_hints.py": "kernels",  # all of its tests need a compiler
     # The drafter trainer's suites that import NumPy or PyTorch, which CI does not install. Its others run in `tools`.
     **dict.fromkeys(
