@@ -5,6 +5,10 @@ An apples-to-apples benchmark and quality-gate harness for any OpenAI-compatible
 Every server is measured with the same requests, the same prompts and the same arithmetic, and the
 results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't have yet](#gates).
 
+For an external comparison, see [SparkModelBench Protocol 5](PROTOCOL5.md).
+It has its own opt-in client, evidence checks and fresh trial. It leaves the internal
+K=0/1/2 exactness, performance, c16 and simulator gates in place.
+
 - **Decode**: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens with `ignore_eos`,
   decode-only tok/s = 255 · c ÷ (t_last − t_first), tok/s including TTFT, TTFT, ITL p50/p95/p99
   (gates G-D1 and G-D2).

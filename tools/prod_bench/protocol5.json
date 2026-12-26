@@ -1,0 +1,13 @@
+{
+  "suite": "37fb27adbbcf37410f4f4c4a93aefc220f0ef0f3",
+  "upstreams": {
+    "rigmark": "946394fa53db83a6865f6e3ae56594e1c299fb2a",
+    "rigmark-quality": "818ce2781b8e2dd060f77154655abf9dcea4441f"
+  },
+  "protocol_sha256": "37e8267867c5a89a424bd880602eef42e55e4cab9c593a2067ab85bae7ad4664",
+  "corpus_sha256": "123bf1032502b16d02e0c01ba0f8939c204de16c8a2fa1b87e1921aa439e7fa2",
+  "lanes": ["decode", "prefill", "c4", "quality", "needles", "fidelity", "concurrency"],
+  "comparison_id": "sparkmodelbench-v1",
+  "effort": "low",
+  "prefix_ids_le_blake3": "6e8dd0147a870f9d7903bdc5e8e3e27bcead79aae3f2d90bcd5125d58b66a9dd"
+}
