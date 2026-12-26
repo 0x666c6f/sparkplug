@@ -850,6 +850,7 @@ All notable changes to this project are documented in this file. The format is b
   has room for another step. This can let another answer finish when the pool is tight.
 - Paired cache evaluation requires complete prompt and cache counts on successful suite replies, including resumed
   ones. The cold comparison calls for explicit zero cached tokens to establish bypass.
+- `prod-bench` reports ambiguous GSM8K controls in `compare` and refuses ambiguous `--gsm8k-baseline` inputs before a run.
 
 ## [0.1.0] - 2026-12-22
 

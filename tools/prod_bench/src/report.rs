@@ -152,12 +152,16 @@ impl Gate {
 
 /// The gates a result carries.
 pub fn gates(e: &Value) -> Vec<Gate> {
+    gates_with_gsm8k_issue(e, None)
+}
+
+fn gates_with_gsm8k_issue(e: &Value, pairing_issue: Option<&str>) -> Vec<Gate> {
     match e["kind"].as_str() {
         Some("decode") if e["config"]["prompts"] == "suite" => batch_gates(e),
         // No gate is defined on a kind of text.
         Some("decode") if e["config"]["prompts"] == "kinds" => vec![],
         Some("decode") => decode_gates(e),
-        Some("gsm8k") => gsm8k_gates(e),
+        Some("gsm8k") => gsm8k_gates(e, pairing_issue),
         Some("needle") => needle_gates(e),
         Some("long") => long::gates(e),
         Some("real-bench") => real_bench::gates(e),
@@ -587,7 +591,7 @@ fn off_pairing(paired: &Value) -> Option<String> {
 /// G-Q1: GSM8K-300 at concurrency 1, ≥ 285 correct and McNemar p ≥ 0.05 against the baseline's
 /// per-item results. G-Q1@c8: the same with eight questions at a time. What the run shows by itself
 /// (a failed request, too few correct) fails it without a pairing.
-fn gsm8k_gates(e: &Value) -> Vec<Gate> {
+fn gsm8k_gates(e: &Value, pairing_issue: Option<&str>) -> Vec<Gate> {
     let r = &e["results"];
     let s = &r["summary"];
     let (n, correct, errors) = (s["n"].as_u64().unwrap_or(0), s["correct"].as_u64().unwrap_or(0), s["errors"].as_u64().unwrap_or(0));
@@ -621,7 +625,8 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     } else if correct < gsm8k::GATE_MIN_CORRECT {
         (Verdict::Fail, Some(format!("{correct} < {}", gsm8k::GATE_MIN_CORRECT)))
     } else {
-        match (off_pairing(paired), p) {
+        let why = pairing_issue.map(str::to_owned).or_else(|| off_pairing(paired));
+        match (why, p) {
             (Some(why), _) => (Verdict::NotJudged, Some(why)),
             (None, None) => (Verdict::NotJudged, Some("the pairing has no p".into())),
             (None, Some(p)) if p >= gsm8k::GATE_ALPHA => (Verdict::Pass, None),
@@ -1088,6 +1093,16 @@ fn of_kind<'a>(side: &'a [Value], kind: &str) -> Vec<&'a Value> {
     side.iter().filter(|e| e["kind"] == kind).collect()
 }
 
+/// A GSM8K pairing has one control. Other result kinds do not count.
+pub fn one_gsm8k_control(side: &[Value]) -> Result<Option<&Value>, String> {
+    let controls = of_kind(side, "gsm8k");
+    match controls.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        _ => Err(format!("ambiguous GSM8K control: found {} GSM8K results; select one result file", controls.len())),
+    }
+}
+
 pub(crate) fn values(series: &Value) -> Vec<f64> {
     series["values"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default()
 }
@@ -1198,9 +1213,17 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
     }
 
     // GSM8K.
-    let (ga, gb) = (of_kind(control, "gsm8k"), of_kind(candidate, "gsm8k"));
+    let (ga, gb) = (one_gsm8k_control(control), of_kind(candidate, "gsm8k"));
+    let pairing_issue = ga.as_ref().err().filter(|_| !gb.is_empty()).map(String::as_str);
     let mut gsm = Value::Null;
-    if let (Some(x), Some(y)) = (ga.first(), gb.first()) {
+    if let Some(reason) = pairing_issue {
+        warnings.push(format!("gsm8k: cannot pair: {reason}"));
+        for e in judged.iter_mut().filter(|e| e["kind"] == "gsm8k") {
+            if let Some(results) = e["results"].as_object_mut() {
+                results.remove("paired");
+            }
+        }
+    } else if let (Ok(Some(x)), Some(y)) = (ga.as_ref(), gb.first()) {
         let _ = writeln!(md, "## GSM8K (paired by idx)\n");
         let against = Control::of(x);
         let mut paired: Vec<_> = judged.iter_mut().filter(|e| e["kind"] == "gsm8k").map(|e| attach_pairing(e, &against)).collect();
@@ -1291,7 +1314,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         }
     }
 
-    let gates = all_gates(&judged);
+    let gates: Vec<_> = judged.iter().flat_map(|e| gates_with_gsm8k_issue(e, pairing_issue)).collect();
     md.push_str(&gates_markdown(&gates).replace("## Gates", "## Gates of the candidate"));
     if !warnings.is_empty() {
         let _ = writeln!(md, "\n## Warnings\n");

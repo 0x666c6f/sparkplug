@@ -6,11 +6,11 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
-use prod_bench::gsm8k::INSTRUCTION;
+use prod_bench::gsm8k::{self, INSTRUCTION};
 use prod_bench::k::K;
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::prompts;
-use prod_bench::report::{GATE_ARCH, GATE_RECIPE};
+use prod_bench::report::{self, Control, GATE_ARCH, GATE_RECIPE};
 use prod_bench::stats::mcnemar_exact;
 use serde_json::{json, Value};
 
@@ -753,6 +753,122 @@ fn a_prompt_file_replaces_the_bench_prompt() {
     let e = args("5633");
     let c = &e["results"]["settings"][0]["summary"]["conformance"];
     assert_eq!((c["ok"].as_bool(), c["prompt_tokens_ok"].as_bool()), (Some(false), Some(false)), "{c}");
+}
+
+#[test]
+fn gsm8k_control_ambiguity_is_order_independent_in_compare() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, other, candidate, out] = ["a.json", "b.json", "other.json", "candidate.json", "comparison.json"].map(|name| dir.path().join(name));
+    let write = |p: &Path, e: &Value| std::fs::write(p, e.to_string()).unwrap();
+    let make = |server: &str, concurrency: u64, wrong: u64, failed: bool| {
+        let mut rows: Vec<_> = (0..300).map(|idx| json!({"idx": idx, "gold": "1", "correct": idx >= wrong, "finish_reason": "stop"})).collect();
+        if failed {
+            rows[7]["error"] = json!("synthetic request failure");
+        }
+        report::envelope(
+            "gsm8k",
+            server,
+            json!({"server": server, "x_sparkplug": {"arch": GATE_ARCH, "recipe": GATE_RECIPE}}),
+            json!({"concurrency": concurrency, "max_tokens": 1024, "temperature": 0.0, "instruction": INSTRUCTION, "extra_body": {}}),
+            json!({"summary": gsm8k::summary(&rows, None), "rows": rows}),
+            0,
+            0.0,
+        )
+    };
+    let matched = make("vllm", 1, 6, false);
+    write(&a, &matched);
+    write(&b, &make("vllm", 1, 0, false));
+    write(&other, &json!({"tool": report::TOOL, "kind": "comparison", "label": "unrelated"}));
+    let compare = |controls: &[&Path], expected_code| {
+        let mut args = vec!["compare", "--baseline"];
+        args.extend(controls.iter().map(|p| path(p)));
+        args.extend(["--candidate", path(&candidate), "--out-json", path(&out), "--gate"]);
+        let o = run(&args);
+        assert_eq!(code(&o), expected_code, "{}", stderr(&o));
+        (read_json(&out), stdout(&o))
+    };
+
+    let reason = "ambiguous GSM8K control: found 2 GSM8K results; select one result file";
+    for (concurrency, id) in [(1, "G-Q1"), (8, "G-Q1@c8")] {
+        let mut saved = make("sparkplug", concurrency, 6, false);
+        report::attach_pairing(&mut saved, &Control::of(&matched)).unwrap();
+        saved["gates"] = json!([report::gates(&saved)[0].json()]);
+        assert_eq!(saved["gates"][0]["verdict"], "pass");
+        write(&candidate, &saved);
+
+        let (one, _) = compare(&[&other, &a], 0);
+        assert_eq!(one["gates"][0]["id"], id);
+        assert_eq!(one["gates"][0]["verdict"], "pass");
+        assert_eq!(one["gsm8k"]["paired"]["exact_two_sided_p"], 1.0);
+        let (one, _) = compare(&[&b], 8);
+        assert_eq!(one["gates"][0]["verdict"], "fail");
+        let p = one["gsm8k"]["paired"]["exact_two_sided_p"].as_f64().unwrap();
+        assert!((p - 0.03125).abs() < 1e-12, "{p}");
+        assert_eq!(one["gsm8k"]["paired"]["lost"], json!([0, 1, 2, 3, 4, 5]));
+        assert_eq!(one["gsm8k"]["paired"]["gained"], json!([]));
+        assert_eq!(compare(&[&other], 0).0["gates"][0]["verdict"], "pass");
+
+        for order in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
+            let (ambiguous, md) = compare(&order, 4);
+            let gate = &ambiguous["gates"][0];
+            assert_eq!(gate["id"], id);
+            assert_eq!(gate["verdict"], "not judged");
+            assert_eq!(gate["reason"], reason);
+            assert_eq!(gate["value"], "294 / 300 correct");
+            assert!(ambiguous["gsm8k"].is_null());
+            assert_eq!(ambiguous["warnings"], json!([format!("gsm8k: cannot pair: {reason}")]));
+            assert!(md.contains(&format!("not judged ({reason})")) && !md.contains("p ="), "{md}");
+        }
+        assert_eq!(read_json(&candidate), saved);
+
+        for (wrong, failed, reason) in [(16, false, "284 < 285"), (0, true, "1 request(s) failed")] {
+            write(&candidate, &make("sparkplug", concurrency, wrong, failed));
+            let (intrinsic, _) = compare(&[&a, &b], 8);
+            assert_eq!(intrinsic["gates"][0]["reason"], reason);
+        }
+
+        write(&candidate, &make("sparkplug", concurrency, 5, false));
+        let (five_losses, _) = compare(&[&b], 0);
+        let p = five_losses["gsm8k"]["paired"]["exact_two_sided_p"].as_f64().unwrap();
+        assert!((p - 0.0625).abs() < 1e-12, "{p}");
+    }
+}
+
+#[test]
+fn gsm8k_control_ambiguity_is_a_usage_error_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dataset(dir.path(), &[true]);
+    let controls = dir.path().join("controls");
+    std::fs::create_dir(&controls).unwrap();
+    let one = baseline(&controls, &ds, &[true]);
+    std::fs::write(controls.join("other.json"), r#"{"tool":"prod-bench","kind":"needle"}"#).unwrap();
+    let out = dir.path().join("results");
+    let commands = [
+        ["gsm8k", "--dataset", path(&ds), "--out", path(&out)],
+        ["suite", "--gsm8k-dataset", path(&ds), "--out-dir", path(&out)],
+    ];
+    // The URL is rejected during connect's own validation, before any possible network request.
+    let with = |args: &[&str], control: &Path| {
+        let mut args = args.to_vec();
+        args.extend(["--url", "https://invalid", "--gsm8k-limit", "1", "--gsm8k-baseline", path(control)]);
+        run(&args)
+    };
+    for args in &commands {
+        for unique in [&one, &controls] {
+            let o = with(args, unique);
+            assert_eq!(code(&o), 2);
+            assert!(stderr(&o).contains("only http:// is spoken here"), "{}", stderr(&o));
+        }
+    }
+
+    std::fs::copy(&one, controls.join("second.jsonl")).unwrap();
+    for args in &commands {
+        let o = with(args, &controls);
+        assert_eq!(code(&o), 2);
+        let err = stderr(&o);
+        assert!(err.contains("--gsm8k-baseline") && err.contains("ambiguous GSM8K control: found 2 GSM8K results"), "{err}");
+        assert!(!err.contains("only http:// is spoken here") && !out.exists(), "{err}");
+    }
 }
 
 #[test]
