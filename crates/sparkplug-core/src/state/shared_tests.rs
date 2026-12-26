@@ -41,6 +41,30 @@ fn cfg(slots: u32, capacity_tokens: u64) -> PoolConfig {
     PoolConfig { slots, capacity_tokens, checkpoint_budget: 0, turn_keep: 8 }
 }
 
+/// A cold admission or growth may spend only the unreserved pages; the fast fit test
+/// must agree with the general page accounting even at its exact boundary.
+#[test]
+fn no_source_fit_leaves_other_reservations_intact() {
+    for total in [8u32, 4_096, 8_192] {
+        let mut b = ReferenceBackend::new();
+        let mut p = HostStatePool::shared(geom(), cfg(4, total as u64 * PAGE), KvPoolConfig::of(total as u64 * PAGE), &mut b).unwrap();
+        p.pages.as_mut().unwrap().pages.reserve(0, total - 1).unwrap();
+        let counts = |p: &HostStatePool| {
+            let kv = &p.pages.as_ref().unwrap().pages;
+            (kv.available_pages(), kv.reserved_pages())
+        };
+        let before = counts(&p);
+        assert_eq!(before, (1, total - 1));
+        for needed in 0..=2 {
+            let kv = p.pages.as_ref().unwrap();
+            let legacy = kv.lacking(needed, None, &kv.going(None, &[])) == 0;
+            assert_eq!(legacy, needed <= 1);
+            assert_eq!(p.make_room(needed, None, None, &mut b).unwrap(), legacy);
+            assert_eq!(counts(&p), before);
+        }
+    }
+}
+
 /// The figures of the ADR, §2: eight slots of half a million positions each, in the room of four.
 #[test]
 fn a_pool_takes_the_memory_of_its_pages_and_none_for_the_limit_of_a_slot() {

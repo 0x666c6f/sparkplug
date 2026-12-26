@@ -295,6 +295,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- A shared KV admission or growth with no source prefix now checks unreserved page availability directly, without
+  allocating and scanning a vector of zero reference counts. Decisions and reservations are unchanged.
+
 - A conversion of a hybrid checkpoint names the vision encoder that it leaves out, in the plan and in the notes of
   `META_PROVENANCE`.
 - A conversion refuses what no runtime can use: a norm epsilon or a factor of Muse-Glimmer or of a drafter that is 0 or
