@@ -663,6 +663,27 @@ impl Index {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/common/scan_scores.rs"]
+mod scan_scores;
+
+#[test]
+fn the_scores_of_the_scan_are_the_references_sums() {
+    // Keep every allocation alive across all launches for the geometry, as the CUDA backend does.
+    scan_scores::check(
+        Vec::<Buf>::new,
+        |buffers, bytes, _| {
+            buffers.push(Buf::of(bytes));
+            buffers.last().unwrap().dev()
+        },
+        |buffers, args| {
+            status(|rt| unsafe { k11_emu_index(rt, args) }).unwrap();
+            assert!(buffers.iter().all(Buf::intact));
+            buffers.iter().find(|buf| buf.dev() == args.scores).unwrap().bytes().to_vec()
+        },
+    );
+}
+
 fn status(f: impl FnOnce(*mut SpkRt) -> c_int) -> Result<(), String> {
     status_on(48, f)
 }
