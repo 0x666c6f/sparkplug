@@ -200,7 +200,7 @@ impl DecodeConfig {
     }
 
     /// How many suite prompts run alone first: those a batch at temperature 0 is held against.
-    fn solo_prompts(&self) -> usize {
+    pub(crate) fn solo_prompts(&self) -> usize {
         let largest = self.concurrency.iter().copied().max().unwrap_or(0);
         if self.prompts == PromptSet::Suite && self.temperatures.contains(&0.0) && largest > 1 {
             largest.min(prompts::SUITE_PROMPTS)

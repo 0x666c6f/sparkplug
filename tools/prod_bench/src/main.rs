@@ -63,6 +63,8 @@ enum Command {
     /// c1, c2, c4, c8 and c16 at K = 0, 1, 2 (and auto), held against the result kept in the repository. Exits 8 if anything
     /// got slower, twice in a row, or otherwise worse; 4 if something could not be compared.
     Matrix(MatrixArgs),
+    /// Check matrix reference coverage offline, without measuring any setting.
+    MatrixCoverage(MatrixCoverageArgs),
     /// GSM8K-300 as the baseline's harness ran it, paired against a baseline's per-item rows (gate G-Q1).
     Gsm8k(Gsm8kArgs),
     /// Needle at 32K: depths 0.1, 0.5 and 0.9 (gate G-A2).
@@ -212,6 +214,18 @@ struct MatrixArgs {
     out: Option<PathBuf>,
     #[arg(long, value_name = "FILE.md")]
     out_md: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct MatrixCoverageArgs {
+    #[command(flatten)]
+    passes: PassOpts,
+    /// The reference to inspect, instead of the bundled one.
+    #[arg(long, value_name = "FILE.json")]
+    reference: Option<PathBuf>,
+    /// A JSON object added to each planned request, as in matrix.
+    #[arg(long, value_name = "JSON")]
+    extra_body: Option<String>,
 }
 
 /// GSM8K options; prefixed so that `suite` can take them next to the decode options.
@@ -539,7 +553,11 @@ fn all_tried(tried: Vec<Result<()>>) -> Result<()> {
 }
 
 fn extra_body(a: &TargetArgs) -> Result<Map<String, Value>> {
-    match &a.extra_body {
+    parse_extra_body(a.extra_body.as_deref())
+}
+
+fn parse_extra_body(text: Option<&str>) -> Result<Map<String, Value>> {
+    match text {
         None => Ok(Map::new()),
         Some(text) => match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(m)) => openai::check_extra_body(&m).map(|()| m).map_err(|e| usage(format!("--extra-body: {e}"))),
@@ -803,6 +821,19 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
     all_tried(tried).map(|()| code)
 }
 
+fn run_matrix_coverage(a: MatrixCoverageArgs) -> Result<u8> {
+    let extra = parse_extra_body(a.extra_body.as_deref())?;
+    let cfg = pass_config(&a.passes, PromptSet::Suite, matrix::CONCURRENCY.to_vec(), extra)?;
+    if cfg.extra_body.contains_key("x_mtp_k") {
+        return Err(usage("--extra-body names an `x_mtp_k`, and each matrix setting asks for a K of its own"));
+    }
+    let reference = a.reference.as_deref().map(matrix::load).transpose().map_err(usage)?.unwrap_or_else(matrix::built_in);
+    let subset = a.passes.concurrency.is_some() || !cfg.k.is_empty();
+    let coverage = matrix::coverage(&cfg, &reference, subset);
+    print(&format!("{coverage:#}\n"))?;
+    Ok(0)
+}
+
 fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
     let run = Run::start();
     let cases = needle::run(t, cfg, &mut log);
@@ -893,6 +924,7 @@ fn run(cli: Cli) -> Result<u8> {
             emit(&[e], &a.outputs, vec![])
         }
         Command::Matrix(a) => run_matrix(a),
+        Command::MatrixCoverage(a) => run_matrix_coverage(a),
         Command::Gsm8k(a) => {
             let extra = extra_body(&a.target)?;
             let plan = plan_gsm8k(&a.dataset, &a.opts)?;
@@ -1169,13 +1201,23 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use std::path::Path;
 
-    use super::Cli;
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Command};
 
     #[test]
     fn the_command_line_is_well_formed() {
         // clap checks argument ids only in debug builds: a clash would misparse a release build.
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn matrix_first_recording_needs_no_coverage_check() {
+        let cli = Cli::try_parse_from(["prod-bench", "matrix", "--url", "http://localhost:8000", "--write-reference", "first.json"]).unwrap();
+        let Command::Matrix(a) = cli.command else { panic!("expected matrix") };
+        assert!(a.reference.is_none());
+        assert_eq!(a.write_reference.as_deref(), Some(Path::new("first.json")));
     }
 }

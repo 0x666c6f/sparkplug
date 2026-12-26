@@ -136,8 +136,13 @@ fn off_config(x: &Value, y: &Value, fields: &[&str]) -> Vec<String> {
     off
 }
 
+/// The request settings that must agree for a decode comparison.
+pub(crate) fn off_decode_config(before: &Value, after: &Value) -> Vec<String> {
+    off_config(before, after, &["max_tokens", "ignore_eos", "warmup_passes"])
+}
+
 /// The prompts the streams of a setting sent, by fingerprint. Older results name the first one only.
-fn prompts_of((e, s): Part) -> Value {
+pub(crate) fn prompts_of(e: &Value, s: &Value) -> Value {
     match &s["prompts_blake3_16"] {
         Value::Null => json!(vec![&e["config"]["prompt_blake3_16"]; s["concurrency"].as_u64().unwrap_or(1) as usize]),
         p => p.clone(),
@@ -284,8 +289,8 @@ impl Rows {
 
     /// A decode setting. Like every one of these, it returns what keeps the two from being compared.
     fn decode(&mut self, of: &str, x: Part, y: Part) -> Vec<String> {
-        let mut off = off_config(x.0, y.0, &["max_tokens", "ignore_eos", "warmup_passes"]);
-        if prompts_of(x) != prompts_of(y) {
+        let mut off = off_decode_config(x.0, y.0);
+        if prompts_of(x.0, x.1) != prompts_of(y.0, y.1) {
             off.push("the streams did not send the same prompts".into());
         }
         let (a, b) = (&x.1["summary"], &y.1["summary"]);

@@ -304,6 +304,7 @@ All notable changes to this project are documented in this file. The format is b
   disposable inputs; they do not authorize or launch work ([tools/sprint/README.md](tools/sprint/README.md)).
 - Opt-in `bench --exactness-digests` records rendered input and greedy output token digests for the public
   built-in G-X1 prompts. `--compare` can surface changes across matched builds.
+- `prod-bench matrix-coverage` reports gaps in the planned matrix's references offline, before a server is needed.
 
 ### Changed
 

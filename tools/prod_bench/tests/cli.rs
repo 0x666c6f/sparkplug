@@ -451,6 +451,174 @@ fn five_kinds_of_text_are_measured_at_c1_and_shown() {
 }
 
 #[test]
+fn matrix_coverage_empty_reference_reports_both_default_plans_without_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matrix.json");
+    let bundled = include_str!("../matrix.json");
+    std::fs::write(&file, bundled).unwrap();
+    let direct = run(&["matrix-coverage"]);
+    assert_eq!(code(&direct), 0, "{}", stderr(&direct));
+    let loaded = run(&["matrix-coverage", "--reference", path(&file)]);
+    assert_eq!(code(&loaded), 0, "{}", stderr(&loaded));
+    assert_eq!(stdout(&direct), stdout(&loaded));
+
+    let empty = json!({"tool": "prod-bench", "kind": "decode", "config": {"prompts": "suite"}, "results": {"settings": []}});
+    std::fs::write(&file, empty.to_string()).unwrap();
+    let o = run(&["matrix-coverage", "--reference", path(&file)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let e: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(e["target_capabilities"], "unknown");
+    for (i, assumption, columns, requests) in [(0, "fixed", "0,1,2", 590), (1, "fixed_and_auto", "0,1,2,auto", 776)] {
+        let p = &e["plans"][i];
+        let expected = columns
+            .split(',')
+            .flat_map(|k| [1, 2, 4, 8, 16].map(move |c| json!({"key": format!("c{c}_t0_suite_k{k}"), "status": "missing"})))
+            .collect::<Vec<_>>();
+        assert_eq!(p["assumption"], assumption);
+        assert_eq!(p["settings"], json!(expected));
+        assert_eq!(p["first_sweep_requests"], requests);
+        assert_eq!(p["first_sweep_solo_requests"], 32);
+    }
+    let auto = run(&["matrix-coverage", "--reference", path(&file), "--k", "auto"]);
+    assert_eq!(code(&auto), 0, "{}", stderr(&auto));
+    let e: Value = serde_json::from_slice(&auto.stdout).unwrap();
+    assert_eq!(e["target_capabilities"], "unknown");
+    let plans = e["plans"].as_array().unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0]["settings"].as_array().unwrap().len(), 5);
+    assert_eq!(plans[0]["settings"][4]["key"], "c16_t0_suite_kauto");
+    assert_eq!(plans[0]["first_sweep_requests"], 218);
+    assert_eq!(read_json(&file), empty);
+}
+
+#[test]
+fn matrix_coverage_distinguishes_partial_duplicate_and_incompatible_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matrix.json");
+    let cell = |c: usize| {
+        json!({
+            "key": format!("c{c}_t0_suite_k2"), "concurrency": c, "temperature": 0.0, "k": 2,
+            "prompts_blake3_16": &prompts::SUITE_BLAKE3_16[..c], "summary": {
+                "warm_passes": 2, "as_solo": {"streams": 3*c, "differing": 0},
+                "conformance": {"ok": true},
+                "decode_tok_s": {"values": [100.0, 101.0]},
+                "tok_s_incl_ttft": {"values": [98.0, 99.0]},
+            },
+        })
+    };
+    let reference = |settings: Vec<Value>| {
+        json!({
+            "tool": "prod-bench", "kind": "decode",
+            "target": {"server": "sparkplug", "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "mxfp4"}},
+            "config": {"prompts": "suite", "max_tokens": 256, "ignore_eos": true, "warmup_passes": 1},
+            "results": {"settings": settings},
+        })
+    };
+    let inspect = |r: &Value, rows: &str, extra: &[&str]| {
+        std::fs::write(&file, r.to_string()).unwrap();
+        let flags = ["matrix-coverage", "--reference", path(&file), "--concurrency", rows, "--k", "2"];
+        let o = run(&[&flags[..], extra].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert_eq!(&read_json(&file), r);
+        let e: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(e["target_capabilities"], "unknown");
+        e["plans"][0].clone()
+    };
+    let (one, two) = (cell(1), cell(2));
+    let both = reference(vec![one.clone(), two.clone()]);
+    let p = inspect(&both, "1,2", &[]);
+    let rows = |p: &Value| p["settings"].as_array().unwrap().iter().map(|s| s["status"].clone()).collect::<Vec<_>>();
+    assert_eq!(rows(&p), [json!("covered"), json!("covered")]);
+    assert_eq!(p["first_sweep_requests"], 22);
+    assert_eq!(p["first_sweep_solo_requests"], 4);
+    let partial = inspect(&reference(vec![one.clone()]), "1,2", &[]);
+    assert_eq!(partial["settings"][1], json!({"key": "c2_t0_suite_k2", "status": "missing"}));
+    assert_eq!(partial["first_sweep_requests"], 22, "a gap never shrinks the sweep");
+    let duplicate = reference(vec![one.clone(), two.clone(), two.clone()]);
+    assert_eq!(inspect(&duplicate, "1,2", &[])["settings"][1]["why"], "duplicate reference key");
+    let mut unrelated = duplicate.clone();
+    unrelated["results"]["again"] = json!([two]);
+    let subset = inspect(&unrelated, "1", &[]);
+    assert_eq!(rows(&subset), [json!("covered")]);
+    assert_eq!(subset["reference_only_keys"], json!([]));
+    assert_eq!(subset["first_sweep_requests"], 6);
+    assert_eq!(subset["first_sweep_solo_requests"], 0);
+
+    let mut wrong_prompt = both.clone();
+    wrong_prompt["results"]["settings"][1]["prompts_blake3_16"][1] = json!("0123456789abcdef");
+    let p = inspect(&wrong_prompt, "1,2", &[]);
+    assert_eq!(rows(&p), [json!("covered"), json!("unknown")]);
+    assert_eq!(p["settings"][1]["why"], "prompt fingerprints differ or are incomplete");
+    let p = inspect(&both, "1,2", &["--max-tokens", "16"]);
+    assert_eq!(rows(&p), [json!("unknown"), json!("unknown")]);
+    assert_eq!(p["settings"][1]["why"], "decode request settings differ or are incomplete");
+    let p = inspect(&both, "1", &["--warm-passes", "1"]);
+    assert_eq!(p["settings"][0]["why"], "rate comparison needs at least two passes on each side");
+    let mut legacy = both.clone();
+    legacy["config"]["prompt_blake3_16"] = json!(prompts::SUITE_BLAKE3_16[0]);
+    for cell in legacy["results"]["settings"].as_array_mut().unwrap() {
+        cell["prompts_blake3_16"] = Value::Null;
+    }
+    assert_eq!(rows(&inspect(&legacy, "1,2", &[])), [json!("covered"), json!("unknown")]);
+    let mut unkeyed = both.clone();
+    unkeyed["results"]["settings"] = Value::Null;
+    assert_eq!(rows(&inspect(&unkeyed, "1,2", &[])), [json!("unknown"), json!("unknown")]);
+}
+
+#[test]
+fn matrix_coverage_does_not_call_incomplete_reference_evidence_covered() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matrix.json");
+    let good = json!({
+        "tool": "prod-bench", "kind": "decode",
+        "target": {"server": "sparkplug", "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "mxfp4"}},
+        "config": {"prompts": "suite", "max_tokens": 256, "ignore_eos": true, "warmup_passes": 1},
+        "results": {"settings": [{
+            "key": "c2_t0_suite_k2", "concurrency": 2, "temperature": 0.0, "k": 2,
+            "prompts_blake3_16": &prompts::SUITE_BLAKE3_16[..2],
+            "summary": {
+                "warm_passes": 2, "conformance": {"ok": true},
+                "decode_tok_s": {"values": [100.0, 101.0]}, "tok_s_incl_ttft": {"values": [98.0, 99.0]},
+                "as_solo": {"streams": 6, "differing": 0},
+            }
+        }]},
+    });
+    let inspect = |r: &Value| {
+        std::fs::write(&file, r.to_string()).unwrap();
+        let o = run(&["matrix-coverage", "--reference", path(&file), "--concurrency", "2", "--k", "2"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert_eq!(&read_json(&file), r);
+        let e: Value = serde_json::from_slice(&o.stdout).unwrap();
+        e["plans"][0]["settings"][0]["status"].clone()
+    };
+    assert_eq!(inspect(&good), "covered");
+    type Change = fn(&mut Value);
+    let cases: [(&str, Change); 4] = [
+        ("missing reference identity", |r| r["target"] = Value::Null),
+        ("invalid rate", |r| r["results"]["settings"][0]["summary"]["decode_tok_s"]["values"] = json!([100.0, 0.0, -1.0])),
+        ("malformed extra body", |r| r["config"]["extra_body"] = json!([])),
+        ("missing solo evidence", |r| r["results"]["settings"][0]["summary"]["as_solo"] = Value::Null),
+    ];
+    for (name, change) in cases {
+        let mut r = good.clone();
+        change(&mut r);
+        assert_eq!(inspect(&r), "unknown", "{name}");
+    }
+}
+
+#[test]
+fn matrix_coverage_has_no_recording_or_connection_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kept.json");
+    std::fs::write(&file, "existing reference").unwrap();
+    for flags in [["--write-reference", path(&file)], ["--out", path(&file)], ["--out-md", path(&file)], ["--url", "not-a-server"]] {
+        let o = run(&["matrix-coverage", flags[0], flags[1]]);
+        assert_eq!(code(&o), 2, "{}", stderr(&o));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "existing reference");
+}
+
+#[test]
 fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse() {
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str| dir.path().join(name);
