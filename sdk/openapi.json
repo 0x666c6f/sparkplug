@@ -367,6 +367,9 @@
           },
           {
             "$ref": "#/components/parameters/x-sparkplug-size-errors"
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-tool-changes"
           }
         ],
         "requestBody": {
@@ -480,6 +483,9 @@
           },
           {
             "$ref": "#/components/parameters/x-sparkplug-turn-effort"
+          },
+          {
+            "$ref": "#/components/parameters/x-sparkplug-tool-changes"
           }
         ],
         "requestBody": {
@@ -1034,6 +1040,16 @@
           "default": false
         },
         "description": "With adaptive thinking and the per-message effort beta, use effort-only system messages on NemoChonk-Nano. This can change the answer and reduce prompt cache reuse.",
+        "x-sparkplug-extension": true
+      },
+      "x-sparkplug-tool-changes": {
+        "name": "x-sparkplug-tool-changes",
+        "in": "header",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        },
+        "description": "Send a single `true` for Pi tool changes in system messages on NemoChonk-Nano. This can change the prompt and answer. Send the same header when counting tokens. Start with a real active tool and replay all changes in order.",
         "x-sparkplug-extension": true
       }
     },
@@ -6264,7 +6280,17 @@
               {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/MessagesText"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesToolAddition"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesToolRemoval"
+                    }
+                  ]
                 }
               }
             ]
@@ -6293,7 +6319,102 @@
             "description": "Only read with per-turn effort enabled. Requires an empty content array. Applies immediately after new user input, otherwise from the next new user input. Tool results alone do not start a turn."
           }
         },
-        "description": "An instruction in the middle of the conversation. It is not the first message: that one is `system` of the request."
+        "description": "An instruction in the middle of the conversation. It is not the first message: that one is `system` of the request. Tool changes need `x-sparkplug-tool-changes: true` and must follow all pending results. They cannot be combined with `tool_choice` of type `none`. Each call ID must be unique. Only successful results from calls made to active tools may load deferred definitions."
+      },
+      "MessagesToolAddition": {
+        "type": "object",
+        "required": [
+          "type",
+          "tool"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_addition"
+          },
+          "tool": {
+            "type": "object",
+            "required": [
+              "type",
+              "definition"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "tool_definition"
+              },
+              "definition": {
+                "$ref": "#/components/schemas/MessagesTool",
+                "properties": {
+                  "defer_loading": {
+                    "enum": [
+                      false,
+                      null
+                    ]
+                  }
+                }
+              },
+              "name": {
+                "type": "null"
+              }
+            }
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "Declare a client function here. Its name must be free. A removed name may be reused."
+      },
+      "MessagesToolRemoval": {
+        "type": "object",
+        "required": [
+          "type",
+          "tool"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_removal"
+          },
+          "tool": {
+            "type": "object",
+            "required": [
+              "type",
+              "name"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "tool_reference"
+              },
+              "name": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+              },
+              "definition": {
+                "type": "null"
+              }
+            }
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "Withdraw an active function by name. Its earlier declaration stays in the prompt. Forced calls and constrained names use only active functions."
       },
       "MessagesTool": {
         "type": "object",
@@ -6315,7 +6436,7 @@
           "name": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_-]{1,128}$",
-            "description": "No two tools of a request have the same."
+            "description": "Unique among current declarations. With tool changes enabled, Pi reserves `__pi_deferred_placeholder__` as a deferred placeholder."
           },
           "description": {
             "type": [

@@ -655,6 +655,301 @@ async fn a_last_message_of_the_assistant_is_gone_on_with() {
     assert!(says.contains("ends with a message of the assistant"), "{says}");
 }
 
+const CHANGES: (&str, &str) = ("x-sparkplug-tool-changes", "true");
+const PLACEHOLDER: &str = "__pi_deferred_placeholder__";
+
+fn addition(name: &str) -> Value {
+    let definition = json!({"name": name, "input_schema": {"type": "object"}, "eager_input_streaming": true});
+    json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}})
+}
+
+fn removal(name: &str) -> Value {
+    json!({"type": "tool_removal", "tool": {"type": "tool_reference", "name": name}})
+}
+
+async fn changed(rig: &Rig, fields: &Value, want: StatusCode) {
+    changed_with_error(rig, fields, want, "").await;
+}
+
+async fn changed_with_error(rig: &Rig, fields: &Value, want: StatusCode, error: &str) {
+    for path in [PATH, COUNT] {
+        let before = rig.source.requests.lock().unwrap().len();
+        let (status, _, reply) = call(&rig.app, sent(path, &[VERSION, CHANGES], &message(fields.clone()))).await;
+        assert_eq!(status, want, "{path} {fields} {reply}");
+        assert_eq!(rig.source.requests.lock().unwrap().len(), before + usize::from(status == StatusCode::OK && path == PATH), "{path}");
+        if status == StatusCode::OK && path == COUNT {
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["input_tokens"], rig.source.last().prompt.len());
+        } else if status == StatusCode::BAD_REQUEST {
+            assert!(reply.contains(error), "{path} {reply}");
+        }
+    }
+}
+
+/// Pi keeps the initial tools and sends a patch to its instructions in the same block list as each change.
+#[tokio::test]
+async fn pi_changes_tools_after_a_read_without_changing_the_prefix() {
+    let rig = scripted_over(server_config(), EngineOptions { max_context: 4096, ..Default::default() });
+    let mut fields = json!({
+        "tools": [{"name": "read", "input_schema": {}}, {"name": PLACEHOLDER, "input_schema": {}, "defer_loading": true}],
+        "messages": [
+            {"role": "user", "content": "Read the file."},
+            {"role": "assistant", "content": [{"type": "tool_use", "name": "read", "id": "r", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r", "content": "contents"}]}
+        ]
+    });
+    answer(&rig, fields.clone()).await;
+    let read = rig.source.last().prompt;
+    changed(&rig, &fields, StatusCode::OK).await;
+    assert_eq!(rig.source.last().prompt, read);
+
+    fields["messages"].as_array_mut().unwrap().extend([
+        json!({"role": "assistant", "content": "ok"}),
+        json!({"role": "user", "content": "Edit it."}),
+        json!({"role": "system", "content": [{"type": "text", "text": "Updated tools"}, addition("edit")]}),
+    ]);
+    for path in [PATH, COUNT] {
+        for flags in [&[][..], &[("anthropic-beta", "inline-tools-2026-09-15")], &[("x-sparkplug-tool-changes", "false")], &[CHANGES, CHANGES]] {
+            let headers = [VERSION].into_iter().chain(flags.iter().copied()).collect::<Vec<_>>();
+            let (status, _, reply) = call(&rig.app, sent(path, &headers, &message(fields.clone()))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(reply.contains("tool_addition"), "{reply}");
+        }
+    }
+    changed(&rig, &fields, StatusCode::OK).await;
+    let added = rig.source.last().prompt;
+    assert!(added.starts_with(&read));
+    let prompt = rig.show(&added);
+    assert!(!prompt.contains(PLACEHOLDER));
+    assert!(
+        prompt.ends_with(concat!(
+            "<system-reminder>\nUpdated tools\n",
+            r#"Tool added: {"type": "function", "function": {"name": "edit", "description": "", "parameters": {"type": "object"}}}"#,
+            "\n</system-reminder>[/INST]"
+        )),
+        "{prompt}"
+    );
+    let force = |name| json!({"tool_choice": {"type": "tool", "name": name}});
+    changed(&rig, &with(&fields, force("edit")), StatusCode::OK).await;
+    assert!(rig.show(&rig.source.last().prompt).ends_with("[TOOL_CALLS]edit[ARGS]"));
+    changed(&rig, &with(&fields, force(PLACEHOLDER)), StatusCode::BAD_REQUEST).await;
+    changed(&rig, &with(&fields, json!({"tool_choice": {"type": "none"}})), StatusCode::BAD_REQUEST).await;
+
+    fields["messages"].as_array_mut().unwrap().extend([
+        json!({"role": "assistant", "content": [{"type": "tool_use", "name": "edit", "id": "e", "input": {}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": "done"}]}),
+        json!({"role": "system", "content": [removal("edit")]}),
+    ]);
+    changed(&rig, &fields, StatusCode::OK).await;
+    let removed = rig.source.last().prompt;
+    assert!(removed.starts_with(&added));
+    assert!(rig.show(&removed).contains("Tool removed: edit"));
+    changed(&rig, &with(&fields, force("edit")), StatusCode::BAD_REQUEST).await;
+    changed(&rig, &with(&fields, force("read")), StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn pi_tool_changes_keep_only_active_names_and_schemas_in_the_grammar() {
+    let rig = scripted(ServerConfig { cache_grammars: true, ..server_config() });
+    let old = json!({"type": "object", "additionalProperties": false});
+    let new = json!({
+        "type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"], "additionalProperties": false
+    });
+    let mut add = addition("edit");
+    let definition = &mut add["tool"]["definition"];
+    definition["strict"] = json!(true);
+    definition["input_schema"] = old.clone();
+    let mut fields = json!({
+        "prompt_cache_key": "pi-schema-revision",
+        "tools": [{"name": "read", "input_schema": old, "strict": true}, {"name": PLACEHOLDER, "input_schema": {}, "defer_loading": true}],
+        "messages": [{"role": "user", "content": "q"}],
+        "tool_choice": {"type": "any"}
+    });
+    let update = |blocks| json!({"role": "system", "content": blocks});
+    let accepts = |name: &str, args: &str| {
+        let ids = rig.ids(&[name, "[ARGS]", args, "</s>"]);
+        rig.source.last().constraint.unwrap().allowed(&ids) == ids.len()
+    };
+    changed(&rig, &fields, StatusCode::OK).await;
+    assert!(accepts("read", "{}") && !accepts("read", r#"{"x": 1}"#));
+    fields["messages"].as_array_mut().unwrap().push(update(json!([removal("read"), add])));
+    changed(&rig, &fields, StatusCode::OK).await;
+    let prompt = rig.show(&rig.source.last().prompt);
+    assert!(prompt.contains(r#"[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "read""#), "{prompt}");
+    assert!(prompt.contains("Tool removed: read\nTool added: "), "{prompt}");
+    assert!(!accepts("read", "{}") && !accepts(PLACEHOLDER, "{}"));
+    assert!(accepts("edit", "{}") && !accepts("edit", r#"{"x": 1}"#));
+
+    fields["messages"].as_array_mut().unwrap().push(update(json!([removal("edit")])));
+    changed(&rig, &fields, StatusCode::BAD_REQUEST).await;
+    let automatic = with(&fields, json!({"tool_choice": {"type": "auto"}}));
+    changed(&rig, &automatic, StatusCode::OK).await;
+    assert!(rig.source.last().constraint.is_none());
+    // A name can return with new parameters. Its first definition remains in the header.
+    let mut readd = addition("read");
+    readd["tool"]["definition"]["strict"] = json!(true);
+    readd["tool"]["definition"]["input_schema"] = new;
+    fields["messages"].as_array_mut().unwrap().push(update(json!([readd])));
+    changed(&rig, &fields, StatusCode::OK).await;
+    let revised = rig.source.last().prompt;
+    assert!(accepts("read", r#"{"x": 1}"#) && !accepts("read", "{}") && !accepts("edit", "{}"));
+    assert_eq!(rig.show(&revised).matches(r#""name": "read""#).count(), 2);
+    changed(&rig, &fields, StatusCode::OK).await;
+    assert_eq!(rig.source.last().prompt, revised);
+    assert!(accepts("read", r#"{"x": 1}"#) && !accepts("read", "{}"));
+}
+
+#[tokio::test]
+async fn pi_refuses_ambiguous_or_misplaced_changes_on_both_routes() {
+    let rig = scripted(server_config());
+    let tools = json!([{"name": "read", "input_schema": {}}, {"name": "hidden", "defer_loading": true, "input_schema": {}}]);
+    let mut deferred = addition("edit");
+    deferred["tool"]["definition"]["defer_loading"] = json!(true);
+    let mut invalid = addition("edit");
+    invalid["tool"]["definition"]["input_schema"]["type"] = json!("invalid");
+    let mut server = addition("edit");
+    server["tool"]["definition"]["type"] = json!("web_search");
+    let mut bad_mark = removal("read");
+    bad_mark["cache_control"] = json!({"type": "ephemeral", "ttl": "invalid"});
+    let add = addition("edit");
+    for blocks in [
+        json!([addition("read")]),
+        json!([addition("hidden")]),
+        json!([add, add]),
+        json!([deferred]),
+        json!([addition(PLACEHOLDER)]),
+        json!([removal("hidden")]),
+        json!([removal("edit")]),
+        json!([removal("read"), removal("read")]),
+        json!([invalid, removal("edit")]),
+        json!([server]),
+        json!([bad_mark]),
+        json!([{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "hidden"}}]),
+        json!([{"type": "tool_removal", "tool": {"type": "tool_reference", "tool_name": "read"}}]),
+    ] {
+        let fields = json!({"tools": tools, "messages": [{"role": "user", "content": "q"}, {"role": "system", "content": blocks}]});
+        changed(&rig, &fields, StatusCode::BAD_REQUEST).await;
+    }
+    let update = json!({"role": "system", "content": [add]});
+    let user = json!({"role": "user", "content": "q"});
+    let call = |id| json!({"type": "tool_use", "name": "read", "id": id, "input": {}});
+    let calls = json!({"role": "assistant", "content": [call("a"), call("b")]});
+    let result = |id| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]});
+    for messages in [
+        json!([update, user]),
+        json!([{"role": "user", "content": [add]}]),
+        json!([user, calls, result("a"), update, result("b")]),
+        json!([user, calls, result("a"), result("a"), update]),
+    ] {
+        changed(&rig, &json!({"tools": tools, "messages": messages}), StatusCode::BAD_REQUEST).await;
+    }
+    changed(&rig, &json!({"system": [add], "messages": [user]}), StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn pi_tool_changes_require_exact_results_from_call_time_revisions() {
+    let rig = scripted(server_config());
+    let tools = json!([
+        {"name": "read", "input_schema": {}},
+        {"name": "hidden", "input_schema": {}, "defer_loading": true},
+        {"name": PLACEHOLDER, "input_schema": {}, "defer_loading": true}
+    ]);
+    let user = json!({"role": "user", "content": "q"});
+    let assistant = |calls: &[(&str, &str)]| {
+        let blocks = calls.iter().map(|(id, name)| json!({"type": "tool_use", "name": name, "id": id, "input": {}})).collect::<Vec<_>>();
+        json!({"role": "assistant", "content": blocks})
+    };
+    let result = |id, is_error, content| json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error});
+    let results = |blocks| json!({"role": "user", "content": blocks});
+    let update = |block| json!({"role": "system", "content": [block]});
+    let request = |messages| json!({"tools": tools, "messages": messages});
+    let lookup = json!([{"type": "tool_reference", "tool_name": "hidden"}]);
+
+    // Reversed results still render in call order. An active revision can load a deferred tool.
+    let pair = assistant(&[("a", "read"), ("b", "read")]);
+    let first = result("a", false, lookup.clone());
+    let second = result("b", false, json!("SECOND_RESULT"));
+    let force_hidden = |messages| with(&request(messages), json!({"tool_choice": {"type": "tool", "name": "hidden"}}));
+    let forward = force_hidden(json!([user, pair, results(json!([first, second])), update(removal("read"))]));
+    changed(&rig, &forward, StatusCode::OK).await;
+    let tokens = rig.source.last().prompt;
+    let reverse = force_hidden(json!([user, pair, results(json!([second])), results(json!([first])), update(removal("read"))]));
+    changed(&rig, &reverse, StatusCode::OK).await;
+    assert_eq!(rig.source.last().prompt, tokens);
+
+    for (messages, error) in [
+        (json!([user, pair, results(json!([first])), update(removal("read")), results(json!([second]))]), "calls await results"),
+        (json!([user, pair, results(json!([first, first, second]))]), "duplicates a result"),
+        (json!([user, pair, results(json!([result("wrong", false, lookup.clone()), first, second]))]), "does not match a pending tool call"),
+        (json!([user, assistant(&[("a", "read"), ("b", "hidden")]), results(json!([first, second]))]), "inactive when called"),
+        (json!([user, pair, results(json!([result("a", true, lookup.clone()), second]))]), "a failed tool result"),
+        (
+            json!([user, pair, results(json!([first, second])), update(removal("read")), update(addition("read")), assistant(&[("a", "read")])]),
+            "duplicates a tool call ID",
+        ),
+    ] {
+        changed_with_error(&rig, &request(messages), StatusCode::BAD_REQUEST, error).await;
+    }
+    for unavailable in ["read", PLACEHOLDER, "hidden"] {
+        let calls = assistant(&[("retired", unavailable)]);
+        let history = |reply, after| request(json!([user, update(removal("read")), calls, results(json!([reply])), after]));
+        let readd = update(addition("read"));
+        let invalid = history(result("retired", false, lookup.clone()), readd.clone());
+        changed_with_error(&rig, &invalid, StatusCode::BAD_REQUEST, "inactive when called").await;
+        let invalid = history(result("retired", true, lookup.clone()), readd.clone());
+        changed_with_error(&rig, &invalid, StatusCode::BAD_REQUEST, "a failed tool result").await;
+        let recovered = history(result("retired", true, json!("unavailable")), readd);
+        changed(&rig, &recovered, StatusCode::OK).await;
+        assert!(rig.show(&rig.source.last().prompt).contains("Error: unavailable"));
+    }
+
+    let reused = force_hidden(json!([
+        user,
+        pair,
+        results(json!([first, second])),
+        update(removal("read")),
+        update(addition("read")),
+        assistant(&[("new", "read")]),
+        results(json!([result("new", false, lookup.clone())]))
+    ]));
+    changed(&rig, &reused, StatusCode::OK).await;
+
+    // Ordinary requests retain the legacy ability to replay a result from an undeclared name.
+    let legacy = force_hidden(json!([user, assistant(&[("legacy", "unknown")]), results(json!([result("legacy", true, lookup)]))]));
+    let legacy_body = message(legacy);
+    for path in [PATH, COUNT] {
+        let (status, _, reply) = call(&rig.app, sent(path, &[VERSION], &legacy_body)).await;
+        assert_eq!(status, StatusCode::OK, "{path} {reply}");
+    }
+}
+
+#[tokio::test]
+async fn pi_tool_changes_allow_null_opposite_fields_and_require_a_real_initial_tool() {
+    let rig = scripted(server_config());
+    let read = json!({"name": "read", "input_schema": {}});
+    let mut add = addition("edit");
+    let mut remove = removal("read");
+    let request = |tools, block| {
+        json!({"tools": tools, "messages": [
+            {"role": "user", "content": "q"}, {"role": "system", "content": [block]}
+        ]})
+    };
+    add["tool"]["note"] = json!(true);
+    remove["tool"]["note"] = json!(true);
+    for (mut block, field, mixed) in [(add, "name", json!("edit")), (remove, "definition", read.clone())] {
+        block["tool"][field] = mixed;
+        changed_with_error(&rig, &request(json!([read]), block.clone()), StatusCode::BAD_REQUEST, "must add a tool_definition").await;
+        block["tool"][field] = Value::Null;
+        changed(&rig, &request(json!([read]), block), StatusCode::OK).await;
+    }
+    for (tools, error) in [
+        (json!([{"name": PLACEHOLDER, "input_schema": {}, "defer_loading": true}]), "placeholder needs an initial active tool"),
+        (json!([{"name": "read", "input_schema": {}, "defer_loading": true}]), "all tools cannot be deferred"),
+        (json!([]), "tool changes require an initial active tool"),
+    ] {
+        changed_with_error(&rig, &request(tools, addition("edit")), StatusCode::BAD_REQUEST, error).await;
+    }
+}
+
 #[tokio::test]
 async fn tools_and_the_choice_among_them_are_those_of_the_chat() {
     let rig = scripted(server_config());

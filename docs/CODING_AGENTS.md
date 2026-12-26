@@ -261,6 +261,26 @@ This is off by default. The server still refuses the oversized request. Vibe can
 for a summary before it retries the current turn. Summarizing can change the answer and may fail if the summary
 or the current attachment is itself too large ([API_AND_CLI.md](API_AND_CLI.md) §6.9).
 
+## Pi with changing tools
+
+For a Pi `anthropic-messages` provider serving NemoChonk-Nano, merge these fields into the model entry in
+`models.json` before starting a session. Keep any other headers and compatibility settings you need.
+
+```json
+{
+  "headers": {"x-sparkplug-tool-changes": "true"},
+  "compat": {
+    "supportsMidConvoSystemMessages": true,
+    "supportsMidConvoToolChanges": true
+  }
+}
+```
+
+Start with a tool such as `read` active. When a Pi extension enables `edit` later, Pi can send the definition
+after the file contents and keep the original prompt prefix. The option is off by default and can change the answer.
+Report calls to unavailable tools as errors with plain text results. See
+[the Messages rules](API_AND_CLI.md#614-post-v1messages-post-v1messagescount_tokens).
+
 ## Trying a client without a model
 
 `scripted` is a server whose answers come from a file. The HTTP, the chat template, the tool parser and the streaming are

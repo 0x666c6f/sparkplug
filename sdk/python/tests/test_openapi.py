@@ -73,7 +73,7 @@ class Asker:
         self.server = server
         self.met = set() if met is None else met
 
-    def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None, *, beta: Optional[str] = None, per_turn: bool = False) -> Reply:
+    def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None, *, beta: Optional[str] = None, per_turn: bool = False, tool_changes: bool = False) -> Reply:
         """The reply to a request. An `AssertionError` if the file does not describe it."""
         connection = http.client.HTTPConnection(urlsplit(self.server.url).netloc, timeout=60)
         headers = {"Content-Type": "application/json", "Anthropic-Version": "2023-06-01", **({"Authorization": f"Bearer {key}"} if key else {})}
@@ -82,6 +82,8 @@ class Asker:
             headers["X-Sparkplug-Turn-Effort"] = "true"
         if beta is not None:
             headers["Anthropic-Beta"] = beta
+        if tool_changes:
+            headers["X-Sparkplug-Tool-Changes"] = "true"
         data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
         try:
             connection.request(method, path, data, headers)
@@ -340,18 +342,33 @@ class Requests(unittest.TestCase):
             for value in variations(member):
                 body = {**REQUESTS[path], **NEEDS.get((path, name), {}), name: value}
                 # Exercise a system message's output_config where the server reads it.
-                per_turn = False
+                per_turn = tool_changes = False
                 if path in (MESSAGES, COUNT) and name == "messages" and isinstance(value, list):
                     for message in value:
-                        if isinstance(message, dict) and "output_config" in message:
+                        if not isinstance(message, dict):
+                            continue
+                        if "output_config" in message:
                             message["content"] = []
                             body["thinking"] = {"type": "adaptive"}
                             per_turn = True
-                bodies[json.dumps(body)] = name, body, per_turn
+                        content = message.get("content")
+                        if not isinstance(content, list):
+                            continue
+                        for block in content:
+                            if not isinstance(block, dict) or block.get("type") not in ("tool_addition", "tool_removal"):
+                                continue
+                            tool_changes = True
+                            target = block.get("tool")
+                            # Give a valid removal a matching active declaration and a valid addition a free name.
+                            if block["type"] == "tool_removal" and isinstance(target, dict) and isinstance(target.get("name"), str):
+                                body["tools"] = [{"name": target["name"], "input_schema": {}}]
+                            else:
+                                body["tools"] = [{"name": "initial_tool", "input_schema": {}}]
+                bodies[json.dumps(body)] = name, body, per_turn, tool_changes
         with Server(tiny_fixture(), "--queue-capacity", "1000") as server, ThreadPoolExecutor(8) as pool:
             it = Asker(server)
-            replies = pool.map(lambda entry: it.send("POST", path, entry[1], per_turn=entry[2]), bodies.values())
-            for (name, body, _), reply in zip(bodies.values(), replies):
+            replies = pool.map(lambda entry: it.send("POST", path, entry[1], per_turn=entry[2], tool_changes=entry[3]), bodies.values())
+            for (name, body, _, _), reply in zip(bodies.values(), replies):
                 wrong = SCHEMAS.check(body, body_of(path)).errors
                 if wrong and name in NOT_LOOKED_AT[path] and reply.status == 200:
                     continue
@@ -384,6 +401,24 @@ class Requests(unittest.TestCase):
 
     def test_tokenize(self):
         self.compare("/tokenize")
+
+    def test_pi_tool_changes_wrappers(self):
+        flag = "#/components/parameters/x-sparkplug-tool-changes"
+        for path, methods in PATHS.items():
+            refs = {parameter.get("$ref") for parameter in methods.get("post", {}).get("parameters", [])}
+            self.assertEqual(flag in refs, path in (MESSAGES, COUNT), path)
+        self.assertIs(SCHEMAS.at(flag)["schema"]["default"], False)
+        initial = {"name": "read", "input_schema": {}}
+        add = {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": "edit", "input_schema": {}}}}
+        remove = {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "read"}}
+        for path in (MESSAGES, COUNT):
+            for block, field, mixed in ((add, "name", "edit"), (remove, "definition", initial)):
+                for value in (None, mixed):
+                    tool = {**block["tool"], field: value, "client_note": True}
+                    messages = [USER, {"role": "system", "content": [{**block, "tool": tool}]}]
+                    body = {**REQUESTS[path], "tools": [initial], "messages": messages}
+                    with self.subTest(path=path, field=field, value=value):
+                        self.assertEqual(bool(SCHEMAS.check(body, body_of(path)).errors), value is not None)
 
     def test_opt_in_efforts(self):
         self.assertEqual(ALIASES, {"minimal": "low", "medium": "high", "xhigh": "max"})
