@@ -31,6 +31,11 @@ use crate::ids::TokenId;
 
 /// Follows the text of one request and says what may come next.
 pub trait Constraint: Send + Sync + std::fmt::Debug {
+    /// Remaining prompt tokens, each the only ID allowed at its position. A forced sequence of
+    /// bytes can have several tokenizations, so a grammar should leave this empty.
+    fn dictated_tokens(&self) -> &[TokenId] {
+        &[]
+    }
     /// Which tokens may come after the tokens emitted, and after each of `drafts` behind them: a mask of
     /// `vocab_size.div_ceil(64)` words for each of these `drafts.len() + 1` places, in which bit `t % 64`
     /// of word `t / 64` stands for token `t`. All bits are 0 at first, and `drafts` are what

@@ -264,6 +264,62 @@ fn stops_only_credit_emitted_drafts() {
     }
 }
 
+#[test]
+fn scoring_a_dictated_prompt_skips_masks_and_redraws() {
+    // The top eight exclude every supplied ID we emit. Also try min_p and the full distribution.
+    for (temperature, min_p, top_k, top, stop) in
+        [(0.0, 0.0, 8, 3, false), (1.0, 0.0, 8, 3, false), (0.8, 0.02, 0, 3, false), (1.0, 0.0, 0, 3, false), (1.0, 0.0, 0, 0, false), (0.0, 0.0, 8, 3, true)]
+    {
+        // After a matched stop at 18, the verifier can also match draft 0 against the unused, zero-filled row.
+        let text = [19, 18, if stop { 0 } else { 41 }, 15, 23, 12];
+        let n = text.len() as u32;
+        let count = if stop { 2 } else { text.len() };
+        let run = |dictated| {
+            let e = open(config(), CONTEXT as Position).unwrap();
+            let req = GenerateRequest {
+                constraint: Some(Box::new(Dictation::of(&text))),
+                dictated,
+                k: Some(2),
+                stop_token_ids: stop.then_some(18).into_iter().collect(),
+                logprobs: Some(top),
+                sampling: crate::SamplingParams { temperature, min_p, top_k, seed: 41, ..Default::default() },
+                ..GenerateRequest::greedy(vec![1], n)
+            };
+            let ev = e.submit(req).unwrap().collect_blocking();
+            assert_eq!(emitted_tokens(&ev), text[..count]);
+            assert_eq!(steps(&ev), if stop { vec![1, 1] } else { vec![1, 3, 2] });
+            let mut scores = vec![];
+            for event in &ev {
+                if let Event::Tokens { ids, logprobs } = event {
+                    let rows = logprobs.as_ref().unwrap();
+                    assert_eq!(rows.len(), ids.len());
+                    for (row, &id) in rows.iter().zip(ids) {
+                        assert_eq!((row.token, row.top.len()), (id, top as usize));
+                        let alternatives = row.top.iter().map(|&(id, p)| (id, p.to_bits())).collect::<Vec<_>>();
+                        scores.push((row.token, row.logprob.to_bits(), alternatives));
+                    }
+                }
+            }
+            assert_eq!(scores.len(), count);
+            let Some(Event::Finished { reason, usage, timings }) = ev.last() else { panic!("{ev:?}") };
+            assert_eq!(*reason, if stop { FinishReason::Stop } else { FinishReason::Length });
+            assert_eq!(usage.completion_tokens, count as u32);
+            let stats = e.stats();
+            assert_eq!((timings.steps, timings.mean_a, stats.forced_accepted), if stop { (1, 1.0, 1) } else { (2, 2.5, 3) });
+            ((scores, *usage), (e.telemetry().live.masks.load(Ordering::Relaxed), stats.redrawn))
+        };
+        // Without a declared prompt length the usual constrained sampler does the work.
+        let (want, work) = run(0);
+        assert_eq!(work.0, if stop { 4 } else { n as u64 });
+        if top_k == 8 {
+            assert_eq!(work.1, count as u64);
+        }
+        let (got, work) = run(n);
+        assert_eq!(got, want);
+        assert_eq!(work, (0, 0));
+    }
+}
+
 /// An answer behind a text that is dictated is free, so no token has to end it. One that is held to anything else ends
 /// with a stop token or not at all, and a request for both is refused.
 #[test]

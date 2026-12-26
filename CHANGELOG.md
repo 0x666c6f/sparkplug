@@ -464,6 +464,8 @@ All notable changes to this project are documented in this file. The format is b
   `low`, `high` and `max`. The option is off by default ([API and CLI](docs/API_AND_CLI.md) §6.1).
 - A Rust-only change in `sparkplug-core` no longer recompiles the CUDA kernels. The build still checks the C headers
   against the Rust layouts and constants.
+- For `echo` with `logprobs` and `max_tokens: 0`, the engine can score the supplied prompt tokens directly.
+  Windows scored this way contribute no constraint masks or redraws to the counters.
 
 ### Fixed
 

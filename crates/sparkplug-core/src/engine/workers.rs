@@ -413,6 +413,64 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_length_alone_does_not_authorize_skipping_draws() {
+        let logits = logits(1, 2).0;
+        let mut workers = Workers::up_to(0);
+        let mut draw_one = |(mut lent, mut ctl): Request, rows, constraint: Box<dyn Constraint>| {
+            lent.req.logprobs = Some(1);
+            lent.req.dictated = 1;
+            lent.req.max_new_tokens = 1;
+            lent.constraint = Some(constraint);
+            ctl.rows = rows;
+            draw(&mut workers, &logits, &mut [(lent, ctl)], 2).pop().unwrap().path
+        };
+        let host = || request(SamplingParams::greedy(), Some(1), None);
+        assert!(draw_one(host(), 1, Box::new(NoThirds(0))).dead_end);
+        let text = |id| Box::new(crate::engine::Dictation::of(&[id]));
+        assert_eq!(draw_one(host(), 2, text(100)).redrawn, 1, "padded window");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let custom = then(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(draw_one(custom, 1, text(1)).tokens[..], [1]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dictated_scoring_is_local_to_each_batch_entry() {
+        // Eligible, continuation, no scores, inconsistent length, and eligible with no alternatives.
+        let cases = [(100, Some(3), 1, 1), (101, Some(3), 2, 1), (102, None, 1, 1), (103, Some(3), 1, 2), (104, Some(0), 1, 1)];
+        let logits = logits(1, cases.len()).0;
+        let mut batch = cases.map(|(id, top, budget, len)| {
+            // Even the request without scores uses the host. An ordinary draw picks 0.
+            let sampling = SamplingParams { logit_bias: vec![(0, 20.0)], ..SamplingParams::greedy() };
+            let (mut lent, mut ctl) = request(sampling, top, None);
+            lent.req.dictated = 1;
+            lent.req.max_new_tokens = budget;
+            lent.constraint = Some(Box::new(crate::engine::Dictation::of(&[id, id + 1][..len])));
+            ctl.rows = 1;
+            (lent, ctl)
+        });
+        let drawn = draw(&mut Workers::up_to(3), &logits, &mut batch, 1);
+        assert_eq!(drawn.len(), cases.len());
+        for (i, (d, (id, top, budget, len))) in drawn.iter().zip(cases).enumerate() {
+            let fallback = u64::from(top.is_none() || budget != 1 || len != 1);
+            assert!(!d.path.dead_end);
+            assert_eq!(d.path.tokens[..], [id]);
+            assert_eq!((d.path.redrawn, d.path.asked.masks), (fallback, fallback));
+            assert_eq!(d.logprobs.is_some(), top.is_some());
+            if let Some(n) = top {
+                let rows = d.logprobs.as_ref().unwrap();
+                let (p, best) = crate::sampler::model_logprobs(&logits.data[i * VOCAB..][..VOCAB], id, n as usize);
+                assert_eq!((rows.len(), rows[0].token, rows[0].logprob.to_bits()), (1, id, p.to_bits()));
+                let bits = |pairs: &[(TokenId, f32)]| pairs.iter().map(|&(t, p)| (t, p.to_bits())).collect::<Vec<_>>();
+                assert_eq!(bits(&rows[0].top), bits(&best));
+            }
+        }
+    }
+
+    #[test]
     fn as_many_draw_at_a_time_as_there_are_threads() {
         // Four that are drawn once all four are being drawn.
         let begun = Arc::new(AtomicUsize::new(0));

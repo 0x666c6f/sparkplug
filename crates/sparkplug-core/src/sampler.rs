@@ -133,6 +133,10 @@ pub struct History<'a> {
 pub trait Sampler: Send {
     fn supports(&self, p: &SamplingParams, logprobs: Option<u8>) -> bool;
     fn site(&self) -> SamplerSite;
+    /// Whether a request that only scores supplied token IDs can skip calling this sampler.
+    fn can_skip_draws(&self) -> bool {
+        false
+    }
     /// Writes the per-request fields of the step control block.
     fn configure(&mut self, p: &SamplingParams, ctl: &mut SpkStepCtl);
     /// Host site only: one token per row. The rows are consecutive positions of one window, so
@@ -1039,6 +1043,9 @@ impl Sampler for HostSampler {
     }
     fn site(&self) -> SamplerSite {
         SamplerSite::Host
+    }
+    fn can_skip_draws(&self) -> bool {
+        true
     }
     fn configure(&mut self, p: &SamplingParams, ctl: &mut SpkStepCtl) {
         *self = HostSampler { params: p.clone(), ..Default::default() };
