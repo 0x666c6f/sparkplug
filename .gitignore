@@ -1,5 +1,7 @@
 # Build output and logs
 /target/
+/.agent-state/
+/.agent-contract*.yaml
 **/*.rs.bk
 *.log
 

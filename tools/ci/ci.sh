@@ -118,7 +118,7 @@ stage() {
       direct=(tools/test_*.py)
       shopt -u nullglob
       printf '%s\0' tools/sparkplug-eval/tests/test_*.py tests/test_*.py tools/agent_eval/test_*.py tools/ci/test_ci.py tools/kernel_lab/test_{plan,anatomy,report,limits,exports,fake_export,lab}.py \
-        "${direct[@]}" tools/p4_p5_proto/test_*.py tools/step_sim/test_*.py tools/ci/test_analysis.py tools/prod_bench/test_*.py tools/speed_bench/test_*.py tools/sprint/test_*.py \
+        "${direct[@]}" tools/p4_p5_proto/test_*.py tools/step_sim/test_*.py tools/ci/test_analysis.py tools/prod_bench/test_*.py tools/speed_bench/test_*.py tools/sprint/test_*.py harness/test_*.py \
         tools/eagle3_hass_train/test_{taps_input,build_prompts,files,generate_onpolicy,resume}.py |
         NVCC=/nvcc-is-for-the-kernels-stage KLAB_EXPORTS='' xargs -0 -n 1 -P "$jobs" bash -c 'python_tests "$1"' _ || code=1
       python3 -IB tools/prod_bench/ledger.py check || code=1

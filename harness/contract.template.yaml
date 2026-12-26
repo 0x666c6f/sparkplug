@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "task_id": "cuda-decode-lossless",
+  "goal": "Improve lossless CUDA c1 decode by at least 1% at fixed K=2 without changing greedy tokens or increasing sampled device memory.",
+  "in_scope": ["crates/sparkplug-cuda/src", "crates/sparkplug-cuda/kernels"],
+  "out_of_scope": ["crates/sparkplug-cuda/tests", "crates/sparkplug-cli", "harness", "tools"],
+  "acceptance": {
+    "build_max_seconds": 1800,
+    "min_unit_tests": 3,
+    "cuda": {
+      "artifact": "models/local-mxfp4.splug",
+      "artifact_sha256": "REPLACE_WITH_VERIFIED_ARTIFACT_SHA256",
+      "payload_blake3": "REPLACE_WITH_VERIFIED_PAYLOAD_BLAKE3",
+      "device_uuid": "REPLACE_WITH_EXACT_GPU_UUID",
+      "baseline": {
+        "sha": "REPLACE_WITH_REVIEWED_BASE_SHA",
+        "exactness": null,
+        "decode": null,
+        "samples": null
+      },
+      "min_decode_ratio": 1.01,
+      "max_sampled_vram_ratio": 1.0
+    }
+  },
+  "max_attempts": {"hygiene": 3, "build": 3, "test": 3, "accuracy": 3, "perf": 3},
+  "verification_command": ["harness/verify.sh"]
+}

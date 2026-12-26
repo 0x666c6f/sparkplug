@@ -131,6 +131,9 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
         },
     });
     config["streams"] = json!(a.streams);
+    if a.record_decode_evidence {
+        config["record_decode_evidence"] = json!(true);
+    }
     // Null where they are off, as in a report from before they were named. (One more key is too many for `json!`.)
     let dir = &e.ssd_cache.dir;
     config["engine"]["ram_tier"] = json!((e.ram_tier > 0).then_some(e.ram_tier));
@@ -341,6 +344,9 @@ pub fn run(a: BenchArgs) -> Result<u8> {
 /// [`run`], with this room for its engines and its text to `stdout`.
 fn run_on(mut a: BenchArgs, room: &mut Room, stdout: &mut dyn Write) -> Result<u8> {
     exactness::check_digest_args(&a)?;
+    if a.record_decode_evidence && (!matches!(a.suite, Suite::Decode) || a.temperature != 0.0 || a.k.len() > 1) {
+        return Err(Fail::new(USAGE, "--record-decode-evidence requires one local greedy decode configuration"));
+    }
     if a.seeds.is_empty() {
         return Err(Fail::new(USAGE, "--seeds needs at least one seed"));
     }
@@ -507,6 +513,19 @@ mod tests {
         let last = e.text.trim_end().lines().last().unwrap();
         assert!(last.starts_with("suite decode over K, warm tok/s incl. TTFT: K = 0: ") && last.contains(" · K = 1: "), "{}", e.text);
         assert!(!last.contains("K = 2"), "{last}");
+    }
+
+    #[test]
+    fn a_single_explicit_k_keeps_the_section_name_on_gates_and_metrics() {
+        let e = run_of("decode", &[6 * GIB], &["--k", "2", "--record-decode-evidence"]);
+        assert_eq!(e.run, Ok(OK));
+        let r = e.report.unwrap();
+        assert_eq!(r["suite"], "decode");
+        assert_eq!(r["config"]["k"], json!([2]));
+        assert!(r.get("suites").is_none());
+        assert_eq!(r["gates"][0]["suite"], "decode-k2");
+        assert!(r["metrics"]["decode-k2.warm.tok_s_incl_ttft"].is_number());
+        assert!(r["passes"][1]["timed_ids"].is_array());
     }
 
     #[test]
