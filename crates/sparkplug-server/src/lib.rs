@@ -134,6 +134,8 @@ pub struct ServerConfig {
     /// `--max-body-bytes`: the largest body of a request. All that are on their way in together take no more
     /// memory than five of these, and a little for each connection: the next one waits, unread.
     pub max_body_bytes: usize,
+    /// `--parallel-encode`: let a lone large-body reader borrow one helper for a long text chat.
+    pub parallel_encode: bool,
     /// Hex of the artifact UUID (`system_fingerprint`, `/v1/models`).
     pub artifact_uuid: String,
     /// The git revision the binary was built from (`build_info` on `/metrics`).
@@ -198,6 +200,7 @@ impl Default for ServerConfig {
             served_model_names: vec!["nemochonk-nano".into()],
             api_key: None,
             max_body_bytes: 32 << 20,
+            parallel_encode: false,
             artifact_uuid: String::new(),
             git_sha: "unknown".into(),
             residency: "host".into(),

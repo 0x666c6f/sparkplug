@@ -623,6 +623,10 @@ impl StreamDecoder for TekkenDecoder {
 }
 
 impl Tokenizer for Tekken {
+    fn independent_segments(&self) -> bool {
+        true
+    }
+
     fn encode(&self, text: &str, out: &mut Vec<TokenId>) {
         let mut pos = 0;
         let memory = &mut Parts::default();

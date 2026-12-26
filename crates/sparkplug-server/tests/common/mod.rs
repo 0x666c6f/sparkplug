@@ -146,7 +146,12 @@ pub fn no_numbers(mut whose: impl FnMut(&SpkStepCtl) -> bool + Send + 'static) -
 
 /// A tiny-fixture engine on the reference backend, its tokenizer, and the gate of `pause_on`.
 pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
-    let store = Arc::new(MemStore::from_bytes(if o.pictures.is_some() { artifact_with_vision() } else { artifact() }).unwrap());
+    engine_from_artifact(if o.pictures.is_some() { artifact_with_vision() } else { artifact() }, o)
+}
+
+/// The same reference rig with caller-supplied synthetic artifact bytes.
+pub fn engine_from_artifact(bytes: &[u8], o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
+    let store = Arc::new(MemStore::from_bytes(bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = sparkplug_models::arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     let mut reference = ReferenceBackend::new();

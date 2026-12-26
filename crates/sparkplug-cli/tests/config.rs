@@ -225,20 +225,49 @@ fn a_file_that_is_not_a_configuration_exits_2() {
 }
 
 #[test]
-fn grammar_cache_is_opt_in_in_the_debug_flags() {
-    const ENV: &str = "SPARKPLUG_CACHE_GRAMMARS";
+fn parallel_encode_and_grammar_cache_are_independent_opt_ins_in_debug_flags() {
+    const GRAMMARS: (&str, &str, &str) = ("cache_grammars", "SPARKPLUG_CACHE_GRAMMARS", "--cache-grammars");
+    const ENCODE: (&str, &str, &str) = ("parallel_encode", "SPARKPLUG_PARALLEL_ENCODE", "--parallel-encode");
     let dir = tempfile::tempdir().unwrap();
-    for (setting, variable, typed, expected) in [
-        ("", None, false, false),
-        ("cache_grammars = true", None, false, true),
-        ("cache_grammars = false", None, false, false),
-        ("cache_grammars = false", Some("1"), false, true),
-        ("cache_grammars = true", Some("0"), false, false),
-        ("cache_grammars = false", Some("0"), true, true),
-    ] {
-        let file = write(dir.path(), &format!("[serve]\n{setting}\n"));
+    // (TOML value, environment value, flag present, expected). Keep all existing grammar
+    // cases while exercising both settings independently and with the same precedence.
+    let grammar_cases = [
+        (None, None, false, false),
+        (Some(true), None, false, true),
+        (Some(false), None, false, false),
+        (Some(false), Some("1"), false, true),
+        (Some(true), Some("0"), false, false),
+        (Some(false), Some("0"), true, true),
+    ];
+    let encode_cases = [
+        (None, None, false, false),
+        (Some(true), Some("0"), false, false),
+        (Some(false), Some("1"), false, true),
+        (Some(true), None, false, true),
+        (Some(false), Some("0"), true, true),
+        (Some(false), None, false, false),
+    ];
+
+    for (grammar, encode) in grammar_cases.into_iter().zip(encode_cases) {
+        let cases = [(GRAMMARS, grammar), (ENCODE, encode)];
         let mut command = bin();
-        command.env_remove(ENV).env_remove("SPARKPLUG_FORK_SUB_AGENTS").args([
+        command.env_remove("SPARKPLUG_FORK_SUB_AGENTS");
+        let mut settings = String::from("[serve]\n");
+        let mut flags = Vec::new();
+        for ((key, env, flag), (file, variable, typed, _)) in cases {
+            if let Some(value) = file {
+                settings.push_str(&format!("{key} = {value}\n"));
+            }
+            command.env_remove(env);
+            if let Some(value) = variable {
+                command.env(env, value);
+            }
+            if typed {
+                flags.push(flag);
+            }
+        }
+        let file = write(dir.path(), &settings);
+        command.args([
             "serve",
             s(&fixture().artifact),
             "--host",
@@ -253,17 +282,14 @@ fn grammar_cache_is_opt_in_in_the_debug_flags() {
             "--config",
             s(&file),
         ]);
-        if let Some(value) = variable {
-            command.env(ENV, value);
-        }
-        if typed {
-            command.arg("--cache-grammars");
-        }
+        command.args(flags);
         let server = Server::try_start(command).unwrap();
         let (status, text) = server.get("/debug/config");
         assert_eq!(status, 200, "{text}");
         let debug: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(debug["flags"]["cache_grammars"].as_bool(), Some(expected), "{setting}, {variable:?}, {typed}");
+        for ((key, _, _), (_, _, _, expected)) in cases {
+            assert_eq!(debug["flags"][key].as_bool(), Some(expected), "{grammar:?}, {encode:?}");
+        }
         assert_eq!(debug["flags"]["fork_sub_agents"].as_bool(), Some(false));
     }
 }

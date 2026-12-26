@@ -329,7 +329,8 @@ impl Renderer {
         request.reasoning_effort = Some(effort.as_str().to_owned());
         let rendered = self.template.render_with_updates(request, updates).map_err(render_error)?;
         self.can_fit("messages", tokenizer, max_context, |longest| rendered.at_least(longest))?;
-        let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
+        let parallel = crate::chat::ENCODE_READERS.try_with(|readers| rendered.parallel_tokens(tokenizer, readers)).ok().flatten();
+        let tokens = parallel.unwrap_or_else(|| rendered.tokens(tokenizer)).map_err(render_error)?;
         let pictures = rendered.pictures(tokenizer, &tokens);
         Ok(Prompt { tokens, pictures, start: Start::of(&rendered), markup: Markup::Tekken })
     }

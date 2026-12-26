@@ -21,6 +21,7 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::picture::run_tokens;
 use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
+use tokio::sync::Semaphore;
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::conn::{self, Conn};
@@ -1139,6 +1140,11 @@ impl FromRequest<AppState> for Received {
 /// can take up to a second, during which that worker would serve no stream and no health check.
 const READ_IN_PLACE: usize = 16 << 10;
 
+tokio::task_local! {
+    /// Set only while an opted-in blocking reader holds its own permit.
+    pub(crate) static ENCODE_READERS: Arc<Semaphore>;
+}
+
 /// Reads a request's body, away from the runtime's workers if it is large, and then only if it is
 /// `still_wanted` when its turn has come.
 pub(crate) async fn read<T: Send + 'static>(
@@ -1157,7 +1163,7 @@ pub(crate) async fn read<T: Send + 'static>(
     still_wanted()?;
     let s = s.clone();
     let read = tokio::task::spawn_blocking(move || {
-        let asked = ask(&s, &body);
+        let asked = if s.config().parallel_encode { ENCODE_READERS.sync_scope(s.large_bodies().clone(), || ask(&s, &body)) } else { ask(&s, &body) };
         drop((body, permit));
         asked
     });
@@ -1662,6 +1668,72 @@ pub(crate) async fn chat_completions(headers: HeaderMap, received: Received) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn parallel_encode_reader_scope_and_cancelled_reader_keep_permits() {
+        use std::{future::pending, sync::mpsc};
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        use crate::test_rig::{scripted, server_config, STUCK};
+        use crate::{ServerConfig, LARGE_BODIES};
+
+        let rig = scripted(ServerConfig { parallel_encode: true, ..server_config() });
+        let s = &rig.state;
+        let make_body = |size| async move { s.inbox().receive(Body::from("x".repeat(size)), pending()).await.unwrap() };
+        let inline = read(s, make_body(READ_IN_PLACE).await, || Ok(()), |_, _| Ok(ENCODE_READERS.try_with(|_| ()).is_err())).await;
+        assert!(inline.unwrap());
+
+        let start = || {
+            let s = s.clone();
+            let (entered, ready) = oneshot::channel();
+            let (release, held) = mpsc::channel();
+            let task = tokio::spawn(async move {
+                let body = s.inbox().receive(Body::from("x".repeat(READ_IN_PLACE + 1)), pending()).await.unwrap();
+                read(
+                    &s,
+                    body,
+                    || Ok(()),
+                    move |s, _| {
+                        let scoped = ENCODE_READERS.try_with(|readers| Arc::ptr_eq(readers, s.large_bodies())).unwrap_or(false);
+                        let _ = entered.send(scoped);
+                        // Disconnection also releases the closure when an assertion fails.
+                        let _ = held.recv_timeout(STUCK);
+                        Ok(())
+                    },
+                )
+                .await
+            });
+            (task, ready, release)
+        };
+
+        // Four actual blocking readers are inside their scopes. A fifth can enter only after
+        // a closure exits, even when an admitted reader's HTTP task is gone.
+        let mut active = Vec::new();
+        for _ in 0..LARGE_BODIES {
+            let (task, ready, release) = start();
+            assert!(timeout(STUCK, ready).await.unwrap().unwrap());
+            active.push((task, release));
+        }
+        let readers = s.large_bodies();
+        assert_eq!(readers.available_permits(), 0);
+        let (next, mut ready, release_next) = start();
+        let (cancelled, release_cancelled) = active.pop().unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        assert_eq!(readers.available_permits(), 0);
+        assert!(matches!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        release_cancelled.send(()).unwrap();
+        assert!(timeout(STUCK, ready).await.unwrap().unwrap());
+        assert_eq!(readers.available_permits(), 0);
+
+        active.push((next, release_next));
+        for (task, release) in active {
+            release.send(()).unwrap();
+            timeout(STUCK, task).await.unwrap().unwrap().unwrap();
+        }
+        assert_eq!(readers.available_permits(), LARGE_BODIES);
+    }
 
     #[test]
     fn listing_a_single_token_leaves_the_answer_free() {
