@@ -13,7 +13,7 @@ use sparkplug_core::ids::{RecipeId, SlotId, TokenId};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_to_bf16_bytes};
 use sparkplug_core::picture::{Picture, PictureFile, PictureInput};
 use sparkplug_core::reference::vision::{encode_images, inject_image_embeddings, VisionEncoderWeights, VisionImageInput};
-use sparkplug_core::state::{CachePriority, CacheRetention, KvPoolConfig};
+use sparkplug_core::state::{CacheKey, CachePriority, CacheRetention, KvPoolConfig, StatePool};
 use sparkplug_core::telemetry::{PauseCause, Pauses, SpanKind};
 use sparkplug_core::{EngineError, Rejected};
 use sparkplug_format::fixture::vision::{config, BREAK, END, IMG};
@@ -497,6 +497,51 @@ fn a_numeric_fault_leaves_no_rows_behind() {
     assert_eq!(counted(&r), [3, 0, 3, rows_bytes(&good)]);
 }
 
+/// The repetition penalty sees the image token even after the slot has restored all the pictures.
+#[test]
+fn picture_repetition_engine_check() {
+    use common::{under, Draft, Next, Rule};
+    use sparkplug_core::arch::WindowLimits;
+
+    let allowed: Rule = Arc::new(|_| Next::of(|t| t == IMG || t == 43));
+    let mut request = ask(&[vec![], vec![42; 80]], &[picture(1, 1, 1)], 6);
+    request.sampling.repetition_penalty = 2.0;
+    request.sampling.logit_bias = vec![(IMG, 100.0), (43, 75.0)];
+    let usual = answer(&rig_with(options()).run(request.clone()));
+    assert_eq!(usual[0].0, IMG);
+    for masked in [false, true] {
+        let mut want = None;
+        for k in [0, 3] {
+            let script = DraftScript::default();
+            let r = rig_with(RigOptions {
+                picture_repetition: true,
+                picture_cache: 0,
+                window: WindowLimits::for_k(3).unwrap(),
+                after: Some(script.hook()),
+                ..options()
+            });
+            let mut q = GenerateRequest { k: Some(k), ..request.clone() };
+            if masked {
+                q.sampling.logit_bias.push((44, 200.0));
+                q = under(&allowed, q).0;
+            }
+            script.set(q.prompt.len(), &[43; 6], &[[Draft::Wrong; 3]]);
+            for hot in [false, true] {
+                let ev = r.run(q.clone());
+                assert_eq!(usage_of(&ev).cached_tokens >= 3, hot);
+                let got = answer(&ev);
+                assert_eq!(got[0].0, 43);
+                assert_eq!(got[0].1[1..], usual[0].1[1..]);
+                assert_eq!(&got, want.get_or_insert_with(|| got.clone()));
+            }
+            assert_eq!(r.engine.stats().pictures_encoded, 1);
+            if k > 0 && !masked {
+                assert!(script.rewritten().1 > 0);
+            }
+        }
+    }
+}
+
 /// What a host drafter is given has the ids of the vocabulary: it may index a table by them.
 #[test]
 fn a_host_drafter_never_sees_a_mark() {
@@ -722,6 +767,71 @@ fn the_default_picture_cache_policy_allows_repeat_evictions() {
     let request = GenerateRequest { k: Some(2), ..about(&[a.clone(), b.clone(), c.clone(), a, b, c], 4) };
     assert_eq!(answer(&r.run(request.clone())), alone(&request).0);
     assert_eq!(counted(&r), [6, 2, 6, room]);
+}
+
+#[test]
+fn repetition_and_next_use_are_independent_with_a_live_picture_cache() {
+    let (a, b, c) = (picture(1, 1, 2), picture(2, 1, 2), picture(3, 1, 2));
+    let room = rows_bytes(&b) + rows_bytes(&c);
+    let mut request = GenerateRequest { k: Some(2), ..about(&[a.clone(), b.clone(), c.clone(), a, b.clone(), c.clone()], 4) };
+    request.sampling.repetition_penalty = 2.0;
+    request.sampling.logit_bias = vec![(IMG, 100.0), (43, 75.0)];
+    assert!(!request.prompt.contains(&43));
+    for repetition in [false, true] {
+        let mut baseline = None;
+        for next_use in [false, true] {
+            let script = DraftScript::default();
+            let r = rig_with(RigOptions {
+                slots: 1,
+                max_new_pictures: 1,
+                picture_cache: room,
+                picture_cache_next_use: next_use,
+                picture_repetition: repetition,
+                after: Some(script.hook()),
+                ..options()
+            });
+            for image in [&b, &c] {
+                answer(&r.run(ask(&[text(7, 5), text(8, 5)], std::slice::from_ref(image), 2)));
+            }
+            assert_eq!(counted(&r), [2, 0, 2, room]);
+            let events = r.run(request.clone());
+            let got = answer(&events);
+            assert_eq!(got[0].0, if repetition { 43 } else { IMG });
+            assert_eq!(counted(&r), if next_use { [4, 4, 4, room] } else { [6, 2, 6, room] });
+            let answer_and_rows = (got, rows_in(&r, &script, 0, &request));
+            assert!(answer_and_rows == *baseline.get_or_insert_with(|| answer_and_rows.clone()), "eviction changed the answer or prompt rows");
+            let mut neutral = request.clone();
+            neutral.sampling.repetition_penalty = 1.0;
+            let events = r.run(neutral);
+            assert_eq!(answer(&events)[0].0, IMG);
+        }
+    }
+}
+
+#[test]
+fn a_picture_fork_uses_its_own_history_and_leaves_no_penalty_for_the_next_request() {
+    let mut parent = ask(&[vec![], vec![42; 80]], &[picture(1, 1, 1)], 4);
+    parent.retention = CacheRetention { key: Some(CacheKey(1)), ttl: Some(Duration::from_secs(30)), ..Default::default() };
+    parent.sampling.logit_bias = vec![(IMG, 100.0), (43, 75.0)];
+    let r = rig_with(RigOptions { slots: 2, picture_cache: 0, picture_repetition: true, ..options() });
+    assert_eq!(answer(&r.run(parent.clone()))[0].0, IMG);
+    let mut child = GenerateRequest { fork_parent: true, retention: CacheRetention { key: Some(CacheKey(2)), ..Default::default() }, ..parent.clone() };
+    child.sampling.repetition_penalty = 2.0;
+    let events = r.run(child);
+    assert!(usage_of(&events).cached_tokens >= 3);
+    assert_eq!(answer(&events)[0].0, 43);
+    assert_eq!(r.pool.stats().forks, 1);
+    assert_eq!(r.engine.stats().pictures_encoded, 1);
+
+    let mut text = fixed(&vec![42; parent.prompt.len()], 128);
+    text.retention.key = Some(CacheKey(3));
+    text.sampling = parent.sampling;
+    text.sampling.repetition_penalty = 2.0;
+    let got = emitted_tokens(&r.run(text.clone()));
+    let baseline = rig_with(options());
+    assert_eq!(got.len(), 128);
+    assert_eq!(got[0], IMG);
+    assert_eq!(got, emitted_tokens(&baseline.run(text)));
 }
 
 /// The next use in another prompt matters even when the new picture repeats at once.

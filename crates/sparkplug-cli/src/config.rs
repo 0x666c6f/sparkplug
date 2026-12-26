@@ -804,6 +804,19 @@ mod tests {
     }
 
     #[test]
+    fn vision_sampling_and_eviction_are_independent_in_toml() {
+        let flags = |file: &str| {
+            let v = serve(&["m.splug"], file).engine.vision;
+            (v.vision_cache_next_use, v.vision_repetition_penalty)
+        };
+        assert_eq!(flags("[serve]\nvision = true\n"), (false, false));
+        for (next_use, repetition) in [(false, false), (true, false), (false, true), (true, true)] {
+            let file = format!("[serve]\nvision = true\nvision_cache_next_use = {next_use}\nvision_repetition_penalty = {repetition}\n");
+            assert_eq!(flags(&file), (next_use, repetition));
+        }
+    }
+
+    #[test]
     fn a_typed_flag_wins_over_the_file() {
         let file = "[serve]\nport = 9000\nserved_model_name = [\"a\", \"b\"]\nartifact = \"file.splug\"\nmax_context = 128\n";
         let a = serve(&["typed.splug", "--port", "1234", "--served-model-name", "c"], file);

@@ -214,6 +214,8 @@ pub struct EngineConfig {
     /// Protect cached pictures needed before the next use of the one just encoded, and those other requests still
     /// need (`--vision-cache-next-use`). Off by default.
     pub picture_cache_next_use: bool,
+    /// Count marked prompt image tokens for an active repetition penalty.
+    pub picture_repetition: bool,
     /// Maximum distinct picture cache misses after restoring the prompt prefix (`--vision-max-new-pictures`).
     /// A request above the limit ends with [`EngineError::TooManyPictures`]. Later evictions or repeated encodings
     /// do not count toward this check.
@@ -261,6 +263,7 @@ impl Default for EngineConfig {
             engine_cpus: None,
             picture_cache: DEFAULT_PICTURE_CACHE,
             picture_cache_next_use: false,
+            picture_repetition: false,
             max_new_pictures: DEFAULT_MAX_NEW_PICTURES,
             reuse_draft_selection: false,
         }
@@ -766,6 +769,7 @@ mod tests {
         let c = EngineConfig::default();
         assert_eq!((c.max_concurrency, c.max_prefill_rows, c.interleaved_prefill_rows, c.layered_prefill_rows), (8, 8_192, 1_024, 0));
         assert!(!c.retry_shared_pages && !c.kv_grow_ready_only && !c.picture_cache_next_use && !c.reuse_draft_selection);
+        assert!(!c.picture_repetition);
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
     }

@@ -916,6 +916,8 @@ impl Sampler for GraphSampler {
 pub struct HostSampler {
     /// How many leading tokens of the emitted history belong to the prompt for penalties.
     pub(crate) dictated: usize,
+    /// Vocabulary id for picture marks when the prompt's image token counts for repetition.
+    pub(crate) image: Option<TokenId>,
     params: SamplingParams,
     /// Per token: whether repetition counts it in the prompt, and how often it was emitted. Kept across steps
     /// (a request's history only grows) so a step costs its new tokens, not the whole context.
@@ -950,7 +952,8 @@ impl HostSampler {
             // Only repetition applies to the prompt. Presence and frequency count emitted tokens alone.
             if self.params.repetition_penalty != 1.0 {
                 for &t in h.prompt {
-                    self.seen.entry(t).or_default().prompt = 1;
+                    let token = self.image.map_or(t, |image| crate::picture::unmarked(t, image));
+                    self.seen.entry(token).or_default().prompt = 1;
                 }
             }
             (self.prompt_len, self.emitted_len) = (h.prompt.len(), 0);
@@ -1239,6 +1242,57 @@ mod tests {
         assert_eq!(greedy(2.0, &[2.0, 1.5, 0.9], &[0, 0, 1], &[0, 1, 1]), 0, "1.0 against 0.75 and 0.9");
         // Below 1 the penalty favours what was seen.
         assert_eq!(greedy(0.5, &[1.0, 1.5], &[0], &[]), 0);
+    }
+
+    #[test]
+    fn picture_marks_in_repetition_history() {
+        let p = SamplingParams { repetition_penalty: 2.0, ..Default::default() };
+        let mut mask = [0; 8];
+        mask[0] = (1 << 10) | (1 << 43);
+        for (image, other) in [(6.0, 4.0), (-3.0, -4.0)] {
+            let mut logits = [-10.0; 512];
+            logits[10] = image;
+            logits[43] = other;
+            let mut s = host(p.clone());
+            s.image = Some(10);
+            let prompt = [1, crate::picture::mark(0), 17, 42];
+            let plain = [1, 10, 17, 42];
+            assert_eq!(pick(&mut host(p.clone()), &logits, 512, &plain, &[]), [43]);
+            assert_eq!(pick(&mut s, &logits, 512, &prompt, &[]), [43]);
+            assert_eq!(s.token_among(&logits, &mask, 4, History { prompt: &prompt, emitted: &[] }), Some(43));
+            let both = [crate::picture::mark(0), crate::picture::mark(1)];
+            assert_eq!(pick(&mut s, &logits, 512, &both, &[]), [43]);
+            assert_eq!(s.seen.len(), 1);
+            s.configure(&p, &mut SpkStepCtl::default());
+            assert_eq!(pick(&mut s, &logits, 512, &prompt, &[]), [10]);
+        }
+    }
+
+    #[test]
+    fn emitted_token_penalties_keep_no_prompt_entries() {
+        for (presence_penalty, frequency_penalty) in [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let mut s = host(SamplingParams { presence_penalty, frequency_penalty, ..Default::default() });
+            let row = [3.0, 2.5];
+            let prompt = [1, crate::picture::mark(0), 17, 42];
+            assert_eq!(pick(&mut s, &row, 2, &prompt, &[0]), [1]);
+            assert_eq!(s.seen.len(), 1);
+            assert_eq!(pick(&mut s, &row, 2, &prompt, &[]), [0]);
+            assert!(s.seen.is_empty());
+        }
+    }
+
+    #[test]
+    fn picture_marks_share_one_repetition_penalty_with_emitted_images() {
+        let mut s = host(SamplingParams { repetition_penalty: 2.0, presence_penalty: 1.0, frequency_penalty: 0.5, ..Default::default() });
+        s.image = Some(10);
+        let prompt = [crate::picture::mark(0), crate::picture::mark(1), 10];
+        for (emitted, expected) in [(&[][..], 6.0), (&[10, 10][..], 4.0)] {
+            s.sync(History { prompt: &prompt, emitted });
+            let mut row = [12.0; 11];
+            s.penalise(&mut row);
+            assert_eq!(row[10], expected);
+            assert_eq!(row[9], 12.0);
+        }
     }
 
     #[test]
