@@ -202,7 +202,8 @@ class CommandLine(unittest.TestCase):
         self.assertIn("no plan for these steps, lanes by kernel name", out)
         self.assertIn("NOT AS PLANNED: kernel", out)
         self.assertRegex(out, r"(?m)^1  24 rows, 827 kernels ")
-        self.assertRegex(out, r"(?m)^k_router_gate<8,6> +side ")
+        self.assertRegex(out, r"(?m)^k_router_gate_rows +side ")
+        self.assertRegex(out, r"(?m)^k_linear_gemm<2> +side ")
         self.assertRegex(out, r"(?m)^k_expert_once<8> +side ")
         status, out, err = self.anatomy("--by", "call")
         self.assertEqual((status, out), (2, ""))
@@ -270,12 +271,13 @@ class CommandLine(unittest.TestCase):
 class Names(unittest.TestCase):
     def test_lane_by_name(self):
         """By name every kernel gets the plan's lane, but for the projections and norms that both lanes use."""
-        step = Step(Shape(8, 2, 2))
-        for k, c in zip(fake_export.play(step), step.call_of_each):
-            if c.what in ("latent_down", "latent_up", "shortcut norm"):
-                self.assertEqual(lane_by_name(k), "main")
-            else:
-                self.assertEqual(lane_by_name(k), c.lane, (k.name, c.what))
+        for streams in (1, 8):
+            step = Step(Shape(streams, 2, 2))
+            for k, c in zip(fake_export.play(step), step.call_of_each):
+                if c.what in ("latent_down", "latent_up", "shortcut norm"):
+                    self.assertEqual(lane_by_name(k), "main")
+                else:
+                    self.assertEqual(lane_by_name(k), c.lane, (k.name, c.what))
 
     def test_every_kernel_of_the_experts(self):
         """The plan has none with packed scales (--packed-scales), so a step with these gets its lanes by name. This looked
@@ -288,8 +290,9 @@ class Names(unittest.TestCase):
         for source, kernels in sources.items():
             if source == "l2_sparse_w2.cu":
                 continue
-            lane = "side" if source.startswith(("k05_", "k06_", "k07_", "k08_")) else "main"
             for name in kernels:
+                gate = name in ("k_linear_gate_bf16", "k_linear_gemm<2>")
+                lane = "side" if gate or source.startswith(("k05_", "k06_", "k07_", "k08_")) else "main"
                 self.assertEqual(lane_by_name(one._replace(name=name)), lane, name)
 
 

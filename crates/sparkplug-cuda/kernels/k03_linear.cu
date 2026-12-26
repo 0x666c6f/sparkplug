@@ -622,6 +622,51 @@ __device__ __forceinline__ void mma_bf16_acc(float c[4], const uint32_t a[4], ui
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+/* One activation at the Nano router gate without a control block (MTP draft at one stream and a
+ * one-row prefill). Keep the BF16 GEMM's order along K, but give each 16-expert tile a whole block
+ * to stream its weights. Four warps copy one 256-column window while the first consumes the
+ * previous one. Pad by four words so the eight rows of an A fragment hit distinct banks. */
+constexpr uint32_t kGateExperts = 512, kGateDim = 3072, kGateThreads = 128, kGatePad = 4;
+constexpr uint32_t kGatePitch = 128 + kGatePad;
+constexpr uint32_t kGateSmem = 2 * 16 * kGatePitch * sizeof(uint32_t);
+
+__device__ __forceinline__ void gate_window(uint32_t* dst, const uint32_t* w, uint32_t tid) {
+  const uint32_t col = (tid & 31u) * 4u;
+#pragma unroll
+  for (uint32_t r = tid >> 5; r < 16u; r += 4u)
+    cp_async16(dst + r * kGatePitch + col, w + r * 1536u + col);
+  cp_commit();
+}
+
+__global__ void __launch_bounds__(128) k_linear_gate_bf16(LinP p) {
+  extern __shared__ uint32_t smem[];
+  const uint32_t tid = threadIdx.x, n = blockIdx.x * 16u;
+  const uint32_t* w = (const uint32_t*)p.w + n * 1536u;
+  gate_window(smem, w, tid);
+  spk_pdl_entry();
+  float tot[4] = {};
+#pragma unroll 1
+  for (uint32_t i = 0; i < 12u; i++) {
+    cp_wait<0>();
+    __syncthreads();  /* current window ready, previous one free to overwrite */
+    if (i + 1u < 12u) gate_window(smem + ((i + 1u) & 1u) * 16u * kGatePitch, w + (i + 1u) * 128u, tid);
+    if (tid < 32u) {
+      const uint32_t* row = smem + ((i & 1u) * 16u + (tid >> 2)) * kGatePitch + (tid & 3u);
+      const uint32_t* x = (const uint32_t*)p.x + i * 128u + (tid & 3u);
+#pragma unroll
+      for (uint32_t j = 0; j < 128u; j += 8u) {
+        const uint32_t a[4] = {row[j], row[j + 8u * kGatePitch], row[j + 4u], row[j + 8u * kGatePitch + 4u]};
+        mma_bf16_acc(tot, a, tid < 4u ? x[j] : 0u, tid < 4u ? x[j + 4u] : 0u);
+      }
+    }
+  }
+  if (tid < 32u && (tid & 3u) == 0u) {
+    float* y = (float*)p.y + n + (tid >> 2);
+    y[0] = tot[0];
+    y[8] = tot[2];
+  }
+}
+
 /* The operand tables of MXFP8, BF16: [0, 256) one E4M3 code in the low half, [256, 512) the same in
  * the high half. */
 template <int FMT>
@@ -1163,7 +1208,7 @@ SpkStatus tiles_aligned(SpkRt* rt, const LinP& p, const char* what) {
 
 }  // namespace
 
-SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
+SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps, bool router_gate) {
   const SpkWeight& w = a->w;
   SPK_REQUIRE(rt, w.dev && a->x && a->y, "%s: null weight, input or output", what);
   SPK_REQUIRE(rt, w.n > 0 && w.k > 0 && a->rows > 0, "%s: empty shape", what);
@@ -1189,10 +1234,15 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
       if (!steps && spk_linear_fp8_takes(a)) return spk_linear_fp8(rt, a);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
-      /* Prefill: the tensor-core GEMM over 16-row "tiles" (the router gate). */
+      /* Prefill and K05's gate without a control block: the tensor-core GEMM over 16-row "tiles",
+       * or one block per tile for a single row of the Nano router gate. */
       if (!commit && !steps && w.n % 16u == 0 && w.k % 32u == 0) {
         p.stride = 32ull * w.k;
         SPK_TRY(tiles_aligned(rt, p, what));
+        if (router_gate && p.m == 1u && p.n == kGateExperts && p.k == kGateDim && p.epilogue == SPK_EPI_F32 && ((uintptr_t)p.w & 15u) == 0) {
+          spk_launch(rt, k_linear_gate_bf16, p.n / 16u, kGateThreads, kGateSmem, p);
+          return spk_launched(rt, "K05 router_gate_bf16");
+        }
         return launch_tiles<W_BF16>(rt, p, a->ksplit, commit, steps);
       }
       return launch_bf16(rt, p, commit);
