@@ -506,6 +506,8 @@ pub struct HostStatePool {
     /// Published conversations there may be at most, and the pages a request is promised beyond its prompt.
     published: usize,
     quantum: u32,
+    /// A conversation has been published since the last check of the two limits.
+    publication_pending: bool,
     /// Finds every cached prefix, in the slots and in the RAM tier.
     tree: Tree,
     tier: Option<Tier>,
@@ -609,6 +611,7 @@ impl HostStatePool {
             pages,
             published,
             quantum: pool.map_or(0, |pool| pool.quantum),
+            publication_pending: false,
             records,
             staging,
             zero,
@@ -1447,6 +1450,7 @@ impl HostStatePool {
         let to = self.vacant().filter(|_| keep > 0)?;
         self.truncate(slot, keep);
         self.carry(slot, to);
+        self.publication_pending = true;
         Some(to)
     }
 
@@ -1487,6 +1491,27 @@ impl HostStatePool {
         self.recycle(slot);
         self.stats.pages.evicted += 1;
         Ok(())
+    }
+
+    /// Target five records per leasable slot (two at the prompt boundary, one earlier and two tails).
+    /// Published conversations may need up to two thirds of the records, within what that leaves.
+    /// Spare checkpoints can still use the remaining space.
+    fn published_hold_too_many(&self, published: usize) -> bool {
+        if published == 0 || !self.grid() {
+            return false;
+        }
+        let (records, slots) = (self.records.len(), self.leasable());
+        let limit = (records * 2 / 3).min(records.saturating_sub((TAILS + 3) * slots));
+        // Every published history has a restore point. In particular a zero limit needs no record scan.
+        if published > limit {
+            return true;
+        }
+        // As in first_to_go, count the tails and all other records from prompt_end on. The deepest
+        // earlier non-tail costs exactly one more per conversation with any. Only its existence matters
+        // here. Count a record with several roles just once.
+        let mut earlier = HashSet::new();
+        let needed = |o: &Owner| o.slot as usize >= slots && (o.roles & TAIL != 0 || o.at >= self.prompt_end(o.slot) || earlier.insert(o.slot));
+        self.records.iter().filter_map(|r| r.owner).filter(needed).nth(limit).is_some()
     }
 
     /// The pages a request of `prompt` tokens is to have before it starts: those of its prompt and of the first
@@ -1601,12 +1626,19 @@ impl HostStatePool {
                 (slot, 0, 0)
             }
         };
-        // One more may have been published than there may be.
-        let now = self.now();
-        while (self.leasable()..self.slots.len()).filter(|&i| !self.slots[i].history.is_empty()).count() > self.published {
-            let behind = (self.leasable()..self.slots.len()).filter(|&i| !self.slots[i].history.is_empty());
-            let Some(victim) = behind.min_by_key(|&i| self.order(i, now)) else { break };
-            self.give_up(victim as SlotId, None, sink)?;
+        // Only publication can increase either count. Finish any fork or restore before removing its source.
+        // Keep the flag set across an error so the next successful admission will check again.
+        if self.publication_pending {
+            let now = self.now();
+            let behind = self.leasable()..self.slots.len();
+            let mut count = behind.clone().filter(|&i| !self.slots[i].history.is_empty()).count();
+            while count > self.published || self.published_hold_too_many(count) {
+                let live = behind.clone().filter(|&i| !self.slots[i].history.is_empty());
+                let Some(victim) = live.min_by_key(|&i| self.order(i, now)) else { break };
+                self.give_up(victim as SlotId, None, sink)?;
+                count -= 1;
+            }
+            self.publication_pending = false;
         }
         if let Some(kv) = &mut self.pages {
             let slot = taken.0;

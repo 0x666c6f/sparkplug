@@ -467,6 +467,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- In an explicitly enabled shared KV pool, published conversations no longer fill the checkpoint budget that
+  working slots need. Older histories may be evicted sooner; the shared pool remains off by default.
 - SPEED-Bench saved answers keep token count provenance; estimated or legacy unknown counts cannot establish exact equality
   or count-only divergence.
 - A start that finds two different checksum failures on successive device copies now reports a device fault (exit 9),
