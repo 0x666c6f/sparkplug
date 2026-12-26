@@ -858,6 +858,8 @@ All notable changes to this project are documented in this file. The format is b
 - Paired cache evaluation requires complete prompt and cache counts on successful suite replies, including resumed
   ones. The cold comparison calls for explicit zero cached tokens to establish bypass.
 - `prod-bench` reports ambiguous GSM8K controls in `compare` and refuses ambiguous `--gsm8k-baseline` inputs before a run.
+- The Python SDK keeps the final output from `response.failed` on the stream exception. An interrupted tool call
+  is now marked `incomplete` when the server reports it that way.
 
 ## [0.1.0] - 2026-12-22
 

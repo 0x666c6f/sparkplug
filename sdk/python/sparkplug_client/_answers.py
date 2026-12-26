@@ -334,8 +334,8 @@ class ResponseReader:
     def __init__(self) -> None:
         self.over = False
         self._response: Raw = {}
-        # Whether `_response` is the last one, and if it is not, what has come of its output.
-        self._complete = False
+        # Whether to use the output reported by the terminal event instead of the collected deltas.
+        self._use_reported_output = False
         self._output: List[Raw] = []
 
     def take(self, data: Raw) -> ResponseEvent:
@@ -346,8 +346,15 @@ class ResponseReader:
             response, complete = data["response"], kind in ("response.completed", "response.incomplete")
             Response.of(response if complete else {**response, "output": []})
             self._response = response
-            self._complete = self.over = complete
+            self._use_reported_output = self.over = complete
             if kind == "response.failed":
+                if response.get("output"):
+                    try:
+                        Response.of(response)
+                    except (ValueError, LookupError, TypeError, AttributeError, RecursionError):
+                        pass  # Keep the error and the collected deltas if its output cannot be read.
+                    else:
+                        self._use_reported_output = True
                 raise error_of_event(response.get("error"))
         elif kind == "response.output_item.added":
             item = {**data["item"]}
@@ -372,7 +379,7 @@ class ResponseReader:
     def answer(self) -> Optional[Response]:
         if not self._response:
             return None
-        return Response.of(self._response if self._complete else {**self._response, "output": _settled(self._output)})
+        return Response.of(self._response if self._use_reported_output else {**self._response, "output": _settled(self._output)})
 
 
 def _readable(item: Raw) -> Raw:

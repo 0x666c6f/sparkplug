@@ -214,14 +214,47 @@ class Streams(unittest.TestCase):
     def test_a_response_until_then(self, kind):
         """What a stream has said when it ends too early, with the log-probabilities."""
         events = [*BEGUN, more("Hel", 1, 2), more("lo", 3)]
-        for ending, expected in [([], [None]), ([{"type": "response.failed", "response": response("failed")}], [None]), ([*CALLING], [None, "{}"])]:
+        for ending, arguments in [([], []), (CALLING, ["{}"])]:
             error = self.broken(kind, "respond_stream", *events, *ending)
-            self.assertEqual((error.answer.text, [call.arguments for call in error.answer.tool_calls]), ("Hello", expected[1:]))
-            if len(ending) < 2:
+            self.assertEqual((error.answer.text, [call.arguments for call in error.answer.tool_calls]), ("Hello", arguments))
+            if not ending:
                 self.assertEqual(error.answer.output[0]["content"], [{**TEXT, "text": "Hello", "logprobs": [1, 2, 3]}])
+        for output in ([], [{}]):
+            failure = {"type": "response.failed", "response": response("failed", *output)}
+            error = self.broken(kind, "respond_stream", *events, failure)
+            self.assertIsInstance(error, ServerError)
+            self.assertEqual((error.answer.status, error.answer.text), ("failed", "Hello"))
+            self.assertEqual(error.answer.output[0]["content"], [{**TEXT, "text": "Hello", "logprobs": [1, 2, 3]}])
         # Other servers end these streams as those of a chat.
         texts, answer = self.read(kind, "respond_stream", *events, "[DONE]")
         self.assertEqual((texts, answer.text), (["", "", "", "Hel", "lo"], "Hello"))
+
+    @for_each_client
+    def test_a_failed_response_keeps_the_final_status_of_its_tool_calls(self, kind):
+        def item(index, status, arguments):
+            return {"id": f"fc_{index}", "type": "function_call", "status": status,
+                    "call_id": f"call_{index}", "name": "write_file", "arguments": arguments}
+
+        first = item(0, "completed", '{"path":"one"}')
+        last = item(1, "incomplete", '{"path":"tw')
+        failure = {"type": "response.failed", "response": {**response("failed", first, last),
+                   "error": {"code": "server_error", "message": "generation stopped"}}}
+        events = [{"type": "response.created", "response": response("in_progress")}]
+        for index, tool in enumerate((first, last)):
+            events += [{"type": "response.output_item.added", "output_index": index,
+                        "item": {**tool, "status": "in_progress", "arguments": ""}},
+                       {"type": "response.function_call_arguments.delta", "output_index": index, "delta": tool["arguments"]}]
+            if index == 0:
+                events.append({"type": "response.output_item.done", "output_index": index, "item": tool})
+
+        with Stub(stream(*events, failure)) as stub, self.assertRaises(ServerError) as caught:
+            call(kind(stub.url, model=MODEL), "respond_stream", "Hi")
+        self.assertEqual(len(stub.received), 1)
+        error = caught.exception
+        self.assertEqual((error.status, error.code, error.message), (500, "server_error", "generation stopped"))
+        self.assertEqual((error.answer.status, error.answer.output), ("failed", [first, last]))
+        self.assertEqual([(call.id, call.arguments) for call in error.answer.tool_calls],
+                         [(tool["call_id"], tool["arguments"]) for tool in (first, last)])
 
     @for_each_client
     def test_errors(self, kind):
