@@ -1002,9 +1002,10 @@ impl MmapStore {
 
     /// Holds the backend's copy of section `i` against the CRC32C the artifact stores of each of its
     /// tensors, and copies the section once more when one differs. A program that runs on damaged
-    /// weights still answers, only with other tokens, so nothing later would notice. Returns the
-    /// seconds taken; does nothing on a backend without the kernel. `all_done` is called before the second
-    /// copy, and returns when the pages of the first are unlocked.
+    /// weights still answers, only with other tokens, so nothing later would notice. Identical checksum failures
+    /// may indicate a damaged file; differing failures suggest an unstable device copy ([`FormatError::Device`])
+    /// and another start may go well. Returns the seconds taken; does nothing on a backend without the kernel.
+    /// `all_done` is called before the second copy, and returns when the pages of the first are unlocked.
     fn check_copy(
         &self,
         backend: &mut dyn Backend,
@@ -1017,8 +1018,8 @@ impl MmapStore {
         let t0 = Instant::now();
         let (i, s) = section;
         if self.art.header.checksum_kind & CHECKSUM_CRC32C != 0 {
-            if let Some(what) = self.damaged_copy(backend, dst, *i, s)? {
-                tracing::warn!("device memory holds a damaged copy of {what}; copying section {i} again");
+            if let Some(first) = self.damaged_copy(backend, dst, *i, s)? {
+                tracing::warn!("device memory holds a damaged copy of {first}; copying section {i} again");
                 all_done();
                 let mut again = |off, len| if kernel_copy { self.map.hold(off, len, lock).map_err(populate_err) } else { Ok(()) };
                 let mut copied = |off, len| {
@@ -1028,6 +1029,11 @@ impl MmapStore {
                 };
                 self.copy_section(backend, dst, section, kernel_copy, &mut again, &mut copied)?;
                 if let Some(what) = self.damaged_copy(backend, dst, *i, s)? {
+                    if what != first {
+                        return Err(FormatError::Device(format!(
+                            "device memory holds a damaged copy of {what}, and the copy before was damaged in another way"
+                        )));
+                    }
                     return Err(FormatError::Checksum(format!("device memory holds a damaged copy of {what} (`--verify-payload` checks the file itself)")));
                 }
             }

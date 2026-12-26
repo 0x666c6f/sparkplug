@@ -176,10 +176,12 @@ fn prepare_then_place_is_open_on() {
 }
 
 /// A device that reads the host's page tables, on the reference backend: the copy kernel stores what
-/// it reads, except that each of the first `damaged` copies comes out with one bit flipped.
+/// it reads, except that each of the first `damaged` copies comes out with one bit flipped: the same one,
+/// or with `wanders` another one each time.
 struct FlakyDevice {
     inner: ReferenceBackend,
     damaged: usize,
+    wanders: bool,
     copies: usize,
     /// The copy, counted from 0, that the device refuses.
     refuses: Option<usize>,
@@ -191,7 +193,7 @@ struct FlakyDevice {
 
 impl FlakyDevice {
     fn new(damaged: usize) -> FlakyDevice {
-        FlakyDevice { inner: ReferenceBackend::new(), damaged, copies: 0, refuses: None, watch: None, launches: vec![] }
+        FlakyDevice { inner: ReferenceBackend::new(), damaged, wanders: false, copies: 0, refuses: None, watch: None, launches: vec![] }
     }
 }
 
@@ -211,7 +213,7 @@ impl Backend for FlakyDevice {
         // SAFETY: the loader passes a range of its own mapping.
         let mut data = unsafe { std::slice::from_raw_parts(src as *const u8, bytes as usize) }.to_vec();
         if self.copies < self.damaged {
-            data[0] ^= 0x40;
+            data[0] ^= if self.wanders { 1 << (self.copies % 8) } else { 0x40 };
         }
         self.copies += 1;
         self.inner.write(dst, &data)?;
@@ -290,6 +292,11 @@ fn a_damaged_device_copy_is_repeated_and_then_refused() {
 
     let (refused, _) = sections(usize::MAX);
     assert!(matches!(refused, Err(FormatError::Checksum(ref m)) if m.contains("damaged copy of tensor")), "{:?}", refused.err());
+
+    // Damaged in another way the second time: that is not the file.
+    let mut device = FlakyDevice { wanders: true, ..FlakyDevice::new(usize::MAX) };
+    let refused = MmapStore::open_on(&path, opts, &mut device);
+    assert!(matches!(refused, Err(FormatError::Device(ref m)) if m.contains("damaged copy of tensor")), "{:?}", refused.err());
 }
 
 fn vm_lck_bytes() -> u64 {

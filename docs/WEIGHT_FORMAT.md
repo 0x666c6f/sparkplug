@@ -1289,8 +1289,11 @@ changes in this section:
   (`OpenOptions::drop_page_cache`). Since M2 every tensor's
   copy is read back by a kernel that computes its CRC32C (`spk_rt_crc32c`) and held against the
   artifact's: a section with a damaged tensor is copied once more, with a warning, and the load fails if
-  it is damaged again. Nothing after the load would notice, because a model on damaged weights still
-  answers, with other tokens. It takes 0.16 s for the 666 tensors `[MEASURED: check_s, three starts]`.
+  it is damaged again: with exit code 3 if both copies report the same checksum failure, and as a device fault (9),
+  which the bounded systemd restart policy handles, if the failures differ. This is a classification of the observed
+  failures, not proof of their underlying cause; `--verify-payload` checks the file itself. Nothing after the load
+  would notice, because a model on damaged weights still answers, with other tokens. It takes 0.16 s for the 666
+  tensors `[MEASURED: check_s, three starts]`.
 - **What is copied has to be in memory.** Up to 0.1.0 the whole file was populated beside the allocation of the
   device's copy, and the copies came last. With 58 GB of weights (`mxfp4` and the image encoder) the two do not
   fit: pages were gone again when the kernel came to them, and it read them from the drive. Loads of that file by
