@@ -239,7 +239,7 @@ struct GsmOpts {
     gsm8k_limit: usize,
     #[arg(long, default_value_t = 1024, value_parser = at_least_1::<u64>())]
     gsm8k_max_tokens: u64,
-    /// Per-item rows to pair with: the baseline's gsm.jsonl, or a prod-bench GSM8K result.
+    /// Per-item rows to pair with: gsm.jsonl, a GSM8K result, or a directory with exactly one GSM8K result.
     #[arg(long, value_name = "FILE")]
     gsm8k_baseline: Option<PathBuf>,
 }
@@ -843,7 +843,9 @@ fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
 /// The control a GSM8K run pairs with.
 fn gsm8k_control(path: &Path) -> Result<Control> {
     let loaded = report::load(&[path.to_path_buf()]).map_err(usage)?;
-    let e = loaded.iter().find(|e| e["kind"] == "gsm8k").ok_or_else(|| usage(format!("--gsm8k-baseline {}: no GSM8K result in it", path.display())))?;
+    let e = report::one_gsm8k_control(&loaded)
+        .and_then(|e| e.ok_or_else(|| "no GSM8K result in it".into()))
+        .map_err(|e| usage(format!("--gsm8k-baseline {}: {e}", path.display())))?;
     Ok(Control::of(e))
 }
 

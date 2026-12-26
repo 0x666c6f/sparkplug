@@ -421,9 +421,10 @@ gives no verdict: a rate is measured once, so nothing says how much of a differe
   `latency_s`, `content`, `reasoning_len`, plus `error` on a failed request. After a row that could not be
   written none is, and the exit code is 1: a file with a gap would pass for a whole one.
 - **Pairing.** By `idx` against a baseline's per-item rows: the harness's own `gsm.jsonl`, or a
-  prod-bench result. Gold must agree on every shared item. A baseline from another test set is
-  refused before the first request. The exact two-sided McNemar test over the b and c discordant
-  items gives p = min(1, 2 · Σ_{k ≤ min(b,c)} C(b+c, k) ÷ 2^(b+c)).
+  prod-bench result. A directory can supply the baseline if it contains exactly one GSM8K result.
+  Multiple GSM8K results are refused before the first request. Gold must agree on every shared
+  item. A baseline from another test set is refused before the first request. The exact two-sided
+  McNemar test over the b and c discordant items gives p = min(1, 2 · Σ_{k ≤ min(b,c)} C(b+c, k) ÷ 2^(b+c)).
 - **Failed requests.** A failure never counts in the candidate's favour. An item whose request failed
   on the baseline isn't a wrong answer: it is left out of the pairing, listed, and keeps G-Q1 from
   being judged. An item the candidate failed is a wrong answer. The rows of the baseline harness have no `error`:
@@ -556,11 +557,13 @@ SE = √(sd²ₐ ÷ nₐ + sd²ᵦ ÷ nᵦ):
 - **regression**: it is below by more than 1 % and by more than 2 SE;
 - **parity**: anything else.
 
-GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. G-Q1 is judged on
-the pairing with *this* control: one the candidate's file holds from its own run is replaced. The
-control's `real-bench` runs become G-Q2's baseline in the same way. The batch gates ask for the
-control's own mean as well as the historical rate, whichever is higher. A sparkplug control isn't a
-baseline and changes nothing there.
+GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. With one GSM8K
+control result, G-Q1 and G-Q1@c8 use the new pairing. With zero, the candidate's saved pairing stands.
+With multiple GSM8K control results, the pairing is unavailable and the report asks for one result
+file. Candidate request failures and scores below 285 still fail their gates on runs that followed
+the protocol. The control's `real-bench` runs become G-Q2's baseline. The batch gates ask for the
+control's own mean as well as the historical rate, whichever is higher. A sparkplug control isn't
+a baseline and changes nothing there.
 
 The study's numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
 of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seeds 42,…,51`).
