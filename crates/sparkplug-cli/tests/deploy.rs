@@ -5,10 +5,13 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{bin, code, faulty_artifact, fixture, free_port, http_get_with, http_post, long_answer, metric, s, stderr, stdout, write_end, Server};
+use common::{
+    bin, code, faulty_artifact, fixture, free_port, http_get_with, http_post, long_answer, metric, s, stderr, stdout, try_write_end, Running, Server,
+};
 
 const UNIT: &str = include_str!("../../../deploy/systemd/sparkplug.service");
 const ENV_EXAMPLE: &str = include_str!("../../../deploy/systemd/sparkplug.env.example");
@@ -257,33 +260,146 @@ fn the_probe_gives_up_when_the_server_is_gone() {
     assert!(seconds("Unit", "StartLimitBurst") * (seconds("Service", "RestartSec") + 30) < seconds("Unit", "StartLimitIntervalSec"));
 }
 
-/// The same while the probe is waiting: a server that reads its artifact for a while and then finds it
-/// bad. The artifact is a pipe, so that it is this test that says when.
-#[test]
-fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
-    let dir = tempfile::tempdir().unwrap();
+fn artifact_pipe(dir: &tempfile::TempDir) -> std::path::PathBuf {
     let pipe = dir.path().join("slow.splug");
     let path = std::ffi::CString::new(s(&pipe)).unwrap();
     // SAFETY: the path is a string that lives until the call returns.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    let mut env = here(shipped_environment());
+    pipe
+}
+
+// No unread stderr pipe to fill, no wait for EOF while a child is alive.
+fn logged(command: &mut Command) -> (Running, File) {
+    let log = tempfile::tempfile().unwrap();
+    let child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log.try_clone().unwrap()).spawn().unwrap();
+    (Running(child), log)
+}
+
+fn tail(log: &File) -> String {
+    use std::os::unix::fs::FileExt;
+    let size = log.metadata().unwrap().len();
+    let offset = size.saturating_sub(8192);
+    let mut bytes = vec![0; (size - offset) as usize];
+    log.read_exact_at(&mut bytes, offset).unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+// The shipped Bash probe clears the reply on curl failure. It also sleeps on an early 200,
+// so seeing a sleep alone would not prove it took the retry branch.
+fn saw_retry(trace: &str) -> bool {
+    let mut no_reply = false;
+    for line in trace.split_inclusive('\n') {
+        if let Some(code) = line.strip_prefix("+ code=") {
+            no_reply = matches!(code, "\n" | "''\n");
+        } else if no_reply && line == "+ sleep 1\n" {
+            return true;
+        }
+    }
+    false
+}
+
+// An xtrace line showing the call to fail is not the diagnostic itself.
+fn probe_message(trace: &str) -> &str {
+    trace.lines().rev().find(|line| line.starts_with("sparkplug-wait-ready: ")).unwrap_or("no probe diagnostic")
+}
+
+#[test]
+fn the_probe_must_retry_after_a_failed_lookup() {
+    assert!(!saw_retry("+ sleep 1\n+ code=\n"));
+    assert!(!saw_retry("+ code=200\n+ sleep 1\n"));
+    assert!(!saw_retry("+ code=\n+ code=200\n+ sleep 1\n"));
+    assert!(saw_retry("+ code=''\n+ sleep 1\n"));
+    assert!(!saw_retry("+ code=\n+ sleep 1"));
+    assert!(saw_retry("+ code=\n+ (( waited >= limit ))\n+ sleep 1\n"));
+    assert_eq!(probe_message("+ echo 'sparkplug-wait-ready: exited'\n"), "no probe diagnostic");
+}
+
+#[test]
+fn an_exit_before_fifo_handoff_keeps_its_status_and_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = artifact_pipe(&dir);
+    let (mut child, log) = logged(Command::new("cat").arg(dir.path().join("absent")));
+    // Make the exit observable before the first poll, even at a zero deadline.
+    assert!(child.wait(Duration::from_secs(10)).is_some_and(|code| code != 0));
+    let status = child.0.try_wait().unwrap().unwrap();
+    let error = try_write_end(&pipe, &mut child.0, Duration::ZERO).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
+    assert!(error.to_string().contains(&status.to_string()), "{error}");
+    assert!(tail(&log).contains("absent"));
+}
+
+#[test]
+fn a_live_nonreader_times_out_and_is_stopped() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = artifact_pipe(&dir);
+    let (input, mut held) = UnixStream::pair().unwrap();
+    let mut child = Running(Command::new("cat").stdin(OwnedFd::from(input)).stdout(Stdio::null()).spawn().unwrap());
+    let missing = try_write_end(&dir.path().join("missing"), &mut child.0, Duration::ZERO).unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    let error = try_write_end(&pipe, &mut child.0, Duration::ZERO).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(child.0.try_wait().unwrap().is_none());
+    drop(child);
+    held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(held.read(&mut [0]).unwrap(), 0, "the reader still holds its input");
+}
+
+#[test]
+fn a_fifo_reader_waits_for_the_writer_to_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = artifact_pipe(&dir);
+    let (mut child, log) = logged(Command::new("cat").arg(&pipe));
+    let writer = try_write_end(&pipe, &mut child.0, common::HANGS).unwrap();
+    assert!(child.0.try_wait().unwrap().is_none());
+    drop(writer);
+    assert_eq!(child.wait(Duration::from_secs(10)), Some(0), "{}", tail(&log));
+}
+
+/// A server still reading its artifact when the probe first looks. Only this test can give it EOF.
+#[test]
+fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = artifact_pipe(&dir);
+    let mut env = shipped_environment();
     env.insert("SPARKPLUG_MODEL".into(), s(&pipe).into());
-    env.insert("SPARKPLUG_PORT".into(), free_port().to_string());
-    let mut server = unit_command(&env).stderr(Stdio::null()).spawn().unwrap();
-    let artifact = write_end(&pipe, &mut server);
-    let mut probe = Command::new(WAIT_READY);
-    probe.arg("60").envs(&env).env("MAINPID", server.id().to_string()).stdin(Stdio::null()).stderr(Stdio::piped());
-    let mut probe = probe.spawn().unwrap();
-    // It has looked at least once, and found a server at work.
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(probe.try_wait().unwrap().is_none(), "the server is still reading its artifact");
+    let port = free_port();
+    env.insert("SPARKPLUG_PORT".into(), port.to_string());
+    let (mut server, server_log) = logged(&mut unit_command(&env));
+    let artifact = try_write_end(&pipe, &mut server.0, common::HANGS).unwrap_or_else(|e| panic!("serve on port {port}: {e}\n{}", tail(&server_log)));
+    let pid = server.0.id();
+    let mut command = Command::new(WAIT_READY);
+    // Observe the actual probe and curl, with no inherited shell startup file or trace options.
+    command.env_clear().env("PATH", std::env::var_os("PATH").unwrap()).envs(&env);
+    command.arg("60").env("MAINPID", pid.to_string()).env("SHELLOPTS", "xtrace");
+    let (mut probe, probe_log) = logged(&mut command);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let trace = tail(&probe_log);
+        if let Some(status) = server.0.try_wait().unwrap() {
+            panic!("serve exited before FIFO release: {status}\n{}", tail(&server_log));
+        }
+        if let Some(status) = probe.0.try_wait().unwrap() {
+            panic!("probe exited before FIFO release: {status}\n{}", probe_message(&tail(&probe_log)));
+        }
+        assert!(Instant::now() < deadline, "no failed readiness lookup followed by a retry, pid {pid}, port {port}");
+        if saw_retry(&trace) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     drop(artifact);
-    assert_eq!(server.wait().unwrap().code(), Some(3), "an empty artifact");
+    assert_eq!(server.wait(common::HANGS), Some(3), "an empty artifact\n{}", tail(&server_log));
     let t = Instant::now();
-    let o = probe.wait_with_output().unwrap();
-    assert_eq!(code(&o), 1, "{}", stderr(&o));
-    assert!(stderr(&o).contains("exited before it was ready"), "{}", stderr(&o));
-    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    let exit = probe.wait(Duration::from_secs(30));
+    let took = t.elapsed();
+    let said = tail(&probe_log);
+    assert!(tail(&server_log).contains("shorter than a .splug header"), "{}", tail(&server_log));
+    assert_eq!(exit, Some(1), "{}", probe_message(&said));
+    assert_eq!(probe_message(&said), format!("sparkplug-wait-ready: the server (pid {pid}) exited before it was ready"));
+    assert!(took < Duration::from_secs(30), "{took:?}");
 }
 
 /// The unit's time limits leave room for what they bound: the end of a server before SIGKILL, also of one whose

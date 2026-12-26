@@ -375,13 +375,27 @@ impl Drop for Running {
 /// Opens a pipe that `reader` reads, to write to it. To open it just so would wait for a reader, also for one that has
 /// ended before it came to that.
 pub fn write_end(pipe: &Path, reader: &mut Child) -> File {
-    let deadline = Instant::now() + HANGS;
+    try_write_end(pipe, reader, HANGS).unwrap()
+}
+
+/// ENXIO only says there was no reader at the instant of the nonblocking open.
+pub fn try_write_end(pipe: &Path, reader: &mut Child, timeout: Duration) -> std::io::Result<File> {
+    let start = Instant::now();
     loop {
         match File::options().write(true).custom_flags(libc::O_NONBLOCK).open(pipe) {
-            Ok(end) => return end,
-            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENXIO), "{e}"),
+            Ok(end) => return Ok(end),
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+            Err(e) => return Err(e),
         }
-        assert!(reader.try_wait().unwrap().is_none() && Instant::now() < deadline, "nobody reads the pipe");
+        let status = reader.try_wait()?;
+        let elapsed = start.elapsed();
+        if let Some(status) = status {
+            return Err(std::io::Error::other(format!("reader {} exited before FIFO handoff after {elapsed:?}: {status}", reader.id())));
+        }
+        if elapsed >= timeout {
+            let why = format!("FIFO handoff deadline after {elapsed:?} (ENXIO, no exit observed for reader {})", reader.id());
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, why));
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 }
