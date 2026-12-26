@@ -13,9 +13,9 @@
  * a pattern, and a pattern behind the launch's size must be intact at the end of every block.
  *
  * It stops the process, with a message, on: a warp instruction not all 32 lanes take part in, lanes at
- * different instructions, a barrier only some threads reach, shared addresses out of bounds or not
- * aligned as the instruction asks, an __ldg of anything but the call's weights. It does not model time, L2 or
- * the memory order of the device. */
+ * different instructions, threads missing a block barrier or reaching different ones, shared addresses out
+ * of bounds or not aligned as the instruction asks, an __ldg of anything but the call's weights. It does not
+ * model time, L2 or the memory order of the device. */
 #ifndef SPARKPLUG_CUDA_EMU_H
 #define SPARKPLUG_CUDA_EMU_H
 
@@ -41,6 +41,7 @@ static inline float __uint_as_float(uint32_t v) { return emu::bits<float>(v); }
 static inline uint32_t __float_as_uint(float f) { return emu::bits<uint32_t>(f); }
 static inline float __fmul_rn(float a, float b) { return emu::mul_rn(a, b); }
 static inline float __fadd_rn(float a, float b) { return emu::add_rn(a, b); }
+static inline float __fdiv_rn(float a, float b) { return emu::div_rn(a, b); }
 static inline float __fmaf_rn(float a, float b, float c) { return emu::fma_rn(a, b, c); }
 #define fmaf __fmaf_rn /* the same instruction to nvcc, and whatever the C library has here */
 static inline int __float2int_rn(float x) { return emu::int_rn(x); }
@@ -110,6 +111,7 @@ struct Fiber {
   State state = DONE;
   uint3 tid;
   WarpFn fn = nullptr;
+  const void* barrier = nullptr;
   Lane lane;
   std::vector<Copy> copies;
   uint32_t group = 0; /* cp.async groups committed so far */
@@ -135,6 +137,11 @@ extern thread_local Block B;
 void shared_region(void* base, size_t capacity);
 void run_grid(dim3 grid, dim3 dims, size_t smem, std::function<void()> body);
 void yield(State s);
+
+inline void block_sync(const void* site) {
+  B.cur->barrier = site;
+  yield(BLOCK);
+}
 
 /* p … p + n lies in the launch's shared memory, at a multiple of `align`. */
 inline void check_shared(const void* p, size_t n, size_t align, const char* what) {
@@ -208,12 +215,13 @@ inline void ldmatrix_warp(Lane* const l[32]) {
     uint64_t p;
     memcpy(&p, l[i]->in, 8);
     row[i] = (const uint8_t*)(uintptr_t)p;
-    check_shared(row[i], 16, 16, "ldmatrix: a row is outside shared memory or not aligned");
   }
   for (uint32_t i = 0; i < 32; i++)
     for (uint32_t r = 0; r < 4; r++) memcpy(&l[i]->out[r], row[8 * r + i / 4] + 4 * (i % 4), 4);
 }
 inline void ldmatrix_x4(uint32_t r[4], const void* p) {
+  /* Check before yielding, while the current fiber is the lane supplying this row. */
+  check_shared(p, 16, 16, "ldmatrix: a row is outside shared memory or not aligned");
   const uint64_t a = (uint64_t)(uintptr_t)p;
   uint32_t in[2];
   memcpy(in, &a, 8);
@@ -264,7 +272,12 @@ SpkRt* runtime(int sms);
 #define blockIdx (emu::B.idx)
 #define gridDim (emu::B.grid)
 #define blockDim (emu::B.dims)
-#define __syncthreads() emu::yield(emu::BLOCK)
+/* Each expansion has its own address, shared by every fiber at that site. */
+#define __syncthreads()            \
+  ([] {                          \
+    static const char site = 0;   \
+    emu::block_sync(&site);       \
+  }())
 #define __syncwarp() ((void)emu::warp_op(emu::sync_warp, nullptr, 0))
 #define __shfl_xor_sync(mask, v, o) emu::shuffle<0>((mask), (v), (uint32_t)(o))
 #define __shfl_up_sync(mask, v, o) emu::shuffle<1>((mask), (v), (uint32_t)(o))
