@@ -467,6 +467,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- SPEED-Bench saved answers keep token count provenance; estimated or legacy unknown counts cannot establish exact equality
+  or count-only divergence.
 - A start that finds two different checksum failures on successive device copies now reports a device fault (exit 9),
   allowing the bounded systemd restart policy. Identical failures still return invalid artifact (exit 3). Neither
   failure permits serving damaged weights.

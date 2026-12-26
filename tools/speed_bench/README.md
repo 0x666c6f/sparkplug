@@ -263,23 +263,26 @@ changes its meaning changes the name.
 ## The same answers at every draft length
 
 Speculative decoding must not change the answers. `--save-outputs` writes one line per request with
-`category`, `question_id`, `turn`, `ok`, `finish_reason`, `completion_tokens`, `content` and `reasoning`, and
+`category`, `question_id`, `turn`, `ok`, `finish_reason`, `completion_tokens`, `tokens_estimated`, `content` and `reasoning`, and
 
 ```sh
 python3 tools/speed_bench/compare_outputs.py reference.jsonl other.jsonl [more.jsonl …] [--json-out FILE]
 ```
 
 holds every other file against the first: an answer is identical if its text, its reasoning text, its finish
-reason and its number of tokens are. A turn after one that differs had another history and is counted as
-`after_divergence`, not as a difference of its own. It prints the counts and the first differences and exits 0
+reason and its reported number of tokens are. If either count is estimated (or its provenance is absent
+from an older file), count equality is unknown: otherwise equal answers are counted under `unknown_counts`
+and do not qualify for an exact-success exit. An unverified count alone does not establish a divergence.
+A turn after one that differs had another history and is counted as `after_divergence`, not as a difference of its own. It prints the counts and the first differences and exits 0
 only if every file agrees with the first on every answer. Use `--temperature 0`; with sampling, answers are only
 comparable between servers that draw the same numbers for the same `--seed`.
 
 Both files must contain records with nonempty string IDs and categories, a nonnegative integer turn and
 a boolean `ok`. A successful record needs string `content` and `reasoning`, a finish reason of `stop` or
-`length` and a nonnegative integer `completion_tokens`. Failed records can have null results and never
-count as agreements. Differences and failed requests give exit status 1. Empty files, malformed records and
-duplicate keys give exit status 2. Compare the selected prompt inventory separately if both files could
+`length` and a nonnegative integer `completion_tokens`. If present, `tokens_estimated` must be a boolean; only an explicit
+false means the count was reported. Comparison JSON uses schema `sparkplug.speed_bench_compare/2`. Failed records
+can have null results and never count as agreements. Differences, unverified counts and failed requests give exit status 1.
+Empty files, malformed records and duplicate keys give exit status 2. Compare the selected prompt inventory separately if both files could
 have been cut short at the same point.
 
 ## Files

@@ -481,7 +481,8 @@ class Outputs(Case):
         with open(path) as f:
             lines = [json.loads(line) for line in f]
         self.assertEqual([(r["question_id"], r["turn"]) for r in lines], [("q02", 0), ("q05", 0), ("q05", 1), ("q05", 2), ("q08", 0)])
-        self.assertEqual(sorted(lines[0]), ["category", "completion_tokens", "content", "finish_reason", "ok", "question_id", "reasoning", "turn"])
+        self.assertEqual(sorted(lines[0]), ["category", "completion_tokens", "content", "finish_reason", "ok", "question_id", "reasoning", "tokens_estimated", "turn"])
+        self.assertFalse(lines[0]["tokens_estimated"])
         first = [{"role": "user", "content": "Prompt 2 of writing: say something about item 2."}]
         self.assertEqual(lines[0]["content"], "".join(answer_tokens(first, 0, None)))
 
@@ -496,8 +497,9 @@ class Outputs(Case):
         with open(self.path("same.json")) as f:
             written = json.load(f)
         self.assertTrue(written["same"])
+        self.assertEqual(written["schema"], "sparkplug.speed_bench_compare/2")
         self.assertEqual(written["others"][k7], {"answers": 13, "identical": 13, "different": 0, "after_divergence": 0, "missing": 0, "extra": 0, "failed": 0,
-                                                 "first_differences": [], "same": True})
+                                                 "unknown_counts": 0, "first_differences": [], "same": True})
 
     def test_sampled_answers_of_another_seed_differ_and_are_told_apart_from_what_follows(self):
         a = self.answers({}, "seed1", "--temperature", "1", "--seed", "1")
@@ -525,13 +527,58 @@ class Outputs(Case):
         self.assertIn(f"{lines[3]['question_id']} turn 0: content", text)
         self.assertIn(f"{lines[5]['question_id']} turn 0: completion_tokens", text)
 
+    def test_unverified_counts_do_not_create_or_conceal_text_divergence(self):
+        def row(turn, text, count, estimated):
+            return dict(question_id="q", category="c", turn=turn, ok=True, content=text, reasoning="",
+                        finish_reason="length", completion_tokens=count, tokens_estimated=estimated)
+
+        first = [row(0, "same", 6, True), row(1, "original", 6, False)]
+        other = [row(0, "same", 3, True), row(1, "changed", 6, False)]
+        a, b = self.write_rows(first, "a.jsonl"), self.write_rows(other, "b.jsonl")
+        result = compare_outputs.compare(compare_outputs.load(a), compare_outputs.load(b))
+        self.assertEqual(result["first_differences"], [{"question_id": "q", "turn": 1, "fields": ["content"]}])
+        self.assertEqual(result["unknown_counts"], 1)
+        self.assertEqual(result["after_divergence"], 0)
+        self.assertFalse(result["same"])
+        legacy = {k: v for k, v in first[0].items() if k != "tokens_estimated"}
+        for x, y in [(first[0], first[0]), (first[0], dict(first[0], tokens_estimated=False)),
+                     (legacy, first[0]), (legacy, legacy), (legacy, dict(first[0], tokens_estimated=False))]:
+            a, b = self.write_rows([x], "a.jsonl"), self.write_rows([y], "b.jsonl")
+            result = compare_outputs.compare(compare_outputs.load(a), compare_outputs.load(b))
+            self.assertEqual((result["unknown_counts"], result["different"], result["same"]), (1, 0, False))
+            self.assertEqual(self.compare(a, b)[0], 1)
+        a, b = self.write_rows([first[0]], "a.jsonl"), self.write_rows([dict(other[0], reasoning="changed")], "b.jsonl")
+        result = compare_outputs.compare(compare_outputs.load(a), compare_outputs.load(b))
+        self.assertEqual(result["first_differences"], [{"question_id": "q", "turn": 0, "fields": ["reasoning"]}])
+        self.assertEqual(result["unknown_counts"], 0)
+        a = self.write_rows([row(0, "", 0, False)], "a.jsonl")
+        self.assertEqual(self.compare(a, a)[0], 0)
+        b = self.write_rows([row(0, "", 1, False)], "b.jsonl")
+        self.assertEqual(compare_outputs.compare(compare_outputs.load(a), compare_outputs.load(b))["different"], 1)
+
+    def test_saved_count_provenance_survives_stream_grouping_and_whole_replies(self):
+        self.write_rows([dict(fixture_rows.rows()[0], turns=["LONG", "Follow-up"])])
+        args = ("--max-tokens", "6", "--continue-after-truncation")
+        a = self.answers({"k": 0, "usage": False}, "k0", *args)
+        b = self.answers({"k": 2, "usage": False}, "k2", *args)
+        whole = self.answers({"k": 2, "usage": False}, "whole", *args, "--no-stream")
+        ref, other, nonstream = map(compare_outputs.load, (a, b, whole))
+        first = ("q00", 0)
+        self.assertEqual([x[first]["completion_tokens"] for x in (ref, other, nonstream)], [6, 3, 0])
+        self.assertTrue(all(x[first]["tokens_estimated"] for x in (ref, other, nonstream)))
+        self.assertEqual(ref[first]["content"], other[first]["content"])
+        self.assertEqual(ref[first]["content"], nonstream[first]["content"])
+        result = compare_outputs.compare(ref, other)
+        self.assertEqual((result["unknown_counts"], result["different"], result["same"]), (2, 0, False))
+        self.assertIn("UNVERIFIED", self.compare(a, b)[1])
+
     def test_only_complete_records_can_agree(self):
         key = {"question_id": "q", "turn": 0}
-        good = dict(key, category="c", ok=True, content="", reasoning="", finish_reason="stop", completion_tokens=0)
+        good = dict(key, category="c", ok=True, content="", reasoning="", finish_reason="stop", completion_tokens=0, tokens_estimated=False)
         changes = [{"question_id": []}, {"category": ""}, {"turn": -1}, {"turn": False}, {"ok": 1}, {"content": None},
-                   {"reasoning": []}, {"finish_reason": "abort"}, {"completion_tokens": True}, {"completion_tokens": -1}]
+                   {"reasoning": []}, {"finish_reason": "abort"}, {"completion_tokens": True}, {"completion_tokens": -1}, {"tokens_estimated": 0}, {"tokens_estimated": None}]
         for rows in [[], [key], [good, good]] + [[dict(good, **change)] for change in changes] + [
-                [{k: v for k, v in good.items() if k != missing}] for missing in good]:
+                [{k: v for k, v in good.items() if k != missing}] for missing in good if missing != "tokens_estimated"]:
             file = self.write_rows(rows)
             code, text = self.compare(file, file)
             self.assertEqual(code, 2, rows)
