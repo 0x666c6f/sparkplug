@@ -843,10 +843,7 @@ fn gsm8k_control_ambiguity_is_a_usage_error_before_connecting() {
     let one = baseline(&controls, &ds, &[true]);
     std::fs::write(controls.join("other.json"), r#"{"tool":"prod-bench","kind":"needle"}"#).unwrap();
     let out = dir.path().join("results");
-    let commands = [
-        ["gsm8k", "--dataset", path(&ds), "--out", path(&out)],
-        ["suite", "--gsm8k-dataset", path(&ds), "--out-dir", path(&out)],
-    ];
+    let commands = [["gsm8k", "--dataset", path(&ds), "--out", path(&out)], ["suite", "--gsm8k-dataset", path(&ds), "--out-dir", path(&out)]];
     // The URL is rejected during connect's own validation, before any possible network request.
     let with = |args: &[&str], control: &Path| {
         let mut args = args.to_vec();
