@@ -35,6 +35,10 @@ pub struct BenchArgs {
     /// Print deltas against a saved report, which --report may then replace.
     #[arg(long, value_name = "FILE.json")]
     pub compare: Option<PathBuf>,
+    /// Record token digests for the public built-in exactness suite. Supply the payload BLAKE3
+    /// of an artifact verified separately with `convert --verify`.
+    #[arg(long, value_name = "VERIFIED_PAYLOAD_BLAKE3")]
+    pub exactness_digests: Option<String>,
     /// The benchmark prompt inline (default: a fixed bench text).
     #[arg(long, conflicts_with = "prompt_file")]
     pub prompt: Option<String>,
