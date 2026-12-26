@@ -3,7 +3,7 @@
 //! first token, and the gap between consecutive events as the client sees them.
 use std::array;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
@@ -306,6 +306,17 @@ pub struct Pass {
     /// Step graphs captured during the pass, the time their captures took (µs) and the programs
     /// that ran as the replay of a graph (in-process only).
     pub graphs: Option<(u64, u64, u64)>,
+    pub decode_evidence: Option<DecodeEvidence>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeEvidence {
+    pub ids: Vec<TokenId>,
+    pub window_unix_ns: [Option<u64>; 2],
+}
+
+fn unix_ns() -> Option<u64> {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos().try_into().ok()
 }
 
 impl Pass {
@@ -344,6 +355,12 @@ pub fn sampling(temperature: f32, seed: u64) -> SamplingParams {
 
 /// One request through the in-process engine. `ignore_eos`: every pass emits exactly `max_tokens`.
 pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperature: f32, seed: u64) -> Result<Pass> {
+    generate_local_with_evidence(m, prompt, max_tokens, temperature, seed, false)
+}
+
+pub fn generate_local_with_evidence(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperature: f32, seed: u64, record: bool) -> Result<Pass> {
+    let mut ids_observed = record.then(|| Vec::with_capacity(max_tokens.min(256) as usize));
+    let mut first_ns = None;
     let req = GenerateRequest { ignore_eos: true, sampling: sampling(temperature, seed), ..GenerateRequest::greedy(prompt.to_vec(), max_tokens) };
     let before = m.engine.stats();
     let host_before = before.host_sampler_steps;
@@ -355,7 +372,15 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
             Event::Started { cached_tokens, .. } => cached = cached_tokens,
             Event::Tokens { ids, .. } => {
                 gaps.event();
-                ttft.get_or_insert_with(|| t0.elapsed());
+                ttft.get_or_insert_with(|| {
+                    if record {
+                        first_ns = unix_ns();
+                    }
+                    t0.elapsed()
+                });
+                if let Some(recorded) = &mut ids_observed {
+                    recorded.extend_from_slice(&ids);
+                }
                 n += ids.len() as u64;
             }
             Event::Finished { reason, timings, .. } => break (reason, timings),
@@ -363,12 +388,14 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
         }
     };
     let total_s = t0.elapsed().as_secs_f64();
+    let decode_evidence = ids_observed.map(|ids| DecodeEvidence { ids, window_unix_ns: [first_ns, unix_ns()] });
     let after = m.engine.stats();
     Ok(Pass {
         prompt_tokens: prompt.len() as u64,
         cached_tokens: cached as u64,
         completion_tokens: n,
         ttft_s: ttft.map_or(total_s, |d| d.as_secs_f64()),
+        decode_evidence,
         ttft_unseen: false,
         total_s,
         gap: gaps.summary(),

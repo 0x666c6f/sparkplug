@@ -1,5 +1,13 @@
 # Working on Sparkplug
 
+## Agent work
+
+Follow **Contract → Reconcile → Bounded Loop → Independent Verify → Evidence** in
+[the agent harness](harness/README.md). Freeze acceptance before work. Reconcile
+the clean branch and exact SHA before a check or explicit checkpoint. Stop on
+exhaustion, changed verification inputs or unresolved execution. A fixture result
+never approves a real task.
+
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for the build, exactness policy and device gates. Keep changes
 focused. At fixed settings an optimization must preserve the output distribution and greedy tokens.
 

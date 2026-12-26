@@ -39,6 +39,9 @@ pub struct BenchArgs {
     /// of an artifact verified separately with `convert --verify`.
     #[arg(long, value_name = "VERIFIED_PAYLOAD_BLAKE3")]
     pub exactness_digests: Option<String>,
+    /// Record the actual local decode token IDs and timing windows in the JSON report.
+    #[arg(long, requires = "report", conflicts_with = "url")]
+    pub record_decode_evidence: bool,
     /// The benchmark prompt inline (default: a fixed bench text).
     #[arg(long, conflicts_with = "prompt_file")]
     pub prompt: Option<String>,

@@ -35,9 +35,9 @@ SILENT = {
     "nothing at all": "",
 }
 
-# Every suite in tests/ and tools/, also one that is still to be added to git.
+# Every suite in tests/, tools/ and harness/, including files not yet added to Git.
 SUITES = subprocess.run(
-    ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)tests/**/test_*.py", ":(glob)tools/**/test_*.py"],
+    ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)tests/**/test_*.py", ":(glob)tools/**/test_*.py", ":(glob)harness/**/test_*.py"],
     stdout=subprocess.PIPE, text=True, check=True,
 ).stdout.split("\0")[:-1]
 # Those that `tools` leaves out, or their directory, and the stage that has them.
@@ -98,6 +98,10 @@ class Stages(unittest.TestCase):
             done = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             return done.returncode, done.stdout
 
+    def test_tools_refuses_a_missing_mandatory_harness_suite(self):
+        status, out = self.ci("--no-model-files", "tools", files={"harness/test_harness.py": None})
+        self.assertNotEqual(status, 0, out)
+
     def test_good_tests_pass_and_every_suite_is_in_a_stage(self):
         stages = ("test", "kernels", "sdk", "tools", "hygiene")
         status, out = self.ci("--no-model-files", *stages, files={HYGIENE: SKIPS})
@@ -112,6 +116,7 @@ class Stages(unittest.TestCase):
             stage, _, report = part.partition("\n")
             ran[stage] = re.findall(r"^-- (\S+): Ran 1 test in ", report, re.M)
         self.assertEqual(sorted(ran["tools"]), sorted(IN_TOOLS))
+        self.assertEqual(ran["tools"].count("harness/test_harness.py"), 1)
         for what, stage in NOT_IN_TOOLS.items():
             with self.subTest(what):
                 self.assertTrue([suite for suite in SUITES if suite.startswith(what)], "there is no such suite any more")

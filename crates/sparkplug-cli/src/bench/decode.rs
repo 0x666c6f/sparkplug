@@ -19,6 +19,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use serde_json::{json, Map, Value};
+use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::Quantiles;
 use sparkplug_core::tokenizer::Tokenizer;
 
@@ -81,6 +82,7 @@ struct Measured {
     info: TargetInfo,
     passes: Vec<Pass>,
     prompt_tokens: u64,
+    timed_input_ids: Option<Vec<TokenId>>,
     /// The K that ran, when the target says.
     k: Option<K>,
     /// The steps it took and their drafts, when the target counts them.
@@ -98,7 +100,7 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32, room: &m
     let prompt = crate::chat::render(&m.tokenizer, None, text, None);
     let mut passes = vec![];
     for i in 0..=a.warm_passes {
-        let p = target::generate_local(&m, &prompt, a.max_tokens, temperature, seed_of(&a.seeds, i))
+        let p = target::generate_local_with_evidence(&m, &prompt, a.max_tokens, temperature, seed_of(&a.seeds, i), a.record_decode_evidence)
             .map_err(|f| Fail::new(f.code, format!("bench pass {i}: {}", f.message)))?;
         passes.push(p);
     }
@@ -146,7 +148,18 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32, room: &m
         }
     }
     let drafts = Drafts::of(m.engine.telemetry());
-    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(k), drafts, modes, extra, notes, lost })
+    Ok(Measured {
+        info: target::local_info(&m, artifact),
+        passes,
+        prompt_tokens: prompt.len() as u64,
+        timed_input_ids: a.record_decode_evidence.then_some(prompt),
+        k: Some(k),
+        drafts,
+        modes,
+        extra,
+        notes,
+        lost,
+    })
 }
 
 fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
@@ -189,7 +202,7 @@ fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resu
         }
     }
     let prompt_tokens = passes.first().map_or(0, |p| p.prompt_tokens);
-    Ok(Measured { info: r.info.clone(), passes, prompt_tokens, k, drafts, modes, extra, notes, lost: None })
+    Ok(Measured { info: r.info.clone(), passes, prompt_tokens, timed_input_ids: None, k, drafts, modes, extra, notes, lost: None })
 }
 
 /// G-D0 out of its two halves: a rate of the decode suite and the bandwidths of the kernels suite.
@@ -408,7 +421,7 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: 
             p.cached_tokens.to_string(),
             p.completion_tokens.to_string(),
         ]);
-        passes.push(json!({
+        let mut row = json!({
             "pass": i, "kind": kind, "mode": pass_mode, "runtime_profile": m.info.runtime_profile, "k": m.k.map(K::json), "seed": seed, "cache": p.cache,
             "finish": p.finish,
             "prompt_tokens": p.prompt_tokens, "cached_tokens": p.cached_tokens, "completion_tokens": p.completion_tokens, "tokens_counted": p.counted,
@@ -416,7 +429,12 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: 
             "mean_a": p.mean_a, "itl_us": p.itl.as_ref().map(target::quantiles_json), "event_gap_us": target::quantiles_json(&p.gap),
             "prefill_s": p.prefill_s, "queue_wait_s": p.queue_wait_s, "host_sampled_steps": p.host_steps,
             "step_graphs_captured": p.graphs.map(|g| g.0), "graph_capture_us": p.graphs.map(|g| g.1), "graph_programs": p.graphs.map(|g| g.2),
-        }));
+        });
+        if let Some(evidence) = &p.decode_evidence {
+            row["timed_ids"] = json!(evidence.ids);
+            row["decode_window_unix_ns"] = json!(evidence.window_unix_ns);
+        }
+        passes.push(row);
     }
     s.tables.push(t);
     s.notes = m.notes.clone();
@@ -455,6 +473,9 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: 
     b.insert("max_tokens".into(), json!(a.max_tokens));
     b.insert("warm_passes".into(), json!(a.warm_passes));
     b.insert("passes".into(), json!(passes));
+    if let Some(input) = &m.timed_input_ids {
+        b.insert("timed_input_ids".into(), json!(input));
+    }
     b.insert("warm_mean".into(), json!({"ttft_ms": warm_ttft_ms, "tok_s_incl_ttft": warm_incl, "decode_tok_s": warm_decode}));
     b.insert("lossless_k0".into(), json!(mode == "lossless_k0"));
     if let Some(d) = m.drafts {
@@ -523,7 +544,18 @@ mod tests {
         let modes = vec![if k == Some(0) { "lossless_k0" } else { "speculative" }.to_string()];
         let pass = Pass { completion_tokens: 256, ttft_s: 0.1, total_s: 2.0, counted: true, graphs: Some((0, 0, 0)), ..Pass::default() };
         let (k, info) = (k.map(K::Fixed), TargetInfo::of_the_gates());
-        Measured { info, passes: vec![pass; 6], prompt_tokens: 100, k, drafts: None, modes, extra: Map::new(), notes: vec![], lost: None }
+        Measured {
+            info,
+            passes: vec![pass; 6],
+            prompt_tokens: 100,
+            timed_input_ids: None,
+            k,
+            drafts: None,
+            modes,
+            extra: Map::new(),
+            notes: vec![],
+            lost: None,
+        }
     }
 
     /// `decode` and `incl` tok/s on the prompt with this fingerprint.

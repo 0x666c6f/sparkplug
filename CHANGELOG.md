@@ -305,6 +305,9 @@ All notable changes to this project are documented in this file. The format is b
 - Opt-in `bench --exactness-digests` records rendered input and greedy output token digests for the public
   built-in G-X1 prompts. `--compare` can surface changes across matched builds.
 - `prod-bench matrix-coverage` reports gaps in the planned matrix's references offline, before a server is needed.
+- `bench MODEL --suite decode --k 2 --record-decode-evidence --report FILE` records input and generated token IDs
+  and per-pass decode windows for a local greedy run. The [agent harness](harness/README.md) uses these
+  records to check token parity and match memory samples to warm passes against a frozen baseline.
 
 ### Changed
 
