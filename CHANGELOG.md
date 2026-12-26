@@ -287,6 +287,8 @@ All notable changes to this project are documented in this file. The format is b
 - `serve --max-context 1048576 --kv-pool 2097152` opens the native window on artifacts that declare it.
   The default stays at 131,072 tokens with private slots. `prod-bench long --context 1048576` checks recall
   and decode there, and reports cold latency only when the server confirms zero cached tokens.
+- `--vision-cache-next-use`, off by default, protects cached picture rows a prompt needs before its next use of
+  a repeated picture, as well as rows other active cache readers still need. Benchmark reports record the option.
 
 ### Changed
 

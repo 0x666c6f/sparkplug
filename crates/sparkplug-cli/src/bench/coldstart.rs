@@ -98,6 +98,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         (e.expert_ring, "--expert-ring"),
         (e.on_demand_kv, "--on-demand-kv"),
         (e.vision.vision, "--vision"),
+        (e.vision.vision_cache_next_use, "--vision-cache-next-use"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.packed_scales, "--packed-scales"),
         (e.no_w2_columns, "--no-w2-columns"),
@@ -523,7 +524,7 @@ mod tests {
                      --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
                      --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --mtp-reuse-selection --step-batch 2 \
                      --mtp-full-batch 3 --expert-ring --on-demand-kv --prefill-fp8 gdp.wqkv_gate,mlp.w2 --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
-                     --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000 --vision-cache-budget 3MiB --no-w2-columns \
+                     --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000 --vision-cache-budget 3MiB --vision-cache-next-use --no-w2-columns \
                      --vision-max-new-pictures 7 --vision-request-budget 5MiB";
         let given: Vec<&str> = given.split_whitespace().collect();
         let cli = Cli::command();

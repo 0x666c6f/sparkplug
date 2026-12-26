@@ -114,8 +114,8 @@ impl Desk {
         (behind..active.len()).chain(0..behind).find_map(|i| Some((i, waits(&active[i])?)))
     }
 
-    /// Lets go of the pictures of `a` whose rows the slot has: nobody needs their pixels any more. Returns how many
-    /// different ones of the others the encoder would have to read. To be called once, when the prefix is restored.
+    /// Drops pictures in the restored prefix and counts distinct digests among the remaining pictures whose rows
+    /// this request cannot use from the cache. Called once at admission, before subsequent encoding or evictions.
     pub fn restored(&self, a: &mut Active) -> u32 {
         let first = self.wanted(a).unwrap_or(a.q.req.pictures.len());
         a.q.req.pictures.drain(..first);
@@ -123,13 +123,16 @@ impl Desk {
         new.map(|p| p.image.digest()).collect::<HashSet<_>>().len() as u32
     }
 
-    /// The pictures that prompts have yet to read and may find among the rows that are kept, but for picture `n` of
-    /// request `id`. None if that one is among them itself: then it is worth as much as they are.
-    fn awaited(&self, active: &[Active], (id, n): Wanted, digest: &PictureDigest) -> HashSet<PictureDigest> {
+    /// Which rows to protect when storing picture `n`. By default a repeated picture can displace any other.
+    /// With `next_use` protect the pictures this request needs sooner, and all those other readers still need.
+    fn awaited(&self, active: &[Active], (id, n): Wanted, digest: &PictureDigest, next_use: bool) -> HashSet<PictureDigest> {
         let reading = active.iter().filter(|a| a.phase == Phase::Prefill && looks_up(a));
-        let others = reading.flat_map(|a| a.q.req.pictures.iter().enumerate().filter(move |(m, p)| (a.q.id, *m) != (id, n) && a.read < self.end(p)));
+        let others = reading.flat_map(|a| {
+            let unread = a.q.req.pictures.iter().enumerate().filter(move |(m, p)| (a.q.id, *m) != (id, n) && a.read < self.end(p));
+            unread.take_while(move |(_, p)| !next_use || a.q.id != id || p.image.digest() != digest)
+        });
         let awaited: HashSet<_> = others.map(|(_, p)| *p.image.digest()).collect();
-        if awaited.contains(digest) {
+        if !next_use && awaited.contains(digest) {
             return HashSet::new();
         }
         awaited
@@ -275,7 +278,7 @@ impl Runner {
         };
         let narrow = Arc::new(narrow);
         if q.req.cache == CachePolicy::UseAndStore {
-            let awaited = desk.awaited(active, (q.id, n), image.digest());
+            let awaited = desk.awaited(active, (q.id, n), image.digest(), self.cfg.picture_cache_next_use);
             desk.kept.put(image, narrow.clone(), |other| awaited.contains(other));
             sh.stat(|s| s.picture_cache_bytes = desk.kept.held());
         }

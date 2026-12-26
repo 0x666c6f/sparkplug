@@ -178,7 +178,8 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--vision` | off | take pictures in the messages of a request (§6.16): opens the image encoder of the artifact beside the model. An artifact without one is refused with exit code 3; `sparkplug convert` writes one that has it with `--vision` or `--vision-from` (§5). The memory plan counts the encoder as `vision`: 3.1 GiB of weights, 0.2 GiB of scratch memory for pictures of the default size, and what `--vision-cache-budget` and `--vision-request-budget` may take. Without the flag nothing of the encoder is loaded, and a request with a picture is refused |
 | `--vision-max-pixels N` | `1073296` | with `--vision`: the most pixels of a picture that the encoder is given, 1,036 x 1,036 unless said otherwise, which are 1,369 image tokens. A larger picture is scaled down, its proportions kept. `2371600`, 1,540 x 1,540, is all the encoder can take. The scratch memory and the time of the largest picture grow with it |
 | `--vision-cache-budget SIZE` | `256MiB` | with `--vision`: host memory for what the encoder has made of recent pictures, so that another question about one of them does not encode it again (§6.16). A picture takes 6,144 bytes for each of its image tokens, 8.0 MiB at the default size: the default holds 31 of these, or 14 of the largest that the encoder can take. The least recently used goes first. The memory plan counts all of it in `vision`; it is taken as pictures come. `0` keeps nothing |
-| `--vision-max-new-pictures N` | `100` | with `--vision`: the most different pictures that the encoder reads for one request. A picture of an earlier turn does not count while the prefix cache has it or its rows are kept, so a conversation may have any number that `--max-context` has room for (§6.16). The default is more than the 93 pictures of the default size that fit into 131,072 tokens |
+| `--vision-cache-next-use` | off | with `--vision`, protect the cached rows needed before the next use of the picture just encoded and those other active cache readers still need (§6.16). Also set by `SPARKPLUG_VISION_CACHE_NEXT_USE` |
+| `--vision-max-new-pictures N` | `100` | with `--vision`: maximum distinct pictures missing from the row cache at engine admission, after prefix restore. The HTTP server also uses this limit for unseen image files. Later evictions and repeated encodings can increase the encoder's work (§6.16) |
 | `--vision-request-budget SIZE` | `512MiB` | with `--vision`: host memory for the pictures of all requests together that wait or are being read (§6.16). The memory plan counts all of it in `vision`, and with it the pixels of the one picture that the encoder is given; it is taken as pictures come |
 | `--openai-effort-aliases` | off | translate extra OpenAI effort values for NemoChonk (§6.1) |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
@@ -297,7 +298,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--json` | off | print one JSON object: `text`, `token_ids`, `finish_reason`, `usage`, `timings` (`ttft_s`, `total_s`, `mode`, `mean_a`, `runtime_profile`, `cache`, `itl_us`), and `reasoning` and `tool_calls`, which are always `null` and empty: `text` has all that was generated |
 | `--stats` | off | print the runtime profile, the mode tag, TTFT, decode tok/s, `mean_a`, ITL p50/p99, prompt, cached and generated tokens and the finish reason to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-max-new-pictures`, `--vision-request-budget` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-request-budget` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -354,7 +355,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it: those with a speed or a time in them are judged in recipe `w25-int4-mxfp8` only, G-X1 and G-S1 in the default `mxfp4` too, [SPEC.md](SPEC.md) §10); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-max-new-pictures`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -1712,7 +1713,7 @@ A PNG file with an alpha channel is laid on white. The orientation that a camera
 | | at most | otherwise |
 |---|---|---|
 | pictures in a request | as many as the context has room for: 93 of the default size in 131,072 tokens | 400 `context_length_exceeded` |
-| of them new ones, which the encoder has to read | `--vision-max-new-pictures`, 100 | 400 `invalid_value` |
+| distinct image files the server has yet to see, or distinct pictures missing after engine prefix restore | `--vision-max-new-pictures`, 100 | 400 `invalid_value` |
 | the files of a request together | half of `--vision-request-budget`, 256 MiB | 400 `invalid_value` |
 | bytes of a file | 10 MiB, and the request within `--max-body-bytes` | 400 `invalid_value`, 413 |
 | pixels of a file | 16,777,216 (4,096 x 4,096); the file says its size before its pixels | 400 `invalid_value` |
@@ -1733,11 +1734,18 @@ next to nothing:
   enough for those of all requests. Of every other picture it holds the file. So a request within the limits always
   finds room on a server that has no other.
 
-If the state of a conversation is gone, after a restart or because others needed the room, its pictures are looked for
-among the rows that are kept, and the encoder reads the others: all of them count as new then. If there are more than
-`--vision-max-new-pictures`, the request is refused before the encoder has read one. A stream has begun by that time and
-ends with the error. Rows that a prompt still needs are not given up for those of a picture that it has read, so of a
-conversation with more pictures than the budget holds the encoder reads the ones that are missing, and not all of them.
+Before decoding any image files, the HTTP server checks the number of distinct files absent from its file cache
+against `--vision-max-new-pictures`. After prefix restore, the engine counts each distinct remaining picture whose rows
+the request cannot use from the row cache. With `x_cache: "bypass"`, every distinct remaining picture counts. If this
+count exceeds `--vision-max-new-pictures`, the request is refused before the encoder reads a picture for it. A stream
+that has begun ends with the error. The engine counts once at admission. A cached picture evicted later may need
+encoding, and the encoder can read the same picture again if its rows could not be kept.
+
+By default, an unread repeat of the picture being cached lets that picture displace any cached row. With
+`--vision-cache-next-use`, a prompt that reads A, B, C, A protects B and C while storing the first A. If A repeats
+immediately, that prompt has no intervening pictures to protect. Unread pictures from other active cache readers stay
+protected with this option. If the remaining entries cannot free enough space, the request gets the new rows without
+caching them.
 
 **Size and tokens.** The picture is scaled as the published preprocessing does it: down until no side is longer than
 1,540 pixels, and to whole tokens of 28 by 28 pixels. If it is still larger than `--vision-max-pixels`, it is scaled down
@@ -1762,8 +1770,8 @@ for each image token, up to `--vision-cache-budget`. It is known by a digest of 
 and the weights of the encoder, so the name of the file, its format and the request it came with do not matter. A
 prompt that needs a picture that was kept has it copied instead of encoded, with the same tokens and
 log-probabilities, and does not wait for the encoder if that is at another picture. If several requests bring the same
-new picture at once, it is encoded once. A request with `x_cache: "bypass"` has its pictures encoded and leaves
-nothing behind, and one with `"use_only"` takes what is there and leaves nothing.
+new picture at once, they can share the encoding when the rows are kept. A request with `x_cache: "bypass"` has its
+pictures encoded and leaves nothing behind, and one with `"use_only"` takes what is there and leaves nothing.
 
 ---
 
