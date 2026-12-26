@@ -1505,7 +1505,13 @@ impl HostStatePool {
         let now = self.now();
         loop {
             let Some(kv) = &self.pages else { return Ok(true) };
-            if kv.lacking(pages, source, &kv.going(source, &[])) == 0 {
+            // With no source prefix, the first check cannot reclaim a page. Count only unreserved
+            // free pages, without building and scanning a zero-filled vector for the whole pool.
+            let fits = match source {
+                None => pages <= kv.pages.available_pages(),
+                Some(_) => kv.lacking(pages, source, &kv.going(source, &[])) == 0,
+            };
+            if fits {
                 return Ok(true);
             }
             let idle = |&i: &SlotId| !self.slots[i as usize].leased && !self.slots[i as usize].history.is_empty() && source.is_none_or(|s| s.slot != i);
