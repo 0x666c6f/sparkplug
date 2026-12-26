@@ -6,7 +6,8 @@
 
 Speculative decoding must not change what a model says: at temperature 0 every draft length has to give
 the same text. An answer is the same if its text, its reasoning text, its finish reason and its number of
-tokens are; answers are matched by question_id and turn. A turn after one that differs had another history,
+tokens are; unverified counts cannot establish exact equality or a count-only difference. Answers are matched
+by question_id and turn. A turn after one that differs had another history,
 so it is counted apart (`after_divergence`), not as a difference of its own.
 
 Exit status: 0 if every file agrees with the first on every answer of the first; 1 if not; 2 if a file
@@ -18,6 +19,7 @@ import sys
 
 FINISH_REASONS = ("stop", "length")
 FIELDS = ("content", "reasoning", "finish_reason", "completion_tokens")
+SCHEMA = "sparkplug.speed_bench_compare/2"
 
 
 def load(path):
@@ -36,6 +38,8 @@ def load(path):
                     raise ValueError("invalid turn")
                 if type(row["ok"]) is not bool:
                     raise ValueError("invalid ok")
+                if "tokens_estimated" in row and type(row["tokens_estimated"]) is not bool:
+                    raise ValueError("invalid tokens_estimated")
                 if row["ok"]:
                     if not isinstance(row["content"], str) or not isinstance(row["reasoning"], str):
                         raise ValueError("invalid content or reasoning")
@@ -58,10 +62,11 @@ def compare(reference, other):
     """Counts and the keys that differ between two loaded files.
 
     {"answers": answers of the reference, "identical", "different", "after_divergence", "missing", "extra",
-     "failed": answers that are not `ok` on either side, "first_differences": [{question_id, turn, fields}]}
+     "failed": answers that are not `ok` on either side, "unknown_counts": otherwise equal answers without two reported counts,
+     "first_differences": [{question_id, turn, fields}]}
     """
     out = {"answers": len(reference), "identical": 0, "different": 0, "after_divergence": 0, "missing": 0, "extra": 0, "failed": 0,
-           "first_differences": []}
+           "unknown_counts": 0, "first_differences": []}
     diverged = set()
     for key in sorted(reference, key=lambda k: (k[0], k[1])):
         qid, turn = key
@@ -74,9 +79,11 @@ def compare(reference, other):
             out["failed"] += 1
             diverged.add(qid)
             continue
-        fields = [f for f in FIELDS if a[f] != b[f]]
+        # Old output files omitted this flag; the integer alone cannot say whether it was reported.
+        comparable_count = a.get("tokens_estimated") is False and b.get("tokens_estimated") is False
+        fields = [f for f in FIELDS if (f != "completion_tokens" or comparable_count) and a[f] != b[f]]
         if not fields:
-            out["identical"] += 1
+            out["identical" if comparable_count else "unknown_counts"] += 1
         elif qid in diverged:
             out["after_divergence"] += 1
         else:
@@ -102,15 +109,17 @@ def main(argv=None):
         print(f"compare_outputs: {exc}", file=sys.stderr)
         return 2
     for path, r in results.items():
-        verdict = "identical" if r["same"] else "DIFFERENT"
+        different = any(r[k] for k in ("different", "after_divergence", "missing", "extra", "failed"))
+        verdict = "identical" if r["same"] else "DIFFERENT" if different else "UNVERIFIED"
         print(f"{path}: {verdict}: {r['identical']} of {r['answers']} answers identical, {r['different']} different, "
-              f"{r['after_divergence']} after a divergence, {r['missing']} missing, {r['extra']} extra, {r['failed']} failed")
+              f"{r['after_divergence']} after a divergence, {r['missing']} missing, {r['extra']} extra, {r['failed']} failed, "
+              f"{r['unknown_counts']} unknown token counts")
         for d in r["first_differences"]:
             print(f"  {d['question_id']} turn {d['turn']}: {', '.join(d['fields'])}")
     if args.json_out:
         try:
             with open(args.json_out, "w", encoding="utf-8") as f:
-                json.dump({"reference": args.reference, "others": results, "same": all(r["same"] for r in results.values())}, f, indent=1)
+                json.dump({"schema": SCHEMA, "reference": args.reference, "others": results, "same": all(r["same"] for r in results.values())}, f, indent=1)
                 f.write("\n")
         except OSError as exc:
             print(f"compare_outputs: {exc}", file=sys.stderr)

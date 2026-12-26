@@ -496,7 +496,7 @@ def main(argv=None):
                 for r in all_records:
                     f.write(json.dumps({"category": r["category"], "question_id": r["question_id"], "turn": r["turn"], "ok": r["ok"],
                                         "finish_reason": r["finish_reason"], "completion_tokens": r["completion_tokens"],
-                                        "content": r["content"], "reasoning": r["reasoning"]}, ensure_ascii=False) + "\n")
+                                        "tokens_estimated": r["tokens_estimated"], "content": r["content"], "reasoning": r["reasoning"]}, ensure_ascii=False) + "\n")
         if args.json_out:
             with open(args.json_out, "w", encoding="utf-8") as f:
                 json.dump(out, f, indent=1)
