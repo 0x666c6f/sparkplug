@@ -110,7 +110,7 @@ are read, and these are "not judged", with the reason:
 |---|---|
 | `k` | the server drafted nothing on its own, or drafted although it was asked not to |
 | `streams` | fewer than half as many requests ran at once as were sent, or the arm of one had company |
-| `cache` | less than 90 % of the prompt tokens came from the cache, or some did although it was to be passed by |
+| `cache` | the served arm has incomplete cache usage or less than 90 % of its prompt tokens came from the cache, or the cold arm lacks proof of bypass |
 | `constraint` | the server refuses `response_format`, or takes it and does not hold the reply to it. Two requests find that out first: "Say hello" with a schema that wants a number, and a call for blue where only red and green are allowed |
 | any | too few questions, or fewer right answers to begin with than the loss that would show |
 
@@ -118,6 +118,12 @@ A gate that has nothing to look at is not judged either: `same-text@…` if no q
 `conforms@constraint` if no held reply came whole, and `requests` if nothing was asked.
 
 With `--gate` one of these gives exit code 4.
+
+Cache usage is checked on every successful suite reply, including resumed replies. Each must report a positive prompt
+token count and a cached token count between zero and that count. The served arm must meet the coverage and 90 %
+requirements before the cold arm is asked. Every successful cold reply must report zero cached tokens to establish
+bypass. The report shows observed cache hits, missing counts and invalid counts; positive cached counts on incomplete
+or invalid pairs are marked as unverified, not as proof. Usage does not change how an answer is scored.
 
 A loss is a loss, even on an axis where the arms were not clean. It is reported as one.
 

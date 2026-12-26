@@ -642,6 +642,10 @@ class PairingTest(unittest.TestCase):
                 self.assertLessEqual(kit.chance_to_see(0.0, items, churn, alpha), alpha / 2)
 
     def test_an_arm_has_to_be_what_its_name_says(self):
+        def with_cache(facts: dict) -> dict:
+            given = {**FACTS, **facts}
+            return {**given, "cache_evidence": paired.cache_evidence([given])}
+
         for axis, facts, said in (
             ("k", {}, None),
             ("k", {"drafted": 0}, "the engine drafted nothing on its own"),
@@ -653,7 +657,7 @@ class PairingTest(unittest.TestCase):
             ("cache", {"cached_tokens": 640}, "only 64 % of the prompts came from the cache"),
             ("constraint", {}, None),
         ):
-            self.assertEqual(paired.lacking(axis, {**FACTS, **facts}), said)
+            self.assertEqual(paired.lacking(axis, with_cache(facts)), said)
         for axis, facts, said in (
             ("k", {"drafted": 0}, None), ("k", {}, "the server drafted 500 tokens although it was asked for none"),
             ("streams", {"mean_batch": 1.0}, None),
@@ -666,7 +670,7 @@ class PairingTest(unittest.TestCase):
             ("cache", {"cached_tokens": 0}, None),
             ("cache", {}, "990 tokens came from the cache although it was to be passed by"),
         ):
-            self.assertEqual(paired.spoiled(axis, {**FACTS, **facts}), said)
+            self.assertEqual(paired.spoiled(axis, with_cache(facts)), said)
 
     def test_a_question_drawn_at_the_servers_own_temperature_has_a_seed(self):
         settings = model_settings.named("nemochonk-nano")

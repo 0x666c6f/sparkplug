@@ -846,6 +846,8 @@ All notable changes to this project are documented in this file. The format is b
   A matched stop token counts once; accepted-draft counters no longer include matches after it. Answers are unchanged.
 - With `serve --kv-grow-ready-only` (off by default), a paused stream cannot take more shared KV pages until it
   has room for another step. This can let another answer finish when the pool is tight.
+- Paired cache evaluation requires complete prompt and cache counts on successful suite replies, including resumed
+  ones. The cold comparison calls for explicit zero cached tokens to establish bypass.
 
 ## [0.1.0] - 2026-12-22
 
