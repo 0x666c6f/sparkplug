@@ -1,6 +1,8 @@
 //! Chats in the formats of Muse-Glimmer and Qwen4, from an artifact to the engine and back: the tokens of
 //! a request, the message that an answer's tokens are, and what the released models' own code makes of both
 //! (`tests/data/chat/generate.py`).
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,8 +19,8 @@ use sparkplug_format::convert::safetensors::{self, Checkpoint};
 use sparkplug_format::convert::{convert, ConvertOptions};
 use sparkplug_format::{MemStore, Tekken};
 
-use super::dense::same_bits;
-use super::slots::{apart, Seen, Slots};
+use crate::common::dense::same_bits;
+use crate::common::slots::{apart, Seen, Slots};
 
 /// The directory of a released model's files in the Hugging Face cache, if it has them. (No weights.)
 pub fn release(format: ChatFormat) -> Option<PathBuf> {

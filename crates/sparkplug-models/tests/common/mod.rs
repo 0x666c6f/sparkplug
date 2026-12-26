@@ -2,9 +2,7 @@
 //! backend and the host state pool, with the backend and pool shared so a test can observe them.
 #![allow(dead_code)]
 pub mod bits;
-pub mod chat;
 pub mod dense;
-pub mod dflash;
 pub mod muse;
 pub mod qwen4;
 pub mod slots;

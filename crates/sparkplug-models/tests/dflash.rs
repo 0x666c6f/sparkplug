@@ -2,14 +2,16 @@
 //! (`common/dflash.rs`) against the code it was released with, the program against the reference, bit for
 //! bit, and an engine that says the same with drafts and without.
 mod common;
+#[path = "common/dflash.rs"]
+mod dflash;
 
 use std::sync::{Arc, OnceLock};
 
 use common::dense::*;
-use common::dflash::{kv_rows, Context, Dflash};
 use common::fixed;
 use common::muse::{Cache, Muse};
 use common::slots::{apart, Done, Moment, Options, Slots};
+use dflash::{kv_rows, Context, Dflash};
 use serde_json::Value;
 use sparkplug_core::arch::{BoundArch, Drafter, HeadMode, ModelArch, PrefillRows, StepPart, StepShape};
 use sparkplug_core::backend::{MemClass, SpkStepCtl};

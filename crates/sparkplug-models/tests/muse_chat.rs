@@ -1,10 +1,12 @@
 //! Chats with Muse-Glimmer-1.5-30B: its tokenizer and its chat format as an artifact has them, against the
 //! release's own template and parser, and whole conversations through the engine.
+#[path = "common/chat.rs"]
+mod chat;
 mod common;
 
 use std::sync::{Arc, OnceLock};
 
-use common::chat::*;
+use chat::*;
 use common::muse::{Cache, Muse};
 use common::slots::{Options, Slots};
 use sparkplug_core::backend_v3::Elem;

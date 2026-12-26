@@ -2,14 +2,16 @@
 //! (docs/MUSE_W7.md §6). A slot with a ring and one without compute the same bits, however much longer than
 //! the ring a text gets, and a text goes on from a copy of the ring as if it had been read.
 mod common;
+#[path = "common/dflash.rs"]
+mod dflash;
 
 use std::sync::{Arc, OnceLock};
 
 use common::dense::*;
-use common::dflash::{kv_rows, Dflash};
 use common::fixed;
 use common::muse::Muse;
 use common::slots::{Done, Moment, Options, Slots};
+use dflash::{kv_rows, Dflash};
 use sparkplug_core::arch::*;
 use sparkplug_core::backend::{Backend, MemClass, SpkStepCtl};
 use sparkplug_core::backend_v3::Elem;

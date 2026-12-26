@@ -1,8 +1,10 @@
-//! Meta's DFlash-2 drafter as a scalar program, beside [`super::muse`]: what the drafter's launches have to
+//! Meta's DFlash-2 drafter as a scalar program, beside [`crate::common::muse`]: what the drafter's launches have to
 //! compute, bit for bit.
 //!
 //! One position at a time, with lists for a cache and lists for the rows of a block. The arithmetic is that
 //! of the model it drafts for: with rows in BF16 the program's, without rounding the reference code's own.
+#![allow(dead_code)]
+
 use std::path::Path;
 
 use serde_json::Value;
@@ -11,7 +13,7 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, f32_to_bf16_bytes, 
 use sparkplug_core::weights::{MetaKind, TensorRole as R, WeightStore};
 use sparkplug_format::convert::safetensors::Checkpoint;
 
-use super::muse::{Cache, Matrix, Muse};
+use crate::common::muse::{Cache, Matrix, Muse};
 
 pub struct Dflash {
     q_heads: usize,
