@@ -163,10 +163,27 @@ impl Entry<'_> {
 }
 
 impl Drawing<'_> {
+    /// Only score a whole, unpadded window of a prompt with no continuation. The request's
+    /// length alone cannot tell us which IDs the constraint allows.
+    fn dictated(&self, vocab: usize, ctl: &SpkStepCtl) -> Option<&[TokenId]> {
+        if self.req.logprobs.is_none() || self.req.dictated != self.req.max_new_tokens || !self.sampler.can_skip_draws() {
+            return None;
+        }
+        let left = self.constraint.as_ref()?.dictated_tokens();
+        let rows = 1 + ctl.k_drafts as usize;
+        if ctl.rows as usize != rows || self.emitted.len() + left.len() != self.req.dictated as usize {
+            return None;
+        }
+        left.get(..rows).filter(|ids| ids.iter().all(|&id| (id as usize) < vocab))
+    }
+
     /// Asks the request's constraint, if it has one, what may come at each row of the window that `ctl` was the
     /// control block of: of the whole window at once, since a row is reached only along its drafts.
     /// [`Logits::path`] needs to know where a token is refused, and asks by itself if nobody has.
     fn ask(&mut self, vocab: usize, ctl: &SpkStepCtl) -> Asked {
+        if self.dictated(vocab, ctl).is_some() {
+            return Asked::default();
+        }
         let Some(c) = self.constraint else { return Asked::default() };
         let t = Instant::now();
         let rows = 1 + ctl.k_drafts as usize;
@@ -217,7 +234,7 @@ impl Logits {
     /// The tokens of a window, whose rows are the ones from row `first` on and whose control block was
     /// `ctl` when its program began. Row by row, each token as if those before it had been emitted, and no
     /// further than the step emits any: what a row behind a wrong draft or a stop token holds is nobody's.
-    /// `known`: what K14 drew for the first rows, in place of the host.
+    /// `known`: what K14 drew for the first rows, or the only IDs a dictated prompt allows.
     ///
     /// A token the request's constraint does not allow is drawn again among those it does
     /// (`constraint`).
@@ -262,7 +279,8 @@ impl Logits {
     /// What the host finds for `e`. That depends on nobody else's entry, nor on who draws it: `rows` is only the
     /// memory it is done in.
     pub fn draw(&self, rows: &mut RowSampler, e: &mut Entry<'_>) -> Drawn {
-        let path = self.path(rows, e.first, &[], &mut e.drawing, e.ctl);
+        let known: SmallVec<[TokenId; 8]> = e.drawing.dictated(self.vocab, e.ctl).unwrap_or_default().into();
+        let path = self.path(rows, e.first, &known, &mut e.drawing, e.ctl);
         let about = |top| path.tokens.iter().enumerate().map(|(r, &token)| self.logprobs(e.first + r, token, top)).collect();
         let logprobs = e.drawing.req.logprobs.map(about);
         Drawn { path, logprobs }

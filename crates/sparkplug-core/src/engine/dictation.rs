@@ -34,6 +34,10 @@ impl Dictation {
 }
 
 impl Constraint for Dictation {
+    fn dictated_tokens(&self) -> &[TokenId] {
+        self.left()
+    }
+
     fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]) {
         let words = masks.len() / (drafts.len() + 1);
         for (place, mask) in masks.chunks_exact_mut(words).enumerate() {

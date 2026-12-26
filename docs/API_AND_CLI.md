@@ -1442,6 +1442,9 @@ Set `x_output_penalties_only: true` to count only the continuation for presence 
 Repetition still applies to both prompt and continuation. This option is off by default and can change the answer.
 A prompt with a token inside that ends a text is refused.
 
+With `max_tokens: 0`, the host can use the supplied token IDs directly in a full window. It computes the
+same model log-probabilities and alternatives. Those windows add no masks or redraws to the constraint counters.
+
 With `--kv-pool` other requests can have the pages that the rest of such a prompt needs. Its list then ends early
 with `finish_reason: "length"`: `logprobs.tokens` has fewer entries than the prompt has tokens, and `best_of` can
 choose that answer. With `x_require_prompt_scores: true` the whole request fails instead, with 429 `memory_full`
