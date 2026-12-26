@@ -1538,13 +1538,13 @@ the key comes as `x-api-key: KEY` or as `Authorization: Bearer KEY`, on these tw
 The server reads comma-separated names and repeated headers. It ignores other beta names. The count is part of
 `output_tokens` and includes the thinking delimiters the model generated. It appears only on the whole answer or
 the final `message_delta` of a stream, including when the count is zero.
-The optional headers below select per-turn effort.
+The optional headers below select per-turn effort or enable Pi tool changes.
 
 | Field | Notes |
 |---|---|
 | `model` | required, a served name (§6.6); Claude Code has to be told one, see below |
 | `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
-| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks, and so it cannot stand between a `tool_use` and its `tool_result` there |
+| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text or, with the option below, tool changes) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks, and so it cannot stand between a `tool_use` and its `tool_result` there |
 | `system` | a string, or `text` blocks |
 | blocks of the user | `text`; `image` with `serve --vision` (§6.16): `"source": {"type": "base64", "media_type": …, "data": …}`; `tool_result` (`tool_use_id`, `content` as a string or `text` and `tool_reference` blocks, with `serve --vision` also `image`; `is_error`), which come before the texts of their message and answer calls of the message before, all of them (Mistral's format only). An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
@@ -1588,6 +1588,40 @@ it stays as the cache has it. One tool at least is without `defer_loading`, and 
 a 400 otherwise, as at Anthropic. That is for a client with a search of its own, such as Claude Code: Anthropic's
 `tool_search_tool_…` runs on its servers, and is refused like the others. In other chat formats than Mistral's all tools are
 at the top of the prompt, and those that a reference names are there twice.
+
+**Changing tools during a conversation.** On NemoChonk-Nano, send a single `x-sparkplug-tool-changes: true`
+header on both generation and counting requests. By default the server refuses these blocks. The option changes
+the prompt and can change the answer. Keep the initial `tools` list and replay each change where it happened
+in `messages`. Start with at least one real active tool. A list containing only Pi's placeholder or only deferred
+tools cannot start the conversation. For example, after a read, add this message to make a client function available.
+
+```json
+{"role": "system", "content": [
+  {"type": "tool_addition", "tool": {"type": "tool_definition",
+   "definition": {"name": "edit", "input_schema": {"type": "object"}}}}
+]}
+```
+
+Later, withdraw it by name.
+
+```json
+{"role": "system", "content": [
+  {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "edit"}}
+]}
+```
+
+The server renders these blocks in order with any `text` in the same `<system-reminder>`. Earlier definitions
+stay in place, so the prefix through the read can still match. Each call ID must be unique and have exactly one result.
+Results can arrive in a different order within a batch. Finish every pending result before a change.
+Add only client functions by value without `defer_loading: true`. A name must be free, and only an active tool
+can be removed. Use null or omit the wrapper's `name` on an addition and `definition` on a removal.
+Pi's deferred `__pi_deferred_placeholder__` is never available. The changes cannot be combined
+with `tool_choice` of type `none`, which would hide the initial declarations.
+
+Forced calls and constrained tool names use the active set. A forced call to a removed tool fails.
+With unconstrained `auto` the model can still write any name (§6.5). Report an unavailable call with `is_error: true`
+and a plain result. A successful result must belong to a tool that was active when called. Only a successful result
+from such a call may load a deferred tool via `tool_reference`. Counting applies the same history rules.
 
 **The answer.**
 

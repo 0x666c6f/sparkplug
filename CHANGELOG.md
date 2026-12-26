@@ -298,6 +298,8 @@ All notable changes to this project are documented in this file. The format is b
   cache group. It is off by default and intended for trusted traffic ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.5).
 - `--vision-repetition-penalty`, off by default, counts marked prompt image tokens for an active repetition penalty.
   Benchmark reports record it separately from `--vision-cache-next-use`.
+- Optional `x-sparkplug-tool-changes: true` on Messages and token counting for NemoChonk-Nano. Pi can add or
+  remove client tools without rewriting the start of the prompt. This can change the answer and is off by default.
 
 ### Changed
 

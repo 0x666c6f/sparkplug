@@ -12,7 +12,7 @@
 //! - [`Messages`]: the answer as content blocks, in one piece or as named events.
 //!
 //! The server keeps nothing between requests and runs no tools: a tool is one of the client's.
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use sparkplug_core::engine::GenerateRequest;
-use sparkplug_core::{CacheKey, CachePolicy, CacheRetention};
+use sparkplug_core::{CacheKey, CachePolicy, CacheRetention, ChatDialect};
 
 use crate::chat::{answer, json_response, max_tool_calls, read, unless_left, Asked, Choice, Item, Reading, Received, Run, Shape, UsageOut};
 use crate::errors::ApiError;
@@ -34,7 +34,7 @@ use crate::prompt::{Conversation, Prompt};
 use crate::response_format::{hold, is_held};
 use crate::schema::{article, conversation, unanswered, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::{self, object, string, Value};
-use crate::template::{is_media, Grammar};
+use crate::template::{is_media, Grammar, ToolChoice};
 use crate::{guard, AppState};
 
 /// What the endpoint has besides the fields of all of them.
@@ -396,14 +396,29 @@ struct Said {
     calls: Vec<Value>,
 }
 
+/// Pi includes this deferred tool even before the first change. It never names a callable function.
+const PLACEHOLDER: &str = "__pi_deferred_placeholder__";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Definition {
+    Header,
+    Deferred,
+    Result,
+    Addition,
+}
+
+/// The definition stays where the client introduced it, even after the name leaves the active set.
+#[derive(Clone, Copy)]
+struct ToolState {
+    definition: Definition,
+    removed: bool,
+}
+
 /// A tool of the request, as a chat has it.
 struct Declared {
     name: String,
     tool: Value,
-    /// `defer_loading`: the model is not shown it before the conversation refers to it.
-    deferred: bool,
-    /// The conversation does (`tool_reference`).
-    loaded: bool,
+    state: ToolState,
 }
 
 impl Declared {
@@ -418,12 +433,27 @@ impl Declared {
     }
 }
 
+struct ReplayedCall {
+    /// The declaration index at call time. A later addition with the same name has a different index.
+    revision: Option<usize>,
+    returned: bool,
+}
+
+#[derive(Default)]
+struct ToolChanges {
+    /// Current declarations, including unloaded deferred tools. The Pi placeholder is never entered.
+    by_name: HashMap<String, usize>,
+    calls: HashMap<String, ReplayedCall>,
+    pending: usize,
+}
+
 /// The messages of a chat that `system` and `messages` are, and what their blocks say about the cache.
 #[derive(Default)]
 struct History {
     done: Vec<Value>,
     cache: CacheControlHints,
     tools: Vec<Declared>,
+    changes: Option<ToolChanges>,
     /// The model is served with its image encoder.
     pictures: bool,
     /// The `id` of each `tool_use`, and which of the messages it is in.
@@ -479,7 +509,7 @@ impl History {
     /// The blocks of a result with the definition of a tool in the place of each `tool_reference` to it. That is how a
     /// client with a tool that searches for tools gives the model those it has found, and why the top of the prompt,
     /// with all that the cache has of it, stays as it was.
-    fn looked_up(&mut self, at: &str, mut blocks: Vec<Value>) -> Result<Vec<Value>, ApiError> {
+    fn looked_up(&mut self, at: &str, mut blocks: Vec<Value>, loaded: &mut Vec<usize>) -> Result<Vec<Value>, ApiError> {
         let count = blocks.len();
         for (j, block) in blocks.iter_mut().enumerate() {
             if block.get("type").and_then(Value::as_str) != Some("tool_reference") {
@@ -490,8 +520,15 @@ impl History {
             let name = part.text("tool_name")?;
             // In the words of Anthropic's error, which a client may know.
             let missing = || ApiError::invalid_value("messages", format!("`{}`: Tool reference '{name}' not found in available tools", part.at));
-            let tool = self.tools.iter_mut().find(|tool| tool.name == name).ok_or_else(missing)?;
-            tool.loaded = true;
+            let index = match &self.changes {
+                Some(changes) => changes.by_name.get(&name).copied(),
+                None => self.tools.iter().position(|tool| tool.name == name),
+            }
+            .ok_or_else(missing)?;
+            let tool = &self.tools[index];
+            if tool.state.definition == Definition::Deferred {
+                loaded.push(index);
+            }
             *block = text_part(tool.definition() + if j + 1 < count { "\n" } else { "" });
         }
         Ok(blocks)
@@ -499,16 +536,52 @@ impl History {
 
     /// What a tool gave back: one text, or texts and pictures in their order. A result that is an error says so: a chat
     /// has no other place for that.
-    fn result(&mut self, part: &mut Part) -> Result<Value, ApiError> {
+    fn result(&mut self, part: &mut Part, id: &str) -> Result<Value, ApiError> {
         let failed = part.boolean("is_error")?.unwrap_or(false);
+        if let Some(changes) = &self.changes {
+            let call = changes.calls.get(id).ok_or_else(|| part.wrong("tool_use_id", "does not match a pending tool call"))?;
+            if call.returned {
+                return Err(part.wrong("tool_use_id", "duplicates a result already returned"));
+            }
+            let last = self.done.last().and_then(|message| message.get("role")?.as_str());
+            if !matches!(last, Some("assistant" | "tool")) {
+                return Err(part.wrong("tool_use_id", "must follow the assistant call and its other results"));
+            }
+            if !failed && call.revision.is_none() {
+                return Err(part.wrong("tool_use_id", "cannot report success for a tool that was inactive when called"));
+            }
+            let has_reference = || {
+                part.fields
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|block| block.get("type").and_then(Value::as_str) == Some("tool_reference")))
+            };
+            if failed && has_reference() {
+                return Err(part.wrong("content", "a failed tool result cannot contain a tool_reference"));
+            }
+        }
+        let content = self.result_content(part, failed)?;
+        if let Some(changes) = &mut self.changes {
+            changes.calls.get_mut(id).expect("a validated pending call").returned = true;
+            changes.pending -= 1;
+        }
+        Ok(content)
+    }
+
+    fn result_content(&mut self, part: &mut Part, failed: bool) -> Result<Value, ApiError> {
         let mut parts = match part.fields.take("content") {
             None => vec![],
             Some(text @ Value::Str(_)) if !failed => return Ok(text),
             Some(Value::Str(text)) => vec![text_part(text)],
             Some(Value::Array(blocks)) => {
                 let at = format!("{}.content", part.at);
-                let blocks = self.looked_up(&at, blocks)?;
-                self.parts(&at, blocks, self.pictures, "the result of a tool is text")?
+                let mut loaded = vec![];
+                let blocks = self.looked_up(&at, blocks, &mut loaded)?;
+                let parts = self.parts(&at, blocks, self.pictures, "the result of a tool is text")?;
+                for index in loaded {
+                    self.tools[index].state.definition = Definition::Result;
+                }
+                parts
             }
             Some(other) => return Err(part.wrong("content", format!("must be a string or an array of text blocks, not {}", article(&other)))),
         };
@@ -548,7 +621,7 @@ impl History {
                 }
                 "tool_result" => {
                     let id = part.text("tool_use_id")?;
-                    let content = self.result(&mut part)?;
+                    let content = self.result(&mut part, &id)?;
                     self.done.push(object([("role", string("tool")), ("tool_call_id", Value::Str(id)), ("content", content)]));
                 }
                 kind => return Err(part.unserved(kind, "the user")),
@@ -560,6 +633,71 @@ impl History {
         Ok(())
     }
 
+    /// A change in a system message after the complete preceding batch of results.
+    fn change(&mut self, block: &mut Part, kind: &str) -> Result<String, ApiError> {
+        let changes = self.changes.as_mut().expect("tool changes are enabled");
+        if changes.pending != 0 {
+            return Err(block.wrong("type", "cannot change tools while calls await results"));
+        }
+        if self.tools.is_empty() {
+            return Err(block.wrong("type", "tool changes require an initial active tool"));
+        }
+        let value = block.fields.take("tool").ok_or_else(|| block.wrong("tool", "is required"))?;
+        let mut target = Part::of(format!("{}.tool", block.at), value)?;
+        match (kind, target.kind()?.as_str()) {
+            ("tool_addition", "tool_definition") if target.fields.get("name").is_none() => {
+                let definition = target.fields.take("definition").ok_or_else(|| target.wrong("definition", "is required"))?;
+                let mut new = tool(format!("{}.definition", target.at), definition, &mut self.cache)?;
+                if new.state.definition == Definition::Deferred || new.name == PLACEHOLDER {
+                    return Err(target.wrong("definition", "must be an available client tool"));
+                }
+                if changes.by_name.contains_key(&new.name) {
+                    return Err(target.wrong("definition", format!("duplicates the tool {:?}", new.name)));
+                }
+                changes.by_name.insert(new.name.clone(), self.tools.len());
+                let text = format!("Tool added: {}", new.definition());
+                new.state.definition = Definition::Addition;
+                self.tools.push(new);
+                Ok(text)
+            }
+            ("tool_removal", "tool_reference") if target.fields.get("definition").is_none() => {
+                let name = target.text("name")?;
+                let missing = || target.wrong("name", format!("does not name an active tool: {name:?}"));
+                let index = *changes.by_name.get(&name).ok_or_else(&missing)?;
+                let state = &mut self.tools[index].state;
+                if state.definition == Definition::Deferred {
+                    return Err(missing());
+                }
+                changes.by_name.remove(&name);
+                state.removed = true;
+                Ok(format!("Tool removed: {name}"))
+            }
+            _ => Err(block.wrong("tool", "must add a tool_definition by value or remove a tool_reference by name")),
+        }
+    }
+
+    fn instruction_blocks(&mut self, at: &str, blocks: Vec<Value>) -> Result<String, ApiError> {
+        let mut text = String::new();
+        let mut after_change = false;
+        for (i, value) in blocks.into_iter().enumerate() {
+            let mut block = Part::of(format!("{at}[{i}]"), value)?;
+            self.cache.note(&block)?;
+            let kind = block.kind()?;
+            let change = matches!(kind.as_str(), "tool_addition" | "tool_removal");
+            let part = match kind.as_str() {
+                "text" => block.text_block()?,
+                _ if change => self.change(&mut block, &kind)?,
+                _ => return Err(block.unserved(&kind, "a system message")),
+            };
+            if (change || after_change) && !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&part);
+            after_change = change;
+        }
+        Ok(text)
+    }
+
     /// An instruction in the middle of the conversation, a `system` message among the others: Claude Code sends its
     /// environment that way, and what changes on the way. A model with a chat format of its own is told as it is.
     /// Mistral's has no system message behind the results of tools, so there it is a text of the user's side, in the
@@ -567,6 +705,7 @@ impl History {
     fn instruction(&mut self, at: &str, content: Value, native: bool) -> Result<(), ApiError> {
         let text = match content {
             Value::Str(text) => text,
+            Value::Array(blocks) if self.changes.is_some() => self.instruction_blocks(at, blocks)?,
             Value::Array(blocks) => {
                 let texts = self.parts(at, blocks, false, "an instruction is text")?;
                 texts.iter().filter_map(|part| part.get("text")?.as_str()).collect()
@@ -625,6 +764,17 @@ impl History {
                         Some(other) => return Err(part.wrong("input", format!("must be an object, not {}", article(&other)))),
                         None => return Err(part.wrong("input", "is required")),
                     };
+                    if let Some(changes) = &mut self.changes {
+                        if id.is_empty() || id == "null" {
+                            return Err(part.wrong("id", "must be a nonempty tool call ID other than null"));
+                        }
+                        let revision = changes.by_name.get(&name).copied().filter(|&i| self.tools[i].state.definition != Definition::Deferred);
+                        match changes.calls.entry(id.clone()) {
+                            Entry::Vacant(slot) => slot.insert(ReplayedCall { revision, returned: false }),
+                            Entry::Occupied(_) => return Err(part.wrong("id", "duplicates a tool call ID")),
+                        };
+                        changes.pending += 1;
+                    }
                     let function = object([("name", Value::Str(name)), ("arguments", Value::Str(arguments))]);
                     said.calls.push(object([("id", Value::Str(id)), ("type", string("function")), ("function", function)]));
                 }
@@ -675,6 +825,10 @@ impl History {
                 Err(ApiError::unsupported_parameter("messages", message))
             }
             Some("assistant") => {
+                let previous = self.done.last().and_then(|message| message.get("role")?.as_str());
+                if self.changes.as_ref().is_some_and(|changes| changes.pending != 0) && previous != Some("assistant") {
+                    return Err(part.wrong("role", "cannot start another assistant turn while calls await results"));
+                }
                 let before = self.done.len();
                 self.assistant(&at, content, last)?;
                 let calls = self.done[before..].iter().filter_map(|said| said.get("tool_calls")?.as_array()).flatten();
@@ -693,15 +847,16 @@ impl History {
 // ---------------------------------------------------------------------------------------------
 
 /// A tool of the client, as a chat has it. One that Anthropic defines, or runs, is refused by its type.
-fn tool(i: usize, tool: Value, cache: &mut CacheControlHints) -> Result<Declared, ApiError> {
-    let mut part = Part::of(format!("tools[{i}]"), tool)?;
+fn tool(at: String, tool: Value, cache: &mut CacheControlHints) -> Result<Declared, ApiError> {
+    let mut part = Part::of(at, tool)?;
     match part.string("type")? {
         None | Some("custom") => {}
         Some(kind) => {
             let message = format!(
-                "`tools[{i}]` is of type {kind:?}: the server runs no tools itself and has none that Anthropic defines; a tool of the client has a `name` and an `input_schema`"
+                "`{}` is of type {kind:?}: the server runs no tools itself and has none that Anthropic defines; a tool of the client has a `name` and an `input_schema`",
+                part.at
             );
-            return Err(ApiError::unsupported_parameter("tools", message));
+            return Err(ApiError::unsupported_parameter(field_of(&part.at), message));
         }
     }
     cache.note(&part)?;
@@ -719,17 +874,19 @@ fn tool(i: usize, tool: Value, cache: &mut CacheControlHints) -> Result<Declared
         None => return Err(part.wrong("input_schema", "is required")),
     }
     function.extend(part.boolean("strict")?.map(|strict| ("strict".to_owned(), Value::Bool(strict))));
-    Ok(Declared { name, tool: object([("type", string("function")), ("function", Value::Object(function))]), deferred, loaded: false })
+    let definition = if deferred { Definition::Deferred } else { Definition::Header };
+    let state = ToolState { definition, removed: false };
+    Ok(Declared { name, tool: object([("type", string("function")), ("function", Value::Object(function))]), state })
 }
 
 /// `tools`, all of them. One at least is there from the beginning, as at Anthropic: the one that finds the others.
-fn tools(body: &mut Fields, cache: &mut CacheControlHints) -> Result<Option<Vec<Declared>>, ApiError> {
+fn tools(body: &mut Fields, history: &mut History) -> Result<Option<Vec<Declared>>, ApiError> {
     let list = match body.take("tools") {
         None => return Ok(None),
         Some(Value::Array(list)) => list,
         Some(other) => return Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
     };
-    let tools = list.into_iter().enumerate().map(|(i, t)| tool(i, t, cache)).collect::<Result<Vec<_>, _>>()?;
+    let tools = list.into_iter().enumerate().map(|(i, t)| tool(format!("tools[{i}]"), t, &mut history.cache)).collect::<Result<Vec<_>, _>>()?;
     let mut known = HashMap::new();
     for (i, tool) in tools.iter().enumerate() {
         if let Some(other) = known.insert(tool.name.as_str(), i) {
@@ -738,7 +895,18 @@ fn tools(body: &mut Fields, cache: &mut CacheControlHints) -> Result<Option<Vec<
             return Err(ApiError::invalid_value("tools", message));
         }
     }
-    if !tools.is_empty() && tools.iter().all(|tool| tool.deferred) {
+    if let Some(changes) = &mut history.changes {
+        if let Some(i) = known.remove(PLACEHOLDER) {
+            if tools[i].state.definition != Definition::Deferred {
+                return Err(ApiError::invalid_value("tools", "the Pi placeholder must be deferred"));
+            }
+            if known.is_empty() {
+                return Err(ApiError::invalid_value("tools", "the Pi placeholder needs an initial active tool"));
+            }
+        }
+        changes.by_name = known.into_iter().map(|(name, i)| (name.to_owned(), i)).collect();
+    }
+    if !tools.is_empty() && tools.iter().all(|tool| tool.state.definition == Definition::Deferred) {
         return Err(ApiError::invalid_value("tools", "at least one tool must have defer_loading=false: all tools cannot be deferred"));
     }
     Ok(Some(tools))
@@ -973,24 +1141,47 @@ struct Chat {
     /// Whether the answer may have several calls.
     parallel: bool,
     cache: CacheControlHints,
-    /// The tools whose definition is in the conversation and not at the top of the prompt.
-    inline: Vec<String>,
+    /// In declaration order, so a later addition can reuse a withdrawn name.
+    tools: Vec<ToolState>,
 }
 
 impl Chat {
-    /// The conversation, as the renderer takes it.
-    fn conversation(&mut self, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
+    /// Validate and render every declaration in its original place. Only active tools reach the answer grammar.
+    fn render(&mut self, s: &AppState, limits: &Limits<'_>, context: u32) -> Result<(Conversation, Prompt), ApiError> {
         let mut conversation = conversation(&mut self.fields, limits).map_err(renamed)?;
         if let Conversation::Mistral { request, .. } = &mut conversation {
-            request.tools.iter_mut().flatten().for_each(|tool| tool.deferred = self.inline.contains(&tool.name));
+            let tools = request.tools.as_deref_mut().unwrap_or_default();
+            for (tool, state) in tools.iter_mut().zip(&self.tools) {
+                tool.deferred = state.definition != Definition::Header;
+            }
+            match &request.tool_choice {
+                ToolChoice::Required if self.tools.iter().all(|state| state.removed) => {
+                    return Err(ApiError::invalid_value("tool_choice", "a call needs an active tool"));
+                }
+                ToolChoice::Named(name) if !tools.iter().zip(&self.tools).any(|(tool, state)| &tool.name == name && !state.removed) => {
+                    return Err(ApiError::invalid_value("tool_choice", format!("tool {name:?} was removed")));
+                }
+                // The template would hide the initial list but leave the additions visible.
+                ToolChoice::None if self.tools.iter().any(|state| state.removed || state.definition == Definition::Addition) => {
+                    return Err(ApiError::invalid_value("tool_choice", "cannot hide tools with mid-conversation changes"));
+                }
+                _ => {}
+            }
         }
-        Ok(conversation)
+        let prompt = s.renderer().render(s.tokenizer().as_ref(), &mut conversation, context).map_err(renamed)?;
+        if let Conversation::Mistral { request, .. } = &mut conversation {
+            if self.tools.iter().any(|state| state.removed) {
+                let tools = request.tools.take().into_iter().flatten().zip(&self.tools);
+                request.tools = Some(tools.filter_map(|(tool, state)| (!state.removed).then_some(tool)).collect());
+            }
+        }
+        Ok((conversation, prompt))
     }
 }
 
 /// Reads all of a request that decides its prompt. `budget` is its `max_tokens`, if it has to have one.
-fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>, per_turn: bool) -> Result<Chat, ApiError> {
-    let mut history = History { pictures: limits.pictures.is_some(), ..History::default() };
+fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>, per_turn: bool, changes: bool) -> Result<Chat, ApiError> {
+    let mut history = History { pictures: limits.pictures.is_some(), changes: changes.then(ToolChanges::default), ..History::default() };
     // The request's own, which is nowhere in it.
     let top = Part {
         at: String::new(),
@@ -998,7 +1189,7 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>, per_turn: b
     };
     history.cache.note(&top)?;
     // Before the conversation, which can refer to them.
-    let declared = tools(body, &mut history.cache)?;
+    let declared = tools(body, &mut history)?;
     let has_tools = declared.is_some();
     history.tools = declared.unwrap_or_default();
     if let Some(system) = body.take("system") {
@@ -1027,9 +1218,9 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>, per_turn: b
     let mut fields = vec![("messages", Value::Array(done))];
     // The other formats read a call by what is declared, all of it at the top.
     if !native {
-        tools.retain(|tool| !tool.deferred || tool.loaded);
+        tools.retain(|tool| tool.state.definition != Definition::Deferred);
     }
-    let inline = tools.iter().filter(|tool| tool.deferred && !native).map(|tool| tool.name.clone()).collect();
+    let states = tools.iter().map(|tool| tool.state).collect();
     if has_tools {
         fields.push(("tools", Value::Array(tools.into_iter().map(|tool| tool.tool).collect())));
     }
@@ -1042,7 +1233,7 @@ fn chat(body: &mut Fields, budget: Option<u32>, limits: &Limits<'_>, per_turn: b
         fields.extend(body.take("chat_template_kwargs").map(|kwargs| ("chat_template_kwargs", kwargs)));
     }
     let fields = Fields::of(fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
-    Ok(Chat { fields, parallel, cache, inline })
+    Ok(Chat { fields, parallel, cache, tools: states })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1259,7 +1450,7 @@ impl Shape for Messages {
 // From a request to its response.
 // ---------------------------------------------------------------------------------------------
 
-fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_turn: bool) -> Result<Asked<Messages>, ApiError> {
+fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_turn: bool, changes: bool) -> Result<Asked<Messages>, ApiError> {
     let limits = s.limits();
     let mut body = Fields::read_with_schema(body)?;
     served(&body)?;
@@ -1268,13 +1459,12 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_tur
     common.stop = stop_sequences(&body)?;
     let user_id = metadata(&body)?;
     let named_only = body.boolean("x_named_tool_only")?.unwrap_or(false);
-    let mut chat = chat(&mut body, Some(budget), &limits, per_turn)?;
+    let mut chat = chat(&mut body, Some(budget), &limits, per_turn, changes)?;
 
-    let mut prompt = chat.conversation(&limits)?;
+    let (prompt, mut rendered) = chat.render(s, &limits, s.engine().info().max_context)?;
     let Chat { parallel, cache, .. } = chat;
     apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut common.retention);
     let max_calls = max_tool_calls(&prompt, parallel);
-    let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls, named_only).map_err(renamed)?;
     let Prompt { tokens, pictures, start, markup } = rendered;
 
@@ -1287,30 +1477,37 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_tur
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading, whole_listing: false })
 }
 
+/// A provider must opt in explicitly. A beta header alone is not a request to change the prompt.
+fn tool_changes(s: &AppState, headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("x-sparkplug-tool-changes").iter();
+    values.next().is_some_and(|v| v == "true") && values.next().is_none() && s.config().format.is_none() && s.config().dialect == ChatDialect::MistralV15
+}
+
 async fn messages(headers: HeaderMap, received: Received) -> Response {
     let sub_agent = headers.contains_key(AGENT_ID);
     let count_thinking = beta(&headers, "thinking-token-count-2026-05-13");
     let per_turn = turn_effort(&headers);
-    answer(received, move |s, body| ask(s, body, sub_agent, count_thinking, per_turn)).await
+    let changes = tool_changes(&received.s, &headers);
+    answer(received, move |s, body| ask(s, body, sub_agent, count_thinking, per_turn, changes)).await
 }
 
 /// How many tokens the prompt of a request is: laid out and tokenised as `/v1/messages` does it, by the same code,
 /// and however long. The engine is not asked for anything.
-fn count(s: &AppState, body: &[u8], per_turn: bool) -> Result<Json, ApiError> {
+fn count(s: &AppState, body: &[u8], per_turn: bool, changes: bool) -> Result<Json, ApiError> {
     let limits = s.limits();
     let mut body = Fields::read(body)?;
     served(&body)?;
     body.model(&limits)?.ok_or_else(|| ApiError::invalid_value("model", "`model` is required"))?;
     // A request for an answer may be sent here as it is.
     body.only(&limits, &[MESSAGE_FIELDS, COMMON_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
-    let mut prompt = chat(&mut body, None, &limits, per_turn)?.conversation(&limits)?;
-    let tokens = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, u32::MAX).map_err(renamed)?.tokens;
+    let (_, Prompt { tokens, .. }) = chat(&mut body, None, &limits, per_turn, changes)?.render(s, &limits, u32::MAX)?;
     Ok(Json::object([("input_tokens", tokens.len().into())]))
 }
 
 async fn count_tokens(headers: HeaderMap, Received { s, conn, body }: Received) -> Response {
     let per_turn = turn_effort(&headers);
-    let count = move |s: &AppState, body: &[u8]| count(s, body, per_turn);
+    let changes = tool_changes(&s, &headers);
+    let count = move |s: &AppState, body: &[u8]| count(s, body, per_turn, changes);
     unless_left(conn.as_ref(), async { Ok(json_response(&read(&s, body, || Ok(()), count).await?)) }).await
 }
 
@@ -1331,7 +1528,7 @@ mod tests {
     /// The fields of the chat that a request becomes, written out.
     fn as_chat(body: &str) -> Result<String, String> {
         let served = vec!["m".to_owned()];
-        let chat = chat(&mut fields(body), Some(64_000), &limits(&served), false).map_err(|e| e.message)?;
+        let chat = chat(&mut fields(body), Some(64_000), &limits(&served), false, false).map_err(|e| e.message)?;
         Ok(pyjson::dumps(&Value::Object(
             ["messages", "tools", "tool_choice", "reasoning_effort", "response_format"]
                 .iter()
@@ -1483,7 +1680,7 @@ mod tests {
     fn cache_control_is_read_wherever_it_stands() {
         let hints = |body: &str| {
             let served = vec!["m".to_owned()];
-            chat(&mut fields(body), None, &limits(&served), false).map(|chat| chat.cache).map_err(|e| e.message)
+            chat(&mut fields(body), None, &limits(&served), false, false).map(|chat| chat.cache).map_err(|e| e.message)
         };
         let user = r#""messages": [{"role": "user", "content": "q"}]"#;
         assert_eq!(hints(&format!("{{{user}}}")), Ok(CacheControlHints::default()));
