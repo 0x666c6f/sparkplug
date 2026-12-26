@@ -132,7 +132,15 @@ void run_grid(dim3 grid, dim3 dims, size_t smem, std::function<void()> body) {
           for (uint32_t t = 0; t < threads; t++) (B.fibers[t]->state == BLOCK ? waiting : done)++;
           if (waiting == 0) break;
           if (done != 0) stop("some threads left the kernel, others wait at a barrier");
-          for (uint32_t t = 0; t < threads; t++) B.fibers[t]->state = RUN;
+          const void* site = B.fibers[0]->barrier;
+          for (uint32_t t = 0; t < threads; t++) {
+            Fiber* f = B.fibers[t].get();
+            if (f->barrier != site) {
+              B.cur = f;
+              stop("threads of a block are at different barriers");
+            }
+            f->state = RUN;
+          }
         }
         for (size_t i = 0; i < kGuard; i++)
           if (B.sm[smem + i] != 0x5A) stop("a write past the block's shared memory");
@@ -163,6 +171,7 @@ extern "C" const char* emu_last_error(const SpkRt* rt) { return rt->err; }
 
 /* The scalar instructions by the names the kernels call them by, FP32 as its bits (tests/arith.rs). */
 extern "C" {
+uint32_t emu_div(uint32_t a, uint32_t b) { return __float_as_uint(__fdiv_rn(__uint_as_float(a), __uint_as_float(b))); }
 uint32_t emu_fma(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(__fmaf_rn(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c))); }
 uint32_t emu_fmaf(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(fmaf(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c))); }
 uint32_t emu_mul_add(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uint(__fadd_rn(__fmul_rn(__uint_as_float(a), __uint_as_float(b)), __uint_as_float(c))); }

@@ -11,7 +11,16 @@ fn main() {
         // make one instruction of a product and a sum that the device rounds apart (emu/arith.h).
         .flags(["-fno-strict-aliasing", "-U_FORTIFY_SOURCE", "-fno-extern-tls-init", "-ffp-contract=off", "-Wno-unknown-pragmas", "-Wno-attributes"])
         .includes(["emu", "emu/include", "../../kernels", "../../shim", "../../include"])
-        .files(["emu/cuda_emu.cpp", "emu/p1_emu.cpp", "emu/k03_emu.cpp", "emu/k11_emu.cpp"])
+        .files([
+            "emu/cuda_emu.cpp",
+            "emu/p1_emu.cpp",
+            "emu/k03_emu.cpp",
+            "emu/k11_emu.cpp",
+            "emu/k08_emu.cpp",
+            "emu/k08_columns_emu.cpp",
+            "emu/k08_prefill_emu.cpp",
+            "emu/barrier_fixture.cpp",
+        ])
         .compile("prototypes_emu");
     for d in ["emu", "../p1_mxf4", "../k03_small_m", "../../kernels", "../../shim/rt_internal.h", "../../include"] {
         println!("cargo:rerun-if-changed={d}");
