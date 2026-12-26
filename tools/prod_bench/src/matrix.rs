@@ -19,6 +19,7 @@ use crate::decode::{self, DecodeConfig, Sweep};
 use crate::diff::{self, Diff};
 use crate::k::{self, K};
 use crate::openai::Target;
+use crate::prompts::SUITE_BLAKE3_16;
 use crate::report;
 use crate::stats;
 
@@ -27,7 +28,11 @@ pub const CONCURRENCY: [usize; 5] = [1, 2, 4, 8, 16];
 
 /// The columns, unless the command names others: every fixed K, and the engine's choice where it makes one.
 pub fn columns(t: &Target) -> Vec<K> {
-    (0..=k::MAX).map(K::Fixed).chain(t.mtp_k().filter(|k| *k == K::Auto)).collect()
+    fixed_columns().chain(t.mtp_k().filter(|k| *k == K::Auto)).collect()
+}
+
+fn fixed_columns() -> impl Iterator<Item = K> {
+    (0..=k::MAX).map(K::Fixed)
 }
 
 /// The reference this build carries.
@@ -47,11 +52,103 @@ pub fn load(path: &Path) -> Result<Value, String> {
 /// Leaves in a reference what a run of `cfg` measures: for a run that is not meant to cover the rest.
 pub fn narrow(reference: &mut Value, cfg: &DecodeConfig) {
     let keys = cfg.keys();
+    narrow_to(reference, |key| keys.iter().any(|k| key.as_str() == Some(k.as_str())));
+}
+
+fn narrow_to(reference: &mut Value, keep: impl Fn(&Value) -> bool) {
     for field in ["settings", "again"] {
         if let Some(all) = reference["results"].get_mut(field).and_then(Value::as_array_mut) {
-            all.retain(|s| keys.iter().any(|k| s["key"] == k.as_str()));
+            all.retain(|s| keep(&s["key"]));
         }
     }
+}
+
+/// Reference-side evidence for one planned key. The live comparison still needs measurements.
+fn reference_gap(reference: &Value, planned: &Value, cell: &Value, c: usize, k: K, need_solo: bool) -> Option<String> {
+    let Some(expected) = SUITE_BLAKE3_16.get(..c) else { return Some(format!("{c} streams exceed the public suite")) };
+    if cell["temperature"].as_f64() != Some(0.0) || cell["concurrency"].as_u64() != Some(c as u64) || cell["k"] != k.json() {
+        return Some("setting fields disagree with the key".into());
+    }
+    if diff::prompts_of(reference, cell) != json!(expected) {
+        return Some("prompt fingerprints differ or are incomplete".into());
+    }
+    if ["arch", "recipe"].iter().any(|field| !reference["target"]["x_sparkplug"][*field].as_str().is_some_and(|s| !s.trim().is_empty())) {
+        return Some("reference model identity is unavailable".into());
+    }
+    if reference["config"].get("extra_body").is_some_and(|v| !v.is_null() && !v.is_object()) || !diff::off_decode_config(reference, planned).is_empty() {
+        return Some("decode request settings differ or are incomplete".into());
+    }
+    let summary = &cell["summary"];
+    if summary["conformance"]["ok"] != true {
+        return Some("reference conformance is unavailable or failed".into());
+    }
+    if planned["config"]["warm_passes"].as_u64().unwrap_or(0) < 2
+        || ["decode_tok_s", "tok_s_incl_ttft"].iter().any(|field| {
+            !summary[*field]["values"].as_array().is_some_and(|v| v.len() >= 2 && v.iter().all(|n| n.as_f64().is_some_and(|f| f.is_finite() && f > 0.0)))
+        })
+    {
+        return Some("rate comparison needs at least two passes on each side".into());
+    }
+    if need_solo && reference["target"]["server"] == "sparkplug" {
+        let expected = reference["config"]["warmup_passes"]
+            .as_u64()
+            .zip(summary["warm_passes"].as_u64().filter(|n| *n >= 2))
+            .and_then(|(warmup, warm)| warmup.checked_add(warm)?.checked_mul(c as u64));
+        let solo = &summary["as_solo"];
+        if expected.is_none() || solo["streams"].as_u64() != expected || solo["differing"] != 0 || !solo["first"].is_null() {
+            return Some("reference solo parity is unavailable or failed".into());
+        }
+    }
+    report::off_asked_k(reference, cell).or_else(|| report::repeat(reference, cell).err())
+}
+
+/// An offline plan for the matrix's temperature-zero suite. No target is inferred from a reference.
+pub fn coverage(cfg: &DecodeConfig, reference: &Value, subset: bool) -> Value {
+    let plan = |assumption: &str, ks: &[K]| {
+        let cells: Vec<_> = ks.iter().flat_map(|&k| cfg.concurrency.iter().map(move |&c| (c, k, decode::setting_key(c, 0.0, "suite", Some(k))))).collect();
+        let selected = |key: &Value| cells.iter().any(|(_, _, planned)| key.as_str() == Some(planned.as_str()));
+        // Scope references the same way as a live explicit subset, including its repeats.
+        let mut reference = reference.clone();
+        if subset {
+            narrow_to(&mut reference, selected);
+        }
+        let saved = reference["results"]["settings"].as_array();
+        let planned = json!({"config": cfg.json()});
+        let rows: Vec<_> = cells
+            .iter()
+            .map(|(c, k, key)| {
+                let Some(saved) = saved else { return json!({"key": key, "status": "unknown", "why": "reference settings are not a list"}) };
+                let mut matching = saved.iter().filter(|s| s["key"] == key.as_str());
+                let Some(cell) = matching.next() else { return json!({"key": key, "status": "missing"}) };
+                let why = if matching.next().is_some() {
+                    Some("duplicate reference key".into())
+                } else {
+                    reference_gap(&reference, &planned, cell, *c, *k, cfg.solo_prompts() > 0)
+                };
+                match why {
+                    Some(why) => json!({"key": key, "status": "unknown", "why": why}),
+                    None => json!({"key": key, "status": "covered"}),
+                }
+            })
+            .collect();
+        let solo = 2 * cfg.solo_prompts();
+        let batch = cells.iter().try_fold(0usize, |sum, (c, _, _)| sum.checked_add(*c));
+        let first = cfg.warmup_passes.checked_add(cfg.warm_passes).zip(batch).and_then(|(passes, batch)| passes.checked_mul(batch)?.checked_add(solo));
+        let reference_only: BTreeSet<_> = saved.into_iter().flatten().filter(|s| !selected(&s["key"])).filter_map(|s| s["key"].as_str()).collect();
+        json!({
+            "assumption": assumption, "settings": rows, "reference_only_keys": reference_only,
+            "first_sweep_requests": first, "first_sweep_solo_requests": solo,
+        })
+    };
+    let plans = if cfg.k.is_empty() {
+        let fixed: Vec<_> = fixed_columns().collect();
+        let with_auto: Vec<_> = fixed_columns().chain([K::Auto]).collect();
+        vec![plan("fixed", &fixed), plan("fixed_and_auto", &with_auto)]
+    } else {
+        vec![plan("explicit", &cfg.k)]
+    };
+    let scope = if subset { "requested_settings" } else { "all_reference_settings" };
+    json!({"kind": "matrix-reference-coverage", "target_capabilities": "unknown", "reference_scope": scope, "plans": plans})
 }
 
 /// Why this server cannot run the matrix, or not against this reference: asked before the first request.

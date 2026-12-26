@@ -278,6 +278,20 @@ against theirs.
   run.
 - **Exit code.** 8 if anything got worse. 4 if something could not be compared, or has no reference.
 
+**Check a reference before measuring.** Use `prod-bench matrix-coverage` for JSON coverage of the bundled
+reference, or supply `--reference FILE`. It accepts the matrix's pass and axis flags, including
+`--concurrency` and `--k`. An explicit axis limits which reference keys and repeats are inspected, as
+in the live matrix. Each planned setting is covered, missing, or unknown. Unknown includes duplicate
+keys, incompatible request settings or prompts, missing reference model identity, invalid rates, and
+missing required Sparkplug solo-parity evidence. Covered describes reference-side evidence only; it
+is not a live compatibility or performance verdict. Without `--k` the
+report shows both possible column sets, fixed K alone and fixed K plus auto. Target capability is
+unknown in either case. Request counts are for the planned first sweep, including solo passes,
+excluding retries, discovery, and metrics.
+
+The check exits successfully when it prints the advisory report, even when it finds gaps. To
+measure, compare, or record a first reference, use `matrix` as before.
+
 **The reference.** There is none yet: `matrix.json` is empty until the matrix has run on the machine it
 stands for. To record it, or to renew it after a gain:
 
