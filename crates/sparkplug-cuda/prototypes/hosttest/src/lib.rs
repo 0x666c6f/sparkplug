@@ -62,6 +62,8 @@ extern "C" {
     pub fn emu_float2int(v: u32) -> i32;
     pub fn emu_float2half(v: u32) -> u16;
     pub fn emu_half2float(h: u16) -> u32;
+    pub fn emu_pack_f16(lo: u32, hi: u32) -> u32;
+    pub fn emu_pack_bf16(lo: u32, hi: u32) -> u32;
 }
 
 /// # Safety
