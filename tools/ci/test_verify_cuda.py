@@ -83,6 +83,215 @@ class Source(unittest.TestCase):
                 git("update-index", "--no-" + flag, v.HOST + "/source")
             self.assertFalse(v.identity()[2])
 
+            head, base = v.git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+            manifest = dict(base_head=head, base_tree=base)
+            source = host / "source"
+            source.write_text("reviewed staged source")
+            git("add", v.HOST + "/source")
+            candidate = v.git("write-tree").decode().strip()
+            self.assertEqual(v.private_identity(candidate, manifest), (head, base))
+            self.assertIsNone(v.private_identity(candidate, dict(manifest, base_head="stale")))
+            with self.assertRaisesRegex(ValueError, "changed candidate checkout"):
+                v.private_identity(base, manifest)
+            source.write_text("changed after staging")
+            with self.assertRaisesRegex(ValueError, "changed candidate checkout"):
+                v.private_identity(candidate, manifest)
+
+
+class CandidateBinding(unittest.TestCase):
+    def test_private_cli_reaches_dispatch_in_isolated_mode(self):
+        command = [sys.executable, "-ISB", str(Path(v.__file__).resolve()), "--backend", "simulator",
+                   "--private-rehearsal", "unused", "/unused", "0", "unknown::unmapped"]
+        result = subprocess.run(command, cwd=v.ROOT, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stderr), (75, b""))
+        row, = json.loads(result.stdout)["results"]
+        self.assertEqual(row["reason"], "unmapped private ID")
+
+    def test_private_lock_must_belong_to_inherited_descriptor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "private.lock"
+            path.touch(mode=0o600)
+            with path.open("rb+") as holder, path.open("rb+") as separate:
+                fd = holder.fileno()
+                with self.assertRaisesRegex(ValueError, "does not hold the exclusive lock"):
+                    v.check_private_lock(fd, path)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ValueError, "does not hold the exclusive lock"):
+                    v.check_private_lock(fd, path)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                v.check_private_lock(fd, path)
+                with self.assertRaisesRegex(ValueError, "does not hold the exclusive lock"):
+                    v.check_private_lock(separate.fileno(), path)
+                with patch.object(v, "LOCK", path):
+                    with self.assertRaisesRegex(ValueError, "host lock cannot be used"):
+                        v.check_private_lock(fd, path)
+
+    def test_private_launch_checks_digest_and_passes_lock_to_stand_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            path = work / "private.lock"
+            path.touch(mode=0o600)
+            binary = work / "stand-in"
+            with path.open("rb+") as holder:
+                fd = holder.fileno()
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                binary.write_text(
+                    "#!/bin/sh\nset -eu\n"
+                    f"grep -Eq 'FLOCK[[:space:]]+ADVISORY[[:space:]]+WRITE' /proc/self/fdinfo/{fd}\n"
+                    'test "$CUDA_VISIBLE_DEVICES" = ""\n'
+                    'test "$*" = "--exact fixture::step --test-threads=1 --nocapture"\n'
+                    'mkdir -p "$SPK_K11_EVIDENCE"\n'
+                    'printf ok > "$SPK_K11_EVIDENCE/probe"\n'
+                    "printf '\\nrunning 1 test\\ntest fixture::step ... ok\\n\\n"
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                    "5 filtered out; finished in 0.01s\\n\\n'\n"
+                )
+                binary.chmod(0o500)
+                pin = {"bytes": binary.stat().st_size, "sha256": v.digest(binary.read_bytes())}
+                row = {"selector": "fixture::step"}
+                rejected = work / "rejected"
+                rejected.mkdir(mode=0o700)
+                with self.assertRaisesRegex(ValueError, "changed or writable private ELF"):
+                    v.run_private(v.STEP, row, rejected, fd, binary, dict(pin, sha256="0" * 64))
+                self.assertFalse((rejected / "run/streams/probe").exists())
+                out = v.run_private(v.STEP, row, work, fd, binary, pin)
+                self.assertEqual((out / "probe").read_bytes(), b"ok")
+
+    def test_exact_staged_ids_have_no_production_approval(self):
+        manifest = v.candidate_manifest()
+        self.assertEqual(manifest["state"], "candidate-review")
+        self.assertEqual(manifest["cases"].keys(), v.CANDIDATE_IDS)
+        k11, w2 = (manifest["cases"][test] for test in (v.STEP, v.W2))
+        self.assertEqual((k11["scope"]["calls"], k11["scope"]["rows"], k11["scope"]["stride"]),
+                         (90, 522, 26000))
+        self.assertEqual((len(w2["scope"]["cases"]), w2["scope"]["record_bytes"], w2["scope"]["stats_bytes"]),
+                         (8, 320864256, 128))
+        self.assertEqual((len(k11["streams"]), len(w2["streams"])), (2, 24))
+        self.assertFalse(v.REVIEWED)
+        with patch.object(v, "identity", return_value=SOURCE), patch.object(v, "run_case") as launch:
+            ids = [v.STEP, v.W2, "hardware::timing"]
+            result = v.dispatch(ids, "simulator", None)
+            self.assertEqual((result["outcome"], result["covered"]), ("DEFERRED_GPU", 0))
+            self.assertEqual([row["test_id"] for row in result["queue"]], ids)
+            launch.assert_not_called()
+
+    def test_candidate_packet_and_cpu_trace_are_content_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            package = {}
+
+            def save(name, data):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                return {"bytes": len(data), "sha256": v.digest(data)}
+
+            def json_pin(name, doc):
+                return save(name, json.dumps(doc).encode())
+
+            elf = save("cpu/elf", b"fixture execution package")
+            package["elf"] = root / "cpu/elf"
+            cases = {}
+            for test, lane, output, trace in (
+                (v.STEP, "step", "ids.i32le", "host.i32le"),
+                (v.W2, "w2", "case/output.bin", "case/output.bin"),
+            ):
+                streams = {"inputs.bin": save(f"{lane}/raw/inputs.bin", b"input"),
+                           output: save(f"{lane}/raw/{output}", test.encode())}
+                save(f"{lane}/trace/inputs.bin", b"input")
+                save(f"{lane}/trace/{trace}", test.encode())
+                save(f"{lane}/trace/guard.txt", b"guard verified")
+                row = {"selector": f"fixture::{lane}", "scope": {"entry": lane}, "streams": streams}
+                row["proof"] = json_pin(f"{lane}/proof.json", dict(
+                    row, test_id=test, source="historical", private_tree="overlay", hosttest="fixture",
+                    binary=elf["sha256"], capture_sha256="capture"))
+                row["review"] = json_pin(f"{lane}/01R.json", dict(
+                    test_id=test, proof_sha256=row["proof"]["sha256"], decision="PASS", use="single-private-route"))
+                cases[test] = row
+            manifest = dict(base_head="main", base_tree="tree", historical_head="historical",
+                            historical_overlay_tree="overlay", hosttest_tree="fixture",
+                            cpu_package={"elf": elf},
+                            device_capture={"actual_r2_capture_receipt": {"sha256": "capture"}}, cases=cases)
+            base = ("main", "tree")
+            step, w2 = root / "step", root / "w2"
+            with patch.object(v, "candidate_manifest", return_value=manifest):
+                for test, packet in ((v.STEP, step), (v.W2, w2)):
+                    self.assertIsNone(v.review_candidate(test, base, packet, package, packet / "trace"))
+                self.assertEqual(v.review_candidate("unknown", base, None, None), "unsupported ID")
+                self.assertEqual(v.review_candidate(v.STEP, ("old", "tree"), step, package), "stale source")
+                self.assertEqual(v.review_candidate(v.STEP, base, None, package), "missing candidate evidence")
+                with self.assertRaisesRegex(ValueError, r"evidence.*: proof\.json"):
+                    v.review_candidate(v.STEP, base, w2, package)
+                with self.assertRaisesRegex(ValueError, "incomplete CPU"):
+                    v.review_candidate(v.STEP, base, step, {})
+                (step / "trace/host.i32le").write_bytes(b"x" * len(v.STEP))
+                with self.assertRaisesRegex(ValueError, "changed evidence"):
+                    v.review_candidate(v.STEP, base, step, package, step / "trace")
+                (step / "raw/inputs.bin").write_bytes(b"Input")
+                with self.assertRaisesRegex(ValueError, "changed evidence"):
+                    v.review_candidate(v.STEP, base, step, package)
+                (step / "raw/inputs.bin").unlink()
+                (step / "raw/inputs.bin").symlink_to(w2 / "raw/inputs.bin")
+                with self.assertRaisesRegex(ValueError, "linked evidence"):
+                    v.review_candidate(v.STEP, base, step, package)
+
+            (step / "raw/inputs.bin").unlink()
+            (step / "raw/inputs.bin").write_bytes(b"input")
+            (step / "trace/host.i32le").write_bytes(v.STEP.encode())
+            step.rename(root / "packet")
+            packet = root / "packet"
+            index = {}
+            for lane, folder in (("k11", packet), ("columns", w2)):
+                for path in (folder / "trace").rglob("*"):
+                    if path.is_file():
+                        data = path.read_bytes()
+                        name = path.relative_to(folder / "trace")
+                        index[f"native/{lane}/{name}"] = {"bytes": len(data), "sha256": v.digest(data)}
+            index_pin = json_pin("cpu/manifest.json", index)
+            private = ("candidate", root, 21)
+            with (patch.object(v, "candidate_manifest", return_value=manifest),
+                  patch.object(v, "CPU_MANIFEST", index_pin),
+                  patch.object(v, "private_identity", return_value=base) as identity,
+                  patch.object(v, "check_private_lock") as lock,
+                  patch.object(v, "check_runtime") as runtime,
+                  patch.object(v, "run_private", return_value=packet / "trace") as launch):
+                def check(test, outcome, backend="none"):
+                    report = v.dispatch([test], "simulator", None, private)
+                    row, = report["results"]
+                    self.assertEqual((report["outcome"], report["covered"], report["gpu_passed"]),
+                                     (outcome, 0, 0), row["reason"])
+                    self.assertEqual(row["backend"], backend)
+                    self.assertEqual(row["private_verified"], backend == "private-cpu")
+
+                check(v.STEP, "PASS", "private-cpu")
+                launch.assert_called_once()
+                launch.reset_mock()
+                check(v.W2, "FAIL")  # K11 packet presented to W2
+                check("unknown::unmapped", "DEFERRED_GPU")
+                identity.return_value = None
+                check(v.STEP, "DEFERRED_GPU")
+                identity.side_effect = ValueError("changed candidate checkout")
+                check(v.STEP, "FAIL")
+                identity.side_effect = None
+                identity.return_value = base
+                (packet / "raw/inputs.bin").write_bytes(b"Input")
+                check(v.STEP, "FAIL")
+                launch.assert_not_called()
+                packet.rename(step)
+                w2.rename(packet)
+                runtime.side_effect = ValueError("runtime loader or library binding changed")
+                check(v.W2, "FAIL")
+                launch.assert_not_called()
+                runtime.side_effect = None
+                lock.side_effect = ValueError("private lock is free")
+                check(v.W2, "FAIL")
+                launch.assert_not_called()
+                lock.side_effect = None
+                check(v.W2, "PASS", "private-cpu")
+                launch.assert_called_once()
+                (packet / "trace/guard.txt").write_bytes(b"guard replaced")
+                check(v.W2, "FAIL")
+
 
 class Verification(unittest.TestCase):
     def setUp(self):
@@ -184,6 +393,7 @@ class Verification(unittest.TestCase):
                     self.assertEqual(flock.call_args.args[1], fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.assertEqual(report["results"][0]["route"], "GPU busy")
                 self.check("gpu", "DEFERRED_GPU", [])
+                self.check("auto", "DEFERRED_GPU", [], [v.STEP])
                 self.issue(coverage="partial")
                 self.check("auto", "DEFERRED_GPU", [])
             finally:
