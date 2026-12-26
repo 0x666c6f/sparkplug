@@ -463,5 +463,26 @@ fn the_page_shows_the_pool_that_the_slots_share() {
     let ledger = json_of(&srv, "/debug/memory");
     assert_eq!(kv(&ledger["memory"])["used_bytes"], row["used_bytes"]);
     assert_eq!(ledger["one_more_slot_bytes"].as_u64(), Some(bytes("ring_bytes_per_slot") + KvPoolConfig::table_bytes(3, 1024) - tables));
-    assert_eq!(json_of(&srv, "/debug/config")["engine"]["kv_pool"], 2048);
+    let cfg = json_of(&srv, "/debug/config");
+    assert_eq!(cfg["engine"]["kv_pool"], 2048);
+    assert_eq!(cfg["engine"]["kv_grow_ready_only"], false);
+}
+
+#[test]
+fn kv_grow_ready_only_follows_the_flag_and_the_environment() {
+    let check = |env: Option<&str>, extra: &[&str]| {
+        let mut c = common::bin();
+        c.args(["serve", s(&common::fixture().artifact), "--port", "0", "--max-context", "1024", "--checkpoint-budget", "64MiB", "--dashboard"]);
+        c.args(["--kv-pool", "2048"]).args(extra).env("SPARKPLUG_LOG_LEVEL", "info");
+        if let Some(value) = env {
+            c.env("SPARKPLUG_KV_GROW_READY_ONLY", value);
+        }
+        let srv = Server::try_start(c).unwrap_or_else(|(code, log)| panic!("{code:?}: {log}"));
+        let cfg = json_of(&srv, "/debug/config");
+        (cfg["engine"]["kv_grow_ready_only"].as_bool(), cfg["flags"]["kv_grow_ready_only"].as_bool())
+    };
+    assert_eq!(check(None, &[]), (Some(false), Some(false)));
+    assert_eq!(check(Some("1"), &[]), (Some(true), Some(true)));
+    assert_eq!(check(Some("0"), &[]), (Some(false), Some(false)));
+    assert_eq!(check(Some("0"), &["--kv-grow-ready-only"]), (Some(true), Some(true)));
 }

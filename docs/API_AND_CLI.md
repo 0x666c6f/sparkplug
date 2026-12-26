@@ -144,6 +144,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
 | `--fork-sub-agents` | off | a sub-agent of `/v1/messages` that begins with a whole conversation kept by a cache hint takes another idle slot, and leaves that conversation where it is (§6.14) |
 | `--cache-retention-max SECS` | `3600` | the longest a request can have its state kept in preference to that of others after it has ended (§6.1, `prompt_cache_retention`); 0 ignores what requests say about it |
+| `--kv-grow-ready-only` | off | with `--kv-pool`, wait until a stream can accept another step before growing its KV cache. A paused reader keeps its current pages and reservations. If it resumes during a step, it can run in the next round. Also `SPARKPLUG_KV_GROW_READY_ONLY` |
 | `--queue-capacity N` | `8` | requests that may wait beside the active ones, N ≥ 1. A request gets 429 only when there is one for every slot and N more wait ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3) |
 | `--queue-timeout SECS` | `0` | how long a request may wait there before it gets 503 `queue_timeout`; 0 is as long as its client waits |
 | `--max-prefill-rows N` | `8192` | rows per prefill pass, 1 ≤ N ≤ 8,192 (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |

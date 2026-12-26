@@ -822,6 +822,8 @@ All notable changes to this project are documented in this file. The format is b
   from its own checkpoint there, and it was read again from the one before.
 - Tokens per decode step (`mean_a` and `mean_accepted_tokens`) now count emitted tokens, excluding the first-token step.
   A matched stop token counts once; accepted-draft counters no longer include matches after it. Answers are unchanged.
+- With `serve --kv-grow-ready-only` (off by default), a paused stream cannot take more shared KV pages until it
+  has room for another step. This can let another answer finish when the pool is tight.
 
 ## [0.1.0] - 2026-12-22
 

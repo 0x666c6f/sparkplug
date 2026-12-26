@@ -1035,6 +1035,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration, room: &mut Room) ->
         fork_threshold: 0.5,
         retention: RetentionLimits::default(),
         queue_capacity: QUEUE_CAPACITY,
+        kv_grow_ready_only: false,
         max_prefill_rows: 8192,
         interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
         layered_prefill_rows: 0,

@@ -969,10 +969,16 @@ impl Runner {
     /// One step for every request that decodes, in the programs that get the most done. Returns whether
     /// there was one.
     fn step_streams(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
-        self.grow_slots(sh, active)?;
+        // A reader may free space during growth. A slot skipped here must also miss this step, or it
+        // could write a row it never mapped. Growth can remove requests, so remember them by ID.
+        let blocked = (self.paged && self.cfg.kv_grow_ready_only).then(|| {
+            let waiting = active.iter().filter(|a| a.phase == Phase::Decode && !a.heard());
+            waiting.map(|a| a.q.id).collect::<SmallVec<[RequestId; MAX_STEP_BATCH as usize]>>()
+        });
+        self.grow_slots(sh, active, blocked.as_deref().unwrap_or_default())?;
         let mut decoding = SmallVec::<[StepEntry; 16]>::new();
         for a in active.iter_mut().filter(|a| a.phase == Phase::Decode) {
-            if a.heard() {
+            if blocked.as_ref().map_or_else(|| a.heard(), |ids| !ids.contains(&a.q.id)) {
                 decoding.push(self.step_entry(a));
             } else {
                 a.tr.waited = true;

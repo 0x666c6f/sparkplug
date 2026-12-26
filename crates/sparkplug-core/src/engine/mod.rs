@@ -161,6 +161,8 @@ pub struct EngineConfig {
     /// Retry the head of the shared KV queue when prefill makes another whole page reusable.
     /// Off by default. Every participating lease must already cover its full answer.
     pub retry_shared_pages: bool,
+    /// Grow a shared KV slot only when the stream can accept its next step. Off by default (`--kv-grow-ready-only`).
+    pub kv_grow_ready_only: bool,
     /// Rows per prefill pass, 1 ..= 8,192.
     pub max_prefill_rows: u32,
     /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
@@ -241,6 +243,7 @@ impl Default for EngineConfig {
             draft_rule: DraftRule::Greedy,
             queue_capacity: 8,
             retry_shared_pages: false,
+            kv_grow_ready_only: false,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
             layered_prefill_rows: 0,
@@ -762,6 +765,7 @@ mod tests {
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {
         let c = EngineConfig::default();
         assert_eq!((c.max_concurrency, c.max_prefill_rows, c.interleaved_prefill_rows, c.layered_prefill_rows), (8, 8_192, 1_024, 0));
+        assert!(!c.retry_shared_pages && !c.kv_grow_ready_only && !c.picture_cache_next_use && !c.reuse_draft_selection);
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
     }
