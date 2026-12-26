@@ -34,6 +34,8 @@ it, and benchmarking it against the vLLM baseline with
 - **Toolchain.** Rust 1.85 or newer (rustup).
 - **Disk.** Room for the artifact, 54 GB in the default recipe `mxfp4` and 32 GB in `w25-int4-mxfp8`
   ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.4), plus the checkpoint it is converted from, 63 GB.
+  With `mxfp4`, allow about 118 GB [ESTIMATE] locally or 172 GB [ESTIMATE] if the installed copy in §3 shares the
+  filesystem with the checkpoint and conversion. Allow extra space for the build and temporary files.
 - **Exclusive GPU.** Nothing else on the GPU while benchmarking. See §8.
 
 ## 2. Build and convert
@@ -47,10 +49,11 @@ cargo build --release -p prod-bench
 target/release/sparkplug --version                          # must say cuda=on
 ```
 
-Convert the weights once. This step needs no GPU:
+Download the public checkpoint into `./checkpoint` as in the [quickstart](../README.md#quickstart).
+Convert it once with speculative decoding enabled. This step needs no GPU.
 
 ```sh
-target/release/sparkplug convert --from-safetensors <checkpoint-dir> --shortlist <shortlist.json> -o nemochonk-nano.splug
+target/release/sparkplug convert --from-safetensors ./checkpoint --shortlist-first 44800 -o nemochonk-nano.splug
 ```
 
 That is recipe `mxfp4`, with the checkpoint's own experts at 4 bits. With `--w25 <moe_wht64_ldlq_225.bin>` it is

@@ -8,7 +8,7 @@ use sparkplug_core::ids::RecipeId;
 use sparkplug_eagle3::{FcFormat, GraftError, GraftOptions};
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
 use sparkplug_format::convert::vision::{self, AddVision};
-use sparkplug_format::convert::{stage, Staged};
+use sparkplug_format::convert::{write::stage_with_plan, Staged};
 use sparkplug_format::{dry_run, verify_with_drafter, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
@@ -19,6 +19,12 @@ fn verification(e: FormatError) -> Fail {
     match e {
         FormatError::Io(m) => Fail::new(IO, m),
         other => Fail::new(GATE_FAILED, format!("verification failed: {other}")),
+    }
+}
+
+fn warn_missing_head(plan: &sparkplug_format::Plan) {
+    if plan.dims.is_hybrid() && plan.dims.has_mtp && plan.actual_shortlist_rows() == 0 {
+        say(format_args!("warning: no shortlist, so serve will use MTP K = 0. For speculative decoding pass --shortlist-first N or --shortlist FILE.json"));
     }
 }
 
@@ -75,6 +81,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     o.drafter = a.drafter.clone();
     o.w25 = a.w25.clone();
     o.shortlist = a.shortlist.clone();
+    o.shortlist_first = a.shortlist_first;
     o.shortlist_rows = a.shortlist_rows;
     o.recipe = recipe;
     o.threads = a.threads;
@@ -85,12 +92,13 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     (o.force, o.verify) = (a.force, !a.no_verify);
     if a.dry_run {
         let plan = dry_run(&o)?;
+        warn_missing_head(&plan);
         print(if a.json { format!("{:#}\n", plan.to_json()) } else { plan.render() })?;
         return Ok(OK);
     }
     o.verify = !a.no_verify;
     clean_up_when_interrupted(&out);
-    let r = publish(stage(&o)?, o.verify)?;
+    let r = publish(stage_with_plan(&o, warn_missing_head)?, o.verify)?;
     let mut out = format!("wrote {} ({} bytes, {} tensors, {} lossless)\n", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
     out += &format!("payload_blake3 {}\n", sparkplug_format::checksum::hex(&r.payload_blake3));
     if let Some(v) = &r.verify {
@@ -247,7 +255,7 @@ pub fn parse_taps(s: &str) -> std::result::Result<[u16; 3], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkplug_format::{fixture, verify};
+    use sparkplug_format::{convert::stage, fixture, verify};
     use std::os::unix::fs::FileExt;
 
     /// A handler of signals cannot ask for it, and the crate that makes the file does not say it.

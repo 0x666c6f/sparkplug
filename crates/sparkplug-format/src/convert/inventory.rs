@@ -900,6 +900,13 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
     Ok(list)
 }
 
+pub(super) fn check_shortlist_rows(rows: u64, vocab: u64) -> Result<(), FormatError> {
+    if rows == 0 || rows % 256 != 0 || rows > vocab {
+        return Err(FormatError::Inventory(format!("shortlist of {rows} rows: must be a positive multiple of 256 and ≤ vocab {vocab}")));
+    }
+    Ok(())
+}
+
 /// The tensor list of a hybrid checkpoint.
 fn hybrid_tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt: Option<&Checkpoint>) -> Result<Vec<Planned>, FormatError> {
     use TensorRole as R;
@@ -994,9 +1001,7 @@ fn hybrid_tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ck
         let n = |r: &str| format!("mtp.{r}");
         moe_dense(&mut b, dims, m, ml, sec, &n)?;
         if let Some(rows) = shortlist_rows {
-            if rows == 0 || rows % 256 != 0 || rows > v {
-                return Err(FormatError::Inventory(format!("shortlist of {rows} rows: must be a positive multiple of 256 and ≤ vocab")));
-            }
+            check_shortlist_rows(rows, v)?;
             b.int4("mtp.draft_head".into(), R::MtpDraftHead, ml, sec, rows, d, Src::DraftHead)?;
             let mut s = Builder::base("mtp.shortlist_ids".into(), R::MtpShortlistIds, ml, TensorFormat::RawU32, &[rows], sec, rows * 4, Src::Shortlist);
             s.stride = rows * 4;

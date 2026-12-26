@@ -10,6 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
+use serde_json::Value;
 use sparkplug_core::layouts::{int4_decode, mxfp8_decode, packed_int4, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
@@ -18,7 +19,7 @@ use sparkplug_core::RecipeId;
 use super::inventory::{tensors, Dims, Planned, SecKey, Src};
 use super::safetensors::Checkpoint;
 use super::{dflash, muse, muse_packed, qwen4, tokenizer};
-use crate::checksum::{blake3_update, both, crc32c_append};
+use crate::checksum::{blake3, blake3_update, both, crc32c_append, hex};
 use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::packed_int4::{rms_factor, unpack_row, unpack_tile};
@@ -154,14 +155,35 @@ fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
 
 /// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
 /// remains of a pair that an artifact may lack (`contents`) but this one had.
-fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
-    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
+fn check_provenance(art: &Artifact, json: &[u8]) -> Result<Value, FormatError> {
+    let v: Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
     let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
     let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
     match written.into_iter().find(|n| !stored.contains(n)) {
         Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
-        None => Ok(()),
+        None => Ok(v),
     }
+}
+
+/// A recognized generated list describes the stored IDs, including their order and encoding.
+fn check_generated_shortlist(provenance: &Value, stored: Option<(&[u8], &[u32])>) -> Result<(), FormatError> {
+    let source = &provenance["sources"]["shortlist"];
+    if source["method"] != "first" || source["version"].as_u64() != Some(1) {
+        return Ok(());
+    }
+    let invalid = |why| FormatError::Invalid(format!("META_PROVENANCE shortlist (first version 1): {why}"));
+    let (bytes, ids) = stored.ok_or_else(|| invalid("mtp.shortlist_ids is missing"))?;
+    if source["rows"].as_u64() != Some(ids.len() as u64) {
+        return Err(invalid("rows does not match the stored ID count"));
+    }
+    let digest = hex(&blake3(bytes));
+    if source["ids_le_blake3"].as_str() != Some(digest.as_str()) {
+        return Err(invalid("ids_le_blake3 does not match the stored ID bytes"));
+    }
+    if ids.iter().enumerate().any(|(row, &id)| id as usize != row) {
+        return Err(invalid("stored IDs must be the consecutive sequence starting at 0"));
+    }
+    Ok(())
 }
 
 /// Holds a tensor of packed INT4 codes to its source, all of it: every tile (or row of a table) gives
@@ -229,7 +251,7 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
     };
     let params = meta(&mut r, SectionKind::MetaParams)?;
     let held = contents::check(&art, &params)?;
-    check_provenance(&art, &meta(&mut r, SectionKind::MetaProvenance)?)?;
+    let provenance = check_provenance(&art, &meta(&mut r, SectionKind::MetaProvenance)?)?;
 
     // Header page and footer page padding.
     r.zeros(256, 4096 - 256, "the header page")?;
@@ -337,16 +359,18 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
     // Shortlist rules hold regardless of sources.
     let shortlist = match art.tensors.iter().find(|t| t.role == TensorRole::MtpShortlistIds as u16) {
         Some(t) => {
-            let ids: Vec<u32> = r.at(t.offset, t.bytes)?.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let bytes = r.at(t.offset, t.bytes)?;
+            let ids: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             check_shortlist(&ids, held.dims.vocab as u32).map_err(contents::own)?;
-            Some(ids)
+            Some((bytes, ids))
         }
         None => None,
     };
+    check_generated_shortlist(&provenance, shortlist.as_ref().map(|(bytes, ids)| (bytes.as_slice(), ids.as_slice())))?;
 
     let (tensors, sections) = (art.tensors.len(), art.sections.len());
     let mut report = VerifyReport { tensors, unknown: held.unknown, sections, bytes_read: 0, sampled_tensors: 0, sampled_rows: 0 };
-    sample_check(&art, &mut r, &params, shortlist.as_deref(), sources, drafter, &mut report)?;
+    sample_check(&art, &mut r, &params, shortlist.as_ref().map(|(_, ids)| ids.as_slice()), sources, drafter, &mut report)?;
     report.bytes_read = r.read;
     Ok(report)
 }

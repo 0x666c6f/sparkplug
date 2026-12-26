@@ -205,9 +205,21 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let detail = format!("{shown}: {arch}, {recipe}, {} of weights{checked}", size(payload));
     let three_tap = art.tensors.iter().any(|t| t.role() == Some(sparkplug_core::weights::TensorRole::MtpTaps));
     let detail = if three_tap { format!("{detail}, 3-tap EAGLE-3 drafter") } else { detail };
-    let check = Check::new("artifact", Status::Ok, detail);
+    let mut check = Check::new("artifact", Status::Ok, detail);
     let uuid = sparkplug_format::checksum::hex(&art.header.uuid);
-    let data = json!({"path": path, "arch": arch, "recipe": recipe, "uuid": uuid, "weights_bytes": payload, "three_tap": three_tap});
+    let mut data = json!({"path": path, "arch": arch, "recipe": recipe, "uuid": uuid, "weights_bytes": payload, "three_tap": three_tap});
+    if matches!(m.id, ArchId::NEMOCHONK_NANO | ArchId::TINY_FIXTURE) {
+        use sparkplug_core::weights::TensorRole;
+        let (asked, max) = (a.engine.mtp_k, m.arch.spec().max_k);
+        data["requested_mtp_k"] = asked.into();
+        data["max_mtp_k"] = max.into();
+        check.detail += &format!(", requested MTP K = {asked}, maximum K = {max}");
+        let has = |role| art.tensors.iter().any(|t| t.role() == Some(role));
+        if asked > 0 && max == 0 && has(TensorRole::MtpNorms) && !has(TensorRole::MtpDraftHead) {
+            check.status = Status::Warn;
+            check = check.advise("missing draft head. Convert again with --shortlist-first N or --shortlist FILE.json, or serve with --mtp-k 0");
+        }
+    }
     (check.data(data), Some(m))
 }
 

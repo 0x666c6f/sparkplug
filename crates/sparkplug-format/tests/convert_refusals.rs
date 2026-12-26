@@ -309,6 +309,9 @@ fn a_shortlist_for_a_checkpoint_without_a_draft_layer_is_refused() {
     let mut rows = t.options();
     (rows.shortlist, rows.shortlist_rows) = (None, Some(256));
     says(dry_run(&rows).map(|p| p.tensors.len()));
+    (rows.shortlist_rows, rows.shortlist_first) = (None, Some(256));
+    says(dry_run(&rows).map(|p| p.tensors.len()));
+    says(convert(&rows).map(|r| r.tensors));
     // Without one, it is the model without its drafter.
     let mut o = t.options();
     o.shortlist = None;

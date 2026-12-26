@@ -289,6 +289,9 @@ All notable changes to this project are documented in this file. The format is b
   and decode there, and reports cold latency only when the server confirms zero cached tokens.
 - `--vision-cache-next-use`, off by default, protects cached picture rows a prompt needs before its next use of
   a repeated picture, as well as rows other active cache readers still need. Benchmark reports record the option.
+- `convert --shortlist-first N` enables MTP drafting from the first N tokenizer IDs of NemoChonk-Nano, without
+  a list file. It is off by default. The plan distinguishes assumed rows from actual output, conversion warns
+  before omitting the draft head, and `doctor` reports the requested and maximum MTP K.
 
 ### Changed
 

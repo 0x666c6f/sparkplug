@@ -43,6 +43,8 @@ pub struct ConvertOptions {
     pub drafter: Option<PathBuf>,
     pub w25: Option<PathBuf>,
     pub shortlist: Option<PathBuf>,
+    /// Draft from the first N token IDs of a hybrid checkpoint's tokenizer.
+    pub shortlist_first: Option<u64>,
     /// Plan-only stand-in for `--shortlist` (dry run); ignored when `shortlist` is given.
     pub shortlist_rows: Option<u64>,
     /// The hybrid's default if nobody sets it; [`default_recipe`] has that of a checkpoint.
@@ -74,6 +76,7 @@ impl ConvertOptions {
             drafter: None,
             w25: None,
             shortlist: None,
+            shortlist_first: None,
             shortlist_rows: None,
             recipe: RecipeId::MXFP4,
             output: output.into(),
@@ -235,18 +238,25 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     }
     // The other families refuse it where they list their tensors. The hybrid's list has a shortlist in a dry run
     // without one, for the reference model, so that it cannot tell one that was asked for.
-    if dims.is_hybrid() && !dims.has_mtp && (opts.shortlist.is_some() || opts.shortlist_rows.is_some()) {
+    if dims.is_hybrid() && !dims.has_mtp && (opts.shortlist.is_some() || opts.shortlist_rows.is_some() || opts.shortlist_first.is_some()) {
         return Err(FormatError::Inventory("a shortlist is the draft head's, and this checkpoint has no draft layer (`mtp.n_layers`)".into()));
     }
     let (tokenizer_json, toktab) = tokenizer::read(&ckpt, &dims, &params)?;
-    let shortlist = match &opts.shortlist {
-        Some(p) => {
-            let ids = read_shortlist(p)?;
-            check_shortlist(&ids, dims.vocab as u32)?;
-            Some(ids)
+    let shortlist = if let Some(rows) = opts.shortlist_first {
+        if opts.shortlist.is_some() || opts.shortlist_rows.is_some() {
+            return Err(FormatError::Inventory("--shortlist-first conflicts with --shortlist and --shortlist-rows".into()));
         }
-        None => None,
+        if !dims.is_hybrid() {
+            return Err(FormatError::Inventory("--shortlist-first needs a hybrid checkpoint with a draft layer".into()));
+        }
+        inventory::check_shortlist_rows(rows, toktab.vocab_size().into())?;
+        Some((0..rows as u32).collect())
+    } else {
+        opts.shortlist.as_deref().map(read_shortlist).transpose()?
     };
+    if let Some(ids) = &shortlist {
+        check_shortlist(ids, dims.vocab as u32)?;
+    }
     let rows = match (&shortlist, opts.shortlist_rows) {
         (Some(ids), _) => Some(ids.len() as u64),
         (None, Some(r)) if dry => Some(r),
@@ -291,9 +301,17 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         _ => inventory::hybrid_left_out(&ckpt),
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
-    let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
     let inputs = Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist };
-    let plan = with_room(opts, plan, &inputs, meta)?;
+    let layout = |tensors| {
+        let plan = Plan { left_out: left_out.clone(), ..Plan::layout(inputs.dims.clone(), opts.recipe, tensors, meta) };
+        with_room(opts, plan, &inputs, meta)
+    };
+    let mut plan = layout(tensors)?;
+    if inputs.dims.is_hybrid() && inputs.dims.has_mtp && inputs.shortlist.is_none() && rows.is_some() {
+        // Removing the two tensors can also change the alignment of the index and later sections.
+        let kept = plan.tensors.iter().filter(|t| !matches!(t.src, Src::DraftHead | Src::Shortlist)).cloned().collect();
+        plan.without_shortlist_bytes = Some(layout(kept)?.file_bytes);
+    }
     Ok((inputs, plan))
 }
 

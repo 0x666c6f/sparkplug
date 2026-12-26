@@ -3,7 +3,7 @@
 use sparkplug_core::layouts::up;
 use sparkplug_core::RecipeId;
 
-use super::inventory::{Dims, LeftOut, Planned, SecKey};
+use super::inventory::{Dims, LeftOut, Mixer, Planned, SecKey, Src};
 use crate::header::{ALIGN_SECTION, ALIGN_TENSOR, SECTION_ENTRY_BYTES, TENSOR_DESC_BYTES};
 use crate::tables::SectionKind;
 
@@ -43,6 +43,8 @@ pub struct Plan {
     pub payload_offset: u64,
     pub footer_offset: u64,
     pub file_bytes: u64,
+    /// When a dry run budgets for a hypothetical draft head, the file size without it.
+    pub without_shortlist_bytes: Option<u64>,
     /// What of the checkpoint does not go into the artifact.
     pub left_out: Option<LeftOut>,
 }
@@ -112,6 +114,7 @@ impl Plan {
             payload_offset,
             footer_offset,
             file_bytes: footer_offset + page,
+            without_shortlist_bytes: None,
             left_out: None,
         }
     }
@@ -134,12 +137,38 @@ impl Plan {
         self.tensors.iter().map(|t| t.bytes).sum()
     }
 
+    fn shortlist_rows(&self) -> u32 {
+        self.tensors.iter().find(|t| t.src == Src::Shortlist).map_or(0, |t| t.shape[0])
+    }
+
+    /// The number of token IDs a conversion with these inputs writes, excluding a dry run's stand-in.
+    pub fn actual_shortlist_rows(&self) -> u32 {
+        if self.without_shortlist_bytes.is_some() {
+            0
+        } else {
+            self.shortlist_rows()
+        }
+    }
+
+    /// A hybrid's draft head also needs a free KV layer (HybridArch::from_store).
+    fn hybrid_drafts(&self) -> bool {
+        self.actual_shortlist_rows() > 0 && self.dims.blocks.iter().filter(|b| b.mixer == Mixer::Dsa).count() < 16
+    }
+
     /// A human-readable listing (`convert --dry-run`).
     pub fn render(&self) -> String {
         use std::fmt::Write;
         let mut s = String::new();
         let n_payload = self.payload_sections().count();
         let _ = writeln!(s, "arch {}  recipe {}", self.dims.arch.name(), self.recipe.name());
+        if self.dims.is_hybrid() {
+            let bytes = group(self.without_shortlist_bytes.unwrap_or(self.file_bytes));
+            let drafting = if self.hybrid_drafts() { "available" } else { "unavailable (K = 0)" };
+            let _ = writeln!(s, "actual output {bytes} B, {} shortlist rows, MTP drafting {drafting}", group(self.actual_shortlist_rows().into()));
+            if self.without_shortlist_bytes.is_some() {
+                let _ = writeln!(s, "budget below includes {} assumed shortlist rows", group(self.shortlist_rows().into()));
+            }
+        }
         let _ = writeln!(s, "tensor descriptors {}  sections {} (4 metadata + {n_payload} payload)", self.tensors.len(), self.sections.len());
         let _ = writeln!(
             s,
@@ -185,6 +214,13 @@ impl Plan {
                 "shape": t.shape, "offset": t.offset, "bytes": t.bytes,
             })).collect::<Vec<_>>(),
         });
+        if self.dims.is_hybrid() {
+            v["shortlist_rows"] = self.shortlist_rows().into();
+            v["shortlist_assumed"] = self.without_shortlist_bytes.is_some().into();
+            v["actual_shortlist_rows"] = self.actual_shortlist_rows().into();
+            v["actual_file_bytes"] = self.without_shortlist_bytes.unwrap_or(self.file_bytes).into();
+            v["mtp_drafting"] = self.hybrid_drafts().into();
+        }
         if let Some(l) = &self.left_out {
             v["left_out"] = serde_json::json!({"what": l.what, "prefixes": l.prefixes, "tensors": l.tensors, "bytes": l.bytes});
         }
@@ -266,6 +302,11 @@ mod tests {
         let p = real(RecipeId::MXFP4);
         assert_eq!(p.file_bytes, 54_343_503_872);
         assert_eq!(p.tensor_bytes(), 54_303_415_742);
+
+        let t = tensors(&p.dims, p.recipe, None, None).unwrap();
+        let plain = Plan::layout(p.dims, p.recipe, t, REAL_META);
+        assert_eq!(plain.file_bytes, 54_263_812_096);
+        assert_eq!(plain.tensors.len(), 664);
     }
 
     #[test]

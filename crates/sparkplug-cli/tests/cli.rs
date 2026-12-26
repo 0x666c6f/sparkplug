@@ -262,6 +262,123 @@ fn convert_picks_the_recipe_from_what_it_is_given_and_says_why() {
 }
 
 #[test]
+fn a_budget_for_a_shortlist_does_not_supply_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.splug");
+    let base = ["convert", "--from-safetensors", s(&fixture().paths.checkpoint), "-o", s(&path)];
+    let plan = |extra: &[&str]| {
+        let o = run(&[&base[..], &["--dry-run", "--json"], extra].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert!(stderr(&o).contains("K = 0"));
+        assert!(!path.exists());
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let plain = plan(&[]);
+    let budget = plan(&["--shortlist-rows", "256"]);
+    assert_eq!(plain["shortlist_assumed"], false);
+    assert_eq!(budget["shortlist_assumed"], true);
+    assert_eq!(budget["shortlist_rows"], 256);
+    let text = stdout(&run(&[&base[..], &["--dry-run", "--shortlist-rows", "256"]].concat()));
+    assert!(text.contains("assumed") && text.contains("actual") && text.contains("K = 0"), "{text}");
+    let o = run(&base);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    for part in ["K = 0", "--shortlist-first", "--shortlist "] {
+        assert!(stderr(&o).contains(part), "{}", stderr(&o));
+    }
+    let (a, _) = sparkplug_format::Artifact::open(&path).unwrap();
+    assert!(a.by_name("mtp.norms").is_some());
+    assert!(a.by_name("mtp.draft_head").is_none() && a.by_name("mtp.shortlist_ids").is_none());
+    for v in [plain, budget] {
+        assert_eq!(v["actual_file_bytes"], a.header.file_bytes);
+        assert_eq!(v["actual_shortlist_rows"], 0);
+        assert_eq!(v["mtp_drafting"], false);
+    }
+}
+
+#[test]
+fn the_first_token_ids_give_the_same_payload_as_a_file() {
+    use sparkplug_core::weights::TensorFormat;
+    use sparkplug_format::checksum::{blake3, hex};
+    use sparkplug_format::convert::inspect::inspect_json;
+    use sparkplug_format::Artifact;
+
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("ids.json");
+    let ids: Vec<u32> = (0..256).collect();
+    let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let json = serde_json::to_vec(&ids).unwrap();
+    std::fs::write(&list, &json).unwrap();
+    let convert = |name: &str, flags: &[&str]| {
+        let path = dir.path().join(name);
+        let args = ["convert", "--from-safetensors", s(&fixture().paths.checkpoint), "-o", s(&path), "--reproducible", "--threads", "2"];
+        let o = run(&[&args[..], flags, &["--dry-run", "--json"]].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let plan: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(plan["shortlist_assumed"], false);
+        assert_eq!(plan["actual_shortlist_rows"], 256);
+        assert_eq!(plan["mtp_drafting"], true);
+        let o = run(&[&args[..], flags].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert!(stdout(&o).contains("verified:") && !stderr(&o).contains("K = 0"));
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(plan["file_bytes"], size);
+        assert_eq!(plan["actual_file_bytes"], size);
+        path
+    };
+    let flags = ["--shortlist-first", "256"];
+    let generated = convert("first.splug", &flags);
+    let repeated = convert("again.splug", &flags);
+    let explicit = convert("file.splug", &["--shortlist", s(&list)]);
+    let a = std::fs::read(&generated).unwrap();
+    let b = std::fs::read(&explicit).unwrap();
+    assert!(a == std::fs::read(&repeated).unwrap());
+
+    // Compare the entire generated head to the stored LM head's leading tiles without repacking.
+    let (artifact, _) = Artifact::open(&generated).unwrap();
+    let head = artifact.by_name("head.lm").unwrap();
+    let draft = artifact.by_name("mtp.draft_head").unwrap();
+    let stored_ids = artifact.by_name("mtp.shortlist_ids").unwrap();
+    assert_eq!(&a[stored_ids.offset as usize..(stored_ids.offset + stored_ids.bytes) as usize], bytes.as_slice());
+    assert_eq!(head.format(), Some(TensorFormat::Int4G32T16));
+    assert_eq!(draft.format(), head.format());
+    assert_eq!(draft.tile_rows, head.tile_rows);
+    assert_eq!(draft.stride_bytes, head.stride_bytes);
+    let rows = ids.len() as u32;
+    assert_eq!((draft.shape[0], draft.shape[1]), (rows, head.shape[1]));
+    assert!(rows < head.shape[0] && rows % head.tile_rows == 0);
+    let leading_bytes = u64::from(rows / head.tile_rows) * head.stride_bytes;
+    assert_eq!(draft.bytes, leading_bytes);
+    assert!(
+        a[draft.offset as usize..(draft.offset + draft.bytes) as usize] == a[head.offset as usize..(head.offset + leading_bytes) as usize],
+        "the packed draft head differs from the leading LM-head tiles"
+    );
+
+    let info = inspect_json(&generated).unwrap();
+    let file = inspect_json(&explicit).unwrap();
+    assert_eq!(info["tensors"], file["tensors"]);
+    for t in info["tensors"].as_array().unwrap() {
+        let start = t["offset"].as_u64().unwrap() as usize;
+        let range = start..start + t["bytes"].as_u64().unwrap() as usize;
+        assert!(a[range.clone()] == b[range], "{}", t["name"]);
+    }
+    let sources = |v: Value| v["provenance"]["sources"]["shortlist"].clone();
+    assert_eq!(sources(file), serde_json::json!({"rows": 256, "blake3": hex(&blake3(&json))}));
+    assert_eq!(sources(info), serde_json::json!({"method": "first", "version": 1, "rows": 256, "ids_le_blake3": hex(&blake3(&bytes))}));
+}
+
+#[test]
+fn shortlist_first_checks_the_size_and_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.splug");
+    let hybrid = &fixture().paths.checkpoint;
+    for (ckpt, n) in [(hybrid, "0"), (hybrid, "255"), (hybrid, "768"), (hybrid, "18446744073709551360"), (&dense_fixture().checkpoint, "256")] {
+        let o = run(&["convert", "--from-safetensors", s(ckpt), "-o", s(&path), "--shortlist-first", n]);
+        assert_eq!(code(&o), 7, "{}", stderr(&o));
+        assert!(stderr(&o).contains("shortlist") && !path.exists());
+    }
+}
+
+#[test]
 fn dry_run_predicts_the_size_of_the_written_file() {
     let f = fixture();
     let out = tempfile::tempdir().unwrap();
