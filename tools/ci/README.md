@@ -125,6 +125,26 @@ digests. A capabilities file cannot authorize itself. External simulator overrid
 in-tree adapter. In simulator mode, `linear::` IDs can also be audited against their own capabilities
 file. They stay queued because there is no corresponding exact adapter.
 
+`cuda_route_binding.json` stages two cases for independent review. The K11 step case
+binds the ordered IDs from 90 calls and 522 rows at stride 26,000. The W2 case binds
+record bytes and stats for the eight storage cases. The binding uses the saved CPU
+execution package and device capture from the reviewed private hosttest overlay.
+`review_candidate` checks the qualified base, per-ID evidence, CPU package and raw
+streams. When given saved CPU traces, it compares their pinned bytes as well.
+Normal simulator selection keeps both candidates deferred. For a separately released
+private rehearsal, the operator runs
+`python3 -ISB tools/ci/verify_cuda.py --backend simulator --private-rehearsal TREE DIRECTORY LOCK_FD TEST_ID`.
+Use the reviewed staged tree at the qualified base commit, and pass an inherited
+descriptor for `DIRECTORY/private.lock` already held by the operator. Each case
+requires a fresh owner-only directory outside the checkout with `packet/proof.json`,
+`packet/01R.json`, `packet/raw`, the pinned CPU manifest at `cpu/manifest.json`, and
+the other CPU package files at `cpu/<role>`. The pinned `cpu/elf` must be executable
+and read-only. The runner creates `run/streams`, verifies the exact libtest
+result and all expected trace bytes, and never starts CUDA or Cargo in this mode.
+The operator supplies the independently reviewed tree and checks the separate release
+and fresh job guards before invocation. Private success is reported as
+`private_verified` and adds zero to production coverage.
+
 The JSON report lists the backend, reason, hashes and pending queue. `covered` counts only simulator
 traces matched against reviewed bytes. `total` counts all requested tests. A successful device test
 increments `gpu_passed` and leaves `bitwise_parity` false, even when it records a trace. Exit 75 means
