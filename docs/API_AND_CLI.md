@@ -358,6 +358,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--report-md FILE.md` | none | the same results as Markdown |
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
+| `--exactness-digests VERIFIED_PAYLOAD_BLAKE3` | off | local `exactness` or `all` at 256 tokens, public built-in exactness prompts only. The argument attests to an independently verified payload |
 | `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it: those with a speed or a time in them are judged in recipe `w25-int4-mxfp8` only, G-X1 and G-S1 in the default `mxfp4` too, [SPEC.md](SPEC.md) §10); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-repetition-penalty`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
@@ -372,6 +373,26 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `exactness` | (local only) 32 prompts, each at K = `--mtp-k` and at K = 0 on one engine, at temperature 0, with the LM head in full and the draft head on its screen, whatever `--no-head-screen` says | per prompt: the first token that differs, tok/s at both K, `mean_a`; which heads were screened; gate G-X1 |
 | `soak` | continuous mixed traffic for `--duration` (short and long prompts, tools, stop strings, cancellations) | errors, state-invariant violations, memory growth, tok/s drift |
 | `smoothness` | (`--url` only) 1, 4 and 8 streams write while other requests come one after the other: never-seen prompts of four lengths, a conversation that grows, and a prompt whose beginning changes (below) | pauses between two pieces of text p50/p95/p99/max, the time lost by cause, fairness, TTFT by cache outcome, cached tokens, why the others were read; no gate |
+
+**Cross-build exactness diagnostic.** Verify the artifact separately with `sparkplug convert --verify` and take
+its 64 lowercase hex digit `header.payload_blake3` from `sparkplug convert --inspect --json`. Pass that value
+as `--exactness-digests` for both runs. The benchmark checks the value against the header of the artifact it
+loaded and records its UUID and index digest. The verification applies to the same immutable artifact used
+by both builds. Keep the hardware, toolchain and settings fixed and use pinned source revisions. The report
+checks recorded host resources and settings, not the physical device identity, driver, clean checkout, or toolchain.
+
+The JSON section has `exactness_digests.schema = 1` and two full BLAKE3 digests per prompt,
+`input_ids_blake3` and `greedy_ids_blake3`. Each digest covers
+the bytes `sparkplug.exactness.token-ids.v1` followed by a zero byte, a one-byte role (0 for rendered input,
+1 for K = 0 output), a little-endian u64 token count and the ordered little-endian u32 token IDs. Digests
+are recorded after both generation timers stop. Only the public built-in exactness prompts get these
+fields, including in `all` when the other suites use a custom prompt.
+
+`--compare` reads standalone and nested exactness sections. The diagnostic requires complete G-X1 passes at
+fixed K = 2, matching artifact and recorded execution settings, and valid rows for all 32 prompt indices.
+It lists changed rendered inputs first and changes in greedy output among prompts with matching inputs.
+An unmatched or older report gives an unknown result. A digest difference identifies the prompt. Locating
+the differing token requires the original IDs. G-X1 continues to compare the two arms directly.
 
 **As built.** Every suite exists. `kernels`, `parity` and `residency` need a build with `--features cuda`
 and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `prefill`, `cold-start`

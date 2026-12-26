@@ -340,6 +340,7 @@ pub fn run(a: BenchArgs) -> Result<u8> {
 
 /// [`run`], with this room for its engines and its text to `stdout`.
 fn run_on(mut a: BenchArgs, room: &mut Room, stdout: &mut dyn Write) -> Result<u8> {
+    exactness::check_digest_args(&a)?;
     if a.seeds.is_empty() {
         return Err(Fail::new(USAGE, "--seeds needs at least one seed"));
     }

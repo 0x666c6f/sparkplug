@@ -33,6 +33,9 @@ use crate::fail::{Fail, Result, IO, USAGE};
 use crate::model::{next_event, Loaded, PoolArgs};
 use crate::run::failed;
 
+mod drift;
+pub(super) use drift::{check_digest_args, compare_digests, digest_summary, FIELD as DIGEST_FIELD};
+
 /// The protocol of G-X1.
 const GATE_PROMPTS: usize = 32;
 const GATE_MAX_TOKENS: u32 = 256;
@@ -160,6 +163,17 @@ fn prompts(a: &BenchArgs) -> Result<(Vec<String>, String)> {
     }
 }
 
+fn first_difference(exact: &[TokenId], spec: &[TokenId]) -> Option<usize> {
+    exact.iter().zip(spec).position(|(x, y)| x != y).or((exact.len() != spec.len()).then_some(exact.len().min(spec.len())))
+}
+
+fn prompt_row(i: usize, text: &str, prompt: &[TokenId], exact: &Run, spec: &Run, first: Option<usize>) -> Value {
+    json!({
+        "prompt": i, "prompt_blake3_16": target::fingerprint(text), "prompt_tokens": prompt.len(), "tokens": exact.ids.len(),
+        "k0_tok_s": exact.tok_s, "k_tok_s": spec.tok_s, "mean_a": spec.mean_a, "identical": first.is_none(), "first_difference": first,
+    })
+}
+
 /// What G-X1 is judged from.
 #[derive(Clone, Copy)]
 struct Compared {
@@ -207,6 +221,10 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let info = target::local_info(&m, artifact);
     // `--mtp-k 0` names what every K is held against, so the gate's is held against it.
     let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info().max_k);
+    let builtin = texts.iter().map(String::as_str).eq(PROMPTS);
+    let digests = drift::capture_payload(a, &source, builtin)
+        .map(|payload| drift::provenance(payload, &m.store().artifact().header, &info, m.engine.config().max_context, m.engine.info().max_k));
+    let capture_digests = matches!(digests.as_ref(), Some(Ok(_)));
     let mut s = Section { name: "exactness".into(), target: info.clone(), k: Some(k), ..Section::default() };
     let mut t = Table::new("", &["prompt", "prompt_tokens", "tokens", "k0_tok_s", "k_tok_s", "mean_a", "identical", "first_difference"]);
     let (mut differing, mut short, mut rows, mut tokens, mut steps) = (0usize, 0usize, vec![], 0u64, 0.0f64);
@@ -215,8 +233,7 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
         let prompt = crate::chat::render(&m.tokenizer, None, text, None);
         let exact = generate(&m, &prompt, a.max_tokens, K::Fixed(0)).map_err(|f| Fail::new(f.code, format!("prompt {i} at K = 0: {}", f.message)))?;
         let spec = generate(&m, &prompt, a.max_tokens, k).map_err(|f| Fail::new(f.code, format!("prompt {i} at K = {k}: {}", f.message)))?;
-        let first =
-            exact.ids.iter().zip(&spec.ids).position(|(x, y)| x != y).or((exact.ids.len() != spec.ids.len()).then_some(exact.ids.len().min(spec.ids.len())));
+        let first = first_difference(&exact.ids, &spec.ids);
         differing += first.is_some() as usize;
         short += (exact.ids.len() != a.max_tokens as usize) as usize;
         tokens += spec.ids.len() as u64;
@@ -236,10 +253,12 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
             if first.is_none() { "yes".into() } else { "NO".into() },
             first.map_or("—".to_string(), |p| p.to_string()),
         ]);
-        rows.push(json!({
-            "prompt": i, "prompt_blake3_16": target::fingerprint(text), "prompt_tokens": prompt.len(), "tokens": exact.ids.len(),
-            "k0_tok_s": exact.tok_s, "k_tok_s": spec.tok_s, "mean_a": spec.mean_a, "identical": first.is_none(), "first_difference": first,
-        }));
+        let mut row = prompt_row(i, text, &prompt, &exact, &spec, first);
+        // Both elapsed times have already been computed. Use the same IDs the direct gate saw.
+        if capture_digests {
+            drift::record(&mut row, &prompt, &exact.ids);
+        }
+        rows.push(row);
     }
     s.tables.push(t);
     // Of the runs at K: a router that prunes more makes them lossy, and an artifact without a drafter exact.
@@ -260,10 +279,16 @@ pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
         tokens,
         mean_a
     ));
-    let builtin = texts.iter().map(String::as_str).eq(PROMPTS);
     // `--no-head-screen` changes nothing here.
     let unjudged = info.withheld_in_either_recipe(off_default(&a.engine, &["--mtp-k", "--no-head-screen"], &[]).into_iter().collect());
     s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, screens }, unjudged)];
+    if let Some(digests) = digests {
+        let value = digests.unwrap_or_else(|reason| {
+            s.notes.push(format!("G-X1 cross-build token digests unavailable ({reason})"));
+            json!({"schema": drift::SCHEMA, "unavailable": reason})
+        });
+        s.body.insert(DIGEST_FIELD.into(), value);
+    }
     let b = &mut s.body;
     b.insert("full_head".into(), json!(!screens.lm_head));
     b.insert("screens".into(), screens.json());

@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use super::exactness::{compare_digests, digest_summary, DIGEST_FIELD};
 use super::k::K;
 use crate::fail::Fail;
 
@@ -726,7 +727,11 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
         for d in &c.differences {
             out.push_str(&format!("- {d}\n"));
         }
-        if !c.differences.is_empty() {
+        let digest = digest_summary(&c.json[DIGEST_FIELD]);
+        if let Some(line) = &digest {
+            out.push_str(&format!("- {line}\n"));
+        }
+        if !c.differences.is_empty() || digest.is_some() {
             out.push('\n');
         }
         out.push_str(&c.table.markdown());
@@ -751,6 +756,9 @@ impl Comparison {
         let mut out = format!("against {}{}\n", self.against, if self.comparable { "" } else { " — NOT COMPARABLE (see the differences)" });
         for d in &self.differences {
             out.push_str(&format!("  differs: {d}\n"));
+        }
+        if let Some(line) = digest_summary(&self.json[DIGEST_FIELD]) {
+            out.push_str(&format!("  {line}\n"));
         }
         out.push_str(&self.table.text());
         out
@@ -846,8 +854,11 @@ pub fn compare(old: &Value, new: &Value, against: &str) -> Comparison {
         deltas.insert(name.clone(), json!({"saved": o, "now": n, "delta": n - o, "delta_pct": finite(pct)}));
     }
     let only = |x: &Map<String, Value>, y: &Map<String, Value>| x.keys().filter(|k| !y.contains_key(*k)).cloned().collect::<Vec<_>>();
-    let json = json!({"against": against, "comparable": comparable, "differences": differences, "deltas": deltas,
-                      "only_saved": only(&om, &nm), "only_now": only(&nm, &om)});
+    let mut json = json!({"against": against, "comparable": comparable, "differences": differences, "deltas": deltas,
+                          "only_saved": only(&om, &nm), "only_now": only(&nm, &om)});
+    if let Some(digests) = compare_digests(old, new) {
+        json[DIGEST_FIELD] = digests;
+    }
     Comparison { against: against.into(), comparable, differences, table, json }
 }
 

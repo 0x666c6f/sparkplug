@@ -302,6 +302,8 @@ All notable changes to this project are documented in this file. The format is b
   remove client tools without rewriting the start of the prompt. This can change the answer and is off by default.
 - Standalone CPU dry-run sprint tools propose queue order and record local experiment or gate state on explicit,
   disposable inputs; they do not authorize or launch work ([tools/sprint/README.md](tools/sprint/README.md)).
+- Opt-in `bench --exactness-digests` records rendered input and greedy output token digests for the public
+  built-in G-X1 prompts. `--compare` can surface changes across matched builds.
 
 ### Changed
 
