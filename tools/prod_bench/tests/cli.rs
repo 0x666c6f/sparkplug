@@ -624,13 +624,9 @@ fn matrix_output_rejects_all_five_incompatible_roles_before_connect() {
     let file = dir.path().join("kept.json");
     let old = r#"{"tool":"prod-bench","kind":"decode","config":{"prompts":"suite"},"results":{"settings":[]}}"#;
     std::fs::write(&file, old).unwrap();
-    for (first, second) in [
-        ("--out", "--out-md"),
-        ("--out", "--reference"),
-        ("--out", "--write-reference"),
-        ("--out-md", "--reference"),
-        ("--out-md", "--write-reference"),
-    ] {
+    for (first, second) in
+        [("--out", "--out-md"), ("--out", "--reference"), ("--out", "--write-reference"), ("--out-md", "--reference"), ("--out-md", "--write-reference")]
+    {
         // Even connect's URL parser would emit a different error. Neither outcome uses a socket.
         let o = run(&["matrix", "--url", "https://offline.invalid", first, path(&file), second, path(&file)]);
         let err = stderr(&o);
@@ -686,13 +682,9 @@ fn matrix_output_rejects_hardlinks_symlinks_and_aliased_missing_names() {
     symlink("target/kept.json", &link).unwrap();
     symlink("target/sub", &parent).unwrap();
     symlink("target/new/deep/run.json", &dangling).unwrap();
-    for (report, reference) in [
-        (&hard, &file),
-        (&link, &file),
-        (&parent.join("../kept.json"), &file),
-        (&parent.join("../new/deep/run.json"), &fresh),
-        (&dangling, &fresh),
-    ] {
+    for (report, reference) in
+        [(&hard, &file), (&link, &file), (&parent.join("../kept.json"), &file), (&parent.join("../new/deep/run.json"), &fresh), (&dangling, &fresh)]
+    {
         let o = run(&["matrix", "--url", "https://offline.invalid", "--out", path(report), "--write-reference", path(reference)]);
         assert_eq!(code(&o), 2, "{}", stderr(&o));
         assert!(stderr(&o).contains("same file as --write-reference"), "{}", stderr(&o));

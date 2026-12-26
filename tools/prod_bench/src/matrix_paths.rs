@@ -67,15 +67,10 @@ fn resolve(path: &Path, followed: u8) -> io::Result<PathBuf> {
 }
 
 pub(super) fn check(a: &MatrixArgs) -> Result<()> {
-    let files: Vec<_> = [
-        ("--reference", &a.reference),
-        ("--write-reference", &a.write_reference),
-        ("--out", &a.out),
-        ("--out-md", &a.out_md),
-    ]
-    .into_iter()
-    .filter_map(|(role, path)| Some((role, path.as_deref()?)))
-    .collect();
+    let files: Vec<_> = [("--reference", &a.reference), ("--write-reference", &a.write_reference), ("--out", &a.out), ("--out-md", &a.out_md)]
+        .into_iter()
+        .filter_map(|(role, path)| Some((role, path.as_deref()?)))
+        .collect();
     if files.len() < 2 || (a.out.is_none() && a.out_md.is_none()) {
         return Ok(());
     }
@@ -83,7 +78,11 @@ pub(super) fn check(a: &MatrixArgs) -> Result<()> {
     for (role, path) in files {
         let dest = Destination::of(path).map_err(|e| {
             let message = format!("{role} {}: {e}", path.display());
-            if role == "--reference" { usage(message) } else { failure(message) }
+            if role == "--reference" {
+                usage(message)
+            } else {
+                failure(message)
+            }
         })?;
         // The reference is read before a valid --write-reference can replace it.
         if let Some((other, _)) = resolved.iter().find(|(_, prior)| matches!(role, "--out" | "--out-md") && dest.same_as(prior)) {
