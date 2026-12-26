@@ -1,5 +1,7 @@
 //! Engines whose slots share a pool of KV pages (ADR-017, stage 2): who waits for pages, who begins, and who ends when
 //! there are none.
+use std::sync::atomic::AtomicU32;
+
 use super::*;
 use crate::state::KvPoolConfig;
 
@@ -187,6 +189,146 @@ fn an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
     }
     assert_eq!(e.stats().ended_for_pages, 0);
     settled(&e);
+}
+
+/// Only the first sample after the reader stops goes to the gate. The host can look two drafts ahead,
+/// so a step at position p asks for rows through p + 7 (exclusive).
+fn stalled_with(kv_grow_ready_only: bool, on_ensure: impl Fn(u32, Position) + Send + Sync + 'static) -> (Gate, GatedEngine, Generation, Arc<AtomicU32>) {
+    let rows = Arc::new(AtomicU32::new(0));
+    let seen = rows.clone();
+    let mut samples = 0;
+    let mut backend = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(move |c| {
+        let KernelCall::SampleVerify(args) = c else { return false };
+        samples += 1;
+        seen.store(args.rows, Ordering::Relaxed);
+        samples == 4_094
+    }));
+    let gate = backend.gate.clone();
+    let arch = Arc::new(Counting::new(16_384));
+    let cfg = PoolConfig { slots: 4, capacity_tokens: 16_384, checkpoint_budget: 0, turn_keep: 0 };
+    let kv = KvPoolConfig::of(84 * PAGE as u64);
+    let mut pool = crate::testing::SharedPool::new(HostStatePool::shared(arch.state_geometry(), cfg, kv, &mut backend).unwrap());
+    pool.on_ensure = Some(Arc::new(on_ensure));
+    let cfg = EngineConfig {
+        max_context: 16_384,
+        max_concurrency: 4,
+        kv_grow_ready_only,
+        max_prefill_rows: 512,
+        interleaved_prefill_rows: 512,
+        host_drafts: HostDraftConfig { max_k: 2 },
+        ..config()
+    };
+    let e = Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool: Box::new(pool) }).unwrap();
+    let e = GatedEngine::new(&gate, e);
+    assert_eq!(e.info().max_host_k, 2);
+    let first = e.submit(bypass(1, 254, 9_000)).unwrap();
+    until(&e, "the reader fills its stream", |_| first.events.len() == 4_094);
+    (gate, e, first, rows)
+}
+
+fn stalled(on_ensure: impl Fn(u32, Position) + Send + Sync + 'static) -> (Gate, GatedEngine, Generation, Arc<AtomicU32>) {
+    stalled_with(true, on_ensure)
+}
+
+fn bypass(id: u32, len: usize, n: u32) -> GenerateRequest {
+    GenerateRequest { k: Some(0), cache: crate::state::CachePolicy::Bypass, ..ask(text(id, len), n) }
+}
+
+#[test]
+fn by_default_a_paused_reader_still_renews_its_quantum() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let (gate, e, first, _) = stalled_with(EngineConfig::default().kv_grow_ready_only, move |slot, _| {
+        if slot == 0 {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert!(!e.config().kv_grow_ready_only);
+    let second = e.submit(bypass(2, 254, 4_560)).unwrap();
+    gate.wait_paused();
+    let other = [second, e.submit(bypass(3, 1, 4_224)).unwrap(), e.submit(bypass(4, 1, 4_224)).unwrap()];
+    gate.open();
+    let answers = std::thread::scope(|s| other.map(|g| s.spawn(move || g.collect_blocking())).map(|t| t.join().unwrap()));
+    assert!(calls.load(Ordering::Relaxed) > 4_094);
+    let p = e.stats().kv_pages;
+    assert_eq!((p.total - p.free - p.idle, p.reserved), (18, 15));
+    assert_eq!(finish_reason(&answers[0]), Some(FinishReason::Length));
+    assert_eq!(emitted_tokens(&answers[0]), counted(&text(2, 254), 4_099));
+    for (ev, (id, n)) in answers[1..].iter().zip([(3, 4_224), (4, 4_224)]) {
+        assert_eq!(finish_reason(ev), Some(FinishReason::Length));
+        assert_eq!(emitted_tokens(ev), counted(&text(id, 1), n));
+    }
+    assert_eq!(e.stats().ended_for_pages, 1);
+    let first = first.collect_blocking();
+    settled(&e);
+    assert_eq!(finish_reason(&first), Some(FinishReason::Length));
+    assert_eq!(emitted_tokens(&first), counted(&text(1, 254), 9_000));
+}
+
+#[test]
+fn a_paused_reader_leaves_the_last_pages_for_the_one_that_reads() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let (gate, e, first, _) = stalled(move |slot, _| {
+        if slot == 0 {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let second = e.submit(bypass(2, 254, 4_560)).unwrap();
+    gate.wait_paused();
+    let other = [second, e.submit(bypass(3, 1, 4_224)).unwrap(), e.submit(bypass(4, 1, 4_224)).unwrap()];
+    gate.open();
+    let answers = std::thread::scope(|s| other.map(|g| s.spawn(move || g.collect_blocking())).map(|t| t.join().unwrap()));
+    // A prefill and 4,093 steps. The other requests have ended, so only this one has pages that are not idle.
+    assert_eq!((calls.load(Ordering::Relaxed), first.events.len()), (4_094, 4_094));
+    let p = e.stats().kv_pages;
+    assert_eq!(p.total - p.free - p.idle + p.reserved, 17);
+    let first = first.collect_blocking();
+    settled(&e);
+    let expected = [(1, 254, 9_000), (2, 254, 4_560), (3, 1, 4_224), (4, 1, 4_224)];
+    for (ev, (id, len, n)) in std::iter::once(&first).chain(&answers).zip(expected) {
+        assert_eq!(finish_reason(ev), Some(FinishReason::Length));
+        assert_eq!(emitted_tokens(ev), counted(&text(id, len), n));
+    }
+    assert_eq!(e.stats().ended_for_pages, 0);
+}
+
+/// Read an event during the other request's growth. This round has no pages for the reader's next step.
+#[test]
+fn a_reader_that_resumes_during_growth_waits_until_its_own_slot_can_grow() {
+    let reader = Arc::new(Mutex::new(None::<Generation>));
+    let during = reader.clone();
+    let (gate, e, first, rows) = stalled(move |slot, _| {
+        if slot == 1 {
+            let mut first = during.lock().unwrap();
+            assert!(matches!(first.as_mut().unwrap().events.try_recv(), Ok(Event::Started { .. })));
+        }
+    });
+    *reader.lock().unwrap() = Some(first);
+    let other = e.submit(bypass(2, 1, 1)).unwrap();
+    gate.wait_paused();
+    assert_eq!(rows.load(Ordering::Relaxed), 1);
+    gate.open();
+    assert_eq!(emitted_tokens(&other.collect_blocking()), counted(&[2], 1));
+    let first = reader.lock().unwrap().take().unwrap();
+    assert_eq!(emitted_tokens(&first.collect_blocking()), counted(&text(1, 254), 9_000));
+    settled(&e);
+}
+
+#[test]
+fn a_paused_reader_can_still_cancel_or_disconnect() {
+    for cancel in [false, true] {
+        let (_gate, e, first, _) = stalled(|_, _| {});
+        if cancel {
+            first.cancel();
+            until(&e, "the paused request is cancelled", |s| s.cancelled == 1);
+            assert_eq!(finish_reason(&first.collect_blocking()), Some(FinishReason::Cancelled));
+        } else {
+            drop(first);
+            until(&e, "the paused reader is gone", |s| s.cancelled == 1);
+        }
+        settled(&e);
+    }
 }
 
 /// What the pool could not hold if it were empty is refused at once, as what is longer than the context is.

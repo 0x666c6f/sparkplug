@@ -86,6 +86,9 @@ pub struct ServeArgs {
     /// Requests that may wait while --max-concurrency others are active; the next one gets 429.
     #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=u32::MAX as u64))]
     pub queue_capacity: usize,
+    /// With --kv-pool, grow a shared KV slot only when the stream can accept its next step.
+    #[arg(long, env = "SPARKPLUG_KV_GROW_READY_ONLY", value_parser = boolean())]
+    pub kv_grow_ready_only: bool,
     /// Rows per prefill pass.
     #[arg(long, env = "SPARKPLUG_MAX_PREFILL_ROWS", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=8192))]
     pub max_prefill_rows: u32,

@@ -52,6 +52,7 @@ pub struct PoolArgs {
     /// What is granted of the hints of requests about keeping their state (`--cache-retention-max`).
     pub retention: RetentionLimits,
     pub queue_capacity: usize,
+    pub kv_grow_ready_only: bool,
     pub max_prefill_rows: u32,
     pub interleaved_prefill_rows: u32,
     pub layered_prefill_rows: u32,
@@ -78,6 +79,7 @@ impl PoolArgs {
             fork_threshold: 0.5,
             retention: RetentionLimits::default(),
             queue_capacity: 1,
+            kv_grow_ready_only: false,
             max_prefill_rows: 8192,
             interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
             layered_prefill_rows: 0,
@@ -549,6 +551,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget + e.ram_tier;
     let mut cfg = EngineConfig {
         max_context,
+        kv_grow_ready_only: p.kv_grow_ready_only,
         queue_capacity: p.queue_capacity,
         max_prefill_rows: p.max_prefill_rows,
         interleaved_prefill_rows: p.interleaved_prefill_rows,

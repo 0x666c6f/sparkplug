@@ -11,7 +11,7 @@
 use super::step::{Active, Phase, Runner};
 use super::{FinishReason, Shared};
 use crate::error::{BackendError, EngineError, StateError};
-use crate::ids::Position;
+use crate::ids::{Position, RequestId};
 
 /// What a request hears whose slot found no memory, and what the engine does about any other error of the pool.
 pub(super) fn starved(e: StateError) -> EngineError {
@@ -33,9 +33,9 @@ impl Runner {
         (position + 2 * self.k_max.max(self.host_k_max) as Position + 3).min(self.capacity)
     }
 
-    /// Gives the slot of every request that decodes the memory its next step writes. One that finds none ends
+    /// Gives each decoding slot outside `blocked` the memory its next step writes. One that finds none ends
     /// here, before the plan of the round is made without it.
-    pub(super) fn grow_slots(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
+    pub(super) fn grow_slots(&mut self, sh: &Shared, active: &mut Vec<Active>, blocked: &[RequestId]) -> Result<(), EngineError> {
         let mut i = 0;
         while i < active.len() {
             let a = &mut active[i];
@@ -43,6 +43,10 @@ impl Runner {
                 i += 1;
                 continue;
             };
+            if blocked.contains(&a.q.id) {
+                i += 1;
+                continue;
+            }
             let upto = self.reach(a.ctl.position);
             let mut grown = self.pool.ensure_kv(lease, upto, self.backend.as_mut());
             a.cramped = matches!(grown, Err(StateError::NoPages { .. }));

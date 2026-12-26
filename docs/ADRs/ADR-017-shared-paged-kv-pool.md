@@ -356,6 +356,12 @@ The operator's defence is the size of the pool, and a metric: free pages, reserv
 prefixes, requests ended for want of pages. `PagedPoolStats` has the free and the reserved pages, the most that were in use, the copies and the number of
 published prefixes.
 
+With `serve --kv-grow-ready-only` (off by default), the engine checks whether a decoding stream has room
+for another step's events before asking the pool to grow its slot. A paused reader keeps its mapped pages
+and current reservation without renewing another quantum. The engine records those blocked request IDs
+before growth and skips them at dispatch too, so a reader that resumes while another slot grows waits
+until the next round rather than writing an unmapped row.
+
 **All or nothing.** Every operation of the allocator that needs pages takes all of them or changes nothing
 (`OutOfPages { needed, available }`), so a request that cannot be admitted leaves no trace.
 

@@ -203,6 +203,7 @@ pub fn pool_args(a: &ServeArgs) -> PoolArgs {
         fork_threshold: a.fork_threshold,
         retention: RetentionLimits { max_ttl: Duration::from_secs(a.cache_retention_max), ..RetentionLimits::default() },
         queue_capacity: a.queue_capacity,
+        kv_grow_ready_only: a.kv_grow_ready_only,
         max_prefill_rows: a.max_prefill_rows,
         interleaved_prefill_rows: a.interleaved_prefill_rows,
         layered_prefill_rows: a.layered_prefill_rows,

@@ -154,6 +154,7 @@ fn serve_refuses_what_could_not_work_before_it_reads_the_artifact() {
         ("SPARKPLUG_SLOTS", "0", "--slots"),
         ("SPARKPLUG_QUEUE_CAPACITY", "0", "--queue-capacity"),
         ("SPARKPLUG_QUEUE_CAPACITY", "18446744073709551615", "--queue-capacity"),
+        ("SPARKPLUG_KV_GROW_READY_ONLY", "maybe", "--kv-grow-ready-only"),
         ("SPARKPLUG_MAX_CONTEXT", "10", "--max-context"),
         // A time so far away ended every stream whose client fell behind in a panic.
         ("SPARKPLUG_CLIENT_TIMEOUT", "18446744073709551615", "--client-timeout"),

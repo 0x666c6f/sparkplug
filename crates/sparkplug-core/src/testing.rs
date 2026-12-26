@@ -822,12 +822,20 @@ pub struct SharedPool<P: StatePool> {
     pub inner: Arc<Mutex<P>>,
     geom: StateGeometry,
     idle: Option<Arc<Mutex<IdleWork<P>>>>,
+    #[cfg(test)]
+    pub(crate) on_ensure: Option<Arc<dyn Fn(SlotId, Position) + Send + Sync>>,
 }
 
 impl<P: StatePool> SharedPool<P> {
     pub fn new(p: P) -> Self {
         let geom = *p.geometry();
-        SharedPool { inner: Arc::new(Mutex::new(p)), geom, idle: None }
+        SharedPool {
+            inner: Arc::new(Mutex::new(p)),
+            geom,
+            idle: None,
+            #[cfg(test)]
+            on_ensure: None,
+        }
     }
 
     /// The engine's idle time goes to `work` instead of [`StatePool::maintain`] of the pool: the
@@ -839,7 +847,13 @@ impl<P: StatePool> SharedPool<P> {
 
 impl<P: StatePool> Clone for SharedPool<P> {
     fn clone(&self) -> Self {
-        SharedPool { inner: self.inner.clone(), geom: self.geom, idle: self.idle.clone() }
+        SharedPool {
+            inner: self.inner.clone(),
+            geom: self.geom,
+            idle: self.idle.clone(),
+            #[cfg(test)]
+            on_ensure: self.on_ensure.clone(),
+        }
     }
 }
 
@@ -902,6 +916,10 @@ impl<P: StatePool> StatePool for SharedPool<P> {
         self.inner.lock().unwrap().retain(lease, hint)
     }
     fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
+        #[cfg(test)]
+        if let Some(on_ensure) = &self.on_ensure {
+            on_ensure(lease.slot, upto);
+        }
         self.inner.lock().unwrap().ensure_kv(lease, upto, backend)
     }
     fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, backend: &mut dyn Backend) {
