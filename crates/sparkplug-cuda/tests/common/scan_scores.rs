@@ -77,8 +77,13 @@ pub fn check<B>(new: fn() -> B, put: fn(&mut B, &[u8], MemClass) -> Dev, launch:
                     let scale = f32::from_le_bytes(rec[idim..].try_into().unwrap());
                     let key: Vec<f32> = rec[..idim].iter().map(|&c| e4m3_to_f32(c) * scale).collect();
                     let head = |h: usize| q[(r * ih + h) * idim..][..idim].iter().zip(&key).map(|(x, y)| x * y).sum::<f32>().max(0.0);
-                    let want: f32 = (0..ih).map(|h| w[r * ih + h] * head(h)).sum();
-                    assert!(got == want, "{ih} x {idim}, {own} rows an entry: row {r}, position {s}: {got:e}, the reference adds up to {want:e}");
+                    // K11 starts at positive zero and adds the weighted heads in order.
+                    let mut want = 0.0_f32;
+                    for h in 0..ih {
+                        want += w[r * ih + h] * head(h);
+                    }
+                    assert!(got.is_finite() && want.is_finite(), "nonfinite score at row {r}, position {s}");
+                    assert_eq!(got.to_bits(), want.to_bits(), "{ih} x {idim}, {own} rows an entry: row {r}, position {s}");
                 }
             }
         }
