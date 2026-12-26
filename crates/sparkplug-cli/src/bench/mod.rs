@@ -138,6 +138,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
     config["engine"]["ssd_cache_budget"] = json!(dir.as_ref().map(|_| e.ssd_cache.budget));
     config["engine"]["on_demand_kv"] = json!(e.on_demand_kv);
     config["engine"]["vision"] = json!(e.vision.vision);
+    config["engine"]["vision_cache_next_use"] = json!(e.vision.vision_cache_next_use.then_some(true));
     config["engine"]["no_w2_columns"] = json!(e.no_w2_columns);
     config["engine"]["prefill_fp8"] = json!((!e.prefill_fp8.is_empty()).then(|| e.prefill_fp8.to_string()));
     config
@@ -635,6 +636,37 @@ mod tests {
         let e = &config(&a, &[])["engine"];
         assert_eq!((&e["ram_tier"], &e["ssd_cache"], &e["ssd_cache_budget"]), (&json!(1 << 20), &json!("/a/cache"), &json!(2 << 20)));
         assert!(!c.to_string().contains("sekrit"));
+    }
+
+    #[test]
+    fn picture_cache_policy_is_compared_to_default_and_older_reports() {
+        use clap::Parser;
+        let saved = |extra: &[&str]| {
+            let argv = ["sparkplug", "bench", "x.splug", "--suite", "cold-start", "--vision"];
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(extra)).command else { unreachable!() };
+            let run = report::Run {
+                suite: "cold-start",
+                config: config(&a, &[]),
+                stamp: report::Stamp { started_unix: 0, elapsed_s: 0.0, host_load: [Value::Null, Value::Null] },
+                incomplete: None,
+            };
+            report::build(&run, &[])
+        };
+        let off = saved(&[]);
+        let on = saved(&["--vision-cache-next-use"]);
+        let key = "vision_cache_next_use";
+        assert_eq!(off["config"]["engine"].get(key), Some(&Value::Null));
+        assert_eq!(on["config"]["engine"][key], true);
+        assert!(report::markdown(&off, &[], None).contains("| vision cache next use (requested) | off |"));
+        assert!(report::markdown(&on, &[], None).contains("| vision cache next use (requested) | on |"));
+
+        let mut old = off.clone();
+        old["config"]["engine"].as_object_mut().unwrap().remove(key).unwrap();
+        let compare = |saved: &Value, current: &Value| report::compare(saved, current, "saved.json").differences;
+        assert!(compare(&old, &off).is_empty());
+        assert_eq!(compare(&off, &on), ["config.engine.vision_cache_next_use: — → true"]);
+        assert_eq!(compare(&old, &on), compare(&off, &on));
+        assert_eq!(compare(&on, &off), ["config.engine.vision_cache_next_use: true → —"]);
     }
 
     #[test]

@@ -263,10 +263,14 @@ encoder's rows are kept (`engine/picture_cache.rs`).
 - **The budget** is `--vision-cache-budget`, 256 MiB unless said otherwise. A picture of the default size has 1,369
   rows of 6,144 bytes, 8,411,136 in all, so that is 31 pictures. Of the largest pictures, 18,585,600 bytes each, it is
   14. The least recently used goes first, and a picture that is larger than the whole budget is not kept.
-- **What a prompt still needs is not pushed out** by what it has read. A conversation that is read anew needs its pictures
+- **A picture used once** leaves the rows that prompts still need in place. A conversation that is read anew needs its pictures
   in the order they were used in. If each new one pushed out the oldest, that would always be the one needed next: of ten
   pictures with room for six, all ten would be encoded again. Now it is four `[MEASURED-CPU]`.
-- **Two requests with the same new picture** encode it once: the second waits, and then the rows are there. A picture
+- **A repeated picture** can normally displace any other. With `--vision-cache-next-use`, the engine protects the rows
+  needed before its next use in this prompt and all unread pictures of other cache readers. It still evicts the least
+  recently used of the rest first. If that leaves too little room, the prompt gets the new rows without caching them.
+  This can cost another encoding later, especially with concurrent requests or pictures of different sizes.
+- **Two requests with the same new picture** can share an encoding if the rows fit and are kept. A picture
   that is kept passes one that the encoder is at, since it needs no encoder. A new picture is not passed for ever: the
   encoder begins with it beside the first picture that was kept.
 - A numeric fault of any request empties this cache. Nobody knows where such a value came from, and the rows of a

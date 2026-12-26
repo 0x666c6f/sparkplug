@@ -569,6 +569,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     cfg.expert_ring = e.expert_ring;
     cfg.prefill_fp8 = e.prefill_fp8;
     cfg.picture_cache = e.vision.vision_cache_budget;
+    cfg.picture_cache_next_use = e.vision.vision_cache_next_use;
     cfg.max_new_pictures = e.vision.vision_max_new_pictures;
     if !e.prefill_fp8.is_empty() {
         tracing::warn!(

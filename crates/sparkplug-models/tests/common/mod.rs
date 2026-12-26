@@ -155,8 +155,9 @@ pub struct RigOptions {
     pub draft_rule: DraftRule,
     /// The backend opens this image encoder, with these weights and for pictures of so many patches.
     pub pictures: Option<(VisionEncoderConfig, VisionEncoderWeights, usize)>,
-    /// `EngineConfig::picture_cache` and `max_new_pictures`.
+    /// Picture row cache budget and eviction policy in `EngineConfig`.
     pub picture_cache: u64,
+    pub picture_cache_next_use: bool,
     /// The router's flags, for the program and the engine. The tiny fixture's program keeps every route whatever they say.
     pub router: RouterConfig,
     /// The bytes of the pool's RAM tier; 0: none.
@@ -219,6 +220,7 @@ impl Default for RigOptions {
             draft_rule: DraftRule::Greedy,
             pictures: None,
             picture_cache: EngineConfig::default().picture_cache,
+            picture_cache_next_use: EngineConfig::default().picture_cache_next_use,
             router: RouterConfig::default(),
             ram_tier: 0,
             on_demand: None,
@@ -350,6 +352,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         engine_cpus: o.engine_cpus,
         draft_rule: o.draft_rule,
         picture_cache: o.picture_cache,
+        picture_cache_next_use: o.picture_cache_next_use,
         router: o.router,
         max_new_pictures: o.max_new_pictures,
         reuse_draft_selection: o.reuse_draft_selection,

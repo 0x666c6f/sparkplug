@@ -560,8 +560,8 @@ fn about(images: &[Arc<PictureInput>], n: u32) -> GenerateRequest {
     ask(&texts, images, n)
 }
 
-/// Only what the encoder has to read counts: not a picture that is there twice, one in the restored prefix, or one whose
-/// rows are kept. A request beyond the limit ends before the encoder runs, and nobody else notices.
+/// Each distinct picture missing after prefix restore counts once at admission. A request beyond the limit
+/// ends before the encoder runs, and nobody else notices.
 #[test]
 fn a_request_with_too_many_new_pictures_ends_before_the_encoder_runs() {
     let images: Vec<_> = (0..12).map(|n| picture(n, 1, 2)).collect();
@@ -683,6 +683,78 @@ fn a_conversation_larger_than_the_budget_is_not_encoded_all_over_again() {
         assert_eq!(counted(&r)[0], 10 + again, "room for {room}");
         assert_eq!(r.engine.stats().picture_cache_bytes, room * rows);
     }
+}
+
+/// B and C fill the cache. A repeats either after both of them or at once.
+#[test]
+fn repeated_pictures_do_not_evict_those_needed_sooner() {
+    for (columns, order) in [(2, [0, 1, 2, 0, 1, 2]), (3, [0, 1, 2, 0, 1, 2]), (2, [0, 0, 0, 0, 1, 2])] {
+        let images = [picture(1, 1, 2), picture(2, 1, 2), picture(3, 1, columns)];
+        let room = rows_bytes(&images[1]) + rows_bytes(&images[2]);
+        let script = DraftScript::default();
+        let r =
+            rig_with(RigOptions { slots: 1, max_new_pictures: 1, picture_cache: room, picture_cache_next_use: true, after: Some(script.hook()), ..options() });
+        for image in &images[1..] {
+            answer(&r.run(ask(&[text(7, 5), text(8, 5)], std::slice::from_ref(image), 2)));
+        }
+        assert_eq!(counted(&r), [2, 0, 2, room]);
+        let request = GenerateRequest { k: Some(2), ..about(&order.map(|n| images[n].clone()), 4) };
+        let events = r.run(request.clone());
+        assert!(usage_of(&events).cached_tokens <= 1);
+        let (want, rows) = alone(&request);
+        assert_eq!(answer(&events), want);
+        assert!(rows_in(&r, &script, 0, &request) == rows);
+        assert_eq!(counted(&r), [4, 4, 4, room]);
+    }
+}
+
+#[test]
+fn the_default_picture_cache_policy_allows_repeat_evictions() {
+    let (a, b, c) = (picture(1, 1, 2), picture(2, 1, 2), picture(3, 1, 2));
+    let room = rows_bytes(&b) + rows_bytes(&c);
+    let r = rig_with(RigOptions { slots: 1, max_new_pictures: 1, picture_cache: room, ..options() });
+    for image in [&b, &c] {
+        answer(&r.run(ask(&[text(7, 5), text(8, 5)], std::slice::from_ref(image), 2)));
+    }
+    assert_eq!(counted(&r), [2, 0, 2, room]);
+
+    // Only A is missing at admission. The default policy evicts B and C as their earlier uses come up.
+    let request = GenerateRequest { k: Some(2), ..about(&[a.clone(), b.clone(), c.clone(), a, b, c], 4) };
+    assert_eq!(answer(&r.run(request.clone())), alone(&request).0);
+    assert_eq!(counted(&r), [6, 2, 6, room]);
+}
+
+/// The next use in another prompt matters even when the new picture repeats at once.
+#[test]
+fn another_reader_keeps_its_turn_at_the_rows() {
+    let (a, b, c) = (picture(1, 1, 2), picture(2, 1, 2), picture(3, 1, 2));
+    let on = Arc::new(AtomicBool::new(false));
+    let room = rows_bytes(&b) + rows_bytes(&c);
+    let r = rig_with(RigOptions {
+        slots: 3,
+        max_prefill_rows: 2,
+        picture_cache: room,
+        picture_cache_next_use: true,
+        pause_on: Some(armed(&on, decode_start())),
+        ..options()
+    });
+    answer(&r.run(about(&[b.clone(), c.clone()], 2)));
+    let asked = Arc::new(AtomicU64::new(0));
+    let file = Counted { pixels: Ok(b.chw().to_vec()), asked: asked.clone() };
+    let kept = PictureInput::in_file(*b.digest(), (b.width(), b.height()), Arc::new(file));
+    on.store(true, Ordering::SeqCst);
+    let stream = r.engine.submit(fixed(&[1, 40, 41], 10)).unwrap();
+    r.gate.wait_paused();
+    let writer = r.engine.submit(about(&[a.clone(), a], 2)).unwrap();
+    let reader =
+        r.engine.submit(GenerateRequest { cache: sparkplug_core::CachePolicy::UseOnly, ..about(&[c.clone(), c.clone(), c, Arc::new(kept)], 2) }).unwrap();
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    answer(&writer.collect_blocking());
+    answer(&reader.collect_blocking());
+    assert_eq!(emitted_tokens(&stream.collect_blocking()).len(), 10);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(counted(&r), [4, 4, 4, room]);
 }
 
 /// What the engine takes for pictures beside the encoder, to the byte: `VisionArgs::memory` of the command line counts the

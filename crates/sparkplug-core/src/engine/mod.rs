@@ -209,9 +209,12 @@ pub struct EngineConfig {
     /// them (`--vision-cache-budget`). 0 keeps none, and an engine without an encoder has none. The tokens are the same
     /// either way.
     pub picture_cache: u64,
-    /// The most different pictures that the image encoder reads for one request (`--vision-max-new-pictures`): those
-    /// beyond the prefix that was restored whose rows are not kept either. One that needs more ends with
-    /// [`EngineError::TooManyPictures`]. How many a prompt may have in all is up to the context.
+    /// Protect cached pictures needed before the next use of the one just encoded, and those other requests still
+    /// need (`--vision-cache-next-use`). Off by default.
+    pub picture_cache_next_use: bool,
+    /// Maximum distinct picture cache misses after restoring the prompt prefix (`--vision-max-new-pictures`).
+    /// A request above the limit ends with [`EngineError::TooManyPictures`]. Later evictions or repeated encodings
+    /// do not count toward this check.
     pub max_new_pictures: u32,
     /// The drafter's passes after the first reuse its selection instead of running their indexer
     /// (`--mtp-reuse-selection`, off). The drafts may differ, the tokens do not.
@@ -254,6 +257,7 @@ impl Default for EngineConfig {
             dual_stream: true,
             engine_cpus: None,
             picture_cache: DEFAULT_PICTURE_CACHE,
+            picture_cache_next_use: false,
             max_new_pictures: DEFAULT_MAX_NEW_PICTURES,
             reuse_draft_selection: false,
         }

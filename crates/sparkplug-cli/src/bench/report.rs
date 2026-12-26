@@ -670,6 +670,14 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
     if let Some(profile) = report["runtime_profile"].as_str() {
         head.push(vec!["runtime profile".into(), format!("{profile} (requested {})", s(&report["runtime_profile_requested"]))]);
     }
+    let config = &report["config"];
+    let engine = &config["engine"];
+    if config["url"].is_null() && engine["vision"].as_bool() == Some(true) {
+        if let Some(next_use) = engine.get("vision_cache_next_use") {
+            let policy = if next_use.as_bool().unwrap_or(false) { "on" } else { "off" };
+            head.push(vec!["vision cache next use (requested)".into(), policy.into()]);
+        }
+    }
     let a = &report["artifact"];
     if a["uuid"].is_string() || a["path"].is_string() {
         head.push(vec!["artifact".into(), format!("{} · uuid {} · {} · {}", s(&a["path"]), s(&a["uuid"]), s(&a["arch"]), s(&a["recipe"]))]);

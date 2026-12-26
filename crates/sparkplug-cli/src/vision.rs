@@ -39,9 +39,13 @@ pub struct VisionArgs {
     /// 8 MiB at the default --vision-max-pixels: the default holds 31 of these.
     #[arg(long, env = "SPARKPLUG_VISION_CACHE_BUDGET", value_name = "SIZE", default_value = "256MiB", value_parser = parse_size)]
     pub vision_cache_budget: u64,
-    /// With `--vision`: the most different pictures that the encoder reads for one request. Those of earlier turns do not
-    /// count while the prefix cache or --vision-cache-budget has them, so a conversation may have more: how many is up to
-    /// --max-context, of which a picture takes a token for each 28 x 28 pixels, 1,406 at the default --vision-max-pixels.
+    /// With `--vision`, keep cached pictures needed before a repeated picture comes up again, and those other
+    /// requests still need. Off by default.
+    #[arg(long, env = "SPARKPLUG_VISION_CACHE_NEXT_USE", value_parser = boolean())]
+    pub vision_cache_next_use: bool,
+    /// With `--vision`: cap distinct pictures missing from the row cache after restoring the prompt prefix.
+    /// The HTTP server also applies this limit to unseen image files. Later evictions or repeated encodings
+    /// can increase the encoder's work.
     #[arg(long, env = "SPARKPLUG_VISION_MAX_NEW_PICTURES", value_name = "N", default_value_t = DEFAULT_MAX_NEW_PICTURES,
           value_parser = clap::value_parser!(u32).range(1..))]
     pub vision_max_new_pictures: u32,
