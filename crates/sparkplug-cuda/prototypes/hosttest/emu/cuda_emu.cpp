@@ -169,4 +169,6 @@ uint32_t emu_mul_add(uint32_t a, uint32_t b, uint32_t c) { return __float_as_uin
 int32_t emu_float2int(uint32_t v) { return __float2int_rn(__uint_as_float(v)); }
 uint16_t emu_float2half(uint32_t v) { return f32_to_f16(__uint_as_float(v)); }
 uint32_t emu_half2float(uint16_t h) { return __float_as_uint(f16_to_f32(h)); }
+uint32_t emu_pack_f16(uint32_t lo, uint32_t hi) { return pack_f16(__uint_as_float(lo), __uint_as_float(hi)); }
+uint32_t emu_pack_bf16(uint32_t lo, uint32_t hi) { return pack_bf16(__uint_as_float(lo), __uint_as_float(hi)); }
 }
