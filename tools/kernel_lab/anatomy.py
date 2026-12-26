@@ -29,7 +29,7 @@ from lab import table  # noqa: E402
 from plan import Reading  # noqa: E402
 
 # How the names of the routed experts' kernels start; k_s2_: --packed-scales; the last two: W2 by column.
-SIDE_KERNELS = "k_router_", "k_expert", "k_s2_", "k_w2_columns", "k_columns_"
+SIDE_KERNELS = "k_router_", "k_linear_gate_bf16", "k_linear_gemm<2>", "k_expert", "k_s2_", "k_w2_columns", "k_columns_"
 STEADY = 0.12
 
 # One step: its kernels in program order, the lane of each, the plan's call of each, and its plan (None without one).

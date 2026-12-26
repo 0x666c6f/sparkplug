@@ -336,7 +336,7 @@ def linear_batch(m, rows, hint=1, warps=16, first=False):
 
 
 def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16, first=False):
-    """K03 (`steps`, the rows of a step program, and the full head) or K04 (prefill, and the router's gate there).
+    """K03 (`steps`, the rows of a step program, and the full head) or K04 (prefill, and K05's fallback gate).
     `warps`: of a batch kernel's block for 9 to 16 rows; 24 before 5b6fe71. `first`: the stream's first matrix
     behind a fork, for which the batch kernels had a block per SM before 5fcf539, as for any other."""
     if m.fmt != "bf16" and (m.n % 16 or m.k % 32) or m.wht64 and m.n % 64:
@@ -404,6 +404,9 @@ def fp8_pass(g, rows):
 # ---- K05 ------------------------------------------------------------------------------------------
 
 ROUTER_EXPERTS, ROUTER_ROUTES = 1024, 32  # that a lane's mask holds; and of a row, one a lane
+ROUTER_GATE_SHAPE = (512, 3072)  # k03_linear.cu k_linear_gate_bf16: the Nano router gate
+ROUTER_GATE_PAD, ROUTER_GATE_THREADS = 4, 128
+ROUTER_GATE_SMEM = 2 * 16 * (128 + ROUTER_GATE_PAD) * 4
 
 
 def router_gate(g, rows, in_flight=True):
@@ -414,14 +417,16 @@ def router_gate(g, rows, in_flight=True):
     return launch(f"k_router_gate<{'1,12' if rows == 1 else '3,12' if rows <= 3 else '8,6'}>", ceil_div(g.experts, 4), 128)
 
 
-def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True, steps=True):
-    """`steps`: a step's rows, not a prefill's, whose gate is K04's. `gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
+def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True, steps=True, gate_tile=True):
+    """`steps`: the router has a control block. Prefill and draft gates have none. `gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
     if g.top_k > min(g.experts, ROUTER_ROUTES) or g.experts > ROUTER_EXPERTS:
         raise DoesNotFit(f"K05: top-{g.top_k} of {g.experts} experts; at most {ROUTER_ROUTES} of {ROUTER_EXPERTS}")
     if rows > 8 and entry_rows and gate_once and g.d_model % 8 == 0 and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
         out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
     elif steps:
         out = [router_gate(g, r, in_flight) for r in split_rows(rows, 8)]
+    elif gate_tile and rows == 1 and (g.experts, g.d_model) == ROUTER_GATE_SHAPE:
+        out = [launch("k_linear_gate_bf16", g.experts // 16, ROUTER_GATE_THREADS, ROUTER_GATE_SMEM)]
     else:
         out = linear(matrices(g)["router_gate"], rows, steps=False)
     smem = 4 * (8 * g.experts + 3 * 256 + 8)

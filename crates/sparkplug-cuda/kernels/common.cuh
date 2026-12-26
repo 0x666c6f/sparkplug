@@ -331,10 +331,11 @@ static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 gr
     if (!(a)) return spk_fail((rt), SPK_E_INVALID, name ": null arguments");           \
   } while (0)
 
-/* The dense linear launch K03 and K04 share with the router gate of prefill and the full head of
- * K13 (k03_linear.cu). `steps`: the rows are a step program's. A row has the bits it has alone either
+/* The dense linear launch K03 and K04 share with K05's gate without a control block and the full head of
+ * K13 (k03_linear.cu). `steps`: the rows are a step program's. `router_gate`: K05's gate without a control
+ * block, whose single Nano row has a BF16 tile kernel of its own. A row has the bits it has alone either
  * way, but not the same ones. */
-SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps);
+SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps, bool router_gate = false);
 
 /* Element m of rows `stride` bytes apart. The stride is a 64-bit kernel parameter, never a constant
  * the compiler could turn into a shift: see SpkGroupsView below for what ptxas does with one. */

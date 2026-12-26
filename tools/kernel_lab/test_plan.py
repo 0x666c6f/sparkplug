@@ -19,8 +19,8 @@ from lab import export  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
-A_ROW_ALONE = Build(k11="one to four rows a copy")  # main before k_dsa_scan_step and k_dsa_select_step
-COPIES = Build(k11="one, three or four rows a copy")  # main before 6562d82
+A_ROW_ALONE = Build(k05="in flight", k11="one to four rows a copy")  # main before k_dsa_scan_step and k_dsa_select_step
+COPIES = Build(k05="in flight", k11="one, three or four rows a copy")  # main before 6562d82
 NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 5fcf539
 WIDE_SCREEN = replace(NO_ROOM, heads="512 threads")  # main before 6687771
 SPILLING = replace(NO_ROOM, heads="spilling")  # main before 7a314ff
@@ -138,6 +138,19 @@ class Launches(unittest.TestCase):
         for drafts, what in (2, "sample"), (-1, "sample + verify"):
             step = Step(Shape(2, 2, drafts, "full"))
             self.assertEqual([c.what for c in step.calls for x in c.launches if x.kernel == "k_pick_parts"], [what] * 2)
+
+    def test_routers_without_a_control_block(self):
+        for streams, kernel in [(1, "k_linear_gate_bf16"), (2, "k_linear_gemm<2>"), (8, "k_linear_gemm<2>"), (9, "k_router_gate_rows")]:
+            routers = [c for c in Step(Shape(streams, 2, 2)).calls if c.what == "router"]
+            self.assertTrue(routers[0].launches[0].kernel.startswith("k_router_gate"))
+            for c in routers[-2:]:
+                self.assertEqual(c.launches[0].kernel, kernel)
+                self.assertEqual(c.read, c.once * (2 if streams == 9 else 1))
+        for build, kernel in [(TODAY, "k_linear_gate_bf16"), (Build(k05="draft GEMM"), "k_linear_gemm<2>"), (A_ROW_ALONE, "k_linear_gemm<2>")]:
+            gate = next(c for c in Prefill(1, build=build).calls if c.what == "router")
+            self.assertEqual(gate.launches[0].kernel, kernel)
+            eager = fake_export.eager(Prefill(1, build=build))
+            self.assertEqual(plan.prefill_passes(eager, build=build), ([(1, True, len(eager))], Counter()))
 
     def test_side_lane(self):
         step = Step(Shape(8, 2, 2))

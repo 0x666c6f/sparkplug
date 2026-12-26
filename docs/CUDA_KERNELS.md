@@ -540,7 +540,15 @@ mean **active k**: 8.46 `[STUDY §3.6]`.
 `Groups` has the baseline's shape `[WT:w25/kernel.cu]`: `limit = 512 + rows·10/16` expert entries and
 `slots = 512·32 + rows·10` route entries (`int size, expert[limit], count[limit], token[slots], slot[slots];
 float weight[slots]`); 1,224,708 B at 8,192 rows.
-In prefill the logits come from `linear_prefill_bf16`. Selection is exact integer logic: given identical
+Prefill and the MTP draft router pass no control block (`ctl == NULL`). Outside the large batch path they
+take the BF16 tensor-core path. For one row with NemoChonk-Nano's `[512, 3072]` gate aligned to 16 bytes
+(single-stream MTP draft and a one-row prefill), K05 launches `k_linear_gate_bf16` (`<<<32, 128>>>`,
+16,896 B shared): each block streams one 16-expert tile through alternating shared buffers while warp 0
+runs the same BF16 MMAs in increasing column order with zeros for the unused activation rows, then writes
+the FP32 logits. Direct K04 `spk_k_linear_prefill` keeps `k_linear_gemm`, and the trunk decode gate sums in
+a different order.
+
+Selection is exact integer logic: given identical
 logits, the reference backend must produce identical ids. **Per step:** 28 gates = 88.1 MB → 0.39 ms at
 225 GB/s.
 

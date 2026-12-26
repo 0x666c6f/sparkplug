@@ -78,6 +78,90 @@ fn setup<B: Backend>(b: &mut B, rows: u32, entry_rows: u32, prune: bool, salt: u
     }
 }
 
+fn active_groups(buf: &[u8]) -> Vec<u8> {
+    let lay = GroupsLayout::new(E, 1, TOP_K);
+    let size = i32::from_le_bytes(buf[..4].try_into().unwrap());
+    assert!((1..=TOP_K as i32).contains(&size), "bad groups size {size}");
+    let n = size as usize * 4;
+    let part = |off: u64| &buf[off as usize..off as usize + n];
+    [&buf[..4], part(lay.expert_off()), part(lay.count_off()), part(lay.token_off()), part(lay.slot_off()), part(lay.weight_off())].concat()
+}
+
+/// Without ctl (MTP draft at one stream and 1-row prefill), K05's single-row BF16 tile gate must
+/// match the BF16 GEMM bit for bit across logits, ids, weights, Groups, 4-byte x offsets, and ties.
+#[test]
+fn single_row_gate_matches_the_bf16_gemm() {
+    const TIED: [u32; 14] = [5, 13, 51, 61, 112, 125, 240, 251, 359, 504, 505, 509, 510, 511];
+    let mut b = CudaBackend::new().expect("backend");
+    let groups_bytes = GroupsLayout::new(E, 1, TOP_K).bytes() as usize;
+    let x_buf = put(&mut b, &[0u8; D as usize * 2 + 16], MemClass::Scratch);
+    for prune in [false, true] {
+        let padded = SpkRouterArgs { ctl: 0, ..setup(&mut b, 2, 0, prune, 71, false) };
+        let mut gate_bytes = vec![0u8; (E * D * 2) as usize];
+        b.read(padded.gate.dev, &mut gate_bytes).unwrap();
+        let mut shifted = vec![0u8; gate_bytes.len() + 8];
+        shifted[8..].copy_from_slice(&gate_bytes);
+        let gemm_gate = SpkWeight { dev: put(&mut b, &shifted, MemClass::Scratch) + 8, ..padded.gate };
+        let gemm_one = SpkRouterArgs { ctl: 0, gate: gemm_gate, bias: padded.bias, ..setup(&mut b, 1, 0, prune, 72, false) };
+        let single = SpkRouterArgs { ctl: 0, gate: padded.gate, bias: padded.bias, ..setup(&mut b, 1, 0, prune, 73, false) };
+        let mut x_row = vec![0u8; D as usize * 2];
+        b.read(padded.x, &mut x_row).unwrap();
+        for case in 0..3 {
+            if case == 1 {
+                x_row.fill(0);
+                b.write(padded.x, &[0u8; D as usize * 4]).unwrap();
+                b.write(padded.bias, &[0u8; E as usize * 4]).unwrap();
+            } else if case == 2 {
+                x_row = f32_to_bf16_bytes(&[0.25f32; D as usize]);
+                b.write(padded.x, &x_row).unwrap();
+                b.write(padded.x + D as u64 * 2, &x_row).unwrap();
+                let tie_w: Vec<f32> = (0..E * D).map(|i| if TIED.contains(&(i / D)) { 1.0 / 1024.0 } else { -1.0 / 1024.0 }).collect();
+                let tie_bytes = f32_to_bf16_bytes(&tie_w);
+                b.write(padded.gate.dev, &tie_bytes).unwrap();
+                b.write(gemm_gate.dev, &tie_bytes).unwrap();
+                let tie_bias: Vec<u8> = (0..E).flat_map(|_| 0.0625f32.to_le_bytes()).collect();
+                b.write(padded.bias, &tie_bias).unwrap();
+            }
+            b.write(gemm_one.x, &x_row).unwrap();
+            for dx in [0u64, 4, 8, 12] {
+                b.write(x_buf + dx, &x_row).unwrap();
+                for (a, fill) in [(&single, 0x5Au8), (&gemm_one, 0xA5u8)] {
+                    b.write(a.logits, &[fill; (E * 4) as usize]).unwrap();
+                    b.write(a.ids, &[fill; (TOP_K * 4) as usize]).unwrap();
+                    b.write(a.weights, &[fill; (TOP_K * 4) as usize]).unwrap();
+                    b.write(a.groups, &vec![fill; groups_bytes]).unwrap();
+                }
+                let run = SpkRouterArgs { x: x_buf + dx, ..single };
+                for a in [&padded, &gemm_one, &run] {
+                    b.launch(&KernelCall::RouterTopk(a)).unwrap();
+                }
+                b.sync().unwrap();
+                for (got_dev, one_dev, two_dev, count) in [
+                    (run.logits, gemm_one.logits, padded.logits, E),
+                    (run.ids, gemm_one.ids, padded.ids, TOP_K),
+                    (run.weights, gemm_one.weights, padded.weights, TOP_K),
+                ] {
+                    let n = count as usize * 4;
+                    let (mut got, mut want_one, mut want_two) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+                    b.read(got_dev, &mut got).unwrap();
+                    b.read(one_dev, &mut want_one).unwrap();
+                    b.read(two_dev, &mut want_two).unwrap();
+                    assert_eq!(got, want_one, "prune {prune}, case {case}, dx {dx}");
+                    assert_eq!(got, want_two, "prune {prune}, case {case}, dx {dx}");
+                    if got_dev == run.ids && case == 2 && !prune {
+                        let ids: Vec<u32> = got.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                        assert_eq!(ids.as_slice(), &TIED[..TOP_K as usize]);
+                    }
+                }
+                let (mut got_g, mut want_g) = (vec![0u8; groups_bytes], vec![0u8; groups_bytes]);
+                b.read(run.groups, &mut got_g).unwrap();
+                b.read(gemm_one.groups, &mut want_g).unwrap();
+                assert_eq!(active_groups(&got_g), active_groups(&want_g), "groups: prune {prune}, case {case}, dx {dx}");
+            }
+        }
+    }
+}
+
 #[test]
 fn decode_windows_meet_the_reference() {
     for (rows, entry_rows) in [(1u32, 0u32), (2, 0), (3, 0), (4, 0), (8, 0), (6, 3), (9, 3), (16, 2), (24, 3)] {

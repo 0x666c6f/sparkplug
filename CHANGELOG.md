@@ -466,6 +466,9 @@ All notable changes to this project are documented in this file. The format is b
   against the Rust layouts and constants.
 - For `echo` with `logprobs` and `max_tokens: 0`, the engine can score the supplied prompt tokens directly.
   Windows scored this way contribute no constraint masks or redraws to the counters.
+- Single-row Nano router calls without a step control block (the MTP draft router at one stream and a one-row prefill)
+  use a 32-block BF16 tile kernel with the prefill GEMM's accumulation order, leaving direct K04 linear prefill
+  unchanged. Kernel Lab now accounts for the draft gate and the single-row gate separately from the trunk decode gate.
 
 ### Fixed
 

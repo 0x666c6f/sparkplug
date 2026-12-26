@@ -364,8 +364,9 @@ EPILOGUES = {"none": 0, "wht64": 3, "f32": 4, "half": 5}
 FORMATS = {"int4": 16, "mxfp8": 17, "bf16": 1}
 
 
-def linear_call(m, rows, steps=True, commit=False, hint=1, first=False):
-    line = f"{'first' if first else 'linear'} {FORMATS[m.fmt]} {m.n} {m.k} {EPILOGUES['wht64' if m.wht64 else 'none']} {rows} {int(steps)} {int(commit)} {hint}"
+def linear_call(m, rows, steps=True, commit=False, hint=1, first=False, epilogue=None):
+    epi = EPILOGUES["wht64" if m.wht64 else "none"] if epilogue is None else epilogue
+    line = f"{'first' if first else 'linear'} {FORMATS[m.fmt]} {m.n} {m.k} {epi} {rows} {int(steps)} {int(commit)} {hint}"
     return line, lambda: limits.linear(m, rows, steps, commit, hint, first=first)
 
 
@@ -437,6 +438,8 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
     for rows in passes:
         for m in limits.matrices(g).values():
             yield linear_call(m, rows, steps=False)
+            if m.fmt == "bf16":
+                yield linear_call(m, rows, steps=False, epilogue=EPILOGUES["f32"])
         yield f"embed {rows} {g.d_model} 0 0", lambda r=rows: limits.k01(g, r)
         yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0 0", lambda r=rows: limits.k05(g, r, steps=False)
         yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
@@ -679,6 +682,10 @@ class Constants(unittest.TestCase):
         (limits.GDP_MAX_ROWS - limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = kMaxRows - (\d+)"),
         (limits.ROUTER_EXPERTS, "sparkplug-cuda/kernels/k05_router.cu", r" kMaxExperts = (\d+)"),
         (limits.ROUTER_ROUTES, "sparkplug-cuda/kernels/k05_router.cu", r" kMaxTopK = (\d+)"),
+        (limits.ROUTER_GATE_SHAPE[0], "sparkplug-cuda/kernels/k03_linear.cu", r" kGateExperts = (\d+)"),
+        (limits.ROUTER_GATE_SHAPE[1], "sparkplug-cuda/kernels/k03_linear.cu", r" kGateDim = (\d+)"),
+        (limits.ROUTER_GATE_THREADS, "sparkplug-cuda/kernels/k03_linear.cu", r" kGateThreads = (\d+)"),
+        (limits.ROUTER_GATE_PAD, "sparkplug-cuda/kernels/k03_linear.cu", r" kGatePad = (\d+)"),
         (limits.RUN_KEY, "sparkplug-cuda/kernels/k10_prefill.cu", r" kRunKey = (\d+)"),
         (limits.RUN_HOUSEHOLDER, "sparkplug-cuda/kernels/k10_prefill.cu", r" kRunNh = (\d+)"),
         (limits.RUN_ROWS, "sparkplug-cuda/kernels/k10_prefill.cu", r" kRunRows = (\d+)"),
@@ -743,6 +750,16 @@ class Model(unittest.TestCase):
 
     def test_k09_kernels(self):
         self.assertEqual([limits.k09(NANO, r)[0].kernel for r in range(1, 6)], ["k_gdp_step<16,1>", "k_gdp_step<16,2>", "k_gdp_step<16,3>", *["k_gdp_step<0,0>"] * 2])
+
+    def test_the_router_gate(self):
+        """Without a control block one Nano row takes k_linear_gate_bf16; direct K04 and earlier builds keep the GEMM."""
+        gate = limits.k05(NANO, 1, steps=False)[0]
+        self.assertEqual((gate.kernel, gate.grid, gate.threads, gate.dynamic), ("k_linear_gate_bf16", (32, 1, 1), 128, 16_896))
+        self.assertEqual(limits.k05(NANO, 1, steps=False, gate_tile=False)[0].kernel, "k_linear_gemm<2>")
+        self.assertEqual(limits.k05(NANO, 2, steps=False)[0].kernel, "k_linear_gemm<2>")
+        self.assertEqual(limits.k05(NANO, 1, steps=True)[0].kernel, "k_router_gate<1,12>")
+        self.assertEqual(limits.k05(replace(NANO, experts=256), 1, steps=False)[0].kernel, "k_linear_gemm<2>")
+        self.assertEqual(limits.linear(limits.matrices(NANO)["router_gate"], 1, steps=False)[0].kernel, "k_linear_gemm<2>")
 
     def test_k09_without_factor_commit(self):
         """Without factor records nothing is staged over the inputs before eight rows."""

@@ -60,6 +60,8 @@ HISTORY = {
         "prep + scan",  # two kernels per entry
     ),
     "k05": (
+        "draft tile",  # one BF16 tile per block for a single-row gate without a control block
+        "draft GEMM",  # 5dcc6aa: gates without a control block take the BF16 GEMM
         "in flight",  # K05 reads the gate of a batch in one launch, and K11 and K12 take a batch in one call
         "one load at a time",  # 919bb23: other blocks for the gate of up to eight rows
         "by entry",  # cc72df5: K11 and K12 ran entry by entry, and the gate had a launch per eight rows
@@ -101,7 +103,7 @@ class Build:
 
     dual: bool = True
     k09: str = "step"
-    k05: str = "in flight"
+    k05: str = "draft tile"
     k06: str = "batch"
     k08: str = "batch"
     k11: str = "a step's own"
@@ -384,10 +386,12 @@ class Step(Program):
         self.experts(limits.k06(self.g, self.rows, self.expert_queue, self.build.k06 == "batch"), self.rows, MEAN_ROUTES, W25_EXPERT)
         self.linear("latent_up")
 
-    def router(self, rows, window):
-        launches = limits.k05(self.g, rows, window if self.streams > 1 else 0, gate_once=self.dsa_batch, in_flight=self.build.k05 == "in flight")
-        # Blocks for eight rows each read the gate, in launches of their own or side by side in one grid.
-        passes = sum(x.grid[1] for x in launches if x.kernel.startswith("k_router_gate"))
+    def router(self, rows, window, draft=False):
+        steps = not draft or self.build.k05 not in ("draft tile", "draft GEMM")
+        launches = limits.k05(self.g, rows, window if self.streams > 1 else 0, gate_once=self.dsa_batch,
+                              in_flight=self.build.k05 not in ("one load at a time", "by entry"), steps=steps, gate_tile=self.build.k05 == "draft tile")
+        # A linear gate reads the weights once. The trunk and large batches read them once per eight rows.
+        passes = 1 if launches[0].kernel.startswith("k_linear") else ceil_div(rows, 8)
         gate = weight_bytes(self.m["router_gate"])
         self.call("router", launches, gate, passes * gate)
 
@@ -490,7 +494,7 @@ class Step(Program):
         self.linear("shared_w2", n)
 
     def mtp_experts(self):
-        self.router(self.streams, 1)
+        self.router(self.streams, 1, draft=True)
         self.linear("mtp_latent_down", self.streams)
         self.experts(limits.k08(self.g, self.streams, self.expert_queue, batch=self.build.k08 == "batch"), self.streams, self.g.top_k, MXFP4_EXPERT)
 
@@ -510,7 +514,7 @@ class Step(Program):
 
 class Prefill(Program):
     """`emit_prefill`: the launches of a pass over `rows` tokens from position `start`. `mtp`: with the
-    drafter's KV rows. Its bytes are not modelled, and of `build` it follows the scan alone."""
+    drafter's KV rows. Its bytes are not modelled, and of `build` it follows the scan and the single-row gate."""
 
     def __init__(self, rows, mtp=True, start=0, g=NANO, build=Build()):
         super().__init__(g, build, rows, rows, steps=False)
@@ -536,7 +540,7 @@ class Prefill(Program):
                 self.linear("mlp_w1")
                 self.linear("mlp_w2")
             else:
-                self.call("router", limits.k05(g, rows, steps=False))
+                self.call("router", limits.k05(g, rows, steps=False, gate_tile=build.k05 == "draft tile"))
                 self.linear("latent_down")
                 self.call("experts", limits.k07(g, rows))
                 self.linear("latent_up")

@@ -750,6 +750,31 @@ fn an_indexer_whose_size_wraps_is_refused() {
     refused("spk_k_dsa_index", &i, SPK_E_UNSUPPORTED, "is outside what the kernel handles");
 }
 
+/// K05 without a control block gives one Nano row its own BF16 tile kernel; direct K04 prefill keeps the GEMM.
+#[test]
+fn the_single_row_router_gate_is_isolated_and_checked() {
+    let a = SpkRouterArgs { ctl: 0, ..router(1) };
+    for dx in [0, 4, 8, 12] {
+        launches("spk_k_router_topk", &SpkRouterArgs { x: a.x + dx, ..a }, &["k_linear_gate_bf16", "k_router_select"]);
+    }
+    for gemm in [
+        SpkRouterArgs { gate: moved(a.gate, 8), ..a },
+        SpkRouterArgs { rows: 2, ..a },
+        SpkRouterArgs { gate: weight(RawBf16, 256, 3072), ..a },
+        SpkRouterArgs { gate: weight(RawBf16, 512, 2048), ..a },
+    ] {
+        launches("spk_k_router_topk", &gemm, &["k_linear_gemm", "k_router_select"]);
+    }
+    launches("spk_k_router_topk", &SpkRouterArgs { gate: weight(RawBf16, 504, 3072), ..a }, &["k_linear_decode_bf16", "k_router_select"]);
+    launches("spk_k_router_topk", &router(1), &["k_router_gate", "k_router_select"]);
+    for bad in [SpkRouterArgs { gate: moved(a.gate, 4), ..a }, SpkRouterArgs { x: a.x + 2, ..a }, SpkRouterArgs { logits: a.logits + 4, ..a }] {
+        refused("spk_k_router_topk", &bad, SPK_E_INVALID, "a tile must be 8-byte aligned");
+    }
+    let direct = SpkLinearArgs { epilogue: SPK_EPI_F32, ..linear(weight(RawBf16, 512, 3072), 1) };
+    launches("spk_k_linear_prefill", &direct, &["k_linear_gemm"]);
+    launches("spk_k_linear_decode", &direct, &["k_linear_decode_bf16"]);
+}
+
 /// K13 loads the Q2 parameters by 16 bytes, like the codes.
 #[test]
 fn q2_parameters_off_a_16_byte_boundary_are_refused() {
