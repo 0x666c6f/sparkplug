@@ -277,6 +277,8 @@ All notable changes to this project are documented in this file. The format is b
   short a choice with several automatic tool calls. Clients such as Pi can then retry the whole batch.
 - With the optional `x-sparkplug-size-errors: compact` header, Chat, Responses and Messages start the error message
   for an oversized body with `Input too large.` so clients such as Vibe can try a shorter history.
+- `serve --parallel-encode` can use a spare request reader to tokenize long text chats in Mistral's format.
+  It keeps the same token IDs and is off by default.
 - `EngineConfig::retry_shared_pages` lets the head of the shared KV queue retry when a prefill pass
   completes a page it can inherit. It is off by default and requires room for each full answer.
 - `/v1/messages` reports how many output tokens went to thinking when the request includes

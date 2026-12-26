@@ -156,12 +156,16 @@ impl Rendered {
 
     /// The token ids of the prompt. Fails if the tokenizer lacks one of the control tokens.
     pub fn tokens(&self, tokenizer: &dyn Tokenizer) -> Result<Vec<TokenId>> {
+        Self::encode(&self.segments, tokenizer)
+    }
+
+    fn encode(segments: &[Segment], tokenizer: &dyn Tokenizer) -> Result<Vec<TokenId>> {
         let special = |name: &str| match tokenizer.special(name) {
             Some(id) => Ok(id),
             None => fail(ErrorKind::Tokenizer, format!("the tokenizer has no {name} token")),
         };
         let mut ids = Vec::new();
-        for segment in &self.segments {
+        for segment in segments {
             match segment {
                 Segment::Special(name) => ids.push(special(name)?),
                 Segment::Text(text) => tokenizer.encode(text, &mut ids),
@@ -171,6 +175,56 @@ impl Rendered {
             }
         }
         Ok(ids)
+    }
+
+    /// Only cut between final segments. In particular, text joined by `more` must stay together.
+    fn balanced_cut(&self) -> Option<usize> {
+        let bytes = |segment: &Segment| match segment {
+            Segment::Text(text) => Some(text.len()),
+            Segment::Special(_) => Some(0),
+            Segment::Picture(_) => None,
+        };
+        let total = self.segments.iter().map(bytes).sum::<Option<usize>>()?;
+        // Each side needs enough work to pay for a thread, even if the helper gets a slower core.
+        let minimum = (64 << 10).max(total.div_ceil(3));
+        if total < 2 * minimum {
+            return None;
+        }
+        let (mut left, mut best, mut cut) = (0, 0, 0);
+        for (i, segment) in self.segments.iter().enumerate() {
+            left += bytes(segment)?;
+            let right = total - left;
+            if left.min(right) > best {
+                best = left.min(right);
+                cut = i + 1;
+            }
+            if left >= right {
+                break;
+            }
+        }
+        (best >= minimum).then_some(cut)
+    }
+
+    /// Only help a lone reader. Never wait for a permit or queue work on the same blocking pool.
+    pub(crate) fn parallel_tokens(&self, tokenizer: &dyn Tokenizer, readers: &tokio::sync::Semaphore) -> Option<Result<Vec<TokenId>>> {
+        if !tokenizer.independent_segments() {
+            return None;
+        }
+        let (head, tail) = self.segments.split_at(self.balanced_cut()?);
+        // Claim the idle permits atomically. Keep only the helper's permit before starting work.
+        let mut spare = readers.try_acquire_many((crate::LARGE_BODIES - 1) as u32).ok()?;
+        let _helper = spare.split(1)?;
+        drop(spare);
+        std::thread::scope(|scope| {
+            let other = std::thread::Builder::new().spawn_scoped(scope, || Self::encode(tail, tokenizer)).ok()?;
+            let first = Self::encode(head, tokenizer);
+            let second = other.join();
+            // Serial encoding would never reach the tail after a head error.
+            Some(first.and_then(|mut ids| {
+                ids.extend(second.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?);
+                Ok(ids)
+            }))
+        })
     }
 
     /// The pictures of the prompt, and where in `tokens`, which are its own, the run of each begins.
@@ -669,6 +723,102 @@ mod tests {
                  [TOOL_RESULTS]one[/TOOL_RESULTS][TOOL_RESULTS]two[/TOOL_RESULTS]done"
             )
         );
+    }
+
+    #[test]
+    fn a_spare_reader_keeps_token_and_error_order() {
+        use sparkplug_format::{toktab::TokTab, Tekken};
+
+        let mini = include_bytes!("../../../../tests/golden/ttok/tekken_mini.json");
+        let tok = Tekken::from_toktab(TokTab::from_tekken_json(mini).unwrap()).unwrap();
+        let readers = tokio::sync::Semaphore::new(crate::LARGE_BODIES);
+        let _current = readers.try_acquire().unwrap();
+        let mut chat = Rendered { segments: vec![Special("<s>"), Text("héllo [INST] ".repeat(6000)), Special("</s>"), Text("東京 12345 ".repeat(6000))] };
+        assert_eq!(chat.parallel_tokens(&tok, &readers).unwrap(), chat.tokens(&tok));
+        assert_eq!(readers.available_permits(), crate::LARGE_BODIES - 1);
+        assert!(chat.parallel_tokens(&ByteTokenizer::default(), &readers).is_none());
+        let busy = readers.try_acquire().unwrap();
+        assert!(chat.parallel_tokens(&tok, &readers).is_none());
+        assert_eq!(readers.available_permits(), crate::LARGE_BODIES - 2);
+        drop(busy);
+        chat.segments[0] = Special("[MISSING_FIRST]");
+        chat.segments[2] = Special("[MISSING_LAST]");
+        let err = chat.tokens(&tok).unwrap_err();
+        assert!(err.message.contains("[MISSING_FIRST]"));
+        assert_eq!(chat.parallel_tokens(&tok, &readers).unwrap(), Err(err));
+        assert_eq!(readers.available_permits(), crate::LARGE_BODIES - 1);
+    }
+
+    #[test]
+    fn a_tail_panic_cannot_replace_the_serial_head_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PanicOnTail<'a> {
+            inner: ByteTokenizer,
+            panics: AtomicUsize,
+            readers: &'a tokio::sync::Semaphore,
+        }
+
+        impl Tokenizer for PanicOnTail<'_> {
+            fn independent_segments(&self) -> bool {
+                true
+            }
+            fn encode(&self, text: &str, out: &mut Vec<TokenId>) {
+                assert_eq!(self.readers.available_permits(), crate::LARGE_BODIES - 2);
+                if text.starts_with('t') {
+                    self.panics.fetch_add(1, Ordering::Relaxed);
+                    panic!("synthetic tail panic");
+                }
+                self.inner.encode(text, out);
+            }
+            fn special(&self, name: &str) -> Option<TokenId> {
+                self.inner.special(name)
+            }
+            fn decode_stream(&self) -> Box<dyn sparkplug_core::StreamDecoder> {
+                self.inner.decode_stream()
+            }
+            fn is_special(&self, id: TokenId) -> bool {
+                self.inner.is_special(id)
+            }
+            fn vocab_size(&self) -> u32 {
+                self.inner.vocab_size()
+            }
+            fn token_bytes(&self, id: TokenId) -> Vec<u8> {
+                self.inner.token_bytes(id)
+            }
+        }
+
+        let readers = tokio::sync::Semaphore::new(crate::LARGE_BODIES);
+        let _current = readers.try_acquire().unwrap();
+        let tok = PanicOnTail { inner: ByteTokenizer::default(), panics: AtomicUsize::new(0), readers: &readers };
+        let mut chat = Rendered { segments: vec![Special("[MISSING_FIRST]"), Text("h".repeat(64 << 10)), Text("t".repeat(64 << 10))] };
+        let first = chat.tokens(&tok).unwrap_err();
+        assert_eq!(chat.parallel_tokens(&tok, &readers).unwrap(), Err(first));
+        assert_eq!(tok.panics.load(Ordering::Relaxed), 1);
+        assert_eq!(readers.available_permits(), crate::LARGE_BODIES - 1);
+
+        chat.segments[0] = Special("<s>");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chat.parallel_tokens(&tok, &readers))).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>().copied(), Some("synthetic tail panic"));
+        assert_eq!(tok.panics.load(Ordering::Relaxed), 2);
+        assert_eq!(readers.available_permits(), crate::LARGE_BODIES - 1);
+    }
+
+    #[test]
+    fn only_large_balanced_text_prompts_split() {
+        let large = Text("x".repeat(64 << 10));
+        let mut chat = Rendered { segments: vec![text("a"), text("b")] };
+        assert_eq!(chat.balanced_cut(), None);
+        chat.segments.push(large.clone());
+        assert_eq!(chat.balanced_cut(), None);
+        chat.segments.push(large);
+        assert_eq!(chat.balanced_cut(), Some(3));
+        let image = sparkplug_core::picture::PictureInput::new(vec![0.0; 3], 1, 1).unwrap();
+        chat.segments.push(Segment::Picture(PicturePart { image: image.into(), rows: 1, columns: 1 }));
+        assert_eq!(chat.balanced_cut(), None);
+        chat.segments.pop();
+        chat.segments.push(Text("y".repeat(512 << 10)));
+        assert_eq!(chat.balanced_cut(), None);
     }
 
     #[test]

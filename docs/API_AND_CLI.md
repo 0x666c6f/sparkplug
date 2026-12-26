@@ -191,6 +191,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
 | `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least. The bodies on their way in share room for four of this size, beside the first 16 KiB of each: one that finds none waits unread until others have been read |
+| `--parallel-encode` | off | let a lone large-body reader use one spare thread to tokenize text in Mistral's chat format. It takes only whole segments with at least 64 KiB and a third of the text on each side. Pictures, raw prompts and native chat formats stay serial. Token IDs are unchanged. Also `SPARKPLUG_PARALLEL_ENCODE` and `[serve].parallel_encode` |
 | `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, stops in the middle of its request for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline, also for what `--ssd-cache` has not written yet |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |

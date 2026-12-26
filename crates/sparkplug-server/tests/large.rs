@@ -14,6 +14,8 @@ use serde_json::json;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{StreamDecoder, Tokenizer};
 use sparkplug_format::Tekken;
+use sparkplug_server::prompt::Conversation;
+use sparkplug_server::template::ChatRequest;
 use sparkplug_server::{router, AppState, Outcome, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,7 +27,7 @@ struct Watched {
     inner: Tekken,
     seen: Mutex<Vec<(usize, ThreadId)>>,
     reading: AtomicUsize,
-    held: Mutex<bool>,
+    held: Mutex<Option<&'static str>>,
     go: Condvar,
 }
 
@@ -34,7 +36,11 @@ const LONG: usize = 1_000;
 
 impl Watched {
     fn hold(&self, held: bool) {
-        *self.held.lock().unwrap() = held;
+        self.hold_prefix(held.then_some(""));
+    }
+
+    fn hold_prefix(&self, prefix: Option<&'static str>) {
+        *self.held.lock().unwrap() = prefix;
         self.go.notify_all();
     }
 
@@ -48,11 +54,15 @@ impl Watched {
 }
 
 impl Tokenizer for Watched {
+    fn independent_segments(&self) -> bool {
+        self.inner.independent_segments()
+    }
+
     fn encode(&self, text: &str, out: &mut Vec<TokenId>) {
         if text.len() >= LONG {
             self.seen.lock().unwrap().push((text.len(), std::thread::current().id()));
             self.reading.fetch_add(1, Ordering::SeqCst);
-            let held = self.go.wait_while(self.held.lock().unwrap(), |held| *held).unwrap();
+            let held = self.go.wait_while(self.held.lock().unwrap(), |prefix| prefix.is_some_and(|p| text.starts_with(p))).unwrap();
             drop(held);
             self.reading.fetch_sub(1, Ordering::SeqCst);
         }
@@ -76,7 +86,7 @@ impl Tokenizer for Watched {
 }
 
 fn watching(tok: &Tekken) -> Arc<Watched> {
-    Arc::new(Watched { inner: tok.clone(), seen: Mutex::default(), reading: AtomicUsize::new(0), held: Mutex::new(false), go: Condvar::new() })
+    Arc::new(Watched { inner: tok.clone(), seen: Mutex::default(), reading: AtomicUsize::new(0), held: Mutex::new(None), go: Condvar::new() })
 }
 
 /// A scripted server with `max_context` tokens over a watched tokenizer.
@@ -85,7 +95,10 @@ fn watched(max_context: u32) -> (Rig, Arc<Watched>) {
 }
 
 fn watched_with(cfg: ServerConfig, max_context: u32) -> (Rig, Arc<Watched>) {
-    let mut rig = scripted_over(cfg.clone(), EngineOptions { max_context, ..Default::default() });
+    watch_rig(scripted_over(cfg.clone(), EngineOptions { max_context, ..Default::default() }), cfg)
+}
+
+fn watch_rig(mut rig: Rig, cfg: ServerConfig) -> (Rig, Arc<Watched>) {
     let tok = watching(&rig.tok);
     rig.state = AppState::with_source(rig.engine.clone(), rig.source.clone(), tok.clone(), cfg);
     rig.app = router(rig.state.clone());
@@ -139,6 +152,146 @@ async fn a_large_body_is_read_away_from_the_runtime() {
     ] {
         assert_eq!(error_code(&rig.post(&body).await.1), code);
     }
+}
+
+fn balanced_text() -> (String, String) {
+    ("Hello world! café ".repeat(3600), "The quick brown fox. 東京 ".repeat(2600))
+}
+
+fn balanced_chat(system: &str, user: &str) -> String {
+    body(json!({"messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}))
+}
+
+fn two_text_threads(tok: &Watched, system: &str, user: &str) -> (ThreadId, ThreadId) {
+    let mut seen = tok.seen();
+    seen.sort_unstable_by_key(|&(len, _)| len);
+    assert_eq!(seen.iter().map(|&(len, _)| len).collect::<Vec<_>>(), [system.len(), user.len()]);
+    (seen[0].1, seen[1].1)
+}
+
+#[tokio::test]
+async fn parallel_encode_keeps_the_same_cpu_prompts_through_the_wire() {
+    use sparkplug_format::fixture;
+
+    // Give the tiny reference artifact a window big enough for either encoding even if each
+    // byte takes one token. The scripted source handles every generation, with no prefill.
+    const CONTEXT: u32 = 1 << 18;
+    let mut params: serde_json::Value = serde_json::from_str(&fixture::params_json()).unwrap();
+    params["max_position_embeddings"] = json!(CONTEXT);
+    let bytes = fixture::wide::artifact(&params, sparkplug_core::RecipeId::MXFP4, 7).unwrap();
+    let (engine, tokenizer, gate) = engine_from_artifact(&bytes, EngineOptions { max_context: CONTEXT, slots: 1, max_concurrency: 1, ..Default::default() });
+    assert_eq!(engine.info().max_context, CONTEXT);
+    let cfg = ServerConfig { parallel_encode: true, ..server_config() };
+    let (rig, tok) = watch_rig(with_script(cfg.clone(), engine, tokenizer, gate, &fixture::SPECIALS), cfg);
+    let (system, user) = balanced_text();
+    let chat = balanced_chat(&system, &user);
+    let mut conversation = Conversation::Mistral { request: ChatRequest::single_turn(Some(&system), &user), effort: None };
+    let serial = rig.state.renderer().render(tok.as_ref(), &mut conversation, u32::MAX).unwrap().tokens;
+    let here = std::thread::current().id();
+    assert_eq!(two_text_threads(&tok, &system, &user), (here, here), "a direct render has no reader scope");
+
+    let _release = Release(tok.clone());
+    tok.hold(true);
+    let tokenized = {
+        let app = rig.app.clone();
+        let chat = chat.clone();
+        tokio::spawn(async move { call(&app, to("/tokenize", &chat)).await })
+    };
+    until("both parts of the same request are inside the tokenizer", || tok.reading() == 2).await;
+    let (first, second) = two_text_threads(&tok, &system, &user);
+    assert_ne!(first, second);
+    assert_ne!(first, here);
+    assert_ne!(second, here);
+
+    // The helper spends one permit. The reservation used to verify idleness leaves room for
+    // exactly two other blocking readers once the helper has started.
+    let other: Vec<_> = (0..2)
+        .map(|_| {
+            let app = rig.app.clone();
+            let body = ask_at_length(&"a b ".repeat(LONG / 2));
+            tokio::spawn(async move { call(&app, to("/tokenize", &body)).await.0 })
+        })
+        .collect();
+    until("two other readers fit while the split prompt is held", || tok.reading() == 4).await;
+    assert_eq!(tok.seen().len(), 2);
+    tok.hold(false);
+    for reader in other {
+        assert_eq!(reader.await.unwrap(), StatusCode::OK);
+    }
+    let (status, _, text) = tokenized.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let tokenized: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(tokenized["tokens"] == json!(&serial), "tokenize changed the token IDs");
+    assert_eq!(tokenized["count"], json!(serial.len()));
+    assert!(rig.source.requests.lock().unwrap().is_empty());
+
+    let messages = body(json!({"system": system, "messages": [{"role": "user", "content": user}], "max_tokens": 1}));
+    let responses = body(json!({"instructions": system, "input": user}));
+    for (path, body) in [(CHAT, &chat), ("/v1/responses", &responses), ("/v1/messages", &messages), ("/v1/messages/count_tokens", &messages)] {
+        let mut request = to(path, body);
+        if path.starts_with("/v1/messages") {
+            request.headers_mut().insert("anthropic-version", axum::http::HeaderValue::from_static("2023-06-01"));
+        }
+        let (status, _, text) = call(&rig.app, request).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        let (first, second) = two_text_threads(&tok, &system, &user);
+        assert_ne!(first, second, "{path} should enter the parallel renderer");
+        if path == "/v1/messages/count_tokens" {
+            let count: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(count["input_tokens"], json!(serial.len()));
+        } else {
+            assert!(rig.source.last().prompt == serial, "{path} changed the token IDs");
+        }
+    }
+    assert_eq!(rig.source.requests.lock().unwrap().len(), 3, "the two count-only endpoints submit no generation");
+
+    let off = router(AppState::with_source(rig.engine.clone(), rig.source.clone(), tok.clone(), server_config()));
+    let (status, _, text) = call(&off, to("/tokenize", &chat)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (first, second) = two_text_threads(&tok, &system, &user);
+    assert_eq!(first, second, "the default is serial even for an eligible body");
+    let tokenized: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(tokenized["tokens"] == json!(&serial), "turning off parallel encoding changed the token IDs");
+}
+
+#[tokio::test]
+async fn parallel_encode_falls_back_while_another_reader_is_admitted() {
+    let cfg = ServerConfig { parallel_encode: true, ..server_config() };
+    let (rig, tok) = watched_with(cfg, 4096);
+    let _release = Release(tok.clone());
+    tok.hold_prefix(Some("blocked "));
+    let first = {
+        let app = rig.app.clone();
+        let body = ask_at_length(&"blocked ".repeat(LONG / 4));
+        tokio::spawn(async move { call(&app, to("/tokenize", &body)).await.0 })
+    };
+    until("the first reader holds its permit", || tok.reading() == 1).await;
+    let blocked = tok.seen();
+    assert_eq!(blocked.len(), 1);
+    let (system, user) = balanced_text();
+    let (status, _, text) = call(&rig.app, to("/tokenize", &balanced_chat(&system, &user))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (head, tail) = two_text_threads(&tok, &system, &user);
+    assert_eq!(head, tail, "the second reader must tokenize both parts itself");
+    assert_ne!(head, blocked[0].1);
+    assert_eq!(tok.reading(), 1, "the first reader stayed admitted");
+    tok.hold(false);
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+
+    // In a fresh read the helper does start. Cancelling its caller cannot stop either blocked
+    // encoding call, and releasing the barrier lets both leave.
+    tok.hold(true);
+    let split = {
+        let app = rig.app.clone();
+        let body = balanced_chat(&system, &user);
+        tokio::spawn(async move { call(&app, to("/tokenize", &body)).await })
+    };
+    until("the idle reader and its helper are blocked", || tok.reading() == 2).await;
+    split.abort();
+    assert!(split.await.unwrap_err().is_cancelled());
+    assert_eq!(tok.reading(), 2);
+    tok.hold(false);
+    until("both parts of the cancelled request left the barrier", || tok.reading() == 0).await;
 }
 
 #[tokio::test]

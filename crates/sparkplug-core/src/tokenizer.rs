@@ -10,6 +10,12 @@ pub trait StreamDecoder: Send {
 }
 
 pub trait Tokenizer: Send + Sync {
+    /// Whether independent calls to `encode` and `special` may run out of order, with fresh output
+    /// vectors, and give the same result when concatenated in prompt order.
+    fn independent_segments(&self) -> bool {
+        false
+    }
+
     /// Ordinary text only; never produces special tokens.
     fn encode(&self, text: &str, out: &mut Vec<TokenId>);
     fn special(&self, name: &str) -> Option<TokenId>;
