@@ -56,6 +56,16 @@ Execution can take longer. Use the usual test profile for timing checks and the 
 If the usual profile is already built, omit `--profile quick` to reuse it. Cargo stores the two
 profiles separately.
 
+For a short local Python SDK check after a quick-profile Rust test, use the same Cargo target directory
+and opt into the quick profile for the test server and fixture tools:
+
+```bash
+(cd sdk/python/tests && SPARKPLUG_TEST_QUICK=1 python3 -m unittest -v test_openapi.Requests.test_messages)
+```
+
+Leave this variable unset for the usual SDK suite and hosted CI. This is a local iteration option, not a
+performance or full-suite validation profile.
+
 Run these before you open a pull request. None of them needs a GPU or the CUDA toolkit.
 
 ```bash
