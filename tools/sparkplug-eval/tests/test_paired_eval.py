@@ -490,7 +490,7 @@ class MalformedRunTest(ShortRunTest):
         })
         self.assertIn("none was answered both ways", self.gates["answers@k"]["reason"])
         self.assertEqual(self.gates["same-text@k"]["reason"], "no question was answered both ways")
-        self.assertEqual(self.gates["answers@cache"]["reason"], "only 0 % of the prompts came from the cache")
+        self.assertEqual(self.gates["answers@cache"]["reason"], "no successful suite replies with which to judge cache usage")
         self.assertEqual(self.gates["requests"]["value"],
                          "72 of 144 failed, 72 of them with a reply that is no chat completion")
         self.assertEqual(len(self.lines()), 72)
@@ -1299,6 +1299,150 @@ class JournalTest(HarnessTest):
 
 # --- Numbers ------------------------------------------------------------------------------------
 
+class CacheEvidenceTest(HarnessTest):
+    """The real paired run and journal, with replies supplied in memory."""
+
+    def run_case(self, served, *, cold=None, folder="out", resume=False, wrong=0, gsm=False):
+        path = self.scratch / folder
+        args = ["--profile", "nemochonk-nano", "--compare", "cache", "--suites", "json", "--items", str(len(served)),
+                "--document-tokens", str(TOKENS), "--out-dir", str(path)]
+        if resume:
+            args.append("--resume")
+        if gsm:
+            args.extend(("--gsm8k", "unused.jsonl"))
+        questions = asked("--suites", "json", "--items", len(served))
+        by_messages = {json.dumps(item.messages): (i, item) for i, item in enumerate(questions.items)}
+        self.sent = []
+
+        def post(_path, body):
+            index, item = by_messages[json.dumps(body["messages"])]
+            bypass = body.get("x_cache") == "bypass"
+            self.sent.append((bypass, item.id, body["max_tokens"] == 1))
+            pairs = cold if bypass else served
+            prompt, cached = pairs[index] if pairs is not None else (100, 0)
+            answer = right(item)
+            answer["usage"] = {"prompt_tokens": prompt, "prompt_tokens_details": {"cached_tokens": cached},
+                               "completion_tokens": 9}
+            if not bypass and index < wrong:
+                answer["choices"][0]["message"]["content"] = "wrong"
+            return kit.Reply(200, {}, json.dumps(answer).encode(), 0.1), 0
+
+        gsm8k = mock.Mock(config={})
+        gsm8k.run.return_value = [{"id": "gsm8k-000", "right": True, "text": "4", "prompt_tokens": 10_000,
+                                   "cached_tokens": 0, "completion_tokens": 2}]
+        with (mock.patch.object(paired, "reached", return_value=TARGET),
+              mock.patch.object(paired, "check_server", return_value=None),
+              mock.patch.object(TARGET, "metrics", return_value=None),
+              mock.patch.object(TARGET.client, "post_patiently", side_effect=post),
+              mock.patch.object(paired, "Gsm8k", return_value=gsm8k),
+              mock.patch.object(paired.os, "fsync")):
+            self.run_tool(paired, *args)
+        result = self.report("paired", folder)
+        self.gates = {gate["id"]: gate for gate in result["gates"]}
+        return result["results"]
+
+    def test_masking_a_low_hit_prompt_cannot_admit_cold(self):
+        for last, reason in (((100, 0), "only 48 %"), ((None, None), "1 of 2 successful suite replies"),
+                             ((100, None), "1 of 2 successful suite replies"), ((None, 0), "1 of 2 successful suite replies")):
+            with self.subTest(last=last):
+                result = self.run_case([(100, 95), last], folder=f"served-{last}")
+                self.assertNotIn("cold", result["arms"])
+                self.assertFalse(any(bypass for bypass, _, _ in self.sent))
+                self.assertIn(reason, result["unasked"]["cache"])
+                served = result["arms"]["served"]
+                self.assertTrue(all(row["right"] for row in served["rows"]))
+                evidence = served["facts"]["cache_evidence"]
+                self.assertEqual((evidence["cached_tokens"], evidence["prompt_tokens"]),
+                                 (95, 200 if last == (100, 0) else 100))
+
+    def test_ninety_percent_is_enough_and_eighty_nine_is_not(self):
+        for cached in (90, 89):
+            with self.subTest(cached=cached):
+                result = self.run_case([(100, cached)], folder=f"threshold-{cached}")
+                self.assertEqual(any(bypass for bypass, _, _ in self.sent), cached == 90)
+                self.assertEqual("cold" in result["arms"], cached == 90)
+                if cached == 90:
+                    self.assertEqual(self.gates["same-text@cache"]["verdict"], kit.PASS)
+                else:
+                    self.assertIn("only 89 %", result["unasked"]["cache"])
+
+    def test_bypass_must_be_explicit_and_contamination_survives_missing_counts(self):
+        for pairs, expected, reason in (
+            ([(100, None)], kit.UNJUDGED, "1 missing, 0 invalid"), ([(None, 0)], kit.UNJUDGED, "1 missing, 0 invalid"),
+            ([(100, 101)], kit.UNJUDGED, "0 missing, 1 invalid"), ([(100, 0)], kit.PASS, ""),
+            ([(100, 1)], kit.UNJUDGED, "1 tokens came from the cache"),
+            ([(100, 1), (100, None)], kit.UNJUDGED, "1 tokens came from the cache although it was to be passed by; cache usage could be verified for 1 of 2"),
+            ([(None, 1)], kit.UNJUDGED, "1 cached tokens reported without a valid usage pair"),
+            ([(100, 101)], kit.UNJUDGED, "101 cached tokens reported without a valid usage pair"),
+        ):
+            with self.subTest(pairs=pairs):
+                result = self.run_case([(100, 95)] * len(pairs), cold=pairs, folder=f"cold-{pairs}")
+                gate = self.gates["same-text@cache"]
+                self.assertEqual(gate["verdict"], expected)
+                self.assertIn(reason, gate["reason"] or "")
+                self.assertEqual(result["compared"]["cache"]["all"]["texts"], len(pairs))
+                self.assertEqual(self.gates["requests"]["verdict"], kit.PASS)
+
+    def test_impossible_pairs_keep_the_score_and_malformed_replies_keep_the_error(self):
+        result = self.run_case([(100, 99), (100, 101), (0, 0), (100, True), (100, -1), (100, "0")])
+        self.assertNotIn("cold", result["arms"])
+        served = result["arms"]["served"]
+        self.assertEqual([row["right"] for row in served["rows"]], [True] * 3 + [False] * 3)
+        self.assertEqual(self.gates["requests"]["verdict"], kit.FAIL)
+        self.assertEqual((served["facts"]["failed"], served["facts"]["malformed"]), (3, 3))
+        self.assertEqual(served["facts"]["cache_evidence"], dict(eligible=3, valid=1, missing=0, invalid=2,
+                                                               prompt_tokens=100, cached_tokens=99, unverified_cached_tokens=101))
+
+    def test_resume_reuses_successes_with_unknown_cache_evidence_on_either_arm(self):
+        cases = (([(100, 95), (None, None)], None), ([(100, 95)], [(100, None)]))
+        for served, cold in cases:
+            with self.subTest(cold=cold):
+                folder = "resume-cold" if cold else "resume-served"
+                fresh = self.run_case(served, cold=cold, folder=folder)
+                fresh_gates = self.gates
+                if cold:
+                    self.assertEqual(fresh_gates["same-text@cache"]["verdict"], kit.UNJUDGED)
+                else:
+                    self.assertNotIn("cold", fresh["arms"])
+                path = self.scratch / folder / "paired.jsonl"
+                lines = [read(line) for line in path.read_bytes().splitlines()]
+                for line in lines:
+                    for field in ("cached_tokens", "prompt_tokens"):
+                        if line.get(field) is None:
+                            line.pop(field, None)
+                path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+                resumed = self.run_case(served, cold=cold, folder=folder, resume=True)
+                self.assertEqual(self.sent, [])
+                self.assertEqual((resumed["unasked"], resumed["compared"], self.gates),
+                                 (fresh["unasked"], fresh["compared"], fresh_gates))
+                for arm, initial in fresh["arms"].items():
+                    self.assertEqual(resumed["arms"][arm]["rows"], initial["rows"])
+                    self.assertEqual(resumed["arms"][arm]["facts"]["cache_evidence"], initial["facts"]["cache_evidence"])
+
+    def test_resumed_and_new_rows_share_the_same_denominator(self):
+        served = [(100, 95), (100, 0)]
+        fresh = self.run_case(served)
+        path = self.scratch / "out" / "paired.jsonl"
+        first = path.read_bytes().splitlines(keepends=True)[0]
+        kept = read(first)["id"]
+        path.write_bytes(first)
+        resumed = self.run_case(served, resume=True)
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(all(not bypass and item != kept for bypass, item, _ in self.sent))
+        self.assertEqual(resumed["unasked"], fresh["unasked"])
+        self.assertEqual(resumed["arms"]["served"]["facts"]["cache_evidence"],
+                         fresh["arms"]["served"]["facts"]["cache_evidence"])
+
+    def test_gsm8k_is_excluded_and_significant_paired_loss_keeps_precedence(self):
+        result = self.run_case([(100, 95)] * 8, cold=[(100, None)] * 8, wrong=6, gsm=True)
+        self.assertEqual(result["arms"]["served"]["facts"]["cache_evidence"], dict(eligible=8, valid=8, missing=0, invalid=0,
+                                                                                prompt_tokens=800, cached_tokens=760, unverified_cached_tokens=0))
+        self.assertEqual([*result["compared"]["cache"]["suites"]], ["json"])
+        self.assertEqual(len(result["compared"]["cache"]["all"]["lost"]), 6)
+        self.assertEqual(self.gates["answers@cache"]["verdict"], kit.FAIL)
+        self.assertEqual(self.gates["same-text@cache"]["verdict"], kit.UNJUDGED)
+
+
 NOTHING = {
     "streams": 8, "requests": 0, "failed": 0, "malformed": 0, "prompt_tokens": 0, "cached_tokens": 0,
     "completion_tokens": 0, "refusals": 0, "wall_s": 0.0, "drafted": 0,
@@ -1451,8 +1595,8 @@ class NumbersTest(unittest.TestCase):
 
     def test_the_share_of_nothing(self):
         self.assertEqual(paired.cached_share(NOTHING), 0.0)
-        self.assertEqual(paired.lacking("cache", NOTHING), "only 0 % of the prompts came from the cache")
-        self.assertIsNone(paired.spoiled("cache", NOTHING))
+        for check in (paired.lacking, paired.spoiled):
+            self.assertEqual(check("cache", NOTHING), "no cache usage evidence for the suite replies")
 
 
 class EndTest(ShortRunTest):
@@ -1492,7 +1636,7 @@ class EndTest(ShortRunTest):
             "answers@k": kit.UNJUDGED, "same-text@k": kit.UNJUDGED, "answers@cache": kit.UNJUDGED, "requests": kit.FAIL,
         })
         self.assertEqual(len(self.lines()), 24)
-        self.assertIn("| served | as users get it | 8 | 24 | 12 | 0 | 0 of 12 | 0 | 0 % | 0 |", self.out)
+        self.assertIn("| served | as users get it | 8 | 24 | 12 | 0 | 0 of 12 | 0 | unknown | 0 |", self.out)
 
     def test_nothing_to_ask(self):
         for args in (("--suites", ""), ("--suites", " , "), ("--items", 0), ("--items", -1), ("--gsm8k-items", 0)):

@@ -364,11 +364,35 @@ def reread(questions: Questions, arm: Arm, item: suites.Item, line: dict) -> tup
     if line.get("malformed"):
         error = member(line, "error", str)
         return {**blank(item), "refusals": refusals, "error": error, "malformed": True}, {}
-    usage = {name: line[name] for name in ("prompt_tokens", "completion_tokens")}
-    usage["prompt_tokens_details"] = {"cached_tokens": line["cached_tokens"]}
+    usage = {"prompt_tokens": line.get("prompt_tokens"), "completion_tokens": line["completion_tokens"]}
+    usage["prompt_tokens_details"] = {"cached_tokens": line.get("cached_tokens")}
     choice = {"message": line["message"], "finish_reason": line["finish_reason"]}
     parts = unpack({"choices": [choice], "usage": usage})
     return score(questions, arm, item, parts, round(line["seconds"], 3), refusals), parts[0]
+
+
+def cache_evidence(rows: list[dict]) -> dict:
+    """Usage pairs on successful suite replies, before GSM8K. Count only complete, consistent pairs in the sums."""
+    evidence = dict(eligible=0, valid=0, missing=0, invalid=0, prompt_tokens=0, cached_tokens=0, unverified_cached_tokens=0)
+    for row in rows:
+        if "error" in row:
+            continue
+        evidence["eligible"] += 1
+        prompt, cached = row.get("prompt_tokens"), row.get("cached_tokens")
+        if prompt is None or cached is None:
+            evidence["missing"] += 1
+        elif type(prompt) is not int or type(cached) is not int or not (0 <= cached <= prompt < 2**53 and prompt > 0):
+            evidence["invalid"] += 1
+        else:
+            evidence["valid"] += 1
+            evidence["prompt_tokens"] += prompt
+            evidence["cached_tokens"] += cached
+            continue
+        # A reported positive count on an incomplete or inconsistent pair is not proof of
+        # a valid denominator, but must remain visible as an unverified observation.
+        if type(cached) is int and 0 < cached < 2**53:
+            evidence["unverified_cached_tokens"] += cached
+    return evidence
 
 
 def run_arm(
@@ -426,6 +450,8 @@ def run_arm(
     rows = [rows[item.id] for item in items]
     own = {name: sum(row.get(name) or 0 for row in rows) for name in
            ("prompt_tokens", "cached_tokens", "completion_tokens", "refusals")}
+    if arm.name in ("served", "cold"):
+        own["cache_evidence"] = cache_evidence(rows)
     asked_more = False
     if gsm8k is not None and arm.gsm8k:
         there = journal and journal.gsm8k_of(arm, gsm8k)
@@ -786,6 +812,17 @@ def unheld(target: kit.Target, questions: Questions, suite: str) -> str | None:
     return broken and f"the server does not hold {suite} to a schema: {broken}"
 
 
+def cache_problem(evidence: dict) -> str | None:
+    if not evidence:
+        return "no cache usage evidence for the suite replies"
+    if not evidence["eligible"]:
+        return "no successful suite replies with which to judge cache usage"
+    if evidence["valid"] != evidence["eligible"]:
+        return (f"cache usage could be verified for {evidence['valid']:,} of {evidence['eligible']:,} successful suite replies "
+                f"({evidence['missing']:,} missing, {evidence['invalid']:,} invalid)")
+    return None
+
+
 def lacking(axis: str, served: dict) -> str | None:
     """Why the served arm did not have what an axis takes away, by the server's own counters; ``None`` if it had it."""
     if axis == "k":
@@ -798,8 +835,12 @@ def lacking(axis: str, served: dict) -> str | None:
             return "the server does not say how many requests it runs at once"
         if served["mean_batch"] < served["streams"] / 2:
             return f"only {served['mean_batch']:.2f} requests ran at once on average, not {served['streams']}"
-    if axis == "cache" and cached_share(served) < CACHED:
-        return f"only {100 * cached_share(served):.0f} % of the prompts came from the cache"
+    if axis == "cache":
+        evidence = served.get("cache_evidence", {})
+        if why := cache_problem(evidence):
+            return why
+        if (share := cached_share(evidence)) < CACHED:
+            return f"only {100 * share:.0f} % of the prompts came from the cache"
     return None
 
 
@@ -815,8 +856,17 @@ def spoiled(axis: str, plain: dict) -> str | None:
             return "the server did not say afterwards how many requests it had run at once: was it started anew?"
         if plain["mean_batch"] > 1.05:
             return f"{plain['mean_batch']:.2f} requests ran at once in the arm of one: the server had other clients"
-    if axis == "cache" and plain["cached_tokens"]:
-        return f"{plain['cached_tokens']:,} tokens came from the cache although it was to be passed by"
+    if axis == "cache":
+        evidence = plain.get("cache_evidence", {})
+        why = cache_problem(evidence)
+        reasons = []
+        if cached := evidence.get("cached_tokens"):
+            reasons.append(f"{cached:,} tokens came from the cache although it was to be passed by")
+        if why:
+            reasons.append(why)
+        if reported := evidence.get("unverified_cached_tokens"):
+            reasons.append(f"{reported:,} cached tokens reported without a valid usage pair")
+        return "; ".join(reasons) or None
     return None
 
 
@@ -1164,10 +1214,12 @@ def reason_of(row: dict) -> str:
 def arm_row(name: str, arm: dict) -> list:
     facts, rows = arm["facts"], arm["rows"]
     kept = facts.get("acceptance")
+    evidence = facts.get("cache_evidence")
+    cache = "unknown" if evidence is not None and cache_problem(evidence) else f"{100 * cached_share(evidence or facts):.0f} %"
     return [
         name, ARMS[name].about, facts["streams"], f"{facts['requests']:,}", facts["failed"], facts["refusals"],
         f"{sum(row['right'] for row in rows)} of {len(rows)}", f"{facts['prompt_tokens']:,}",
-        f"{100 * cached_share(facts):.0f} %", f"{facts['completion_tokens']:,}", kit.number(facts["wall_s"]),
+        cache, f"{facts['completion_tokens']:,}", kit.number(facts["wall_s"]),
         kit.number(facts.get("mean_batch"), 2), None if kept is None else f"{100 * kept:.0f} %",
     ]
 
