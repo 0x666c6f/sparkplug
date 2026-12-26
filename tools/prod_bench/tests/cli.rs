@@ -619,6 +619,82 @@ fn matrix_coverage_has_no_recording_or_connection_flags() {
 }
 
 #[test]
+fn matrix_output_rejects_all_five_incompatible_roles_before_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kept.json");
+    let old = r#"{"tool":"prod-bench","kind":"decode","config":{"prompts":"suite"},"results":{"settings":[]}}"#;
+    std::fs::write(&file, old).unwrap();
+    for (first, second) in
+        [("--out", "--out-md"), ("--out", "--reference"), ("--out", "--write-reference"), ("--out-md", "--reference"), ("--out-md", "--write-reference")]
+    {
+        // Even connect's URL parser would emit a different error. Neither outcome uses a socket.
+        let o = run(&["matrix", "--url", "https://offline.invalid", first, path(&file), second, path(&file)]);
+        let err = stderr(&o);
+        assert_eq!(code(&o), 2, "{err}");
+        let (report, other) = if second == "--out-md" { (second, first) } else { (first, second) };
+        assert!(err.contains(&format!("{report} {}: same file as {other}", file.display())), "{err}");
+        assert!(o.stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    }
+}
+
+#[test]
+fn matrix_output_normalizes_future_names_and_allows_reference_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let fresh = root.join("new/deep/run.json");
+    let o = command()
+        .current_dir(root)
+        .args(["matrix", "--url", "https://offline.invalid", "--out", path(&fresh), "--out-md", "./sub/../new/deep/run.json"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("same file as --out"), "{}", stderr(&o));
+    assert!(!root.join("new").exists());
+    let file = root.join("kept.json");
+    let old = r#"{"tool":"prod-bench","kind":"decode","config":{"prompts":"suite"},"results":{"settings":[]}}"#;
+    std::fs::write(&file, old).unwrap();
+    let o = run(&["matrix", "--url", "https://offline.invalid", "--reference", path(&file), "--write-reference", path(&file), "--out", path(&fresh)]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("only http:// is spoken here"), "{}", stderr(&o));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), old);
+    assert!(!root.join("new").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn matrix_output_rejects_hardlinks_symlinks_and_aliased_missing_names() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("target/sub")).unwrap();
+    let file = root.join("target/kept.json");
+    let hard = root.join("hard.json");
+    let link = root.join("link.json");
+    let parent = root.join("parent");
+    let dangling = root.join("dangling.json");
+    let fresh = root.join("target/new/deep/run.json");
+    let old = b"previous reference";
+    std::fs::write(&file, old).unwrap();
+    std::fs::hard_link(&file, &hard).unwrap();
+    symlink("target/kept.json", &link).unwrap();
+    symlink("target/sub", &parent).unwrap();
+    symlink("target/new/deep/run.json", &dangling).unwrap();
+    for (report, reference) in
+        [(&hard, &file), (&link, &file), (&parent.join("../kept.json"), &file), (&parent.join("../new/deep/run.json"), &fresh), (&dangling, &fresh)]
+    {
+        let o = run(&["matrix", "--url", "https://offline.invalid", "--out", path(report), "--write-reference", path(reference)]);
+        assert_eq!(code(&o), 2, "{}", stderr(&o));
+        assert!(stderr(&o).contains("same file as --write-reference"), "{}", stderr(&o));
+        assert!(o.stdout.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap().as_slice(), old);
+        assert!(!root.join("target/new").exists());
+    }
+}
+
+#[test]
 fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse() {
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str| dir.path().join(name);
