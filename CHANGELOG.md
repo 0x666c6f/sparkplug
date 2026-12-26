@@ -300,6 +300,8 @@ All notable changes to this project are documented in this file. The format is b
   Benchmark reports record it separately from `--vision-cache-next-use`.
 - Optional `x-sparkplug-tool-changes: true` on Messages and token counting for NemoChonk-Nano. Pi can add or
   remove client tools without rewriting the start of the prompt. This can change the answer and is off by default.
+- Standalone CPU dry-run sprint tools propose queue order and record local experiment or gate state on explicit,
+  disposable inputs; they do not authorize or launch work ([tools/sprint/README.md](tools/sprint/README.md)).
 
 ### Changed
 
