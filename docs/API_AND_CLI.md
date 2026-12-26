@@ -180,6 +180,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--vision-max-pixels N` | `1073296` | with `--vision`: the most pixels of a picture that the encoder is given, 1,036 x 1,036 unless said otherwise, which are 1,369 image tokens. A larger picture is scaled down, its proportions kept. `2371600`, 1,540 x 1,540, is all the encoder can take. The scratch memory and the time of the largest picture grow with it |
 | `--vision-cache-budget SIZE` | `256MiB` | with `--vision`: host memory for what the encoder has made of recent pictures, so that another question about one of them does not encode it again (§6.16). A picture takes 6,144 bytes for each of its image tokens, 8.0 MiB at the default size: the default holds 31 of these, or 14 of the largest that the encoder can take. The least recently used goes first. The memory plan counts all of it in `vision`; it is taken as pictures come. `0` keeps nothing |
 | `--vision-cache-next-use` | off | with `--vision`, protect the cached rows needed before the next use of the picture just encoded and those other active cache readers still need (§6.16). Also set by `SPARKPLUG_VISION_CACHE_NEXT_USE` |
+| `--vision-repetition-penalty` | off | with `--vision`, count marked `[IMG]` tokens when `repetition_penalty` is active. Can change the answer. Also set by `SPARKPLUG_VISION_REPETITION_PENALTY` or `vision_repetition_penalty` in the command’s TOML table |
 | `--vision-max-new-pictures N` | `100` | with `--vision`: maximum distinct pictures missing from the row cache at engine admission, after prefix restore. The HTTP server also uses this limit for unseen image files. Later evictions and repeated encodings can increase the encoder's work (§6.16) |
 | `--vision-request-budget SIZE` | `512MiB` | with `--vision`: host memory for the pictures of all requests together that wait or are being read (§6.16). The memory plan counts all of it in `vision`, and with it the pixels of the one picture that the encoder is given; it is taken as pictures come |
 | `--openai-effort-aliases` | off | translate extra OpenAI effort values for NemoChonk (§6.1) |
@@ -300,7 +301,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--json` | off | print one JSON object: `text`, `token_ids`, `finish_reason`, `usage`, `timings` (`ttft_s`, `total_s`, `mode`, `mean_a`, `runtime_profile`, `cache`, `itl_us`), and `reasoning` and `tool_calls`, which are always `null` and empty: `text` has all that was generated |
 | `--stats` | off | print the runtime profile, the mode tag, TTFT, decode tok/s, `mean_a`, ITL p50/p99, prompt, cached and generated tokens and the finish reason to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-request-budget` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-repetition-penalty`, `--vision-request-budget` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -357,7 +358,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 only when at least one gate was judged and all of them passed; 8 also when one was not established (the run left the gate's protocol, or no gate applies to it: those with a speed or a time in them are judged in recipe `w25-int4-mxfp8` only, G-X1 and G-S1 in the default `mxfp4` too, [SPEC.md](SPEC.md) §10); 4 when the backend cannot be judged (the reference backend). A gate that was judged and **failed** is exit 8 in every suite, without this flag too: a run that prints FAIL does not end with 0 |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--vision`, `--vision-max-pixels`, `--vision-cache-budget`, `--vision-cache-next-use`, `--vision-max-new-pictures`, `--vision-repetition-penalty`, `--vision-request-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--draft-rule`, `--draft-temp-scale`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--mtp-reuse-selection`, `--packed-scales`, `--no-w2-columns`, `--expert-ring`, `--on-demand-kv`, `--prefill-fp8`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -1778,6 +1779,11 @@ further, by the same rule with a shorter longest side. A picture of `w` by `h` t
 prompt: 1,406 for one of 1,036 x 1,036 pixels. They count against the context before the encoder has run, and `usage`
 has them in `prompt_tokens_details.image_tokens`, a field that is there only for a prompt with a picture. Parts keep their
 order, with the one exception of the reference tokenizer: a picture behind nothing but texts comes first in its message.
+
+**Repetition penalty.** `--vision-repetition-penalty` counts marked placeholders as the single `[IMG]`
+vocabulary ID in the current request's prompt, including any restored part. Multiple pictures still apply
+one repetition penalty to that ID. Presence and frequency penalties count emitted tokens as before.
+Picture cache eviction is controlled separately by `--vision-cache-next-use`.
 
 **In the result of a tool.** An agent's tool for looking at a file gives the picture back as its result: Claude Code
 does so when it reads a picture file, and Codex with `view_image`. The reference tokenizer lays such a result out as

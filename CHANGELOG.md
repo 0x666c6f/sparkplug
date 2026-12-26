@@ -294,6 +294,8 @@ All notable changes to this project are documented in this file. The format is b
   before omitting the draft head, and `doctor` reports the requested and maximum MTP K.
 - `serve --cache-grammars` reuses compiled response schemas and strict tool parameters across requests in the same
   cache group. It is off by default and intended for trusted traffic ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.5).
+- `--vision-repetition-penalty`, off by default, counts marked prompt image tokens for an active repetition penalty.
+  Benchmark reports record it separately from `--vision-cache-next-use`.
 
 ### Changed
 

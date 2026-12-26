@@ -677,6 +677,10 @@ pub fn markdown(report: &Value, sections: &[Section], comparison: Option<&Compar
             let policy = if next_use.as_bool().unwrap_or(false) { "on" } else { "off" };
             head.push(vec!["vision cache next use (requested)".into(), policy.into()]);
         }
+        if let Some(repetition) = engine.get("vision_repetition_penalty") {
+            let policy = if repetition.as_bool().unwrap_or(false) { "on" } else { "off" };
+            head.push(vec!["vision repetition penalty (requested)".into(), policy.into()]);
+        }
     }
     let a = &report["artifact"];
     if a["uuid"].is_string() || a["path"].is_string() {

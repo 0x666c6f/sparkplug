@@ -125,6 +125,10 @@ impl Runner {
         } else {
             let mut host = HostSampler::default();
             host.configure(&q.req.sampling, &mut ctl);
+            // Restoring the prefix can drop all the picture inputs. The prompt keeps its marks.
+            if self.cfg.picture_repetition && !q.req.pictures.is_empty() {
+                host.image = self.desk.as_ref().map(|d| d.spec.image);
+            }
             if q.req.output_penalties_only {
                 host.dictated = q.req.dictated as usize;
             }

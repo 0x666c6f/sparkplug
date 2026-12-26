@@ -49,6 +49,10 @@ pub struct VisionArgs {
     #[arg(long, env = "SPARKPLUG_VISION_MAX_NEW_PICTURES", value_name = "N", default_value_t = DEFAULT_MAX_NEW_PICTURES,
           value_parser = clap::value_parser!(u32).range(1..))]
     pub vision_max_new_pictures: u32,
+    /// With `--vision`, count the prompt's [IMG] token for an explicitly requested repetition penalty.
+    /// This can change the answer. Off by default.
+    #[arg(long, env = "SPARKPLUG_VISION_REPETITION_PENALTY", value_parser = boolean())]
+    pub vision_repetition_penalty: bool,
     /// With `--vision`: the RAM that the pictures of all requests together may take until the encoder has read them. A
     /// request whose files are larger than half of it is refused; one for which others leave no room is told to come again.
     #[arg(long, env = "SPARKPLUG_VISION_REQUEST_BUDGET", value_name = "SIZE", default_value = "512MiB", value_parser = parse_size)]

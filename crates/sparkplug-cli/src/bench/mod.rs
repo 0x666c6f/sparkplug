@@ -139,6 +139,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
     config["engine"]["on_demand_kv"] = json!(e.on_demand_kv);
     config["engine"]["vision"] = json!(e.vision.vision);
     config["engine"]["vision_cache_next_use"] = json!(e.vision.vision_cache_next_use.then_some(true));
+    config["engine"]["vision_repetition_penalty"] = json!(e.vision.vision_repetition_penalty.then_some(true));
     config["engine"]["no_w2_columns"] = json!(e.no_w2_columns);
     config["engine"]["prefill_fp8"] = json!((!e.prefill_fp8.is_empty()).then(|| e.prefill_fp8.to_string()));
     config
@@ -667,6 +668,50 @@ mod tests {
         assert_eq!(compare(&off, &on), ["config.engine.vision_cache_next_use: — → true"]);
         assert_eq!(compare(&old, &on), compare(&off, &on));
         assert_eq!(compare(&on, &off), ["config.engine.vision_cache_next_use: true → —"]);
+    }
+
+    #[test]
+    fn reports_distinguish_all_four_vision_settings() {
+        use clap::Parser;
+        const EVICTION: &str = "vision_cache_next_use";
+        const REPETITION: &str = "vision_repetition_penalty";
+        let settings = [(false, false), (true, false), (false, true), (true, true)];
+        let reports = settings.map(|(next_use, repetition)| {
+            let mut argv = vec!["sparkplug", "bench", "x.splug", "--suite", "cold-start", "--vision"];
+            argv.extend(next_use.then_some("--vision-cache-next-use"));
+            argv.extend(repetition.then_some("--vision-repetition-penalty"));
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
+            let run = report::Run {
+                suite: "cold-start",
+                config: config(&a, &[]),
+                stamp: report::Stamp { started_unix: 0, elapsed_s: 0.0, host_load: [Value::Null, Value::Null] },
+                incomplete: None,
+            };
+            let saved = report::build(&run, &[]);
+            let engine = &saved["config"]["engine"];
+            assert_eq!(engine.get(EVICTION), Some(&json!(next_use.then_some(true))));
+            assert_eq!(engine.get(REPETITION), Some(&json!(repetition.then_some(true))));
+            let mode = if repetition { "on" } else { "off" };
+            assert!(report::markdown(&saved, &[], None).contains(&format!("| vision repetition penalty (requested) | {mode} |")));
+            saved
+        });
+        let compare = |a: &Value, b: &Value| report::compare(a, b, "saved.json").differences;
+        let mut legacy = reports[0].clone();
+        let engine = legacy["config"]["engine"].as_object_mut().unwrap();
+        engine.remove(EVICTION);
+        engine.remove(REPETITION);
+        assert!(compare(&legacy, &reports[0]).is_empty());
+        let display = |enabled| if enabled { "true" } else { "—" };
+        for (i, &(old_e, old_r)) in settings.iter().enumerate() {
+            for (j, &(new_e, new_r)) in settings.iter().enumerate().skip(i + 1) {
+                let expected: Vec<_> = [(EVICTION, old_e, new_e), (REPETITION, old_r, new_r)]
+                    .into_iter()
+                    .filter(|&(_, old, new)| old != new)
+                    .map(|(key, old, new)| format!("config.engine.{key}: {} → {}", display(old), display(new)))
+                    .collect();
+                assert_eq!(compare(&reports[i], &reports[j]), expected);
+            }
+        }
     }
 
     #[test]

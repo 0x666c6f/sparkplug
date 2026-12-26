@@ -99,6 +99,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         (e.on_demand_kv, "--on-demand-kv"),
         (e.vision.vision, "--vision"),
         (e.vision.vision_cache_next_use, "--vision-cache-next-use"),
+        (e.vision.vision_repetition_penalty, "--vision-repetition-penalty"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.packed_scales, "--packed-scales"),
         (e.no_w2_columns, "--no-w2-columns"),
@@ -525,7 +526,7 @@ mod tests {
                      --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --mtp-reuse-selection --step-batch 2 \
                      --mtp-full-batch 3 --expert-ring --on-demand-kv --prefill-fp8 gdp.wqkv_gate,mlp.w2 --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
                      --ssd-cache-budget 2MiB --vision --vision-max-pixels 1000000 --vision-cache-budget 3MiB --vision-cache-next-use --no-w2-columns \
-                     --vision-max-new-pictures 7 --vision-request-budget 5MiB";
+                     --vision-max-new-pictures 7 --vision-repetition-penalty --vision-request-budget 5MiB";
         let given: Vec<&str> = given.split_whitespace().collect();
         let cli = Cli::command();
         let flags = |command: &str| cli.find_subcommand(command).unwrap().get_arguments().filter_map(|a| a.get_long()).collect::<BTreeSet<_>>();
@@ -540,6 +541,20 @@ mod tests {
         let serve = Cli::try_parse_from(["sparkplug".to_string()].iter().chain(&child)).unwrap();
         let crate::cli::Command::Serve(serve) = serve.command else { unreachable!() };
         assert_eq!(format!("{:#?}", serve.engine), format!("{:#?}", a.engine), "{child:?}");
+    }
+
+    #[test]
+    fn the_cold_start_child_gets_each_requested_vision_switch() {
+        for (next_use, repetition) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut argv = vec!["sparkplug", "bench", "x.splug", "--suite", "cold-start", "--vision"];
+            argv.extend(next_use.then_some("--vision-cache-next-use"));
+            argv.extend(repetition.then_some("--vision-repetition-penalty"));
+            let crate::cli::Command::Bench(a) = Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
+            let child = serve_argv(&a, Path::new("x.splug"));
+            let serve = Cli::try_parse_from(["sparkplug".to_string()].iter().chain(&child)).unwrap();
+            let crate::cli::Command::Serve(serve) = serve.command else { unreachable!() };
+            assert_eq!((serve.engine.vision.vision_cache_next_use, serve.engine.vision.vision_repetition_penalty), (next_use, repetition));
+        }
     }
 
     /// `/bin/sh -c script`, as a server that starts `kind`.
