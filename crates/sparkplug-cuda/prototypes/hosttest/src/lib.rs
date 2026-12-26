@@ -46,6 +46,7 @@ extern "C" {
     pub fn emu_runtime(sms: c_int) -> *mut SpkRt;
     fn emu_last_error(rt: *const SpkRt) -> *const c_char;
     pub fn p1_emu_rounding(mode: c_int);
+    pub fn p1_emu_ldmatrix(seed: u64, fault: u32, out: *mut u32);
     pub fn p1_emu_prefill(rt: *mut SpkRt, a: *const SpkExpertArgs, s: *const SpkP1Scratch) -> c_int;
     pub fn p1_emu_decode_a(codes: *const u8, scales: *const u8, rows: u32, k: u32, out: *mut f32);
     pub fn p1_emu_digits(d: u32, x: *const u16, rows: u32, k: u32, q: *mut u8, e: *mut u8);

@@ -52,6 +52,25 @@ extern "C" {
 
 void p1_emu_rounding(int mode) { p1::emu_rounding = mode; }
 
+/* Each lane supplies one tagged row. Only the second block has a bad address in the two negative cases. */
+void p1_emu_ldmatrix(uint64_t seed, uint32_t fault, uint32_t* out) {
+  emu::shared_region(sm, kRegion);
+  emu::B.rng = seed;
+  constexpr uint32_t bytes = 64 * 16;
+  emu::run_grid(2, 64, fault == 2 ? bytes + 8 : bytes, [&] {
+    const uint32_t t = threadIdx.x, row = blockIdx.x * 64 + t;
+    uint8_t* p = sm + t * 16;
+    for (uint32_t j = 0; j < 4; j++) {
+      const uint32_t tag = 0xABCD0000u | (row * 4 + j);
+      memcpy(p + j * 4, &tag, 4);
+    }
+    __syncwarp();
+    if (blockIdx.x == 1 && fault == 1 && t == 45) p += 8;
+    if (blockIdx.x == 1 && fault == 2 && t == 6) p = sm + bytes;
+    p1::ldmatrix_x4(out + row * 4, p);
+  });
+}
+
 SpkStatus p1_emu_prefill(SpkRt* rt, const SpkExpertArgs* a, const SpkP1Scratch* s) {
   /* The padding kernel's shared array first; the GEMM's region is set by the launch that needs it. */
   emu::shared_region(sm, kRegion);
