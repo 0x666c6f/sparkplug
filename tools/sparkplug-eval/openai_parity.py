@@ -1039,6 +1039,9 @@ def replay(events: list[kit.SseEvent]) -> tuple[dict | None, list[str]]:
             continue
         if kind == "output_item.done":
             done[index] = body["item"]
+            before, after = items[index].get("id"), done[index].get("id")
+            if before != after:
+                problems.append(f"item {index} changed id from {shown(before)} to {shown(after)}")
             continue
         if body.get("item_id") != items[index]["id"]:
             problems.append(f"{kind} names the item {shown(body.get('item_id'))}, not {shown(items[index]['id'])}")
@@ -1054,8 +1057,12 @@ def replay(events: list[kit.SseEvent]) -> tuple[dict | None, list[str]]:
         problems.append("the items that were streamed are not the final response's output")
     for index, item in done.items():
         for place, text in texts_of(index, item).items():
-            if pieces.get(place, "") != text:
-                problems.append(f"the deltas of {place[2]} read {shown(pieces.get(place, ''))}, item {index} {shown(text)}")
+            streamed = pieces.pop(place, "")
+            if streamed != text:
+                problems.append(f"the deltas of {place[2]} read {shown(streamed)}, item {index} {shown(text)}")
+    for (index, part, what), text in pieces.items():
+        if what == "output_text" and text:
+            problems.append(f"item {index} has output_text deltas with no matching part at content_index {part}")
     return final, problems
 
 
