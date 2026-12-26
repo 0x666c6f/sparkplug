@@ -264,6 +264,12 @@ fn hd5_nothing_is_drafted_for_a_request_that_ends() {
         assert_eq!(emitted_tokens(&ev), truth[..=first], "stop at token {at}");
         assert_eq!(finish_reason(&ev), Some(FinishReason::Stop));
         assert_eq!(r.pool.history(0), history[..prompt.len() + first], "the stop token is emitted, not fed");
+        // The figures are of the tokens that came: the drafts behind the stop token are in none.
+        let (said, tel) = (&token_events(&ev)[1..], r.engine.telemetry());
+        let mean = said.iter().sum::<usize>() as f64 / said.len().max(1) as f64;
+        assert_eq!((timings_of(&ev).mean_a, tel.mean_accepted_tokens()), (mean, mean), "stop at token {at}: {said:?}");
+        assert_eq!(r.engine.stats().host_accepted, log.observed().1, "stop at token {at}");
+        assert!(r.engine.stats().host_accepted + tel.mtp_accepted(0) + tel.mtp_accepted(1) <= first as u64, "stop at token {at}");
         assert!(matches!(log.of(0).last(), Some(Call::Extend(_))), "stop at token {at}: nothing asked behind it");
     }
     for budget in 1..=24 {

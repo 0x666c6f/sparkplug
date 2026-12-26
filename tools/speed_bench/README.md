@@ -174,8 +174,9 @@ From the differences of these series between the two scrapes of a category:
 | `sparkplug_mtp_drafted_total{position}`, `sparkplug_mtp_accepted_total{position}` | the same for the MTP drafter alone, without `k`: the fallback (`"source": "mtp_totals"`) |
 
 A step of one stream verifies a window of `k` drafts and accepts the first `n` of them, those that are the tokens the
-model would have produced itself; it commits `n + 1` tokens. Positions count from 1 here. With `drafted_i` the
-windows that held a draft at position i and `accepted_i` those that accepted it:
+model would have produced itself. A matched stop token counts as the last accepted draft. Positions count from
+1 here. For position i, `drafted_i` counts windows that held a draft there and `accepted_i` counts those that
+accepted it.
 
 1. **Conditional acceptance rate** `AR_i = P(accept x_i | x_<i accepted) = accepted_i ÷ reached_i`, where
    `reached_i` are the windows with a draft at position i whose drafts before it were all accepted:
@@ -184,8 +185,9 @@ windows that held a draft at position i and `accepted_i` those that accepted it:
 2. **Joint acceptance rate** `P(accept x_1..x_i) = accepted_i ÷ drafted_i`. With one draft length it equals
    `AR_1 · … · AR_i` (`eq1_product`); where the engine picks the length step by step (`--k-policy auto`) the two
    differ, because a deeper window is not a random one.
-3. **Acceptance length** `AL = 1 + accepted draft tokens ÷ verification steps`: the tokens a step commits, the
-   one free token of the target model included. Every decode step counts, also one that verified no draft, so at
+3. **Acceptance length** `AL = 1 + accepted draft tokens ÷ verification steps` assumes a bonus token on every
+   step. A matched stop ends the window without that bonus, so AL can exceed the server's `mean_a`, which
+   counts the tokens actually emitted. Every decode step counts, also one that verified no draft, so at
    K = 0 it is 1. With γ drafts in every step this is Eq. 1, `AL = 1 + Σ_{i=1..γ} Π_{j=1..i} AR_j`. Two more
    are given: `acceptance_length_drafted_steps` over the steps with at least one draft, and
    `acceptance_length_eq1`, Eq. 1 with the measured `AR_i`: what a drafter makes that proposes γ drafts in every

@@ -1212,7 +1212,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `draft_tokens_total`, `draft_tokens_accepted_total` | counter | `streams`, `k`, `source`, `position` (`0` … `6`) | drafts verified, and those accepted, from any source |
 | `mtp_drafted_total` | counter | `position` (`0` … `6`) | drafts of the MTP drafter verified |
 | `mtp_accepted_total` | counter | `position` (`0` … `6`) | those accepted |
-| `mean_accepted_tokens` | gauge | | `mean_a`: tokens committed per decode step (1 at K = 0) |
+| `mean_accepted_tokens` | gauge | | `mean_a` counts tokens emitted per decode step after the first-token step. A matched stop token counts once and ends the window without a bonus token. |
 | `router_routes_total`, `router_rows_total` | counter | | of the trunk's routers in decode steps; rows are rows of the steps × MoE blocks. Mean active k = routes ÷ rows |
 | `head_steps_total` | counter | `mode` (`screen`, `full`) | |
 | `head_rescore_candidates_total` | counter | | candidates sent to the exact rescore |

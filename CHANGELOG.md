@@ -815,6 +815,8 @@ All notable changes to this project are documented in this file. The format is b
   conversation: a restore overwrote a live one, and a save wrote one conversation's rows under the name of another.
 - Two prompts that part exactly at a checkpoint, each with a slot of its own: when the first came again, the other slot kept it
   from its own checkpoint there, and it was read again from the one before.
+- Tokens per decode step (`mean_a` and `mean_accepted_tokens`) now count emitted tokens, excluding the first-token step.
+  A matched stop token counts once; accepted-draft counters no longer include matches after it. Answers are unchanged.
 
 ## [0.1.0] - 2026-12-22
 

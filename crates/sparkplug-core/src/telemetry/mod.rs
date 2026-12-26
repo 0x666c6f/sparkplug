@@ -258,7 +258,7 @@ pub struct RequestRecord {
     pub tpot_us: u64,
     pub mtp_drafted: [u32; MTP_POSITIONS],
     pub mtp_accepted: [u32; MTP_POSITIONS],
-    /// Mean tokens committed per decode step, `1 + mean accepted drafts` (1.0 at K = 0; 0 without steps).
+    /// Mean tokens emitted per decode step, excluding the first-token step. Zero without decode steps.
     pub mean_a: f64,
     pub head_candidates: u64,
     pub finish: &'static str,
@@ -616,7 +616,7 @@ impl Telemetry {
         self.decode_step.observe(us);
         self.by_shape.observe(source, shape, us);
         self.decode_steps.fetch_add(1, Relaxed);
-        self.committed_tokens.fetch_add(1 + shape.n_acc as u64, Relaxed);
+        self.committed_tokens.fetch_add(shape.n_emit as u64, Relaxed);
         if source == DraftSource::Mtp {
             let (d, a) = mtp_observe(shape.k, shape.n_acc);
             for p in 0..MTP_POSITIONS {
