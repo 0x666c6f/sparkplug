@@ -19,8 +19,10 @@ import fcntl, os, sys
 from pathlib import Path
 directory = Path(__file__).parent
 gpu = '--features' in sys.argv
+published = 'crates/sparkplug-cuda/prototypes/hosttest_standalone/Cargo.toml' in sys.argv
 with (directory / 'calls').open('a') as log:
-    print('gpu' if gpu else 'simulator', file=log)
+    print('gpu' if gpu else 'published' if published else 'simulator', file=log)
+assert os.environ.get('SPARKPLUG_CUDA_SIM_ROOT') == (str(directory / 'emulator') if published else None)
 if gpu:
     assert 'cuda' in sys.argv and 'dsa' in sys.argv
     with (directory / 'lock').open('r+') as lock:
@@ -33,7 +35,6 @@ if gpu:
 else:
     assert '--lib' in sys.argv and '--manifest-path' in sys.argv
     assert os.environ['CUDA_VISIBLE_DEVICES'] == ''
-    assert 'SPARKPLUG_CUDA_SIM_ROOT' not in os.environ
 name = sys.argv[sys.argv.index('--exact') + 1]
 case = os.environ.get('STUB')
 if case == 'replace-lock':
@@ -82,6 +83,21 @@ class Source(unittest.TestCase):
                     self.assertTrue(v.identity()[2])
                 git("update-index", "--no-" + flag, v.HOST + "/source")
             self.assertFalse(v.identity()[2])
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                v.published_identity()
+            pin = v.ROOT / v.PUBLISHED / "build.rs"
+            pin.parent.mkdir()
+            versions = {v.identity()[1]}
+            for content in ("one emulator", "another emulator"):
+                pin.write_text(content)
+                git("add", ".")
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pin")
+                sha, version, dirty = v.published_identity()
+                self.assertEqual((sha, dirty), (v.identity()[0], False))
+                self.assertTrue(version.endswith(":" + v.identity()[1]))
+                versions.add(version)
+            self.assertEqual(len(versions), 3)
 
             head, base = v.git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
             manifest = dict(base_head=head, base_tree=base)
@@ -314,18 +330,18 @@ class Verification(unittest.TestCase):
             self.addCleanup(p.stop)
         self.issue()
 
-    def issue(self, **changes):
+    def issue(self, version=SOURCE[1], **changes):
         golden = v.digest(bytes(v.SIZE))
         row = dict(test_id=v.ID, coverage="exact", device_sha256=golden, reference_sha256=golden, bytes=v.SIZE)
         row.update(changes)
-        meta = dict(source_sha=SOURCE[0], simulator_version=SOURCE[1])
+        meta = dict(source_sha=SOURCE[0], simulator_version=version)
         self.proof.write_text(json.dumps(dict(**meta, **row, backend="simulator", status="PASS")))
         row["ledger_sha256"] = v.digest(self.proof.read_bytes())
         v.REVIEWED.add(row["ledger_sha256"])
         self.path.write_text(json.dumps(dict(schema=1, **meta, tests=[row])))
 
-    def check(self, mode, outcome, calls, ids=(v.ID,)):
-        report = v.dispatch(ids, mode, self.path)
+    def check(self, mode, outcome, calls, ids=(v.ID,), emulator=None):
+        report = v.dispatch(ids, mode, self.path, emulator=emulator)
         self.assertEqual(report["outcome"], outcome, report)
         log = self.root / "calls"
         self.assertEqual(log.read_text().splitlines() if log.exists() else [], calls)
@@ -355,6 +371,46 @@ class Verification(unittest.TestCase):
         report = self.check("simulator", "PASS", ["simulator"])
         self.assertEqual((report["covered"], report["gpu_passed"]), (1, 0))
         self.assertTrue(report["results"][0]["bitwise_parity"])
+
+    def test_published_emulator_is_opt_in_and_needs_its_own_proof(self):
+        emulator = self.root / "emulator"
+        emulator.mkdir()
+        version = "published:" + "e" * 40 + ":" + SOURCE[1]
+        fd = v.acquire(self.lock)
+        self.addCleanup(os.close, fd)
+        with patch.object(v, "git", return_value=b"e" * 40 + b"\n") as git:
+            # setUp sets the variable of the published emulator. It selects nothing.
+            self.check("auto", "PASS", ["simulator"])
+            git.assert_not_called()
+            report = self.check("auto", "DEFERRED_GPU", [], emulator=emulator)
+            self.assertEqual(report["queue"][0]["reason"], "stale source or simulator")
+            self.issue(version)
+            for mode in ("auto", "simulator"):
+                report = self.check(mode, "PASS", ["published"], emulator=emulator)
+                self.assertEqual((report["covered"], report["results"][0]["simulator_version"]), (1, version))
+            self.check("auto", "DEFERRED_GPU", [])
+            self.check("auto", "DEFERRED_GPU", [], [v.STEP], emulator)
+            for case in ("fail", "zero-sign", "short", "skip", "silent-skip"):
+                with self.subTest(case), patch.dict(os.environ, STUB=case):
+                    self.check("auto", "FAIL", ["published"], emulator=emulator)
+            v.REVIEWED.clear()
+            self.check("auto", "DEFERRED_GPU", [], emulator=emulator)
+
+    def test_published_emulator_leaves_the_gpu_first(self):
+        emulator = self.root / "emulator"
+        emulator.mkdir()
+        with patch.object(v, "git", return_value=b"e" * 40 + b"\n"):
+            self.check("auto", "PASS", ["gpu"], emulator=emulator)
+            with patch.dict(os.environ, STUB="fail"):
+                self.check("auto", "FAIL", ["gpu"], emulator=emulator)
+            relative = Path(os.path.relpath(emulator))
+            self.assertTrue(relative.is_dir())
+            for mode, root in (("gpu", emulator), ("auto", relative), ("auto", self.root / "missing")):
+                with self.subTest(mode=mode, root=root), self.assertRaisesRegex(ValueError, "published emulator requires"):
+                    v.dispatch([v.ID], mode, self.path, emulator=root)
+            with self.assertRaisesRegex(ValueError, "private rehearsal"):
+                v.dispatch([v.ID], "simulator", None, ("a" * 40, self.root, 0), emulator)
+        self.assertFalse((self.root / "calls").read_text())
 
     def test_dispatch_requires_a_nonempty_unique_selection(self):
         for ids in ([], [v.ID, v.DSA + v.SCAN]):

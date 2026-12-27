@@ -14,6 +14,7 @@ import tempfile
 
 ROOT = Path.cwd().resolve()
 HOST = "crates/sparkplug-cuda/prototypes/hosttest"
+PUBLISHED = HOST + "_standalone"
 LOCK = Path("/tmp/sp-gpu.lock")
 SCAN = "the_scores_of_the_scan_are_the_references_sums"
 ID = "dsa::" + SCAN
@@ -48,6 +49,13 @@ def identity():
             or any(not row.startswith(b"H ") for row in git("ls-files", "-v", "-z").split(b"\0") if row)):
         return sha, version, True
     return sha, version, not matches_worktree(git("ls-tree", "-rz", sha))
+
+
+def published_identity():
+    """The same source under the published emulator. build.rs of PUBLISHED pins that emulator's content, so
+    its tree names it. A proof for one emulator never has the version of the other."""
+    sha, version, dirty = identity()
+    return sha, f"published:{git('rev-parse', 'HEAD:' + PUBLISHED).decode().strip()}:{version}", dirty
 
 
 def matches_worktree(tree_rows):
@@ -314,10 +322,10 @@ def acquire(path):
     return None
 
 
-def run_case(name, fd):
+def run_case(name, fd, emulator=None):
     gpu = fd is not None
     target = (["--release", "-p", "sparkplug-cuda", "--features", "cuda", "--test", "dsa"] if gpu
-              else ["--manifest-path", HOST + "/Cargo.toml", "--lib"])
+              else ["--manifest-path", (HOST if emulator is None else PUBLISHED) + "/Cargo.toml", "--lib"])
     command = ["cargo", "test", "--offline", "--locked", *target, "--", "--exact", name,
                "--test-threads=1", "--color=never", "--show-output"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -327,6 +335,8 @@ def run_case(name, fd):
         env.pop("SPARKPLUG_CUDA_SIM_ROOT", None)
         if not gpu:
             env["CUDA_VISIBLE_DEVICES"] = ""
+            if emulator is not None:
+                env["SPARKPLUG_CUDA_SIM_ROOT"] = str(emulator)
         env["SPARKPLUG_K11_TRACE"] = str(trace)
         # Keep the lease in the child if the parent is interrupted during a CUDA test.
         if gpu:
@@ -405,7 +415,8 @@ def mapping(path, source, result):
     return None
 
 
-def verify(test, mode, path, source):
+def verify(test, mode, path, source, emulator=None):
+    current = identity if emulator is None else published_identity
     sha, version, dirty = source
     result = dict(test_id=test, source_sha=sha, simulator_version=version, backend="none", bitwise_parity=False,
                   outcome="DEFERRED_GPU", reason="unsupported ID")
@@ -438,10 +449,10 @@ def verify(test, mode, path, source):
                 reason = "invalid or missing proof"
             if reason:
                 return dict(result, reason=reason)
-        if dirty or identity() != source:
+        if dirty or current() != source:
             return dict(result, reason="dirty or changed source")
         result["backend"] = "gpu" if fd is not None else "simulator"
-        actual = run_case(name, fd)
+        actual = run_case(name, fd, emulator)
         if actual is not None:
             result["trace_sha256"] = actual
         if fd is None and actual != result["device_sha256"]:
@@ -450,7 +461,7 @@ def verify(test, mode, path, source):
             check_lock(fd, LOCK)
             os.close(fd)
             fd = None
-        if identity() != source:
+        if current() != source:
             raise ValueError("source changed during run")
         if result["backend"] == "gpu":
             return dict(result, outcome="PASS", reason="GPU test passed without a bitwise parity claim")
@@ -462,19 +473,24 @@ def verify(test, mode, path, source):
             os.close(fd)
 
 
-def dispatch(ids, mode, path, private=None):
+def dispatch(ids, mode, path, private=None, emulator=None):
     ids = ["dsa::" + t[len(DSA):] if t.startswith(DSA) else t for t in ids]
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("expected a nonempty selection of unique test IDs")
     if mode not in ("auto", "gpu", "simulator"):
         raise ValueError("invalid backend")
+    if emulator is not None:
+        if mode == "gpu" or private is not None:
+            raise ValueError("a published emulator requires auto or simulator mode without a private rehearsal")
+        if not emulator.is_absolute() or not emulator.is_dir():
+            raise ValueError("a published emulator requires the absolute path of a checkout")
     if private is not None:
         if len(ids) != 1 or mode != "simulator" or path is not None:
             raise ValueError("private rehearsal requires one ID and explicit simulator mode")
         results = [verify_private(ids[0], *private)]
     else:
-        source = identity()
-        results = [verify(test, mode, path, source) for test in ids]
+        source = identity() if emulator is None else published_identity()
+        results = [verify(test, mode, path, source, emulator) for test in ids]
     queue = [r for r in results if r["outcome"] == "DEFERRED_GPU"]
     failed = any(r["outcome"] == "FAIL" for r in results)
     return dict(results=results, queue=queue, covered=sum(r["bitwise_parity"] for r in results),
@@ -486,6 +502,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("auto", "gpu", "simulator"), default="auto")
     parser.add_argument("--capabilities", type=Path)
+    parser.add_argument("--published-emulator", type=Path, metavar="CHECKOUT",
+                        help="simulate under this checkout of sparkplug-cuda-emulator, not the emulator in this tree")
     parser.add_argument("--private-rehearsal", nargs=3, metavar=("TREE", "DIRECTORY", "LOCK_FD"),
                         help="run one separately released CPU fixture under the operator's occupied private lock")
     parser.add_argument("tests", nargs="+")
@@ -497,7 +515,7 @@ def main():
                 raise ValueError("private rehearsal requires python3 -ISB")
             tree, work, holder = args.private_rehearsal
             private = tree, Path(work), int(holder)
-        report = dispatch(args.tests, args.backend, args.capabilities, private)
+        report = dispatch(args.tests, args.backend, args.capabilities, private, args.published_emulator)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2))
