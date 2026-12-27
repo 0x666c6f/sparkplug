@@ -94,6 +94,23 @@ A kernel header that begins to use an intrinsic the emulator lacks fails to buil
 `sparkplug-core` makes out of date: `cargo update --workspace --manifest-path
 crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml` mends it.
 
+### The published emulator
+
+The emulator of `prototypes/hosttest` is also published, as
+[sparkplug-cuda-emulator](https://github.com/0x666c6f/sparkplug-cuda-emulator).
+[prototypes/hosttest_standalone](../../crates/sparkplug-cuda/prototypes/hosttest_standalone) runs the tests of `hosttest`
+under that one. No stage does this, and `hosttest` reads no variable that could switch it:
+
+```bash
+SPARKPLUG_CUDA_SIM_ROOT=/path/to/sparkplug-cuda-emulator cargo test --locked --no-fail-fast \
+  --manifest-path crates/sparkplug-cuda/prototypes/hosttest_standalone/Cargo.toml
+```
+
+`build.rs` has the commit it expects and a hash of its `emu` and `adapters/sparkplug`. It stops on other content, on a
+kernel compiled with a header of another emulator, and on a file of `hosttest` that it does not know.
+
+All 52 tests pass with the pinned commit. The stages of `ci.sh` still use the emulator in this tree.
+
 ## Selecting a backend for DSA verification
 
 From a clean Linux checkout with offline Cargo dependencies, an external Cargo target directory and the
