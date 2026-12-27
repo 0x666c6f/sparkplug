@@ -1,0 +1,63 @@
+# The tests of ../hosttest, unchanged, under the published CUDA emulator instead of ../hosttest/emu/cuda_emu.h. Opt-in: no
+# stage of tools/ci/ci.sh runs it, and ../hosttest does not know of it. "The published emulator" in tools/ci/README.md
+# has the command.
+[package]
+name = "sparkplug-standalone-emulator-tests"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+autotests = false
+
+[lib]
+name = "sparkplug_prototype_tests"
+path = "../hosttest/src/lib.rs"
+doctest = false
+
+[dependencies]
+sparkplug-core = { path = "../../../sparkplug-core" }
+
+[build-dependencies]
+blake3 = "1"
+cc = "1"
+
+[workspace]
+
+[profile.dev]
+opt-level = 2
+
+[profile.test]
+opt-level = 2
+
+[[test]]
+name = "arith"
+path = "../hosttest/tests/arith.rs"
+
+[[test]]
+name = "barrier"
+path = "../hosttest/tests/barrier.rs"
+
+[[test]]
+name = "k03"
+path = "../hosttest/tests/k03.rs"
+
+[[test]]
+name = "k08"
+path = "../hosttest/tests/k08.rs"
+
+[[test]]
+name = "k11"
+path = "../hosttest/tests/k11.rs"
+
+[[test]]
+name = "ldmatrix"
+path = "../hosttest/tests/ldmatrix.rs"
+
+[[test]]
+name = "p1"
+path = "../hosttest/tests/p1.rs"
+
+[[test]]
+name = "packed"
+path = "../hosttest/tests/packed.rs"
