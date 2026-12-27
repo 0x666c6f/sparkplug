@@ -6548,7 +6548,7 @@
     "crates/sparkplug-cuda/prototypes/hosttest/tests/packed.rs": "6e42233009ae03107d81717f3851c5d4f7ff5287ba569e1562070867e8ace4dc",
     "crates/sparkplug-cuda/prototypes/hosttest_standalone/Cargo.lock": "d9b23b80f0d17ae8885dc58899485a3b10be32070822e11a74786f408474b224",
     "crates/sparkplug-cuda/prototypes/hosttest_standalone/Cargo.toml": "4fe8be58e5ca9e96cd8aef923d40e33afac3e866d88942b7c18dbb50508275c8",
-    "crates/sparkplug-cuda/prototypes/hosttest_standalone/build.rs": "1b42520692183f57490e08a466d0e7e879f550f29f74538b3ea2f0f03fa59614",
+    "crates/sparkplug-cuda/prototypes/hosttest_standalone/build.rs": "432feeb03f7a3a67f2e241b4ff95c601f94d5915bcccfe7bd8b243c93b0adbe1",
     "crates/sparkplug-cuda/prototypes/k03_small_m/k03_small_m.cu": "776e1d05903fcf2e498806c0dcca5461dde00323c28c5cd5392b48970d55633f",
     "crates/sparkplug-cuda/prototypes/k03_small_m/k03_small_m.h": "b877c604cc3bcdd0397159f9fcf942da79c8876584bdc833751ca7eacb109163",
     "crates/sparkplug-cuda/prototypes/p1_mxf4/groups.cuh": "485c1672e3ef4a5e229f8cda29547d8a93efb913818a08684fe94a1241e34e54",
