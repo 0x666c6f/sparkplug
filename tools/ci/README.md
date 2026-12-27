@@ -138,9 +138,17 @@ The ledger hash covers the sibling `proofs/<suite>/<name>.json` with matching ro
 `simulator` and status `PASS` for an exact mapping. Independently review the complete input roster, adapter,
 reference, and actual device capture before adding a proof digest to `REVIEWED` in a separately pinned
 runner. Run that runner by absolute path from the tested revision. There are currently **no** approved
-digests. A capabilities file cannot authorize itself. External simulator overrides are disabled for this
-in-tree adapter. In simulator mode, `linear::` IDs can also be audited against their own capabilities
+digests. A capabilities file cannot authorize itself. `SPARKPLUG_CUDA_SIM_ROOT` in the environment changes
+nothing here. In simulator mode, `linear::` IDs can also be audited against their own capabilities
 file. They stay queued because there is no corresponding exact adapter.
+
+`--published-emulator CHECKOUT` runs the simulator cases through `prototypes/hosttest_standalone`, under
+[the published emulator](#the-published-emulator) at that absolute path. It is off by default, no stage of
+`ci.sh` passes it, and it changes only what `auto` runs when the lock is busy and what `simulator` runs. `gpu`
+and the private rehearsal refuse it. `simulator_version` then is
+`published:<hosttest_standalone Git tree>:<hosttest Git tree>`. The first tree has the pin of the emulator, so
+a proof for the emulator in this tree does not count for the published one, nor the reverse. With no approved
+digest every case stays queued. A checkout with other content fails the case.
 
 `cuda_route_binding.json` stages two cases for independent review. The K11 step case
 binds the ordered IDs from 90 calls and 522 rows at stride 26,000. The W2 case binds
