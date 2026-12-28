@@ -236,4 +236,33 @@ mod tests {
             }
         }
     }
+
+    /// The LayerNorm behind K11's `x_ln` is written three times: in the reference of sparkplug-core, in the drafter of
+    /// sparkplug-eagle3 and in the ranks of sparkplug-tp. Each has this test, with the same rows and digests: who changes
+    /// the order of a sum in one of them changes it in all three. In FP32, as BF16 hides most of it. One value in 64 is
+    /// 1,024 times larger, and the seed is one whose rows show a mean or a variance added in 8 to 256 lanes, in
+    /// pairs, backwards or as the kernel adds it.
+    #[test]
+    fn layer_norm_has_the_bits_of_its_two_copies() {
+        for (d, want) in [(300, 0x2F00_071E_39EF_76A0u64), (3072, 0x54D8_C001_1C29_18F2)] {
+            let mut state = 811u32;
+            let mut next = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state
+            };
+            let half_to_one = |r: u32| f32::from_bits(0x3F00_0000 | r & 0x007F_0000);
+            let (mut x, mut weight, mut bias) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..d {
+                let r = next();
+                let exponent = 120 + (r >> 8 & 7) + if r >> 11 & 63 == 0 { 10 } else { 0 };
+                x.push(f32::from_bits(r & 0x807F_0000 | exponent << 23));
+                weight.push(half_to_one(next()));
+                bias.push((half_to_one(next()) - 0.75) / 16.0);
+            }
+            let y = layer_norm(&x, &weight, &bias, 1e-6);
+            assert_eq!(y.len(), d);
+            let digest = y.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x0100_0000_01B3));
+            assert_eq!(digest, want, "{d} values: {digest:#018x}");
+        }
+    }
 }
