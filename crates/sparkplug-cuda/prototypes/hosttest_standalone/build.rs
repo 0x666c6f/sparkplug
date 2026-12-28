@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 /// The two change together. The commit is for people; what is compared is `content`.
-const COMMIT: &str = "3618e8c6ee2b234952867a7675dc425323ff8b14";
-const CONTENT: &str = "6437ca7390995a1a156e6d0e710dcfd6e7f4ac3a32e51020376212872c693b18";
+const COMMIT: &str = "5c00bfc0f9857b4c3324ea6bfa5f6c4bf054d246";
+const CONTENT: &str = "8f0d46ef6d993c379d8c024cdc8dfeb6f1af7c4d3a8a664a05de3e134a541c4c";
 
 const HOST: &str = "../hosttest";
 const PARTS: [&str; 2] = ["adapters/sparkplug", "emu"];
