@@ -2690,6 +2690,7 @@
     "crates/sparkplug-core/src/backend_v3.rs": "3087012bfc95df96a671a12f31369760155f49118acce58b28eb3f262e29fd26",
     "crates/sparkplug-core/src/engine/toy.rs": "f6780debcb3753a93a8b54ab551286998f111f6934d82679fe7c64a38ca46a94",
     "crates/sparkplug-core/src/engine/toy/pages.rs": "289b83639dd5a41a4bb8cee0a4f81ef391a3919365cda054209fc35c254cb41a",
+    "crates/sparkplug-core/src/engine/toy/pages/residents.rs": "aa4e13ce6d1ea769b5f04aa65691ef26bbf6eedcd992014effe07764ada3c5c1",
     "crates/sparkplug-core/src/reference/batched.rs": "5dd5a046d20f95399e2ea063c24f6dcc31fb362ae7ac0955f5537f2e0f95c087",
     "crates/sparkplug-core/src/reference/common.rs": "7939f92f06bfd9a54b77a131abd9a2be496ae4955d3fbe097efa4c3884ee3c59",
     "crates/sparkplug-core/src/reference/guard.rs": "3a95e46642bc4f0089952446bb47041985e294559467917c8098ceae9517ace2",
@@ -3280,6 +3281,11 @@
       15,
       0,
       "9df756da1da278fe3d4cfa44701fa351b3184cb9820df6f853586d521a4187b9"
+    ],
+    "crates/sparkplug-core/src/engine/toy/pages/residents.rs": [
+      6,
+      0,
+      "1b3516ff7fd8ca4bdaa22e35e6ed6bd1787f2e5568dcd532df1a9af1c6d0e05f"
     ],
     "crates/sparkplug-core/src/engine/window.rs": [
       10,
@@ -6399,7 +6405,8 @@
     "crates/sparkplug-core/src/engine/prefill.rs": "36325c7ad307f17cdd66e7be928fe801cb77f80774a1b8a5bd25b2f3fc9199ca",
     "crates/sparkplug-core/src/engine/prefix.rs": "9adc840c22a2a654976dcb9e97e4ab0969c99675a9a257818b1863df3c86ebbc",
     "crates/sparkplug-core/src/engine/toy.rs": "82843a7bb1a90fa2177825b97e279fa3fbd20b62032ae330d10765748d21d0c5",
-    "crates/sparkplug-core/src/engine/toy/pages.rs": "4036da66bc8b6e766f2e9e8c0725560b62d1203345e92a11aca4bf812be8ca4e",
+    "crates/sparkplug-core/src/engine/toy/pages.rs": "8b446d3e7330560ca7e4439afe8c92365f8f75a6e0ffb8d61737fa89cc4aab1a",
+    "crates/sparkplug-core/src/engine/toy/pages/residents.rs": "05a6fc9e0b9e407d6993ee4974498f4ef14553af3e0db62bdce79af63d54e2c2",
     "crates/sparkplug-core/src/engine/window.rs": "091222f088c90988b67bc88aead16d6c0e6bfec46162b64b9d65570297413e95",
     "crates/sparkplug-core/src/engine/workers.rs": "8421643dfdf933796fb8b4250d684bc80c0793abf37a4ed024af773a25407ab7",
     "crates/sparkplug-core/src/error.rs": "ec27a7fb8f40d0066ca3a609b88c935c90462d22e6957960afebaa9ef577d59e",
