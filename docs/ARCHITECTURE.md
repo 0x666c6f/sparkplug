@@ -1114,8 +1114,10 @@ same launches, so no bit of an answer depends on it. What a step program writes 
 `SPK_STEP_ROWS` rows of the residual streams, of the update that waits for the next block and of the drafter's taps) is
 copied behind the rows of a step in `fin` at a cut, and back before the next part. The rows of a pass count, and its
 checkpoints exist, when the last part has run. Until then its requests keep their slots, also one whose client has left. If the
-last stream ends meanwhile, the rest of the pass runs at once. An engine with an image encoder does not cut passes, nor
-does one whose passes have less than eight times the rows of a step.
+last stream ends meanwhile, the rest of the pass runs at once. The image encoder has no turn between two parts, so no
+pass is cut while it has a picture or a prompt still needs one. Beside an encoder, a request whose client leaves before
+the last part has no step after it. An engine whose passes have less than eight times the rows of a step does not cut
+them.
 
 The pass shares projections and expert launches. Each segment has a separate slot record and
 absolute position range for attention, rotary embeddings and KV writes. Recurrent scans use the

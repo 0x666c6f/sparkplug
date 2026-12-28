@@ -949,6 +949,8 @@ impl Runner {
             }
         }
         self.wake(sh, active)?;
+        // Beside an image encoder, whoever left while a cut pass read for it has no step when the pass ends.
+        let readers = self.cut.as_ref().filter(|_| self.desk.is_some()).map(CutPass::readers).unwrap_or_default();
         let encoded = self.encode_pictures(sh, active)?;
         // A stream waits for one of the two, never for both.
         let read = !(encoded && active.iter().any(|a| a.phase == Phase::Decode)) && self.read_prompts(sh, active)?;
@@ -957,6 +959,14 @@ impl Runner {
         }
         // Who waited for a prefix that was read in this round has a slot now, and may decode at once.
         self.wake(sh, active)?;
+        if self.cut.is_none() {
+            for id in readers {
+                if let Some(i) = active.iter().position(|a| a.q.id == id && a.check(sh).is_err()) {
+                    let a = active.remove(i);
+                    self.finalize(sh, a, FinishReason::Cancelled);
+                }
+            }
+        }
         let stepped = self.step_streams(sh, active)?;
         self.publish_positions(sh, active);
         if !stepped && !read && !encoded && !active.is_empty() {

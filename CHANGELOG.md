@@ -474,6 +474,8 @@ All notable changes to this project are documented in this file. The format is b
 - Single-row Nano router calls without a step control block (the MTP draft router at one stream and a one-row prefill)
   use a 32-block BF16 tile kernel with the prefill GEMM's accumulation order, leaving direct K04 linear prefill
   unchanged. Kernel Lab now accounts for the draft gate and the single-row gate separately from the trunk decode gate.
+- `--layered-prefill-rows` also cuts passes over text with `--vision`, as long as no picture is encoded or waited for. A
+  picture that arrives during such a pass waits for its last part.
 
 ### Fixed
 

@@ -105,6 +105,10 @@ impl CutPass {
     pub(super) fn reads_for(&self, id: RequestId) -> bool {
         self.readers.iter().any(|r| r.0 == id)
     }
+
+    pub(super) fn readers(&self) -> SmallVec<[RequestId; 16]> {
+        self.readers.iter().map(|r| r.0).collect()
+    }
 }
 
 impl Runner {
@@ -437,8 +441,8 @@ impl Runner {
         let most = self.cfg.max_prefill_rows;
         let between = most.min(self.cfg.interleaved_prefill_rows);
         let streams = active.iter().any(|a| a.phase == Phase::Decode);
-        // Not beside an image encoder: its turns come between two passes.
-        let cuts = if streams && self.desk.is_none() { self.bound.prefill_parts() } else { 1 };
+        // A cut pass cannot consume picture rows or give the encoder a turn between its parts.
+        let cuts = if streams && self.desk.as_ref().is_none_or(|desk| desk.idle(active)) { self.bound.prefill_parts() } else { 1 };
         let layered = if cuts > 1 { most.min(self.cfg.layered_prefill_rows) } else { 0 };
         let share = streams.then_some(between.max(layered));
         // How far the pictures let each of them read.
