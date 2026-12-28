@@ -81,9 +81,11 @@ where other builds ran, 7 s of it the tests `[MEASURED-CPU]`. It covers:
   the other kernels of K03 and K04 are not covered.
 - **The prototype `p1_mxf4`**, MXFP4 experts on the FP4 tensor core: every operand against the reference's decode, whole
   windows within the bound of the device tests, and each row with the bits it has alone. `p1_mxf8` has no test there.
-- **The index of a step** (`k11_dsa.cu`): the selection against its definition over made-up scores with ties, NaN and
+- **The index of a step and of a prefill window** (`k11_dsa.cu`): the selection against its definition over made-up scores with ties, NaN and
   crowded buckets, and calls through the launcher, `k_dsa_scan_step` and `k_dsa_select_step`, against the reference
-  backend's selection. The append, the scans of a prefill pass and K12 are not covered.
+  backend's selection. For prefill, the launcher selects positions over windows of 3, 33, 40 and 64 rows.
+  The test compares the full selection with the reference, with and without forced ties. It checks neither
+  the bits of every prefill score nor which scan ran. The append and K12 remain outside this comparison.
 - **The emulated FP32 and FP16 instructions**, bit for bit: one rounding of a fused multiply-add on ties, subnormals and
   overflow, also on a machine that has no such instruction.
 - **Loads**: `__ldg` of anything but the call's weights stops the process, since another kernel may have written it
@@ -113,7 +115,7 @@ kernel compiled with a header of another emulator, and on a file of `hosttest` t
 The tests do not include four opt-in parts of `adapter`: `k06_fused_square.h`, `prefetch_l2.h`, `s2_shared.h`, and
 `sync_stream.h`, which `SPARKPLUG_EMU_SYNC_STREAM` turns on.
 
-All 52 tests pass with the pinned commit. The stages of `ci.sh` still use the emulator in this tree.
+Both workspaces share 53 tests across nine suites, including four K11 tests. The stages of `ci.sh` still use the emulator in this tree.
 
 ## Selecting a backend for DSA verification
 

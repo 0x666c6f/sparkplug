@@ -101,3 +101,15 @@ fn a_step_selects_what_the_reference_selects() {
         }
     }
 }
+
+/// The 33-row window crosses the point where selection starts dropping positions.
+#[test]
+fn a_prefill_window_selects_what_the_reference_selects() {
+    for (window, position, topk) in [(33usize, 2030u64, 2048usize), (40, 5000, 2048), (3, 2300, 2048), (64, 250, 64)] {
+        for ties in [false, true] {
+            let group = Index::new(window, &[position], topk, ties, 7 * window as u64 + position);
+            let (sel, _) = group.production(48, true);
+            assert!(sel == group.reference(), "{window} rows at {position}, the highest {topk}, ties {ties}");
+        }
+    }
+}
