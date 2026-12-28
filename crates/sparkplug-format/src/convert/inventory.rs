@@ -829,13 +829,146 @@ pub fn left_out(dd: &DenseDims, planned: &[Planned], ckpt: &Checkpoint) -> Resul
 /// into the text model.
 pub const HYBRID_VISION: [&str; 4] = ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter."];
 
-/// The vision encoder of a hybrid checkpoint, which no recipe converts: the artifact is a text model. Unlike
-/// [`account`] it refuses nothing: which of the other tensors are read depends on the recipe (the routed experts
-/// of a W25 file stand in for the checkpoint's own).
+/// Check hybrid names against the planned sources before staging. The builder already checks
+/// required inputs and their shapes. Here we also account for anything else in the headers.
+/// Keep these diagnostics out of the serialized plan and provenance.
+pub(super) fn account_hybrid(dims: &Dims, params: &[u8], planned: &[Planned], ckpt: &Checkpoint) -> Result<Option<LeftOut>, FormatError> {
+    use std::collections::HashMap;
+    use TensorRole as R;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Source {
+        Read,
+        RequantizedScale,
+        ReplacedByW25,
+        DisabledDraft,
+        OmittedEncoder,
+    }
+    use Source::*;
+
+    fn duplicate(key: &str, a: Source, b: Source) -> FormatError {
+        let issue = if a == b { "repeated" } else { "conflicting" };
+        FormatError::Inventory(format!("{key}: {issue} hybrid source assignments ({a:?}, {b:?})"))
+    }
+
+    fn assign(map: &mut HashMap<String, Source>, key: String, how: Source) -> Result<(), FormatError> {
+        use std::collections::hash_map::Entry;
+        match map.entry(key) {
+            Entry::Occupied(e) => Err(duplicate(e.key(), *e.get(), how)),
+            Entry::Vacant(e) => {
+                e.insert(how);
+                Ok(())
+            }
+        }
+    }
+
+    let mut names = HashMap::new();
+    let mut experts = HashMap::new();
+    let layers = dims.moe_sublayers();
+    // A checkpoint can still carry the draft block with mtp.n_layers set to zero.
+    // Use the same planner to identify its sources, without admitting arbitrary mtp_* names.
+    let mut disabled = Vec::new();
+    if !dims.has_mtp && ckpt.tensors.keys().any(|n| n.starts_with("mtp_")) {
+        let with_draft = Dims { has_mtp: true, ..dims.clone() };
+        disabled = hybrid_tensors(&with_draft, RecipeId::MXFP4, None, None)?;
+        disabled.retain(|t| t.section == SecKey::Mtp);
+    }
+    for (t, how) in planned.iter().map(|t| (t, Read)).chain(disabled.iter().map(|t| (t, DisabledDraft))) {
+        match &t.src {
+            Src::Mxfp8Online(n) => {
+                assign(&mut names, n.clone(), how)?;
+            }
+            Src::Mxfp8Scaled(parts) => {
+                for part in parts {
+                    let weight = format!("{part}.weight");
+                    if ckpt.tensors.contains_key(&weight) {
+                        assign(&mut names, format!("{part}.qscale_weight"), how)?;
+                    }
+                    assign(&mut names, weight, how)?;
+                }
+            }
+            Src::Mxfp4(prefix) => {
+                assign(&mut experts, prefix.clone(), how)?;
+            }
+            Src::W25(i) => {
+                assign(&mut experts, format!("layers.{}", layers[*i]), ReplacedByW25)?;
+            }
+            Src::Int4(parts) if how == Read && matches!(t.role, R::MlpW1 | R::MlpW2 | R::MoeSharedW1 | R::MoeSharedW2 | R::MtpEagle) => {
+                for part in parts {
+                    assign(&mut names, part.clone(), Read)?;
+                    if ckpt.tensors.contains_key(part) {
+                        assign(&mut names, format!("{}.qscale_weight", module(part)), RequantizedScale)?;
+                    }
+                }
+            }
+            _ => {
+                for name in t.src.dense_sources() {
+                    assign(&mut names, name, how)?;
+                }
+            }
+        }
+    }
+
+    let vision = planned.iter().any(|t| t.section == SecKey::Vision);
+    if !vision && ckpt.tensors.keys().any(|n| is_encoder(n)) {
+        // A text-only params.json may accompany a shard of the published encoder.
+        let cfg = super::vision::config(params)?.unwrap_or_else(sparkplug_core::reference::vision::VisionEncoderConfig::nemochonk_nano);
+        for (name, _) in cfg.tensor_inventory() {
+            assign(&mut names, name, OmittedEncoder)?;
+        }
+    }
+    // Match canonical decimal indices and the four exact names per expert. A W25
+    // checkpoint need not contain any of them, so never expand an untrusted count.
+    let expert = |name: &str| {
+        let (prefix, rest) = name.split_once(".experts.")?;
+        let (index, tensor) = rest.split_once('.')?;
+        let e = index.parse::<u64>().ok()?;
+        if e >= dims.experts || index != e.to_string() || !matches!(tensor, "w1.weight" | "w1.weight_scale" | "w2.weight" | "w2.weight_scale") {
+            return None;
+        }
+        experts.get(prefix).copied()
+    };
+    // Check both representations before choosing one, even for experts absent from a W25 checkpoint.
+    for (name, &how) in &names {
+        if let Some(group) = expert(name) {
+            return Err(duplicate(name, group, how));
+        }
+    }
+    let (mut read, mut scales, mut replaced, mut draft, mut encoder) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut unknown = Vec::new();
+    for name in ckpt.tensors.keys() {
+        let Some(how) = names.get(name).copied().or_else(|| expert(name)) else {
+            unknown.push(name.as_str());
+            continue;
+        };
+        match how {
+            Read => read += 1,
+            RequantizedScale => scales += 1,
+            ReplacedByW25 => replaced += 1,
+            DisabledDraft => draft += 1,
+            OmittedEncoder => encoder += 1,
+        }
+        if how != Read {
+            tracing::debug!(tensor = %name, reason = ?how, "checkpoint tensor left out");
+        }
+    }
+    refuse_unread(unknown)?;
+    tracing::info!(
+        "checkpoint: {read} tensors read, {scales} scales replaced by INT4 quantization, {replaced} expert tensors replaced by W25, \
+         {draft} disabled draft tensors and {encoder} encoder tensors left out"
+    );
+    Ok(if vision { None } else { hybrid_left_out(ckpt) })
+}
+
+pub(super) fn is_encoder(name: &str) -> bool {
+    HYBRID_VISION.iter().any(|p| name.starts_with(p))
+}
+
+/// The encoder summary used by existing text plans and their provenance, after the name check.
 pub fn hybrid_left_out(ckpt: &Checkpoint) -> Option<LeftOut> {
     let mut out = LeftOut { what: "the vision encoder and its adapter, left out", prefixes: HYBRID_VISION.to_vec(), tensors: 0, bytes: 0 };
     for (name, e) in &ckpt.tensors {
-        if HYBRID_VISION.iter().any(|p| name.starts_with(p)) {
+        if is_encoder(name) {
             out.tensors += 1;
             out.bytes += e.len;
         }
@@ -867,6 +1000,11 @@ pub fn account(
             unread.push(name);
         }
     }
+    refuse_unread(unread)?;
+    Ok(Some(out).filter(|o| o.tensors > 0))
+}
+
+pub(super) fn refuse_unread(mut unread: Vec<&str>) -> Result<(), FormatError> {
     if !unread.is_empty() {
         unread.sort_unstable();
         let shown = unread.iter().take(4).copied().collect::<Vec<_>>().join(", ");
@@ -875,7 +1013,7 @@ pub fn account(
             "the checkpoint has tensors this converter does not read: {shown}{more}; the artifact would be another model"
         )));
     }
-    Ok(Some(out).filter(|o| o.tensors > 0))
+    Ok(())
 }
 
 /// The tensor list, in file order, for a recipe. `ckpt` enables the source checks.
@@ -1072,9 +1210,128 @@ fn moe_dense(b: &mut Builder, dims: &Dims, s: &str, layer: u16, sec: SecKey, n: 
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::convert::vision::{add, AddVision};
+    use crate::convert::{dry_run, ConvertOptions};
+    use crate::fixture::{self, vision as fx};
+
+    const SEED: u64 = 7;
 
     const REAL_PATTERN: &str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+
+    #[test]
+    fn hybrid_source_assignments_are_unique_even_without_a_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _) = crate::fixture::vision::write_checkpoint(dir.path(), 7).unwrap();
+        let params = crate::fixture::vision::params_json();
+        let dims = Dims::from_params(params.as_bytes()).unwrap();
+        let mut ckpt = Checkpoint::open(&paths.checkpoint).unwrap();
+        let prefix = format!("layers.{}", dims.moe_sublayers()[0]);
+        let expert = format!("{prefix}.experts.{}.w2.weight_scale", dims.experts - 1);
+        assert!(ckpt.tensors.remove(&expert).is_some());
+        let mut plan = tensors(&dims, RecipeId::W25_INT4_MXFP8, None, None).unwrap();
+        let account = |p: &[Planned]| account_hybrid(&dims, params.as_bytes(), p, &ckpt);
+        account(&plan).unwrap();
+        let mut refuse = |src, key: &str, issue: &str| {
+            plan.push(Planned { src, ..plan[0].clone() });
+            let err = account(&plan).unwrap_err();
+            assert!(matches!(&err, FormatError::Inventory(m) if m.contains(key) && m.contains(issue)), "{err}");
+            plan.pop();
+        };
+        refuse(Src::Raw(vec!["mtp_norm_e.weight".into()]), "mtp_norm_e.weight", "repeated");
+        refuse(Src::Raw(vec!["mtp_linear.qscale_weight".into()]), "mtp_linear.qscale_weight", "conflicting");
+        refuse(Src::Raw(vec!["vision_encoder.patch_conv.weight".into()]), "vision_encoder.patch_conv.weight", "conflicting");
+        refuse(Src::W25(0), &prefix, "repeated");
+        refuse(Src::Mxfp4(prefix.clone()), &prefix, "conflicting");
+        refuse(Src::Raw(vec![expert.clone()]), &expert, "conflicting");
+    }
+
+    fn from(base: &Path, checkpoint: &Path, output: &Path) -> AddVision {
+        AddVision {
+            base: base.into(),
+            checkpoint: checkpoint.into(),
+            output: output.into(),
+            threads: Some(2),
+            force: false,
+            verify: true,
+            reproducible: true,
+            git_sha: "unknown".into(),
+        }
+    }
+
+    fn extra(dir: &Path, name: &str) {
+        let shard = crate::convert::safetensors::encode(&[(name.into(), "F32", vec![1], vec![0; 4])]);
+        std::fs::write(dir.join("consolidated-extra.safetensors"), shard).unwrap();
+    }
+
+    #[test]
+    fn unknown_hybrid_sources_are_refused_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _) = fx::write_checkpoint(dir.path(), SEED).unwrap();
+        let mut o = ConvertOptions::new(&paths.checkpoint, dir.path().join("bad.splug"));
+        for recipe in [RecipeId::MXFP4, RecipeId::W25_INT4_MXFP8] {
+            o.recipe = recipe;
+            o.w25 = (recipe == RecipeId::W25_INT4_MXFP8).then(|| paths.w25.clone());
+            for vision in [false, true] {
+                o.vision = vision;
+                for name in [
+                    "layers.0.unknown.weight",
+                    "mtp_layers.0.unknown.weight",
+                    "vision_encoder.transformer.layers.2.attention.wq.weight",
+                    "patch_merger.extra.weight",
+                    "layers.1.ffn.ffn.w3.qscale_weight",
+                    "layers.0.attention.wq.qscale_weight",
+                    "layers.2.experts.8.w1.weight",
+                    "layers.2.experts.00.w1.weight",
+                    "layers.2.experts.0.w2.weight_scale.extra",
+                    "mtp_layers.0.experts.0.w3.weight",
+                    "layers.2.rotary_emb.inv_freq",
+                ] {
+                    extra(&paths.checkpoint, name);
+                    let refused = |e| assert!(matches!(&e, FormatError::Unsupported(m) if m.contains(name)), "{name}: {e}");
+                    refused(dry_run(&o).err().unwrap_or_else(|| panic!("accepted {name}")));
+                    let r = crate::convert::write::stage_with_plan(&o, |_| panic!("passed inventory: {name}"));
+                    refused(r.err().unwrap());
+                    assert!(!o.output.exists());
+                }
+                for name in ["layers.1.ffn.ffn.w1.qscale_weight", "layers.2.shared_experts.w2.qscale_weight", "mtp_linear.qscale_weight"] {
+                    extra(&paths.checkpoint, name);
+                    dry_run(&o).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vision_from_checks_only_encoder_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (alone, base) = fx::build_artifact(dir.path(), SEED, false).unwrap();
+        let o = from(&base.output, &alone, &dir.path().join("added.splug"));
+        for prefix in crate::convert::inventory::HYBRID_VISION {
+            let name = format!("{prefix}unknown.weight");
+            extra(&alone, &name);
+            assert!(matches!(add(&o), Err(FormatError::Unsupported(m)) if m.contains(&name)), "{name}");
+            assert!(!o.output.exists());
+        }
+        extra(&alone, "layers.0.unrelated.weight");
+        add(&o).unwrap();
+    }
+
+    #[test]
+    fn disabled_parts_do_not_admit_unknown_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture::write_checkpoint(dir.path(), SEED).unwrap();
+        let mut params: serde_json::Value = serde_json::from_str(&fixture::params_json()).unwrap();
+        params["mtp"]["n_layers"] = 0.into();
+        std::fs::write(paths.checkpoint.join("params.json"), params.to_string()).unwrap();
+        let o = ConvertOptions::new(&paths.checkpoint, dir.path().join("bad.splug"));
+        for name in ["mtp_layers.0.extra.weight", "mtp_linear.qscale_weight", "vision_encoder.extra.weight"] {
+            extra(&paths.checkpoint, name);
+            assert!(matches!(dry_run(&o), Err(FormatError::Unsupported(m)) if m.contains(name)), "{name}");
+        }
+    }
 
     #[test]
     fn sublayer_to_block_map_matches_the_spec() {
