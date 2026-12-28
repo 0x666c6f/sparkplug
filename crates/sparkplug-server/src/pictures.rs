@@ -821,4 +821,87 @@ mod tests {
             assert_eq!(tokens.as_ref().ok(), want.as_ref(), "{}: {tokens:?}", case["id"]);
         }
     }
+
+    // The tiny tokenizer has one token per byte. Build the expected prompt without invoking
+    // the renderer or the image sizing code, including every row separator and final marker.
+    async fn at_context_limit(rig: &crate::test_rig::Rig, parts: &[serde_json::Value], prefix: &[TokenId], positions: &[usize]) {
+        use crate::test_rig::body;
+        use serde_json::json;
+        use sparkplug_format::fixture::vision::{BREAK, END, IMG};
+
+        let images = prefix.iter().filter(|id| [IMG, BREAK, END].contains(id)).count();
+        let submitted = || rig.source.requests.lock().unwrap().len();
+        let before = submitted();
+        for n in [127, 128, 129] {
+            // BOS, [INST], prefix, padding, [/INST]. Only the first leaves a slot for an answer.
+            let padding = n - 3 - prefix.len();
+            let mut content = parts.to_vec();
+            content.push(json!({"type": "text", "text": "x".repeat(padding)}));
+            let ask = body(json!({"messages": [{"role": "user", "content": content}], "max_tokens": 16}));
+            let mut expected = rig.ids(&["<s>", "[INST]"]);
+            expected.extend_from_slice(prefix);
+            expected.extend(repeat_n(rig.byte(b'x'), padding));
+            expected.push(rig.tok_id("[/INST]"));
+            assert_eq!(expected.len(), n);
+
+            // Counting is allowed even when the prompt is too long to answer.
+            let counted = rig.answer("/tokenize", &ask).await;
+            assert_eq!(counted["max_model_len"], 128);
+            assert_eq!(counted["count"], n);
+            assert_eq!(counted["tokens"], json!(expected));
+            if n == 127 {
+                let v = rig.complete(&ask).await;
+                let request = rig.source.last();
+                assert_eq!(request.prompt, expected);
+                assert_eq!(request.max_new_tokens, 1);
+                assert_eq!(request.pictures.iter().map(|p| p.at).collect::<Vec<_>>(), positions);
+                let usage = &v["usage"];
+                assert_eq!(usage["prompt_tokens"], n);
+                assert_eq!(usage["completion_tokens"], 1);
+                assert_eq!(usage["total_tokens"], 128);
+                let mut details = json!({"cached_tokens": 0});
+                if images > 0 {
+                    details["image_tokens"] = json!(images);
+                }
+                assert_eq!(usage["prompt_tokens_details"], details);
+            } else {
+                let (status, v) = rig.post(&ask).await;
+                assert_eq!(status.as_u16(), 400, "{v}");
+                assert_eq!(v["error"]["code"], "context_length_exceeded");
+                assert_eq!(v["error"]["param"], "messages");
+                assert_eq!(v["error"]["message"], format!("prompt is {n} tokens; the context limit is 128"));
+            }
+            assert_eq!(submitted(), before + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn picture_positions_and_usage_at_the_context_limit() {
+        use crate::test_rig::{scripted_over, server_config, EngineOptions};
+        use serde_json::json;
+        use sparkplug_format::fixture::vision::{BREAK, END, IMG};
+
+        let rig = scripted_over(server_config(), EngineOptions { pictures: Some(256), max_context: 128, ..Default::default() });
+        let file = png_of(24, 16, png::ColorType::Grayscale, png::BitDepth::Eight, &[7; 24 * 16]);
+        let picture = json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", STANDARD.encode(file))}});
+        let text = json!({"type": "text", "text": "hi"});
+        // Eight pixels a side per image token. Two rows of three occupy eight prompt positions.
+        let run = [IMG, IMG, IMG, BREAK, IMG, IMG, IMG, END];
+        at_context_limit(&rig, std::slice::from_ref(&picture), &run, &[2]).await;
+        let hi = [rig.byte(b'h'), rig.byte(b'i')];
+        at_context_limit(&rig, &[text.clone(), picture.clone()], &[&hi[..], &run].concat(), &[4]).await;
+        // The last possible inline placement with one byte still following the picture.
+        let late = json!({"type": "text", "text": "x".repeat(115)});
+        at_context_limit(&rig, &[late, picture.clone()], &[&[rig.byte(b'x'); 115][..], &run].concat(), &[117]).await;
+        // A repeated file may be read once, but both occurrences count against the context.
+        at_context_limit(&rig, &[picture.clone(), text, picture], &[&run[..], &hi, &run].concat(), &[2, 12]).await;
+    }
+
+    #[tokio::test]
+    async fn text_only_usage_at_the_context_limit() {
+        use crate::test_rig::{scripted_over, server_config, EngineOptions};
+
+        let rig = scripted_over(server_config(), EngineOptions { pictures: Some(256), max_context: 128, ..Default::default() });
+        at_context_limit(&rig, &[], &[], &[]).await;
+    }
 }
