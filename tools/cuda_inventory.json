@@ -6866,7 +6866,7 @@
     "crates/sparkplug-models/src/dense/kv.rs": "6e22c3cacdfc16457ccf138cefffddbb0fabf4073e5684b866c057cbad394742",
     "crates/sparkplug-models/src/dense/muse.rs": "46bb0598c06a1d00140d4ba34f5712a682fe24576b321ec0f894deaf6394fbc3",
     "crates/sparkplug-models/src/dflash.rs": "59f43ed8b4bc5f9ee92b2a72690fe8a30ed9ae2459b4cdf758a0bcbe09a0dc78",
-    "crates/sparkplug-models/src/hybrid.rs": "fc8aa48a35cc5fce05b2b0fa4203973ca18d4c9a4cc98f8bc0fd72fce83fc1e0",
+    "crates/sparkplug-models/src/hybrid.rs": "695057d4593a0dab11914ce65e1cdf64b1f16cdebbec30ff9871607224311be2",
     "crates/sparkplug-models/src/layered_pictures.rs": "6740418b73a0af201377b71b4af068772daf6f802ca5d790a74347fc8556e1b4",
     "crates/sparkplug-models/src/lib.rs": "ee9a346e23a8491795aa220f5ce776342dfdeadadeecf27e85e29e0c3dca7f78",
     "crates/sparkplug-models/src/packed_rows.rs": "c27cc4f4cafe2b49220480f7cc5cab9b58b199f470cb7382f0687543de500d1d",
