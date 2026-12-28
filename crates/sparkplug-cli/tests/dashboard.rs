@@ -437,12 +437,18 @@ fn the_page_shows_the_pool_that_the_slots_share() {
     assert!(prompts.iter().all(|&n| n > 256), "{prompts:?}: a page in common");
     let shown = |name: &str| format!("sparkplug_kv_pool_pages{name}");
     let of = |snapshot: &Value, name: &str| snapshot["series"][shown(name)].as_f64().map(|n| n as u64);
+    // The frame can already be idle while the last /metrics sample still shows the second prompt being restored.
+    // The engine counts generated tokens after releasing the slot, in the same stats as the pool gauges.
+    let page = srv.get("/metrics").1;
+    let generated = metric(&page, "sparkplug_generation_tokens_total").unwrap();
     let mut snapshot = Value::Null;
     until("the page has read /metrics since the last answer", || {
         snapshot = json_of(&srv, "/v1/telemetry/snapshot");
-        of(&snapshot, "_shared") > Some(0) && snapshot["frame"]["load"]["active"] == 0
+        snapshot["series"]["sparkplug_generation_tokens_total"].as_f64() == Some(generated)
+            && snapshot["series"]["sparkplug_active_requests"].as_f64() == Some(0.0)
+            && of(&snapshot, "_shared") > Some(0)
+            && snapshot["frame"]["load"]["active"] == 0
     });
-    let page = srv.get("/metrics").1;
     for name in ["", "_free", "_used", "_shared", "_idle"] {
         assert_eq!(of(&snapshot, name).map(|n| n as f64), metric(&page, &shown(name)), "{name}");
     }

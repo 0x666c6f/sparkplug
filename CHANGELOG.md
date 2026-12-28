@@ -342,6 +342,9 @@ All notable changes to this project are documented in this file. The format is b
   before.
 - Up to four threads draw the tokens of a step whose sampling the CPU does, and find their log-probabilities: for eight
   requests with `logprobs` in 1.5 ms instead of 5.1, on the fast cores of a DGX Spark. The results are the same.
+- With `--draft-rule residual`, a step that the CPU samples because a screen overflowed finds its tokens in less than a
+  third of the time: 4.7 ms instead of 17 for the coupled rows of 16 requests that keep 700 of 131,072 tokens each, on one
+  slow core of a DGX Spark. The tokens are the same.
 - Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
   addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
 - A bundle that is written after a fault has 6 s to get to the disk, not 2 s (`Shelf::FAULT_GRACE` in `sparkplug-diag`),

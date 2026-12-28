@@ -598,6 +598,25 @@ impl RowSampler {
         Few::No(best_over_t)
     }
 
+    /// What [`kept_candidates`] keeps of all the tokens, but only those near enough to the best one are weighed.
+    /// Nothing if the best logit over the temperature overflows.
+    pub(crate) fn kept(&mut self, logits: &[f32], p: &SamplingParams) -> &[Kept] {
+        let (t, best_over_t) = (p.temperature, largest(logits) / p.temperature);
+        let (from, list) = (floor_logit(best_over_t, t, p.min_p as f64), &mut self.kept);
+        list.clear();
+        each(
+            logits,
+            |l| l >= from,
+            |i| {
+                let w = weight(logits[i], t, best_over_t);
+                list.extend((w >= p.min_p as f64).then_some((i as TokenId, logits[i], w)));
+                true
+            },
+        );
+        sort_kept(list);
+        list
+    }
+
     /// The token, from the weights added up by buckets; `None` where the order of a sum may matter.
     fn select(&mut self, logits: &[f32], p: &SamplingParams, best_over_t: f32, position: Position) -> Option<TokenId> {
         self.weigh(logits, p, best_over_t);
