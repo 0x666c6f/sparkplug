@@ -59,13 +59,27 @@ int cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* n, void (*)(K...), int th
 
 /* What is left of a kernel's body. */
 inline void ran(const char* kernel) { launches.push_back(kernel); }
+/* And of a kernel's of K10's prefill: the record layout in the argument that it was handed. */
+struct RecordLayout { uint32_t floats, y; }; /* GdpP::rech and GdpP::voff */
+inline thread_local std::deque<RecordLayout> layouts; /* one for each launch of such a kernel, in order */
+inline void laid_out(uint32_t rech, uint32_t voff) { layouts.push_back({rech, voff}); }
+/* The argument that a launch hands over. So many launches with a record layout from now, that layout is a wrong one
+ * (v_0 at float 4 and nothing behind it), and nothing else about the launch is; 0: none is. */
+inline thread_local int bad_layout_in;
+template <class P>
+auto handed(P p, int) -> decltype((void)p.rech, (void)p.voff, P(p)) {
+  if (bad_layout_in && --bad_layout_in == 0) p.voff = 4u, p.rech = 4u + p.dv;
+  return p;
+}
+template <class P>
+P&& handed(P&& p, long) { return std::forward<P>(p); }
 /* A launch: refused where CUDA refuses it, and by launch_fails_in. */
 template <class... K, class... A>
 int launch_kernel(void (*kernel)(K...), dim3 grid, dim3 block, size_t smem, A&&... a) {
   const uint64_t threads = (uint64_t)block.x * block.y * block.z;
   const bool fits = grid.x && grid.x <= INT32_MAX && grid.y && grid.y <= 65535 && grid.z && grid.z <= 65535 && threads && threads <= 1024 && smem <= smem_limit((const void*)kernel);
   if (!fits || (launch_fails_in && --launch_fails_in == 0)) return failed(cudaErrorInvalidValue);
-  kernel(std::forward<A>(a)...);
+  kernel(handed(std::forward<A>(a), 0)...);
   return 0;
 }
 template <class... K, class... A>

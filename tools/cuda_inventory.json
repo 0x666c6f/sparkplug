@@ -1558,145 +1558,151 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_k08_pass_that_the_gemm_does_not_take_has_the_plain_kernel",
       false,
-      620
+      622
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_kv_layer_that_a_slot_does_not_have_is_refused",
       false,
-      735
+      786
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_reused_selection_is_a_call_of_its_own",
       false,
-      686
+      688
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_row_of_sparse_w2_has_at_most_32_routes",
       false,
-      788
+      839
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_scan_that_the_tiles_do_not_take_goes_by_rows",
       false,
-      662
+      664
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_window_of_another_geometry_goes_through_the_records",
       false,
-      705
+      707
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "an_indexer_whose_size_wraps_is_refused",
       false,
-      747
+      798
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "embeddings_off_a_16_byte_boundary_are_refused",
       false,
-      555
+      557
+    ],
+    [
+      "crates/sparkplug-cuda/tests/launchers.rs",
+      "every_kernel_of_a_window_is_handed_the_layout_of_full_records",
+      false,
+      727
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "every_launcher_launches_its_kernels",
       false,
-      471
+      473
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "expert_buffers_off_a_16_byte_boundary_take_the_plain_kernel",
       false,
-      610
+      612
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "expert_buffers_off_their_boundary_are_refused",
       false,
-      591
+      593
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "k08_reads_w1_once_for_the_rows_of_a_step",
       false,
-      644
+      646
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "no_number_of_rows_makes_a_launch_that_cuda_refuses",
       false,
-      480
+      482
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "nothing_is_launched_behind_a_launch_that_failed",
       false,
-      541
+      543
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "q2_parameters_off_a_16_byte_boundary_are_refused",
       false,
-      779
+      830
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "records_off_a_16_byte_boundary_take_the_plain_scan",
       false,
-      714
+      716
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "rows_of_the_attention_off_their_boundary_are_refused",
       false,
-      722
+      773
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_fp8_path_takes_the_calls_of_its_rule_and_no_others",
       false,
-      798
+      849
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_fp8_path_without_room_for_its_operands_is_refused",
       false,
-      871
+      922
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_fp8_rule_is_the_one_the_documents_state",
       false,
-      851
+      902
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_single_row_router_gate_is_isolated_and_checked",
       false,
-      754
+      805
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "tiles_and_rows_off_their_boundary_are_refused",
       false,
-      567
+      569
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "vision_calls_that_the_kernels_do_not_take_are_refused",
       false,
-      898
+      949
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "without_one_of_its_buffers_a_call_launches_nothing",
       false,
-      521
+      523
     ],
     [
       "crates/sparkplug-cuda/tests/linear.rs",
@@ -3875,7 +3881,7 @@
       0
     ],
     "crates/sparkplug-cuda/tests/launchers.rs": [
-      24,
+      25,
       0
     ],
     "crates/sparkplug-cuda/tests/launchers/source.rs": [
@@ -6622,11 +6628,11 @@
     "crates/sparkplug-cuda/tests/gdp.rs": "6031f24a815d8c420c84bf111b93c3ae5764bfe4bce456533df6656014aee3cb",
     "crates/sparkplug-cuda/tests/gdp_factor.rs": "d156e79fb86be642247258e2fa1ed97c65777e6b7e1e3dc02375306ea15d68b6",
     "crates/sparkplug-cuda/tests/head_screen.rs": "6224c8d95ecd7d50fd9c2aa20ec5738e0e57bae437da587f4d9564ffc8633ce9",
-    "crates/sparkplug-cuda/tests/launchers.rs": "00a61e70edad7d123d89a2ed3db6d32d7a80f12a73c19ea267a3678ef5ff4f65",
+    "crates/sparkplug-cuda/tests/launchers.rs": "de52f3be53c1731223d34d267603aadbe693ec990606470cfc2969f7a3f2e655",
     "crates/sparkplug-cuda/tests/launchers/cuda.h": "0531438b8fb0df91181fabdbd33d219580637c084a4b8a5199bf04749b72772b",
     "crates/sparkplug-cuda/tests/launchers/cuda_fp16.h": "45e963379eeca0fcff13b4b36332d9d437bff75aec7006c4c57275c37d6335fa",
-    "crates/sparkplug-cuda/tests/launchers/cuda_runtime.h": "73c9f33731760384477765364745bd22df9c423b8d3573cac24b4c36024dd3ba",
-    "crates/sparkplug-cuda/tests/launchers/shim.cpp": "53b11cc1a44619ddc80feea377e9f8fa764970f8e61e10feca90667ee5ce61e6",
+    "crates/sparkplug-cuda/tests/launchers/cuda_runtime.h": "e3d69e148565680b0d1a156a95c3d1d92d8a9671e87601669d5b2f45aeb009a1",
+    "crates/sparkplug-cuda/tests/launchers/shim.cpp": "5832677f2a812875227f0a9c46f9c835a83fdab04498d5f5234708038f5a7f4a",
     "crates/sparkplug-cuda/tests/launchers/source.rs": "7d39ab040b02d39ae579d80e993ecfd8ddbd0a4dc0e19855b61dd72a4fa9fc53",
     "crates/sparkplug-cuda/tests/linear.rs": "8e3ef3afafc1ee793f6ffa9f11afdecb544e7afee982e8c44e9db5eb2b92f444",
     "crates/sparkplug-cuda/tests/m2_drafter.rs": "ee33dd04cb776ae01b5b9282743a1e595742fbea2db8ec783df81f7f51dc6068",

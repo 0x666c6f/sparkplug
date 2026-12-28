@@ -41,7 +41,9 @@ fn host_code(file: &str) -> String {
         out += declaration;
         if function.starts_with("__global__") {
             let name = declaration.split(|c: char| !c.is_alphanumeric() && c != '_').find(|word| word.starts_with("k_"));
-            out += &format!("{{ ran(\"{}\"); }}", name.unwrap_or_else(|| panic!("a kernel without a name: {declaration}")));
+            // A kernel of K10's prefill also says the record layout in its argument.
+            let layout = if declaration.contains("(GdpP p)") { " laid_out(p.rech, p.voff);" } else { "" };
+            out += &format!("{{ ran(\"{}\");{layout} }}", name.unwrap_or_else(|| panic!("a kernel without a name: {declaration}")));
         } else {
             out.push(';');
         }
@@ -716,6 +718,55 @@ fn records_off_a_16_byte_boundary_take_the_plain_scan() {
     let a = mixer_pass(256);
     for other in [SpkGdpPrefillArgs { records: a.records + 4, ..a }, SpkGdpPrefillArgs { records: a.records + 8, ..a }, SpkGdpPrefillArgs { u: a.u + 2, ..a }] {
         launches("spk_k_gdp_prefill", &other, &["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan"]);
+    }
+}
+
+/// Every kernel of K10's prefill is handed the layout of full records, on either side of the 16 rows from which a window
+/// has gates of its own. It is read from the argument that a kernel got: a launch that hands over another layout has the
+/// same kernels and the same status, and shows here, whichever launch of the call it is.
+#[test]
+fn every_kernel_of_a_window_is_handed_the_layout_of_full_records() {
+    let next_layout: unsafe extern "C" fn(*mut u32, *mut u32) -> c_int = function("next_layout");
+    let hand_bad_layout_in: unsafe extern "C" fn(c_int) = function("hand_bad_layout_in");
+    let layouts = || {
+        let (mut floats, mut y, mut all) = (0, 0, vec![]);
+        // SAFETY: it writes the two numbers.
+        while unsafe { next_layout(&mut floats, &mut y) } != 0 {
+            all.push((floats, y));
+        }
+        all
+    };
+    let fused: &[&str] = &["k_gdp_gates", "k_gdp_prep_scan", "k_gdp_norm"];
+    let by_rows: &[&str] = &["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan_rows", "k_gdp_norm"];
+    let plain: &[&str] = &["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan"];
+    let short: &[&str] = &["k_gdp_prep", "k_gdp_scan"];
+    for rows in [15, 16, 17] {
+        let a = mixer_pass(rows);
+        // The floats of a record and where v_0 is in it, and the kernels from 16 rows on.
+        for (args, layout, kernels) in [
+            (a, (708, 388), fused),
+            (SpkGdpPrefillArgs { value_dim: 32, ..a }, (612, 388), fused),
+            (SpkGdpPrefillArgs { heads: 7, ..a }, (708, 388), fused),
+            (SpkGdpPrefillArgs { householder: 2, ..a }, (516, 260), by_rows),
+            (SpkGdpPrefillArgs { key_dim: 64, ..a }, (452, 196), by_rows),
+            (SpkGdpPrefillArgs { value_dim: 48, ..a }, (660, 388), by_rows),
+            (SpkGdpPrefillArgs { records: a.records + 4, ..a }, (708, 388), plain),
+            (SpkGdpPrefillArgs { u: a.u + 2, ..a }, (708, 388), plain),
+        ] {
+            let kernels = if rows < 16 { short } else { kernels };
+            layouts(); // Those of another test on this thread.
+            launches("spk_k_gdp_prefill", &args, kernels);
+            let full = vec![layout; kernels.len()];
+            assert_eq!(layouts(), full, "{rows} rows: {kernels:?}");
+            for at in 0..kernels.len() {
+                // SAFETY: a counter of this thread.
+                unsafe { hand_bad_layout_in(at as c_int + 1) };
+                launches("spk_k_gdp_prefill", &args, kernels);
+                let mut bad = full.clone();
+                bad[at] = (4 + args.value_dim, 4);
+                assert_eq!(layouts(), bad, "{rows} rows, a bad layout for {}", kernels[at]);
+            }
+        }
     }
 }
 
