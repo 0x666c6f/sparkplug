@@ -3488,9 +3488,9 @@
       "fa56898b28160cc35d0176a7258bce06dd379da9c53abb1ebf841142b553ed62"
     ],
     "crates/sparkplug-core/src/reference/vision.rs": [
-      14,
+      15,
       0,
-      "dd953752d718b13138e71db206fda7b56c18cfb8c67cc4c28ec8bf8a85bd8dff"
+      "b4b4f68ab89241ec93edcfd83d07a8305ff8f4010313d36777fde9c7cd616e8f"
     ],
     "crates/sparkplug-core/src/reference/vision_preprocess.rs": [
       13,
@@ -6467,7 +6467,7 @@
     "crates/sparkplug-core/src/reference/v3/streams.rs": "66131d0c269df3e55e5efbbfb96359eec57a50be6ced1b56345421aa55fe9d29",
     "crates/sparkplug-core/src/reference/v3/tests.rs": "faa19dd03cdfdf985dd4bd78ced9ba74371f8f959635c576aa632736337f2732",
     "crates/sparkplug-core/src/reference/v3/tests/muse.rs": "b7ebf07fe47b18490352d38cbe15f8e9d38250bd9aa020d15b6f3f042834528d",
-    "crates/sparkplug-core/src/reference/vision.rs": "b2056180abaea61f0721188b216376ea3bfb84aae05867420562b79e55b7c67f",
+    "crates/sparkplug-core/src/reference/vision.rs": "4fbcb44bbc888fccd884762f891fe889e9ef11fcf35caafb9f9318de1047052f",
     "crates/sparkplug-core/src/reference/vision_preprocess.rs": "304b48156eb1420de3bcdb211910756da56d48bd4060cae3e21202ee7b8dd1a3",
     "crates/sparkplug-core/src/sampled_drafts.rs": "bb730347e76ff13ed26e30ab813b60c0ae7eaa90c1a318d023b20a8c8edc2c63",
     "crates/sparkplug-core/src/sampler.rs": "51118ba8b23cc13b59c796308a5b812445e8e5019369cc14d3b8daf6dbd9bc9e",
@@ -6973,7 +6973,7 @@
     "crates/sparkplug-prune/tests/mask_codec.rs": "b0d3bf5d6212947a966e1f834f171301548b896ccd7e786a35cd60d79b241e9a",
     "crates/sparkplug-prune/tests/outputs.rs": "febc46594fdf04a0bff11f281a33fba2e906dfc36d4dfecbc386278d5fb391ca",
     "crates/sparkplug-prune/tests/parity.rs": "fe6ce3495544cb7fad46eebb6cea8456380ba7a4ba083317f060fffe8a8f8a8b",
-    "crates/sparkplug-server/src/chat.rs": "287dbedeb9474c669bfaa3fd227025ee65fbc02b244f5ba1ea6ac6683f862675",
+    "crates/sparkplug-server/src/chat.rs": "0ce25288e3ccb6dcf5b4f3438afb2ac40f5f94d148cddef6b53db72e11b72686",
     "crates/sparkplug-server/src/conn.rs": "8c8791958b9f8c689e275d85666a69410229eca52355383fe626705cba4d35d1",
     "crates/sparkplug-server/src/errors.rs": "cb9210dbe9c9b28e4cae2916e56890d7fcb0ce1386c97b217016d148e457d329",
     "crates/sparkplug-server/src/guard.rs": "ffa6bdae5a7f125e7f2f305a082e1a88adf189ad5b42f7db48d391d87b87a5c2",
