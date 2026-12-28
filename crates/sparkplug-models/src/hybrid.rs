@@ -1157,7 +1157,7 @@ enum Epi {
 /// the other.
 #[derive(Clone, Copy)]
 enum Pass<'a> {
-    Prefill(PrefillPass<'a>),
+    Prefill(&'a PrefillPass<'a>),
     Step { entries: u32, window: u32 },
 }
 
@@ -2190,7 +2190,7 @@ impl BoundArch for BoundHybrid {
         }
         // One prompt that feeds the drafter is enough for the trunk to capture the taps, of all rows at once.
         let track_mtp = prefill.prompts().iter().any(|p| p.mtp);
-        let pass = Pass::Prefill(prefill);
+        let pass = Pass::Prefill(&prefill);
         match first {
             0 => self.embed(pass, sink)?,
             _ => self.keep(prefill, track_mtp, true, sink)?,
@@ -2204,7 +2204,7 @@ impl BoundArch for BoundHybrid {
         for (first, run) in prefill.mtp_runs() {
             let Some(m) = &self.mtp else { return Err(ArchError::Unsupported("the artifact has no MTP drafter".into())) };
             let ids = Ids::consecutive(successors + first as u64 * 4);
-            self.mtp_append(m, Pass::Prefill(run), first, KvAt::Prefill, ids, sink)?;
+            self.mtp_append(m, Pass::Prefill(&run), first, KvAt::Prefill, ids, sink)?;
         }
         Ok(())
     }
