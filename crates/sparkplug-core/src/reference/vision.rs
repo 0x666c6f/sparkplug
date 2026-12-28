@@ -532,16 +532,51 @@ pub fn patch_unfold_2d(x: &[f32], hidden: usize, grid: (usize, usize), merge: us
     let mut out = Vec::with_capacity(x.len());
     for mr in 0..rows / merge {
         for mc in 0..cols / merge {
-            for c in 0..hidden {
-                for dr in 0..merge {
-                    for dc in 0..merge {
-                        out.push(x[((mr * merge + dr) * cols + mc * merge + dc) * hidden + c]);
-                    }
-                }
-            }
+            let start = (mr * merge * cols + mc * merge) * hidden;
+            append_cell(&mut out, &x[start..], hidden, cols, merge);
         }
     }
     Ok(out)
+}
+
+// The input slice starts at the top-left patch of this cell. Rows retain the picture stride.
+fn append_cell(out: &mut Vec<f32>, patches: &[f32], hidden: usize, cols: usize, merge: usize) {
+    for c in 0..hidden {
+        for dr in 0..merge {
+            for dc in 0..merge {
+                out.push(patches[(dr * cols + dc) * hidden + c]);
+            }
+        }
+    }
+}
+
+// The encoder already validated the grids and weights. Reuse one cell across all pictures
+// and write each projected row directly into the batch, preserving linear's dot order.
+fn merge_packed(x: &[f32], hidden: usize, grids: &[(usize, usize)], merge: usize, weight: &[f32]) -> Vec<f32> {
+    if grids.is_empty() {
+        return Vec::new();
+    }
+    if merge == 1 {
+        return linear(x, weight, hidden, hidden);
+    }
+    let width = hidden * merge * merge;
+    let mut merged = Vec::with_capacity(x.len() / width * hidden);
+    let mut cell = Vec::with_capacity(width);
+    let mut first = 0;
+    for &(rows, cols) in grids {
+        let picture = &x[first * hidden..(first + rows * cols) * hidden];
+        for row in (0..rows).step_by(merge) {
+            for col in (0..cols).step_by(merge) {
+                cell.clear();
+                let start = (row * cols + col) * hidden;
+                append_cell(&mut cell, &picture[start..], hidden, cols, merge);
+                merged.extend(weight.chunks_exact(width).map(|w| dot(&cell, w)));
+            }
+        }
+        first += rows * cols;
+    }
+    debug_assert_eq!(first * hidden, x.len());
+    merged
 }
 
 /// The patch merger for one picture: [`patch_unfold_2d`], then the merging layer
@@ -668,13 +703,7 @@ pub fn encode_images_traced(
     let x = rmsnorm(&x, &weights.pre_mm_projector_norm, eps)?;
     see(VisionStage::ProjectorNorm, &x);
 
-    let mut merged = Vec::new();
-    let mut first = 0;
-    for &(rows, cols) in &grids {
-        let picture = &x[first * d..(first + rows * cols) * d];
-        merged.extend(patch_merge_2d(picture, d, (rows, cols), cfg.spatial_merge_size, &weights.merging_layer)?);
-        first += rows * cols;
-    }
+    let merged = merge_packed(&x, d, &grids, cfg.spatial_merge_size, &weights.merging_layer);
     see(VisionStage::Merged, &merged);
     let out = vision_language_adapter(&merged, &weights.adapter_w_in, &weights.adapter_w_out, d, cfg.text_hidden_size, cfg.projector_gelu_tanh_approximate)?;
     see(VisionStage::Adapter, &out);
@@ -1111,6 +1140,28 @@ mod tests {
         assert!(patch_merge_2d(&x, hidden, (rows, cols), merge, &weight[1..]).is_err());
         // With nothing to merge the rows pass as they are.
         assert_eq!(patch_unfold_2d(&x, hidden, (rows, cols), 1).unwrap(), x);
+    }
+
+    #[test]
+    fn packed_merger_matches_separate_unequal_pictures_in_both_orders() {
+        let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let hidden = 7;
+        for merge in [1, 2, 3] {
+            let weight = SplitMix64(77).tensor(hidden * hidden * merge * merge, 0.0, 0.5);
+            let a = (2 * merge, 4 * merge);
+            let b = (3 * merge, 3 * merge);
+            for grids in [[a, b], [b, a]] {
+                let mut patches = Vec::new();
+                let mut expected = Vec::new();
+                for (i, grid) in grids.iter().copied().enumerate() {
+                    let picture = SplitMix64(88 + i as u64).tensor(grid.0 * grid.1 * hidden, 0.0, 1.0);
+                    expected.extend(patch_merge_2d(&picture, hidden, grid, merge, &weight).unwrap());
+                    patches.extend(picture);
+                }
+                let actual = merge_packed(&patches, hidden, &grids, merge, &weight);
+                assert_eq!(bits(&actual), bits(&expected));
+            }
+        }
     }
 
     #[test]
