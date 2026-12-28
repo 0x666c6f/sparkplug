@@ -214,77 +214,98 @@ fn area_taps(src: usize, dst: usize) -> Vec<Tap> {
     taps
 }
 
+// The public resize keeps all rows. Preprocessing consumes one row at a time and reuses it.
+fn destination_row(out: &mut [f32], width: usize, y: usize) -> &mut [f32] {
+    let len = width * 3;
+    let start = if out.len() == len { 0 } else { y * len };
+    &mut out[start..][..len]
+}
+
 /// Both axes shrink or keep their size: the average of the covered area, rows of the source first
 /// reduced along x and then summed along y, all in FP32.
-fn resize_area_shrink(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<f32> {
+fn resize_area_shrink(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, out: &mut [f32], mut finish_row: impl FnMut(usize, &[f32])) {
     let xtaps = area_taps(src_w, dst_w);
     let ytaps = area_taps(src_h, dst_h);
-    let mut out = vec![0.0f32; dst_w * dst_h * 3];
     let mut row = vec![0.0f32; dst_w * 3];
     let mut row_of = usize::MAX;
-    let mut seen = vec![false; dst_h];
-    for yt in &ytaps {
-        if row_of != yt.src {
-            row.fill(0.0);
-            let line = &rgb[yt.src * src_w * 3..][..src_w * 3];
-            for xt in &xtaps {
-                for c in 0..3 {
-                    row[xt.dst * 3 + c] += f32::from(line[xt.src * 3 + c]) * xt.weight;
+    // Taps are in destination order. Finish each row before starting the next one.
+    for taps in ytaps.chunk_by(|a, b| a.dst == b.dst) {
+        let y = taps[0].dst;
+        let dst = destination_row(out, dst_w, y);
+        for (i, yt) in taps.iter().enumerate() {
+            if row_of != yt.src {
+                let line = &rgb[yt.src * src_w * 3..][..src_w * 3];
+                for group in xtaps.chunk_by(|a, b| a.dst == b.dst) {
+                    let mut sum = [0.0f32; 3];
+                    for xt in group {
+                        let px = &line[xt.src * 3..][..3];
+                        for c in 0..3 {
+                            sum[c] += f32::from(px[c]) * xt.weight;
+                        }
+                    }
+                    row[group[0].dst * 3..][..3].copy_from_slice(&sum);
+                }
+                row_of = yt.src;
+            }
+            if i == 0 {
+                for (o, r) in dst.iter_mut().zip(&row) {
+                    *o = r * yt.weight;
+                }
+            } else {
+                for (o, r) in dst.iter_mut().zip(&row) {
+                    *o += r * yt.weight;
                 }
             }
-            row_of = yt.src;
         }
-        let dst_row = &mut out[yt.dst * dst_w * 3..][..dst_w * 3];
-        if seen[yt.dst] {
-            for (o, r) in dst_row.iter_mut().zip(&row) {
-                *o += r * yt.weight;
-            }
-        } else {
-            for (o, r) in dst_row.iter_mut().zip(&row) {
-                *o = r * yt.weight;
-            }
-            seen[yt.dst] = true;
-        }
+        finish_row(y, dst);
     }
-    out
 }
 
 /// For each destination pixel along one axis: the first of the two source pixels it mixes, and the
 /// share of the second. Where the axis grows this is the area average again (a destination pixel
 /// covers at most two source pixels); where it shrinks only two of the covered pixels count.
-fn pair_taps(src: usize, dst: usize) -> Vec<(usize, f32)> {
+fn pair_taps(src: usize, dst: usize) -> impl Iterator<Item = (usize, f32)> {
     let inv_scale = dst as f64 / src as f64;
     let scale = 1.0 / inv_scale;
-    (0..dst)
-        .map(|d| {
-            let s = (d as f64 * scale).floor() as usize;
-            if s >= src - 1 {
-                return (src - 1, 0.0);
-            }
-            let f = ((d + 1) as f64 - (s + 1) as f64 * inv_scale) as f32;
-            (s, if f <= 0.0 { 0.0 } else { f - f.floor() })
-        })
-        .collect()
+    (0..dst).map(move |d| {
+        let s = (d as f64 * scale).floor() as usize;
+        if s >= src - 1 {
+            return (src - 1, 0.0);
+        }
+        let f = ((d + 1) as f64 - (s + 1) as f64 * inv_scale) as f32;
+        (s, if f <= 0.0 { 0.0 } else { f - f.floor() })
+    })
 }
 
 /// An axis grows: every destination pixel mixes two neighbours per axis, in FP32.
-fn resize_area_grow(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<f32> {
-    let xtaps = pair_taps(src_w, dst_w);
-    let ytaps = pair_taps(src_h, dst_h);
-    let mut out = Vec::with_capacity(dst_w * dst_h * 3);
-    let at = |x: usize, y: usize, c: usize| f32::from(rgb[(y * src_w + x) * 3 + c]);
-    for &(y0, fy) in &ytaps {
-        let y1 = (y0 + 1).min(src_h - 1);
-        for &(x0, fx) in &xtaps {
+fn resize_area_grow(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, out: &mut [f32], mut finish_row: impl FnMut(usize, &[f32])) {
+    let xtaps: Vec<_> = pair_taps(src_w, dst_w).collect();
+    let line = |y: usize| &rgb[y * src_w * 3..][..src_w * 3];
+    for (y, (y0, fy)) in pair_taps(src_h, dst_h).enumerate() {
+        let top = line(y0);
+        let bottom = line((y0 + 1).min(src_h - 1));
+        let dst = destination_row(out, dst_w, y);
+        for (pixel, &(x0, fx)) in dst.chunks_exact_mut(3).zip(&xtaps) {
             let x1 = (x0 + 1).min(src_w - 1);
+            let (top_left, top_right) = (&top[x0 * 3..][..3], &top[x1 * 3..][..3]);
+            let (bottom_left, bottom_right) = (&bottom[x0 * 3..][..3], &bottom[x1 * 3..][..3]);
             for c in 0..3 {
-                let upper = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
-                let lower = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
-                out.push(upper * (1.0 - fy) + lower * fy);
+                let upper = f32::from(top_left[c]) * (1.0 - fx) + f32::from(top_right[c]) * fx;
+                let lower = f32::from(bottom_left[c]) * (1.0 - fx) + f32::from(bottom_right[c]) * fx;
+                pixel[c] = upper * (1.0 - fy) + lower * fy;
             }
         }
+        finish_row(y, dst);
     }
-    out
+}
+
+// A completed row is ready to normalize only after all of its vertical taps.
+fn resize_area_into(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, out: &mut [f32], finish_row: impl FnMut(usize, &[f32])) {
+    if src_w >= dst_w && src_h >= dst_h {
+        resize_area_shrink(rgb, src_w, src_h, dst_w, dst_h, out, finish_row);
+    } else {
+        resize_area_grow(rgb, src_w, src_h, dst_w, dst_h, out, finish_row);
+    }
 }
 
 /// Resizes 8-bit RGB (`src_h` rows of `src_w` pixels) to FP32 RGB in 0..=255, rows of pixels of
@@ -301,11 +322,9 @@ fn resize_area_grow(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h:
 pub fn resize_area_f32(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<f32> {
     assert!(src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0, "an image has no side of zero pixels");
     assert!(rgb.len() == src_w * src_h * 3, "RGB takes three bytes a pixel");
-    if src_w >= dst_w && src_h >= dst_h {
-        resize_area_shrink(rgb, src_w, src_h, dst_w, dst_h)
-    } else {
-        resize_area_grow(rgb, src_w, src_h, dst_w, dst_h)
-    }
+    let mut out = vec![0.0; dst_w * dst_h * 3];
+    resize_area_into(rgb, src_w, src_h, dst_w, dst_h, &mut out, |_, _| {});
+    out
 }
 
 /// `normalize` of `mistral_common`, all in FP32: each value divided by 255, less its channel's
@@ -317,13 +336,20 @@ pub fn resize_area_f32(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst
 pub fn normalize_clip_chw(rgb_hwc_f32: &[f32], w: usize, h: usize, mean: [f64; 3], std: [f64; 3]) -> Vec<f32> {
     assert!(rgb_hwc_f32.len() == w * h * 3, "RGB takes three values a pixel");
     let mut chw = vec![0.0f32; rgb_hwc_f32.len()];
+    normalize_into(rgb_hwc_f32, &mut chw, 0, mean, std);
+    chw
+}
+
+// Write a whole image or a row at the same pixel offset in each channel plane.
+fn normalize_into(rgb: &[f32], chw: &mut [f32], offset: usize, mean: [f64; 3], std: [f64; 3]) {
+    let plane = chw.len() / 3;
     for c in 0..3 {
         let (mean, std) = (mean[c] as f32, std[c] as f32);
-        for (o, px) in chw[c * w * h..][..w * h].iter_mut().zip(rgb_hwc_f32.chunks_exact(3)) {
+        let start = c * plane + offset;
+        for (o, px) in chw[start..start + rgb.len() / 3].iter_mut().zip(rgb.chunks_exact(3)) {
             *o = (px[c] / 255.0 - mean) / std;
         }
     }
-    chw
 }
 
 /// One picture, ready for the encoder and for the prompt.
@@ -356,8 +382,12 @@ pub fn preprocess_rgb(cfg: &VisionPreprocessConfig, rgb: &[u8], width: usize, he
         }
         chw
     } else {
-        let resized = resize_area_f32(rgb, width, height, w, h);
-        normalize_clip_chw(&resized, w, h, cfg.mean, cfg.std)
+        let mut chw = vec![0.0; w * h * 3];
+        let mut row = vec![0.0; w * 3];
+        resize_area_into(rgb, width, height, w, h, &mut row, |y, row| {
+            normalize_into(row, &mut chw, y * w, cfg.mean, cfg.std);
+        });
+        chw
     };
     Ok(PreprocessedImage {
         width: w,
@@ -540,6 +570,24 @@ mod tests {
         let want = normalize_clip_chw(&resized, w, h, cfg.mean, cfg.std);
         assert_eq!(p.chw.len(), want.len());
         assert!(p.chw.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn resized_rows_match_whole_image_normalization_bit_for_bit() {
+        let cfg = VisionPreprocessConfig { max_image_size: 84, ..VisionPreprocessConfig::nemochonk_nano() };
+        for (w, h) in [(31, 57), (119, 111), (111, 119), (127, 5), (1, 200), (84, 55)] {
+            let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 73 + i / 17) as u8).collect();
+            let p = preprocess_rgb(&cfg, &rgb, w, h).unwrap();
+            let resized = resize_area_f32(&rgb, w, h, p.width, p.height);
+            let area = p.width * p.height;
+            assert_eq!(p.chw.len(), area * 3);
+            for (i, px) in resized.chunks_exact(3).enumerate() {
+                for (c, &v) in px.iter().enumerate() {
+                    let want = (v / 255.0 - cfg.mean[c] as f32) / cfg.std[c] as f32;
+                    assert_eq!(p.chw[c * area + i].to_bits(), want.to_bits(), "{w}x{h} pixel {i} channel {c}");
+                }
+            }
+        }
     }
 
     #[test]
