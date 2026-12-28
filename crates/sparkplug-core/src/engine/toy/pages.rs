@@ -5,6 +5,8 @@ use std::sync::atomic::AtomicU32;
 use super::*;
 use crate::state::KvPoolConfig;
 
+mod residents;
+
 const PAGE: u32 = KvPoolConfig::PAGE as u32;
 const LONG: u32 = 16 * PAGE;
 
