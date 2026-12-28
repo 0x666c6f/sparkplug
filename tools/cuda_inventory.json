@@ -3488,9 +3488,9 @@
       "fa56898b28160cc35d0176a7258bce06dd379da9c53abb1ebf841142b553ed62"
     ],
     "crates/sparkplug-core/src/reference/vision.rs": [
-      14,
+      15,
       0,
-      "dd953752d718b13138e71db206fda7b56c18cfb8c67cc4c28ec8bf8a85bd8dff"
+      "b4b4f68ab89241ec93edcfd83d07a8305ff8f4010313d36777fde9c7cd616e8f"
     ],
     "crates/sparkplug-core/src/reference/vision_preprocess.rs": [
       13,
@@ -6467,7 +6467,7 @@
     "crates/sparkplug-core/src/reference/v3/streams.rs": "66131d0c269df3e55e5efbbfb96359eec57a50be6ced1b56345421aa55fe9d29",
     "crates/sparkplug-core/src/reference/v3/tests.rs": "faa19dd03cdfdf985dd4bd78ced9ba74371f8f959635c576aa632736337f2732",
     "crates/sparkplug-core/src/reference/v3/tests/muse.rs": "b7ebf07fe47b18490352d38cbe15f8e9d38250bd9aa020d15b6f3f042834528d",
-    "crates/sparkplug-core/src/reference/vision.rs": "b2056180abaea61f0721188b216376ea3bfb84aae05867420562b79e55b7c67f",
+    "crates/sparkplug-core/src/reference/vision.rs": "4fbcb44bbc888fccd884762f891fe889e9ef11fcf35caafb9f9318de1047052f",
     "crates/sparkplug-core/src/reference/vision_preprocess.rs": "304b48156eb1420de3bcdb211910756da56d48bd4060cae3e21202ee7b8dd1a3",
     "crates/sparkplug-core/src/sampled_drafts.rs": "bb730347e76ff13ed26e30ab813b60c0ae7eaa90c1a318d023b20a8c8edc2c63",
     "crates/sparkplug-core/src/sampler.rs": "51118ba8b23cc13b59c796308a5b812445e8e5019369cc14d3b8daf6dbd9bc9e",
