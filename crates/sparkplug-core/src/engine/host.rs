@@ -215,7 +215,7 @@ impl Logits {
         let logits = self.row(row);
         if d.sampler.site() == SamplerSite::InGraph {
             return match d.coupled.at(at) {
-                Some(draft) => coupled_token(logits, &d.req.sampling, at, draft),
+                Some(draft) => coupled_token(rows, logits, &d.req.sampling, at, draft),
                 None => rows.token(logits, &d.req.sampling, at),
             };
         }

@@ -21,7 +21,7 @@ use crate::backend::{Dev, SpkStepCtl};
 use crate::error::BackendError;
 use crate::ids::{Position, TokenId};
 use crate::numerics::philox4x32_10;
-use crate::sampler::{draw, kept_candidates, weight, Kept, SamplingParams, SCREEN_MIN_P};
+use crate::sampler::{draw, kept_candidates, weight, Kept, RowSampler, SamplingParams, SCREEN_MIN_P};
 
 /// How the MTP drafts of a request are made and verified (`--draft-rule`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -141,6 +141,45 @@ fn truncated(kept: &[Kept], top_k: u32, top_p: f32) -> (usize, f64) {
     (keep, sum(keep))
 }
 
+/// Finds tokens in a distribution without a look at all of it: a row can keep thousands, and a draft's list has up to
+/// [`KEEP`].
+struct Places<'a> {
+    dist: &'a [Weighted],
+    /// Twice as many as tokens at least, a power of two. A token's place in `dist` is in the slot of its last bits, or
+    /// in the first free one behind it.
+    slots: Vec<u32>,
+}
+
+impl<'a> Places<'a> {
+    const FREE: u32 = u32::MAX;
+
+    fn of(dist: &'a [Weighted]) -> Places<'a> {
+        let mut places = Places { dist, slots: vec![Self::FREE; (2 * dist.len()).next_power_of_two()] };
+        for (i, d) in dist.iter().enumerate() {
+            let slot = places.slot(d.0);
+            // Of a token that is listed twice, the first counts.
+            if places.slots[slot] == Self::FREE {
+                places.slots[slot] = i as u32;
+            }
+        }
+        places
+    }
+
+    /// The slot that has `token`, or the free one it would have.
+    fn slot(&self, token: TokenId) -> usize {
+        let last = self.slots.len() - 1;
+        let mut slot = token as usize & last;
+        while self.slots[slot] != Self::FREE && self.dist[self.slots[slot] as usize].0 != token {
+            slot = (slot + 1) & last;
+        }
+        slot
+    }
+
+    fn find(&self, token: TokenId) -> Option<&'a Weighted> {
+        self.dist.get(self.slots[self.slot(token)] as usize)
+    }
+}
+
 /// The token of a row under the residual rule, and whether it is the draft.
 ///
 /// `kept`: what `min_p` kept of the trunk's row, in `sampler::kept_candidates`' order (not empty).
@@ -153,22 +192,25 @@ fn truncated(kept: &[Kept], top_k: u32, top_p: f32) -> (usize, f64) {
 /// runs front to back in double precision.
 pub fn coupled_draw(kept: &[Kept], top_k: u32, top_p: f32, seed: u64, position: Position, draft: TokenId, dist: &[Weighted]) -> Option<(TokenId, bool)> {
     let all = dist.iter().fold(0.0f64, |z, d| z + d.1 as f64);
-    let share = |token: TokenId| dist.iter().find(|d| d.0 == token).map_or(0.0, |d| d.1 as f64 / all);
-    let q_draft = share(draft);
+    let q_draft = dist.iter().find(|d| d.0 == draft).map_or(0.0, |d| d.1 as f64 / all);
     if !(all > 0.0 && q_draft > 0.0) {
         return None;
     }
     let (keep, z) = truncated(kept, top_k, top_p);
-    let mut r: Vec<f64> = kept[..keep].iter().map(|k| k.2 / z).collect();
-    let at = kept[..keep].iter().position(|k| k.0 == draft);
-    let target = at.map_or(0.0, |i| r[i]);
+    let target = kept[..keep].iter().find(|k| k.0 == draft).map_or(0.0, |k| k.2 / z);
     if target >= q_draft || uniform53(seed, position, STREAM_ACCEPT) < target / q_draft {
         return Some((draft, true));
     }
-    for (r, k) in r.iter_mut().zip(kept) {
-        let left = *r - share(k.0);
-        *r = if left > 0.0 { left } else { 0.0 };
-    }
+    let places = Places::of(dist);
+    let residual = |k: &Kept| {
+        let left = k.2 / z - places.find(k.0).map_or(0.0, |d| d.1 as f64 / all);
+        if left > 0.0 {
+            left
+        } else {
+            0.0
+        }
+    };
+    let r: Vec<f64> = kept[..keep].iter().map(residual).collect();
     let left = r.iter().fold(0.0f64, |z, v| z + v);
     if left <= 0.0 {
         // Only rounding leads here: a rejection means the target had mass elsewhere.
@@ -215,20 +257,14 @@ fn coupled_kept(kept: &[Kept], top_k: u32, top_p: f32, seed: u64, position: Posi
 
 /// The same token from a full row of logits, for a request K14 samples (`0 < temperature ≤ 1`,
 /// `min_p ≥ 0.005`, no bias and no penalties): what the host emits for a row when it samples a step
-/// in K14's place.
-pub fn coupled_token(logits: &[f32], p: &SamplingParams, position: Position, draft: &Draft) -> TokenId {
-    let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let m = best / p.temperature;
-    // A token further than 8 below the best weighs less than e^-8, under any `min_p` K14 takes: only the
-    // others are weighed (K14's `kRelFloor`).
-    let near = |&(_, l): &(usize, &f32)| p.min_p < SCREEN_MIN_P || l / p.temperature - m >= -8.0;
-    let cands: Vec<(TokenId, f32)> = logits.iter().enumerate().filter(near).map(|(i, &l)| (i as TokenId, l)).collect();
-    let kept = if cands.is_empty() {
-        kept_candidates(std::iter::once((0, logits[0])), p.temperature, p.min_p)
-    } else {
-        kept_candidates(cands.into_iter(), p.temperature, p.min_p)
-    };
-    coupled_kept(&kept, p.top_k, p.top_p, p.seed, position, draft)
+/// in K14's place. `rows` is only the memory it is done in.
+pub fn coupled_token(rows: &mut RowSampler, logits: &[f32], p: &SamplingParams, position: Position, draft: &Draft) -> TokenId {
+    let kept = rows.kept(logits, p);
+    if kept.is_empty() {
+        let first = kept_candidates(std::iter::once((0, logits[0])), p.temperature, p.min_p);
+        return coupled_kept(&first, p.top_k, p.top_p, p.seed, position, draft);
+    }
+    coupled_kept(kept, p.top_k, p.top_p, p.seed, position, draft)
 }
 
 /// The weights K14 gives a draft's candidates at the drafter's temperature, for tests that hold a
@@ -510,7 +546,7 @@ mod tests {
 
     #[test]
     fn the_host_finds_k14s_coupled_token_in_a_full_row() {
-        let mut r = Rng(31);
+        let (mut r, mut rows) = (Rng(31), RowSampler::default());
         for case in 0..300u64 {
             let mut logits: Vec<f32> = (0..4_000).map(|_| (r.unit() - 0.5) * 30.0).collect();
             logits[(case as usize * 13) % 4_000] += 12.0;
@@ -527,7 +563,20 @@ mod tests {
             let draft = Draft { token: draw_draft(&dist, p.seed, 50), dist };
             let ctl = SpkStepCtl { temperature: p.temperature, min_p: p.min_p, top_k: p.top_k, top_p: p.top_p, request_seed: p.seed, ..Default::default() };
             let all = logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
-            assert_eq!(coupled_token(&logits, &p, 50, &draft), coupled_bounded(all, &ctl, 50, u32::MAX, &draft).0, "case {case}");
+            assert_eq!(coupled_token(&mut rows, &logits, &p, 50, &draft), coupled_bounded(all, &ctl, 50, u32::MAX, &draft).0, "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_token_is_found_where_a_look_from_the_front_finds_it() {
+        let mut r = Rng(80);
+        // Ids that all have the same last bits, and lists that have one twice.
+        for (n, step) in [(0u32, 1), (1, 1), (7, 1), (40, 1024), (512, 1), (512, 4096)] {
+            let dist: Vec<Weighted> = (0..n).map(|_| (r.next() as u32 % (2 * n) * step, r.unit())).collect();
+            let places = Places::of(&dist);
+            for token in (0..2 * n + 2).map(|i| i * step).chain([u32::MAX]) {
+                assert_eq!(places.find(token), dist.iter().find(|d| d.0 == token), "{token} among {n}");
+            }
         }
     }
 
