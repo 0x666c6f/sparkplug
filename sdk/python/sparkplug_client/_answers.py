@@ -263,9 +263,16 @@ class ChatReader:
             self._choices[index] = {"index": index, "message": message, "logprobs": None, "finish_reason": None}
         so_far = self._choices[index]
         message = so_far["message"]
-        for name in ("content", "reasoning", "reasoning_content"):
+        content = _text(delta.get("content"))
+        if content:
+            message["content"].append(content)
+        reasoning = ""
+        for name in ("reasoning", "reasoning_content"):
             if text := _text(delta.get(name)):
-                message.setdefault(name, _Parts()).append(text)
+                if name not in message:
+                    message[name] = _Parts()
+                message[name].append(text)
+                reasoning = reasoning or text
         for call in delta.get("tool_calls") or []:
             calls, function = message.get("tool_calls", []), call.get("function") or {}
             if call["index"] == len(calls):
@@ -278,7 +285,7 @@ class ChatReader:
             so_far["logprobs"] = so_far["logprobs"] or {"content": []}
             so_far["logprobs"]["content"] += logprobs.get("content") or []
         so_far["finish_reason"] = finish_reason or so_far["finish_reason"]
-        return Chunk(_text(delta.get("content")), _reasoning(delta), index, finish_reason, data)
+        return Chunk(content, reasoning, index, finish_reason, data)
 
     @property
     def answer(self) -> Optional[ChatAnswer]:

@@ -18,6 +18,7 @@ LONGEST_LINE = 65536
 MOST_LINES = 1000
 
 _STATUS_LINE = re.compile(r"HTTP/1\.([0-9]) ([1-9][0-9]{2})( .*)?")
+_CHUNK_SIZE = re.compile("[0-9a-fA-F]+")
 #: Seconds to wait for the end of a body of which everything that counts has been read.
 FOR_THE_END = 1.0
 
@@ -163,6 +164,15 @@ class Reply:
                 self._text += text.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
                 self._after_cr = part.endswith(b"\r")
                 continue
+            # A single data line and its empty line often arrive together. Decode just the payload.
+            if not data and self._text.startswith(b"data: ") and self._text.startswith(b"\n", end + 1):
+                event = self._text[6:end].decode("utf-8", "replace")
+                self._encoding = "utf-8"
+                del self._text[: end + 2]
+                if event.strip():
+                    return event
+                searched = 0
+                continue
             line = self._text[:end].decode(self._encoding, "replace")
             self._encoding = "utf-8"
             del self._text[: end + 1]
@@ -184,7 +194,7 @@ class Reply:
             self._after_chunk = True
             line = await self._line()
             size = line.partition(";")[0].strip()
-            if not re.fullmatch("[0-9a-fA-F]+", size):  # `int` takes `-5`, `0x5` and `1_0` too.
+            if not _CHUNK_SIZE.fullmatch(size):  # `int` takes `-5`, `0x5` and `1_0` too.
                 raise TransportError(f"the answer is garbled: {line[:40]!r} is not the size of a chunk")
             self._left = int(size, 16)
             if self._left == 0:
