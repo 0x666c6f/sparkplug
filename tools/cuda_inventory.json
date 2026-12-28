@@ -6980,7 +6980,7 @@
     "crates/sparkplug-server/src/outbox.rs": "bbb83ae9e100bd871f4ece70675830785d6caa7623a29a225c1ce98a4297905a",
     "crates/sparkplug-server/src/panics.rs": "79bbb4768718f95910ee59795c1917dafd8a354337130d124aed822c7c24d0c0",
     "crates/sparkplug-server/src/parser.rs": "ba5519b360eb858cfe30acda17473dd811db3714e7c0057fca2df0bc81ff96cc",
-    "crates/sparkplug-server/src/pictures.rs": "e47207df1fd7529b30dfc9eff66e5d2ab9afe3b843fe3db3bed088080f007869",
+    "crates/sparkplug-server/src/pictures.rs": "7533813d58beda74ffb75740b4265e033e61857977054816842871859e8e95da",
     "crates/sparkplug-server/src/places.rs": "c8471fde914caeecd6596b5b6448c091d7ba26f4fb844b4337a34b8aff6cad43",
     "crates/sparkplug-server/src/prompt.rs": "7ea46ad35c55fad5cd6546c6f00053840218045dae61502e2b6895909e02aba4",
     "crates/sparkplug-server/src/response_format.rs": "4999f76efee0c2e02a6af47ccd9bbfde9355d514729cd7a1d8376dd49717f8d2",
