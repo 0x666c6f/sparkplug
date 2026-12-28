@@ -224,6 +224,12 @@
     ],
     [
       "crates/sparkplug-cuda/prototypes/hosttest/tests/k11.rs",
+      "a_prefill_window_selects_what_the_reference_selects",
+      false,
+      106
+    ],
+    [
+      "crates/sparkplug-cuda/prototypes/hosttest/tests/k11.rs",
       "a_selection_is_the_definitions_whatever_the_scores",
       false,
       40
@@ -3681,7 +3687,7 @@
       0
     ],
     "crates/sparkplug-cuda/prototypes/hosttest/tests/k11.rs": [
-      3,
+      4,
       0
     ],
     "crates/sparkplug-cuda/prototypes/hosttest/tests/ldmatrix.rs": [
@@ -6542,7 +6548,7 @@
     "crates/sparkplug-cuda/prototypes/hosttest/tests/barrier.rs": "eda835ce133acae6fe4674927de31002c21a6c38a95ec6077cb3ac5403b46b88",
     "crates/sparkplug-cuda/prototypes/hosttest/tests/k03.rs": "4777a25b14d33a49a7e3496436782f903cbfc2808a9f57f6ce28fb469342ff47",
     "crates/sparkplug-cuda/prototypes/hosttest/tests/k08.rs": "c92c343ee84aa7172d2ef73e89ff6ee130c0503117a859e13184de80abdcdc09",
-    "crates/sparkplug-cuda/prototypes/hosttest/tests/k11.rs": "2ec88848879b063b554e0f36795feb5d04571c35f397d0ae2bcbfc01268db789",
+    "crates/sparkplug-cuda/prototypes/hosttest/tests/k11.rs": "d70011b7f9d72ee6e5d313efe6f12f08730137688d9c32f8e15354c6795e927c",
     "crates/sparkplug-cuda/prototypes/hosttest/tests/ldmatrix.rs": "419d40146e2e8566065c38dd7658c2ba3f746b324a065ac8acf4685a53d9bdae",
     "crates/sparkplug-cuda/prototypes/hosttest/tests/p1.rs": "d3612a4382ab041ccd5c28391a0c8c2b75f16d7f95047b09699a7f5baf29d50b",
     "crates/sparkplug-cuda/prototypes/hosttest/tests/packed.rs": "6e42233009ae03107d81717f3851c5d4f7ff5287ba569e1562070867e8ace4dc",
