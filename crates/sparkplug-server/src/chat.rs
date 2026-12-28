@@ -1531,16 +1531,31 @@ fn choice_json(index: usize, choice: &mut Choice, chat: &Chat) -> Json {
     Json::object([("index", index.into()), ("message", message), ("logprobs", logprobs), ("finish_reason", chat.finish(choice).into())])
 }
 
+/// All choices of a streaming chat share the same envelope. Encode it once, leaving the
+/// object open for the choice that follows.
+fn chunk_prefix(meta: &Meta) -> String {
+    let mut prefix = String::from("data: ");
+    meta.envelope("chat.completion.chunk").write(&mut prefix);
+    prefix.pop();
+    prefix.push_str(r#","choices":[{"index":"#);
+    prefix
+}
+
 /// One `chat.completion.chunk` (§6.3).
-fn chunk_json(meta: &Meta, index: usize, delta: Json, logprobs: Option<Json>, finish: Option<&str>) -> Json {
-    let mut choice = Json::object([("index", index.into()), ("delta", delta)]);
+fn chunk(prefix: &str, index: usize, delta: Json, logprobs: Option<Json>, finish: Option<&str>) -> Bytes {
+    let mut out = String::with_capacity(prefix.len() + 80);
+    out.push_str(prefix);
+    Json::from(index).write(&mut out);
+    out.push_str(r#","delta":"#);
+    delta.write(&mut out);
     if let Some(lp) = logprobs {
-        choice.insert("logprobs", lp);
+        out.push_str(r#","logprobs":"#);
+        lp.write(&mut out);
     }
-    choice.insert("finish_reason", finish.into());
-    let mut body = meta.envelope("chat.completion.chunk");
-    body.insert("choices", vec![choice].into());
-    body
+    out.push_str(r#","finish_reason":"#);
+    Json::from(finish).write(&mut out);
+    out.push_str("}]}\n\n");
+    Bytes::from(out.into_bytes().into_boxed_slice())
 }
 
 /// The delta of a piece.
@@ -1569,6 +1584,7 @@ pub(crate) fn usage_chunk(run: &Run, object: &str) -> Bytes {
 
 /// The answers of chat completions (§6.2, §6.3).
 pub(crate) struct Chat {
+    chunk_prefix: String,
     /// The next index to introduce, when the client needs a contiguous list of choices.
     next_role: Option<usize>,
     field: ReasoningField,
@@ -1600,12 +1616,16 @@ impl Shape for Chat {
         body
     }
 
+    fn open(&mut self, run: &mut Run, _out: &mut Vec<Bytes>) {
+        self.chunk_prefix = chunk_prefix(&run.meta);
+    }
+
     /// The OpenAI Python stream helper appends each new choice to a list, then looks it up by index.
     /// Introduce any missing roles before this choice, without delaying its first token.
-    fn begin(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
+    fn begin(&mut self, _run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
         for index in self.next_role.unwrap_or(i)..=i {
             let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
-            out.push(sse(&chunk_json(&run.meta, index, role, None, None)));
+            out.push(chunk(&self.chunk_prefix, index, role, None, None));
         }
         if let Some(next) = &mut self.next_role {
             *next = (*next).max(i + 1);
@@ -1616,10 +1636,10 @@ impl Shape for Chat {
         let choice = &mut run.choices[i];
         for (at, piece) in pieces.iter().enumerate() {
             let logprobs = if at == 0 { choice.turn.take_logprobs() } else { None };
-            out.push(sse(&chunk_json(&run.meta, i, delta_json(piece, self.field), logprobs, None)));
+            out.push(chunk(&self.chunk_prefix, i, delta_json(piece, self.field), logprobs, None));
         }
         if let Some(logprobs) = choice.overdue_logprobs() {
-            out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), Some(logprobs), None)));
+            out.push(chunk(&self.chunk_prefix, i, Json::Object(vec![]), Some(logprobs), None));
         }
     }
 
@@ -1627,7 +1647,7 @@ impl Shape for Chat {
         let choice = &mut run.choices[i];
         // Log-probabilities of tokens that produced no text (the EOS) travel with the last chunk.
         let logprobs = choice.last_logprobs();
-        out.push(sse(&chunk_json(&run.meta, i, Json::Object(vec![]), logprobs, self.finish(choice))));
+        out.push(chunk(&self.chunk_prefix, i, Json::Object(vec![]), logprobs, self.finish(choice)));
     }
 
     fn close(&mut self, run: &mut Run, out: &mut Vec<Bytes>) {
@@ -1648,7 +1668,13 @@ fn ask(s: &AppState, body: &[u8], require_complete_batch: bool) -> Result<Asked<
     let Prompt { tokens, pictures, start, markup } = prompt;
     // Forced calls start in a tool state. Strict tools already report a cutoff as `length`.
     let require_complete_batch = require_complete_batch && matches!(start, Start::Content | Start::Reasoning);
-    let shape = Chat { next_role: cfg.ordered_choice_roles.then_some(0), field: cfg.reasoning_field, include_usage: req.include_usage, require_complete_batch };
+    let shape = Chat {
+        chunk_prefix: String::new(),
+        next_role: cfg.ordered_choice_roles.then_some(0),
+        field: cfg.reasoning_field,
+        include_usage: req.include_usage,
+        require_complete_batch,
+    };
     let prompts = vec![GenerateRequest { constraint, pictures, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
@@ -1781,11 +1807,15 @@ mod tests {
         let args = Piece::ToolArgs { index: 0, text: "{\"city\": \"Par".into() };
         assert_eq!(delta_json(&args, both).compact(), r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\": \"Par"}}]}"#);
         let meta = Meta { id: "chatcmpl-x".into(), created: 7, model: "m".into(), fingerprint: "spk-00000000".into(), trace_id: None };
+        let prefix = chunk_prefix(&meta);
         assert_eq!(
-            String::from_utf8(sse(&chunk_json(&meta, 0, Json::Object(vec![]), None, Some("tool_calls"))).to_vec()).unwrap(),
+            std::str::from_utf8(&chunk(&prefix, 0, Json::Object(vec![]), None, Some("tool_calls"))).unwrap(),
             "data: {\"id\":\"chatcmpl-x\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"m\",\"system_fingerprint\":\"spk-00000000\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
         );
-        let role = chunk_json(&meta, 3, Json::object([("role", "assistant".into()), ("content", "".into())]), None, None);
-        assert!(role.compact().ends_with(r#""choices":[{"index":3,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#), "{}", role.compact());
+        let role = chunk(&prefix, 3, Json::object([("role", "assistant".into()), ("content", "".into())]), None, None);
+        let role = std::str::from_utf8(&role).unwrap();
+        assert!(role.ends_with(concat!(r#""choices":[{"index":3,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#, "\n\n")), "{role}");
+        let scored = chunk(&prefix, 12, Json::Object(vec![]), Some(Json::Null), None);
+        assert!(scored.ends_with(b"\"choices\":[{\"index\":12,\"delta\":{},\"logprobs\":null,\"finish_reason\":null}]}\n\n"));
     }
 }
