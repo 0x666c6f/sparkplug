@@ -206,3 +206,5 @@ extern crate self as sparkplug_models;
 mod common;
 #[cfg(test)]
 mod layered_pictures;
+#[cfg(test)]
+mod packed_rows;
