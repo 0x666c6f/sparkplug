@@ -297,8 +297,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     let left_out = match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
         (_, Some(c)) => qwen4::left_out(c, qwen4::Form::of(&ckpt), &ckpt)?,
-        _ if opts.vision => None,
-        _ => inventory::hybrid_left_out(&ckpt),
+        _ => inventory::account_hybrid(&dims, &params, &tensors, &ckpt)?,
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let inputs = Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist };

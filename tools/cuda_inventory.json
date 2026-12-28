@@ -4336,9 +4336,9 @@
       0
     ],
     "crates/sparkplug-format/src/convert/inventory.rs": [
-      1,
+      5,
       0,
-      "7b9b9d75f9b1b74ebfc4ce9877e1389390fabe5aa57a62b72515456fd426b58a"
+      "8af86166c5daf1ec8ba26c11fb6183d7b5d5686b31d670b2bfc701d3d8bea903"
     ],
     "crates/sparkplug-format/src/convert/keys.rs": [
       1,
@@ -6741,7 +6741,7 @@
     "crates/sparkplug-format/src/convert/dense.rs": "da6cf333214479c7022668700395d1b36f5fdef024cfb84639a92b9073b8a525",
     "crates/sparkplug-format/src/convert/dflash.rs": "69085073dff3e8687f6c6c19641d47e5535d1cf1d78bc3ffe88e7064158d9613",
     "crates/sparkplug-format/src/convert/inspect.rs": "a17fba779c5b936c37549fd2312203f8cb1520bffad6046d0d32944aa3cfe256",
-    "crates/sparkplug-format/src/convert/inventory.rs": "7c296658e4c1c7c32047c8fb335777cf877348d25114f2bf107eccd55ad670b4",
+    "crates/sparkplug-format/src/convert/inventory.rs": "f96403825bd974e2a87c2e3665508cc8c8d3802740e2b18584e25ff24b2ee1fd",
     "crates/sparkplug-format/src/convert/keys.rs": "e3e4fc35bdb0c7c7c167d1daf5b0a2317ebaff4f01de4916f7feb46185d3b192",
     "crates/sparkplug-format/src/convert/mod.rs": "c5ba75b67fa2dfd45b18acaccaa47f2d72199670fe80f44f7fecb4b6970c5441",
     "crates/sparkplug-format/src/convert/muse.rs": "cff3c219b80af690053ccee8d9d7cf0f0e2aeb09ae25c16d1ea19d2574d2ea1e",
