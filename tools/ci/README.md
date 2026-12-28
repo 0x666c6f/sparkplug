@@ -97,17 +97,21 @@ crates/sparkplug-cuda/prototypes/hosttest/Cargo.toml` mends it.
 ### The published emulator
 
 The emulator of `prototypes/hosttest` is also published, as
-[sparkplug-cuda-emulator](https://github.com/0x666c6f/sparkplug-cuda-emulator).
+[cuda-emulator](https://github.com/0x666c6f/cuda-emulator), which knows nothing of Sparkplug.
 [prototypes/hosttest_standalone](../../crates/sparkplug-cuda/prototypes/hosttest_standalone) runs the tests of `hosttest`
 under that one. No stage does this, and `hosttest` reads no variable that could switch it:
 
 ```bash
-SPARKPLUG_CUDA_SIM_ROOT=/path/to/sparkplug-cuda-emulator cargo test --locked --no-fail-fast \
+SPARKPLUG_CUDA_SIM_ROOT=/path/to/cuda-emulator cargo test --locked --no-fail-fast \
   --manifest-path crates/sparkplug-cuda/prototypes/hosttest_standalone/Cargo.toml
 ```
 
-`build.rs` has the commit it expects and a hash of its `emu` and `adapters/sparkplug`. It stops on other content, on a
+`adapter` in that folder is what Sparkplug's kernels need between them and the emulator: `common.cuh` with its PTX replaced,
+and a runtime. `build.rs` has the commit of the emulator it expects and a hash of its `emu`. It stops on other content, on a
 kernel compiled with a header of another emulator, and on a file of `hosttest` that it does not know.
+
+The tests do not include four opt-in parts of `adapter`: `k06_fused_square.h`, `prefetch_l2.h`, `s2_shared.h`, and
+`sync_stream.h`, which `SPARKPLUG_EMU_SYNC_STREAM` turns on.
 
 All 52 tests pass with the pinned commit. The stages of `ci.sh` still use the emulator in this tree.
 

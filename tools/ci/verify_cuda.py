@@ -503,7 +503,7 @@ def main():
     parser.add_argument("--backend", choices=("auto", "gpu", "simulator"), default="auto")
     parser.add_argument("--capabilities", type=Path)
     parser.add_argument("--published-emulator", type=Path, metavar="CHECKOUT",
-                        help="simulate under this checkout of sparkplug-cuda-emulator, not the emulator in this tree")
+                        help="simulate under this checkout of cuda-emulator, not the emulator in this tree")
     parser.add_argument("--private-rehearsal", nargs=3, metavar=("TREE", "DIRECTORY", "LOCK_FD"),
                         help="run one separately released CPU fixture under the operator's occupied private lock")
     parser.add_argument("tests", nargs="+")

@@ -1,15 +1,17 @@
 //! Compiles the kernels of ../hosttest under the emulator in `SPARKPLUG_CUDA_SIM_ROOT`, a checkout of
-//! https://github.com/0x666c6f/sparkplug-cuda-emulator. It stops if that is not the pinned content, and if a file was
-//! compiled with a header of another emulator.
+//! https://github.com/0x666c6f/cuda-emulator, through the headers and the runtime shim in `adapter`. It stops if the checkout
+//! is not the pinned content, and if a file was compiled with a header of another emulator.
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 /// The two change together. The commit is for people; what is compared is `content`.
-const COMMIT: &str = "5c00bfc0f9857b4c3324ea6bfa5f6c4bf054d246";
-const CONTENT: &str = "8f0d46ef6d993c379d8c024cdc8dfeb6f1af7c4d3a8a664a05de3e134a541c4c";
+const COMMIT: &str = "44f784fd47c6f0e4522c19ff15ec2c5df9906b1f";
+const CONTENT: &str = "d6877c12c2c0a847733b4a52433a64256632638f84dc6552b647781d8f1939a3";
 
 const HOST: &str = "../hosttest";
-const PARTS: [&str; 2] = ["adapters/sparkplug", "emu"];
+const PARTS: [&str; 1] = ["emu"];
+/// What Sparkplug's kernels need between them and the emulator: common.cuh with its PTX replaced, and a runtime.
+const ADAPTER: &str = "adapter";
 /// The files of ../hosttest/emu that are not its emulator.
 const UNITS: [&str; 7] = ["barrier_fixture.cpp", "k03_emu.cpp", "k08_columns_emu.cpp", "k08_emu.cpp", "k08_prefill_emu.cpp", "k11_emu.cpp", "p1_emu.cpp"];
 const UNIT_HEADERS: [&str; 1] = ["k08_emu_common.h"];
@@ -52,14 +54,17 @@ fn dependencies(rule: &str) -> Vec<PathBuf> {
 }
 
 /// Quoted includes look beside the file first, and an environment variable may add a directory: ask the compiler what it read.
-fn check_headers(rule: &Path, root: &Path, emulator: &[&str]) {
+/// A header with the name of one of theirs has to come from the pinned emulator or the adapter. Nothing may come from
+/// ../hosttest/emu, or from a part of the checkout that is not pinned.
+fn check_headers(rule: &Path, root: &Path, adapter: &Path, known: &[&str]) {
     let host = fs::canonicalize(HOST).unwrap().join("emu");
     let core = root.join("emu/cuda_emu.h");
     let mut found = false;
     for path in dependencies(&fs::read_to_string(rule).unwrap()) {
         let real = fs::canonicalize(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let other = real.starts_with(&host) || emulator.contains(&name(&real)) && !real.starts_with(root);
-        assert!(!other, "{}: {} is not of the pinned emulator", rule.display(), real.display());
+        let ours = PARTS.iter().any(|part| real.starts_with(root.join(part))) || real.starts_with(adapter);
+        let other = real.starts_with(&host) || !ours && (real.starts_with(root) || known.contains(&name(&real)));
+        assert!(!other, "{}: {} is not of the pinned emulator or its adapter", rule.display(), real.display());
         found |= real == core;
     }
     assert!(found, "{}: compiled without the pinned emulator", rule.display());
@@ -67,8 +72,18 @@ fn check_headers(rule: &Path, root: &Path, emulator: &[&str]) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SPARKPLUG_CUDA_SIM_ROOT");
-    for d in ["build.rs", "Cargo.toml", "../hosttest/emu", "../hosttest/tests", "../p1_mxf4", "../k03_small_m", "../../kernels", "../../shim", "../../include"]
-    {
+    for d in [
+        "build.rs",
+        "Cargo.toml",
+        ADAPTER,
+        "../hosttest/emu",
+        "../hosttest/tests",
+        "../p1_mxf4",
+        "../k03_small_m",
+        "../../kernels",
+        "../../shim",
+        "../../include",
+    ] {
         println!("cargo:rerun-if-changed={d}");
     }
 
@@ -95,6 +110,7 @@ fn main() {
         assert!(manifest.contains(&format!("\"{}\"", path.display())), "{} is not in Cargo.toml", path.display());
     }
 
+    let adapter = fs::canonicalize(ADAPTER).unwrap();
     // Copies, because a quoted include takes the file beside it first: there is no cuda_emu.h beside these.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("standalone");
     if out.exists() {
@@ -114,16 +130,19 @@ fn main() {
         .warnings(false)
         // As in ../hosttest/build.rs, which has the reasons. -MD is for check_headers.
         .flags(["-fno-strict-aliasing", "-U_FORTIFY_SOURCE", "-fno-extern-tls-init", "-ffp-contract=off", "-Wno-unknown-pragmas", "-Wno-attributes", "-MD"])
-        .includes([root.join("adapters/sparkplug"), root.join("emu"), root.join("emu/include")])
+        // The adapter first: its cuda_emu.h and mxf4_emu.h stand before the emulator's, which it names "emu/…" from the root.
+        .includes([adapter.clone(), root.clone(), root.join("emu"), root.join("emu/include")])
         // The units say "../../../kernels/…": from ../hosttest/src that is the same file as from ../hosttest/emu.
         .includes(["../../kernels", "../../shim", "../../include", "../hosttest/src"])
-        .files([root.join("emu/cuda_emu.cpp"), root.join("adapters/sparkplug/runtime.cpp")])
+        .files([root.join("emu/cuda_emu.cpp"), adapter.join("runtime.cpp")])
         .files(UNITS.iter().map(|n| units.join(n)))
         .compile("prototypes_emu");
 
     let rules: Vec<PathBuf> = files(&out).into_iter().filter(|p| p.extension().is_some_and(|e| e == "d")).collect();
     assert_eq!(rules.len(), UNITS.len() + 2, "a list of headers for each compiled file");
+    let local = files(&adapter);
+    let known: Vec<&str> = emulator.iter().copied().chain(local.iter().map(|p| name(p))).collect();
     for rule in &rules {
-        check_headers(rule, &root, &emulator);
+        check_headers(rule, &root, &adapter, &known);
     }
 }

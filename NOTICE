@@ -143,6 +143,7 @@ Results of other projects
   Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES
   The layout of an operand of the tensor cores, in an emulator for tests
     crates/sparkplug-cuda/prototypes/hosttest/emu/mxf4_emu.h
+    crates/sparkplug-cuda/prototypes/hosttest_standalone/adapter/mxf4_emu.h
 
 Model weights
   sparkplug distributes no model weights and no .splug artifact of any real
