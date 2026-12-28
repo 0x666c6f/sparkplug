@@ -865,6 +865,8 @@ All notable changes to this project are documented in this file. The format is b
 - `prod-bench` reports ambiguous GSM8K controls in `compare` and refuses ambiguous `--gsm8k-baseline` inputs before a run.
 - The Python SDK keeps the final output from `response.failed` on the stream exception. An interrupted tool call
   is now marked `incomplete` when the server reports it that way.
+- Hybrid conversion now refuses unexpected checkpoint tensors by name before writing a file.
+  The conversion log counts intentional omissions. With `--vision-from`, only encoder names are checked.
 
 ## [0.1.0] - 2026-12-22
 

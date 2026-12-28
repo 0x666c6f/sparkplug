@@ -166,6 +166,16 @@ pub fn add(opts: &AddVision) -> Result<ConvertReport, FormatError> {
     crate::contents::check(&art, &params)?;
     let ckpt = Checkpoint::open(&opts.checkpoint)?;
     let mut new = wanted(&params, Some(&ckpt))?;
+    // A mixed directory may hold other models' weights. Under the encoder's
+    // prefixes every tensor must belong to this exact inventory.
+    let mut read = std::collections::HashSet::new();
+    for t in &new {
+        if !read.insert(t.name.as_str()) {
+            return Err(FormatError::Inventory(format!("{}: repeated encoder source", t.name)));
+        }
+    }
+    let unknown = ckpt.tensors.keys().map(String::as_str).filter(|n| super::inventory::is_encoder(n) && !read.contains(n));
+    super::inventory::refuse_unread(unknown.collect())?;
     // The tensors fit the base by their shapes. The rest of the encoder's numbers are in the parameters.
     if let Some(theirs) = ckpt.file_if_any("params.json")? {
         if config(&theirs)? != config(&params)? {
