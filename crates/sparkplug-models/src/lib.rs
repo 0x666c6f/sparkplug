@@ -197,3 +197,12 @@ pub mod nemochonk_nano {
         HybridArch::from_store(store, Routing::from_config(router))
     }
 }
+
+/// The name that the rig of the integration tests has for this crate.
+#[cfg(test)]
+extern crate self as sparkplug_models;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+mod layered_pictures;

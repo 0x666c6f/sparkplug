@@ -4898,6 +4898,11 @@
       0,
       "6451a3fc448e7ecf1cd0c2984eb59c5b770ec741f659415e04a3c941db6dcbf1"
     ],
+    "crates/sparkplug-models/src/layered_pictures.rs": [
+      5,
+      0,
+      "71f8acda2714a86e771fe24187cf4a5d614bee073024281f58498ba40c341578"
+    ],
     "crates/sparkplug-models/src/lib.rs": [
       0,
       0
@@ -6857,7 +6862,8 @@
     "crates/sparkplug-models/src/dense/muse.rs": "46bb0598c06a1d00140d4ba34f5712a682fe24576b321ec0f894deaf6394fbc3",
     "crates/sparkplug-models/src/dflash.rs": "59f43ed8b4bc5f9ee92b2a72690fe8a30ed9ae2459b4cdf758a0bcbe09a0dc78",
     "crates/sparkplug-models/src/hybrid.rs": "fc8aa48a35cc5fce05b2b0fa4203973ca18d4c9a4cc98f8bc0fd72fce83fc1e0",
-    "crates/sparkplug-models/src/lib.rs": "b54be4c006a90bf6255ba07ab620dbdb5f033f6e7762f15e9f9955a8738dcaf5",
+    "crates/sparkplug-models/src/layered_pictures.rs": "6740418b73a0af201377b71b4af068772daf6f802ca5d790a74347fc8556e1b4",
+    "crates/sparkplug-models/src/lib.rs": "f600236f45ea77e73f7bf7b74689675233aca9c0039d601b8e130be2b5e89852",
     "crates/sparkplug-models/src/qwen4/artifact.rs": "a45dc3edb665c7f4a2791688d8e21f74741dfa67df71ddf4f3af33d05146f853",
     "crates/sparkplug-models/src/qwen4/config.rs": "0a48b422e592642f75822428224678e63cd6ad9c169d1d277f82d1d57929c79d",
     "crates/sparkplug-models/src/qwen4/delta.rs": "9e7f85ea380f8bc0a90ec66aebf00300d1122c270827f2157d1c92441365ab4a",

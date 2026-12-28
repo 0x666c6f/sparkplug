@@ -81,6 +81,11 @@ impl Desk {
         a.q.req.pictures.iter().position(|p| a.read < self.end(p))
     }
 
+    /// Even with an empty buffer the encoder can owe a later picture to a prompt.
+    pub(super) fn idle(&self, active: &[Active]) -> bool {
+        self.encoding.is_none() && self.waiting.is_none() && self.ready.is_none() && active.iter().all(|a| self.wanted(a).is_none())
+    }
+
     /// Up to where the prompt of `a` can be read now; `None` while it waits for a picture. A few rows in front of one
     /// wait with it: they cost a pass of their own otherwise.
     pub fn readable(&self, a: &Active) -> Option<Position> {
@@ -208,6 +213,10 @@ impl Runner {
     /// for a picture: as long as a prefill pass would be, which it takes the place of while anything decodes. With
     /// prompts to read as well the two take turns. Returns whether the encoder had one.
     pub(super) fn encode_pictures(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
+        // A picture arriving mid-pass waits. Only steps may launch between parts.
+        if self.cut.is_some() {
+            return Ok(false);
+        }
         let Some(desk) = &mut self.desk else { return Ok(false) };
         desk.settle(active);
         // A new picture is encoded while nobody reads another, or beside one that was kept: those that are kept would

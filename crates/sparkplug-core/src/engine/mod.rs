@@ -172,7 +172,7 @@ pub struct EngineConfig {
     /// and never more than `max_prefill_rows` (`--layered-prefill-rows`). The streams have a step after each part, and
     /// there are as many parts as there would be passes of `interleaved_prefill_rows`. So the streams wait no longer at
     /// a time, and what a pass costs whatever its length is paid once for all of them. Without effect up to
-    /// `interleaved_prefill_rows`, with an image encoder, and for a program that cannot be cut
+    /// `interleaved_prefill_rows`, while an image encoder has or owes a picture, and for a program that cannot be cut
     /// ([`BoundArch::prefill_parts`](crate::arch::BoundArch::prefill_parts)). The tokens are the same either way.
     pub layered_prefill_rows: u32,
     /// K07 through a ring (`--expert-ring`; off): a prefill pass keeps the hidden activations of a few
