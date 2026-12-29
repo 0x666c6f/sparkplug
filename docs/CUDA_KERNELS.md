@@ -200,7 +200,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
 | K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; in a step `k_dsa_scan_step` and `k_dsa_select_step`; from 32 rows of one entry `k_dsa_scan_rows`; for long prefill groups `k_dsa_select_prefill`; with `--mtp-reuse-selection` `k_dsa_extend` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
-| K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
+| K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`, of several entries `k_head_check`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
 | K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, `k_pick_draw`, and the rescore kernels |
 | K14 | `spk_k_sample_verify` | `k14_sample.cu` | `k_pick_parts`, `k_sample_verify`, `k_sample_coupled`; `k_sample_weights` is there for a test |
 | EAGLE-3 | `spk_k_eagle3_tap`, `spk_k_eagle3_fuse` | `eagle3.cu` | `k_tap`; `k_fc_bf16`, `k_fc_group` ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2) |
@@ -1354,6 +1354,11 @@ chunk's positions into records as it reads them (K11 above, "As built (page tabl
 finiteness check runs on 32 blocks per 262,144 logits (a single block read the megabyte of logits one
 line per warp at a time: 101 µs; now 10.7 µs); the argmax keeps one block. K14 still scans the logits
 with one block (51 µs).
+
+**Several entries.** `FULL` alone over B entries of E rows is one window of B·E rows where that reads the head
+less often: ⌈B·E/4⌉ times, not B·⌈E/4⌉ (8 × 2: 4, not 8; 16 × 2: 8, not 16). `k_head_check` then raises
+NUMERIC_FAULT in the control block of the entry that has the row. Windows of 4 and 8 rows save nothing and
+are launched by entry, as are the audit's head and a head with `ARGMAX`.
 
 **As built (M2, reference backend).** The step uses three forms. `SCREEN | RESCORE` (`min_rank` 16): the
 candidates of each row and their exact logits, `cand_count[r]` in the step control block, and

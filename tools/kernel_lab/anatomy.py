@@ -216,7 +216,7 @@ def main(argv=None):
     ap.add_argument("--step", type=int, default=1, metavar="N", help="which kind of step to take apart: its # in the list")
     ap.add_argument("--by", choices=("kernel", "call", "block"), default="kernel")
     ap.add_argument("--lanes", choices=("plan", "name"), default="plan", help="where a kernel's lane comes from")
-    ap.add_argument("--boundary", default=STEP_BOUNDARY, metavar="KERNEL", help="the kernel every step has")
+    ap.add_argument("--boundary", default=STEP_BOUNDARY, metavar="KERNEL", help="the kernel every step has: k_head_post in a run without the screen, which also means k_head_check")
     a = ap.parse_args(argv)
     try:
         played, said = play(Export(a.export), a.boundary, a.lanes == "name")

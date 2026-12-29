@@ -18,3 +18,10 @@ extern "C" int next_layout(uint32_t* floats, uint32_t* y) {
   layouts.pop_front();
   return 1;
 }
+/* The window of the oldest launch of a kernel of K03 that has not been asked for: x, y, rows; 0 if there is none left. */
+extern "C" int next_window(uint64_t* window) {
+  if (windows.empty()) return 0;
+  window[0] = windows.front().x, window[1] = windows.front().y, window[2] = windows.front().rows;
+  windows.pop_front();
+  return 1;
+}

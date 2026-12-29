@@ -63,6 +63,10 @@ inline void ran(const char* kernel) { launches.push_back(kernel); }
 struct RecordLayout { uint32_t floats, y; }; /* GdpP::rech and GdpP::voff */
 inline thread_local std::deque<RecordLayout> layouts; /* one for each launch of such a kernel, in order */
 inline void laid_out(uint32_t rech, uint32_t voff) { layouts.push_back({rech, voff}); }
+/* And of a kernel's of K03: the rows it was handed, and where they are and go. */
+struct Window { uint64_t x, y, rows; };
+inline thread_local std::deque<Window> windows; /* one for each launch of such a kernel, in order */
+inline void windowed(const void* x, const void* y, uint32_t rows) { windows.push_back({(uint64_t)x, (uint64_t)y, rows}); }
 /* The argument that a launch hands over. So many launches with a record layout from now, that layout is a wrong one
  * (v_0 at float 4 and nothing behind it), and nothing else about the launch is; 0: none is. */
 inline thread_local int bad_layout_in;

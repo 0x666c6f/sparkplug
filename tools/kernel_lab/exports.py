@@ -13,6 +13,7 @@ from typing import NamedTuple
 from lab import kernel_name
 
 STEP_BOUNDARY = "k_head_order"  # K13 runs it once in every step (once per entry before the head served a batch)
+FULL_HEAD_ENDS = frozenset({"k_head_post", "k_head_check"})  # the check behind K13's full head: one per entry, or one for all that share it
 STEP_START = "k_embed_gather"
 KERNELS = "CUPTI_ACTIVITY_KIND_KERNEL"
 NUMBERS = "start end streamId correlationId gridX gridY gridZ blockX blockY blockZ staticSharedMemory dynamicSharedMemory registersPerThread".split()
@@ -27,6 +28,12 @@ NODE = "graphNodeId"  # null for a kernel that no graph launched; not every nsys
 
 class BadExport(Exception):
     """Not an export these tools can say anything about."""
+
+
+def ends_of(boundary):
+    """The kernels that stand for a boundary. A run without the screen has the one check of the full head in some steps and
+    the other in the rest, so either name means both."""
+    return FULL_HEAD_ENDS if boundary in FULL_HEAD_ENDS else frozenset({boundary})
 
 
 class Kernel(NamedTuple):
@@ -93,7 +100,8 @@ class Export:
 
     def require(self, boundary=STEP_BOUNDARY):
         """Refuses an export without the kernel every step has: a `step` found in it would be an accident."""
-        if any(k.name == boundary for k in self.kernels):
+        ends = ends_of(boundary)
+        if any(k.name in ends for k in self.kernels):
             return
         names = ", ".join(sorted({k.name for k in self.kernels})) or "none"
         hint = "" if any(k.node for k in self.kernels) else " Nor has it graph nodes: was it traced with --cuda-graph-trace=node?"
@@ -115,7 +123,8 @@ class Export:
                 steps.append([nodes])
             elif steps:
                 steps[-1].append(nodes)
-        whole = [any(k.name == boundary for nodes in graphs for k in nodes) for graphs in steps]
+        ends = ends_of(boundary)
+        whole = [any(k.name in ends for nodes in graphs for k in nodes) for graphs in steps]
         if not any(whole):
             raise BadExport(f"{self.path}: {boundary} ran, but in no graph that starts with {STEP_START}, so there is no whole decode step")
         return steps if whole[-1] else steps[:-1]
