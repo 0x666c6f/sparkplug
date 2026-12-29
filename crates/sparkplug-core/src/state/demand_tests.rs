@@ -340,6 +340,100 @@ fn a_slot_that_grows_in_part_is_as_it_was() {
     r.nothing_left_from(lease.slot, 0);
 }
 
+/// Growth of a slot of three layers that is refused at each of its buffers in turn, from and to ends of chunks and
+/// the middle of them: every buffer has the chunks it had, with what was in them. Asked again it is refused the
+/// same way, with room it gets what it asked for, and all of it goes back.
+#[test]
+fn growth_refused_at_any_buffer_leaves_the_chunks_there_were() {
+    // The last chunk of the rows is a short one.
+    const POSITIONS: u64 = 1000;
+    let geom = StateGeometry { kv_layers: 3, ..geom() };
+    let (mut refused, mut left) = (0, vec![]);
+    for (had, upto) in [(0, 250), (0, 512), (0, POSITIONS), (100, 200), (100, 250), (100, 512), (512, 700), (512, POSITIONS), (700, 900)] {
+        for fails in 0..6 {
+            let mut b = DemandBackend::new(ReferenceBackend::new(), CHUNK, u64::MAX);
+            let mem = b.memory();
+            let mut arena = Arena::new(&geom, POSITIONS, &mut b).unwrap();
+            let parts: Vec<(Buf, u64)> = arena.layers.iter().flat_map(|&[rows, keys]| [(rows, ROW), (keys, KEY)]).collect();
+            // The bytes a buffer has when its first positions do, in chunks, and those that growth adds.
+            let there = |(buf, w): (Buf, u64), positions: u64| ((positions * w).div_ceil(CHUNK) * CHUNK).min(buf.bytes);
+            let adds: Vec<u64> = parts.iter().map(|&p| there(p, upto) - there(p, had)).collect();
+            if adds[fails] == 0 {
+                // It cannot be refused what it does not ask for.
+                continue;
+            }
+            // Up to `end` a buffer has memory, with `mark` in the first `marked` positions and zeros behind them.
+            let holds = |b: &DemandBackend<ReferenceBackend>, end: u64, marked: u64| {
+                parts.iter().all(|&p| {
+                    let bytes = b.inner.mem().read(p.0.dev, there(p, end) as usize).unwrap();
+                    let (marks, zeros) = bytes.split_at((marked * p.1) as usize);
+                    marks.iter().all(|&x| x == 0xAB) && zeros.iter().all(|&x| x == 0)
+                })
+            };
+            let runs = || parts.iter().map(|p| mem.committed(p.0.dev)).collect::<Vec<_>>();
+            arena.ensure_positions(had, &mut b).unwrap();
+            for &(buf, w) in &parts {
+                b.write(buf.dev, &vec![0xAB; (had * w) as usize]).unwrap();
+            }
+            let (before, held) = (runs(), mem.stats().committed_bytes);
+            assert_eq!(held, parts.iter().map(|&p| there(p, had)).sum::<u64>());
+            // All that the buffers before this one need, and a byte less than it needs itself.
+            mem.set_budget(held + adds[..=fails].iter().sum::<u64>() - 1);
+            for attempt in 1..=2 {
+                assert_eq!(arena.ensure_positions(upto, &mut b), Err(BackendError::OutOfMemory(adds[fails])));
+                assert_eq!((arena.committed(), mem.stats().commits_refused), (had, attempt));
+                assert!(holds(&b, had, had), "{had} to {upto}, refused at buffer {fails}: what was there");
+                b.audit();
+                if (runs(), mem.stats().committed_bytes) != (before.clone(), held) {
+                    left.push((had, upto, fails, attempt, mem.stats().committed_bytes - held));
+                }
+            }
+            refused += 1;
+            // With the last byte of room for all of them.
+            mem.set_budget(held + adds.iter().sum::<u64>());
+            arena.ensure_positions(upto, &mut b).unwrap();
+            assert_eq!((arena.committed(), mem.stats().committed_bytes), (upto, held + adds.iter().sum::<u64>()));
+            assert!(holds(&b, upto, had), "{had} to {upto}: what was there, and zeros behind it");
+            for &(buf, w) in &parts {
+                b.write(buf.dev + had * w, &vec![0xCD; ((upto - had) * w) as usize]).unwrap();
+            }
+            arena.release_from(had, &mut b).unwrap();
+            assert_eq!((arena.committed(), runs(), mem.stats().committed_bytes), (had, before, held));
+            assert!(holds(&b, had, had));
+            arena.release_from(0, &mut b).unwrap();
+            let st = mem.stats();
+            assert_eq!((arena.committed(), st.committed_bytes, st.chunks_released), (0, 0, st.chunks_committed));
+            b.audit();
+        }
+    }
+    assert_eq!(left, [], "had, asked for, refused at buffer, attempt, bytes left behind");
+    // Nine growths and six buffers, but for the keys of three layers that need no new chunk from 100 to 200.
+    assert_eq!(refused, 9 * 6 - 3);
+}
+
+/// What a refused growth took is there for the next one: for the same request, which is asked for less when there is
+/// no room for the positions ahead of it, and for another slot.
+#[test]
+fn what_a_refused_growth_took_is_there_for_the_next_one() {
+    // 200 positions fit exactly, in four chunks of rows and one of keys. The 256 that are tried first do not: five
+    // chunks of rows find memory, and then the keys none.
+    let fits = chunks_of(200);
+    assert_eq!((fits, chunks_of(256)), (5 * CHUNK, 7 * CHUNK));
+    let mut r = Rig::new(2, fits);
+    let (a, b) = (seq(1, 600), seq(2, 200));
+    let refused = r.p.acquire(&a, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert!(matches!(r.p.ensure_kv(&refused, 250, &mut r.b), Err(StateError::Backend(BackendError::OutOfMemory(_)))));
+    assert_eq!((r.committed(refused.slot), r.mem.stats().committed_bytes), (0, 0));
+    let mut lease = r.p.acquire(&b, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_ne!(lease.slot, refused.slot);
+    r.write(&mut lease, &b, 200, 0xBB).unwrap();
+    assert_eq!((r.committed(lease.slot), r.mem.stats().committed_bytes, r.p.stats().kv_growth_refused), (200, fits, 1));
+    assert!(r.holds(lease.slot, 200, 0xBB));
+    r.p.release_with_backend(lease, Outcome::Faulted, &mut r.b);
+    r.p.release_with_backend(refused, Outcome::Faulted, &mut r.b);
+    assert_eq!(r.mem.stats().committed_bytes, 0);
+}
+
 /// A fork that finds no memory for its copy ends before the lease begins: no slot is taken, and the slot it
 /// would have copied from is whole.
 #[test]
