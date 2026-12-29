@@ -82,10 +82,11 @@ impl Arena {
         let had = self.committed;
         for (done, (buf, w)) in self.parts().enumerate() {
             let Err(e) = backend.commit_range(buf, 0, upto * w) else { continue };
-            // The buffer that failed is as it was. The ones before it give back what is past the old end;
-            // a chunk they share with it stays, and was zeroed when it came.
+            // The buffer that failed is as it was. The ones before it give back what is past the old end, to the
+            // end of the buffer: a range that ended at `upto` would leave the chunk that `upto` lies in. A chunk
+            // they share with the old end stays, and was zeroed when it came.
             for (buf, w) in self.parts().take(done) {
-                let _ = backend.release_range(buf, had * w, (upto - had) * w);
+                let _ = backend.release_range(buf, had * w, buf.bytes - had * w);
             }
             return Err(e);
         }
