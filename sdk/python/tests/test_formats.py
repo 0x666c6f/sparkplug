@@ -14,7 +14,7 @@ from support import REPOSITORY, Server, Stub, call, for_each_client, needs_the_n
 
 from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, BadRequestError, ChatChoice, ChatFormat, Client, Completion, TransportError, UnsupportedError
 from sparkplug_client._answers import CompletionReader
-from sparkplug_client._formats import Control
+from sparkplug_client._formats import Control, Prompt
 from test_openapi import WEATHER
 
 FORMATS = (MISTRAL, MUSE_GLIMMER, QWEN4)
@@ -486,6 +486,32 @@ class AgainstTheMockServer(unittest.TestCase):
                 if request.path == "/tokenize":
                     self.assertFalse(request.json["add_special_tokens"])
                     self.assertFalse([name for name in format.control_tokens if name in request.json["prompt"]])
+
+    @for_each_client
+    def test_long_prompt_parts(self, kind):
+        class Batches(MockModel):
+            def reply_to(self, path, body):
+                if "x_prompt_parts" in body:
+                    parts = body["x_prompt_parts"]
+                    text = "".join(parts).encode()
+                    return reply(200, {
+                        "tokens": [1000 + byte for byte in text], "token_strs": None, "count": len(text),
+                        "max_model_len": 4096, "x_part_lengths": [len(part.encode()) for part in parts],
+                    })
+                return super().reply_to(path, body)
+
+        for count in (257, 258):
+            texts = [str(n) for n in range(count)]
+            prompt = Prompt(MISTRAL, texts + [texts[0]], 0, [])
+            with Batches(MISTRAL) as server:
+                result = call(kind(server.url, batch_prompt_parts=True), "tokenize", prompt)
+                self.assertEqual(result.tokens, [1000 + byte for byte in str(prompt).encode()])
+                self.assertEqual([r.path for r in server.received], ["/detokenize", "/tokenize", "/tokenize"])
+                self.assertEqual(server.received[1].json["x_prompt_parts"], texts[:256])
+                if count == 257:
+                    self.assertEqual(server.received[2].json["prompt"], texts[-1])
+                else:
+                    self.assertEqual(server.received[2].json["x_prompt_parts"], texts[256:])
 
     @for_each_client
     def test_prompt_parts_fallback(self, kind):

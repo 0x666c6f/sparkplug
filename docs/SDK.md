@@ -216,10 +216,10 @@ go into `chat_template_kwargs`. `read` makes of a completion what `chat` would h
 - `tokenize` takes such a prompt too.
 
 For rendered prompts with many turns, `Client(batch_prompt_parts=True)` or `AsyncClient(batch_prompt_parts=True)`
-sends 2 to 256 distinct text parts together to [`/tokenize`](API_AND_CLI.md#612-post-tokenize-post-detokenize).
+sends groups of up to 256 distinct text parts to [`/tokenize`](API_AND_CLI.md#612-post-tokenize-post-detokenize).
 The client still checks the model's control tokens separately. This works for `tokenize`, `complete` and
 `complete_stream`. The default sends each distinct text separately. The client also uses separate requests
-for more than 256 parts, extra tokenization fields, older Sparkplug servers and batches over the body size limit.
+for a single remaining text, extra tokenization fields, older Sparkplug servers and batches over the body size limit.
 All requests share the original deadline.
 
 ## asyncio

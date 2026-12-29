@@ -266,18 +266,25 @@ class Core:
 
     async def _parts(self, texts: List[str], body: Dict[str, Any], until: Optional[float]) -> Dict[str, Tokens]:
         """Keep the deadline and the model check of the individual requests, even on an older server."""
-        if self._batch_prompt_parts and 1 < len(texts) <= 256 and body.keys() <= {"prompt", "model", "return_token_strs"}:
+        replies: Dict[str, Tokens] = {}
+        if self._batch_prompt_parts and body.keys() <= {"prompt", "model", "return_token_strs"}:
             batch = {key: value for key, value in body.items() if key != "prompt"}
-            batch["x_prompt_parts"] = texts
-            try:
-                return await self.ask("POST", "/tokenize", lambda raw: split_parts(raw, texts, bool(body.get("return_token_strs"))), batch, until=until)
-            except RequestTooLargeError:
-                pass  # Each text may still fit by itself.
-            except BadRequestError as e:
-                # Earlier servers reject the new field in strict mode or ignore it and ask for a prompt.
-                if (e.code, e.param) not in (("unsupported_parameter", "x_prompt_parts"), ("invalid_value", "prompt")):
-                    raise
-        return {text: await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}, until=until) for text in texts}
+            for start in range(0, len(texts) - 1, 256):
+                group = texts[start:start + 256]
+                batch["x_prompt_parts"] = group
+                try:
+                    parts = await self.ask("POST", "/tokenize", lambda raw: split_parts(raw, group, bool(body.get("return_token_strs"))), batch, until=until)
+                except RequestTooLargeError:
+                    break  # Each remaining text may still fit by itself.
+                except BadRequestError as e:
+                    # Earlier servers reject the new field in strict mode or ignore it and ask for a prompt.
+                    if (e.code, e.param) not in (("unsupported_parameter", "x_prompt_parts"), ("invalid_value", "prompt")):
+                        raise
+                    break
+                replies.update(parts)
+        for text in texts[len(replies):]:
+            replies[text] = await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}, until=until)
+        return replies
 
     # -- Streams --------------------------------------------------------------------------------------
 
