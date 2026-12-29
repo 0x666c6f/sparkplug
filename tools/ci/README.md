@@ -249,3 +249,21 @@ those has none of them.
 What CI does not cover: the kernels as they are linked into the program (`cargo build --release -p
 sparkplug-cli --features cuda` does that) and the device tests (`cargo test --release -p sparkplug-cuda
 --features cuda`, on a free GPU).
+
+## Check a local CUDA inventory before publication
+
+Run the checker from a reviewed checkout against the **full commit ID** prepared for a new branch or a follow-up.
+Use only trusted, same-repository candidates. This CPU check needs Python, Git and local objects. It never pushes.
+
+```bash
+python3 -IB tools/ci/inventory_preflight.py "$repo" "$commit"
+```
+
+Continue only on exit zero and a JSON `PASS` for that exact ID. Use the same ID for publication. Check again if
+the base, patch or commit changes. A full Git tree ID from `git write-tree` works for rehearsal before committing.
+The caller's working files and index are left alone. All hosted checks still apply.
+
+The checker builds a private index and checkout, verifies the files before and after the inventory tests, and
+requires every named test to pass. For a stale inventory, review changed paths and update the inventory and
+its digest together. The checker pins the reviewed test source except for that digest. When the test code
+itself changes, review it first, then update the normalized source hash and expected test count in the checker.
