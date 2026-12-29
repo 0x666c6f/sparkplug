@@ -269,13 +269,17 @@ class Core:
         replies: Dict[str, Tokens] = {}
         if self._batch_prompt_parts and body.keys() <= {"prompt", "model", "return_token_strs"}:
             batch = {key: value for key, value in body.items() if key != "prompt"}
-            for start in range(0, len(texts) - 1, 256):
-                group = texts[start:start + 256]
+            limit = 256
+            while len(texts) - len(replies) > 1 and limit > 1:
+                start = len(replies)
+                group = texts[start:start + limit]
                 batch["x_prompt_parts"] = group
                 try:
                     parts = await self.ask("POST", "/tokenize", lambda raw: split_parts(raw, group, bool(body.get("return_token_strs"))), batch, until=until)
                 except RequestTooLargeError:
-                    break  # Each remaining text may still fit by itself.
+                    # Keep the successful groups. Only shrink the remaining tokenization requests.
+                    limit = len(group) // 2
+                    continue
                 except BadRequestError as e:
                     # Earlier servers reject the new field in strict mode or ignore it and ask for a prompt.
                     if (e.code, e.param) not in (("unsupported_parameter", "x_prompt_parts"), ("invalid_value", "prompt")):

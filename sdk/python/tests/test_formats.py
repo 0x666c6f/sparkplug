@@ -490,9 +490,13 @@ class AgainstTheMockServer(unittest.TestCase):
     @for_each_client
     def test_long_prompt_parts(self, kind):
         class Batches(MockModel):
+            limit = 256
+
             def reply_to(self, path, body):
                 if "x_prompt_parts" in body:
                     parts = body["x_prompt_parts"]
+                    if len(parts) > self.limit:
+                        return reply(413, {"error": {"message": "large batch", "type": "invalid_request_error", "code": "request_too_large"}})
                     text = "".join(parts).encode()
                     return reply(200, {
                         "tokens": [1000 + byte for byte in text], "token_strs": None, "count": len(text),
@@ -512,6 +516,16 @@ class AgainstTheMockServer(unittest.TestCase):
                     self.assertEqual(server.received[2].json["prompt"], texts[-1])
                 else:
                     self.assertEqual(server.received[2].json["x_prompt_parts"], texts[256:])
+
+        # After a size refusal, use smaller groups without tokenizing a successful group again.
+        texts = [str(n) for n in range(9)]
+        with Batches(MISTRAL) as server:
+            server.limit = 3
+            prompt = Prompt(MISTRAL, texts + [texts[0]], 0, [])
+            result = call(kind(server.url, batch_prompt_parts=True), "tokenize", prompt)
+            self.assertEqual(result.tokens, [1000 + byte for byte in str(prompt).encode()])
+            self.assertEqual([len(r.json.get("x_prompt_parts", [])) for r in server.received[1:]], [9, 4, 2, 2, 2, 2, 0])
+            self.assertEqual(server.received[-1].json["prompt"], texts[-1])
 
     @for_each_client
     def test_prompt_parts_fallback(self, kind):

@@ -219,8 +219,9 @@ For rendered prompts with many turns, `Client(batch_prompt_parts=True)` or `Asyn
 sends groups of up to 256 distinct text parts to [`/tokenize`](API_AND_CLI.md#612-post-tokenize-post-detokenize).
 The client still checks the model's control tokens separately. This works for `tokenize`, `complete` and
 `complete_stream`. The default sends each distinct text separately. The client also uses separate requests
-for a single remaining text, extra tokenization fields, older Sparkplug servers and batches over the body size limit.
-All requests share the original deadline.
+for a single remaining text, extra tokenization fields and older Sparkplug servers. If a batch exceeds the
+server's request size limit, the client halves the group size for the remaining texts, down to individual
+requests if needed. All requests share the original deadline.
 
 ## asyncio
 
