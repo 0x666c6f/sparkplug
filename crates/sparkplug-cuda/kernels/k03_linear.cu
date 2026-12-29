@@ -287,7 +287,9 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
       const uint32_t* tw = (const uint32_t*)(p.w + (uint64_t)tile * p.stride) + lane;
       float tl = 0.0f, th = 0.0f;
       for (uint32_t g = g0; g < g1; g++) {
-        if (g == g0 || (g & 3u) == 0u) {
+        const bool line = g == g0 || (g & 3u) == 0u;   /* the warp's lines change: after every lane has read the old one, before one reads the new */
+        if (line) {
+          __syncwarp();
           scr[lane] = nsc;
           const uint32_t nl = (g >> 2) + 1u;
           if (nl * 4u < g1) nsc = K03_LDW(tw + G * 64u + nl * 32u);
@@ -297,6 +299,7 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
           const uint32_t nl = (g >> 4) + 1u;
           if (nl * 16u < g1) nzp = K03_LDW(tw + G * 72u + nl * 32u);
         }
+        if (line) __syncwarp();
         const uint32_t w0 = n0, w1 = n1;
         if (g + 1u < g1) {
           n0 = K03_LDW(tw + (2u * g + 2u) * 32u);
@@ -489,7 +492,9 @@ __global__ void __launch_bounds__(kU4RowsWarps * 32, 1) k_linear_u4_rows(LinP p)
 #pragma unroll
       for (int m = 0; m < R; m++) tl[m] = th[m] = 0.0f;
       for (uint32_t g = g0; g < g1; g++) {
-        if (g == g0 || (g & 3u) == 0u) {
+        const bool line = g == g0 || (g & 3u) == 0u;   /* the warp's lines change: after every lane has read the old one, before one reads the new */
+        if (line) {
+          __syncwarp();
           scr[lane] = nsc;
           const uint32_t nl = (g >> 2) + 1u;
           if (nl * 4u < g1) nsc = K03_LDW(tw + G * 64u + nl * 32u);
@@ -499,6 +504,7 @@ __global__ void __launch_bounds__(kU4RowsWarps * 32, 1) k_linear_u4_rows(LinP p)
           const uint32_t nl = (g >> 4) + 1u;
           if (nl * 16u < g1) nzp = K03_LDW(tw + G * 72u + nl * 32u);
         }
+        if (line) __syncwarp();
         const uint32_t w0 = n0, w1 = n1;
         if (g + 1u < g1) {
           n0 = K03_LDW(tw + (2u * g + 2u) * 32u);
@@ -710,6 +716,7 @@ struct GemmTile<W_INT4> {
   __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, const uint32_t*, uint32_t* scr, uint32_t a0[4], uint32_t a1[4], float& sl, float& sh) {
     const uint32_t r_lo = lane >> 2;
     if ((g & 3u) == 0u) {
+      __syncwarp();
       scr[lane] = nsc;
       const uint32_t nl = (g >> 2) + 1u;
       if (nl * 32u + lane < G * 8u) nsc = __ldg(tw + G * 64u + nl * 32u);
@@ -719,6 +726,7 @@ struct GemmTile<W_INT4> {
       const uint32_t nl = (g >> 4) + 1u;
       if (nl * 32u + lane < G * 2u) nzp = __ldg(tw + G * 72u + nl * 32u);
     }
+    if ((g & 3u) == 0u) __syncwarp();
     const uint32_t w0 = n0, w1 = n1;
     if (g + 1u < G) {
       n0 = __ldg(tw + (2u * g + 2u) * 32u);
@@ -766,10 +774,12 @@ struct GemmTile<W_MXFP8> {
   }
   __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, const uint32_t* lut, uint32_t* scr, uint32_t a0[4], uint32_t a1[4], float& sl, float& sh) {
     if ((g & 7u) == 0u) {
+      __syncwarp();
       scr[lane] = nsc;
       const uint32_t nl = (g >> 3) + 1u;
       if (nl * 32u + lane < G * 4u) nsc = __ldg(ts + nl * 32u);
     }
+    if ((g & 7u) == 0u) __syncwarp();
     const unsigned long long w0 = q0, w1 = q1;
     if (g + 1u < G) {
       q0 = __ldg(tw + (2u * g + 2u) * 32u);

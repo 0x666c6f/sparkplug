@@ -194,7 +194,10 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_u4_batch(BatchP bp) {
       }
       if (!live) continue;
       for (uint32_t g = max(g0, w0); g < min(g1, w1); g++) {
-        if (g == g0 || (g & 3u) == 0u) scr[lane] = nsc;
+        if (g == g0 || (g & 3u) == 0u) {
+          __syncwarp();
+          scr[lane] = nsc;
+        }
         if (g == g0 || (g & 15u) == 0u) scr[32u + lane] = nzp;
         __syncwarp();
         const uint32_t c0 = n0, c1 = n1;
