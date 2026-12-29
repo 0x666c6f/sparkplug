@@ -584,11 +584,12 @@ class AgainstAnExport(unittest.TestCase):
         self.assertEqual(plan.prefill_passes(two[:609] + two[610:])[0], [(1024, True, 609)])  # the second lacks a kernel
 
     def test_prefill_selector_boundaries(self):
-        # A full group followed by a single row. Only the latter crosses 4,608 at start 4,352.
+        # A full group followed by a single row. Only the latter crosses 4,608 at start 4,352;
+        # at 4,353 the full 256-row group enters the certified TC path while the 1-row tail stays on prefill.
         for start, names in (
             (4351, ["k_dsa_select", "k_dsa_select"]),
             (4352, ["k_dsa_select", "k_dsa_select_prefill"]),
-            (4353, ["k_dsa_select_prefill", "k_dsa_select_prefill"]),
+            (4353, ["k_dsa_select_tc", "k_dsa_select_prefill"]),
         ):
             for mtp in True, False:
                 kernels = fake_export.eager(Prefill(257, mtp, start))
