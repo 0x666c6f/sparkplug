@@ -295,6 +295,7 @@ NEEDS = {
     (COUNT, "tool_choice"): {"tools": [{"name": "x", "input_schema": {}}]},
     (MESSAGES, "thinking"): {"max_tokens": 2048},
     ("/tokenize", "prompt"): {"messages": None},
+    ("/tokenize", "x_prompt_parts"): {"messages": None},
 }
 # The server takes anything here and does nothing with it; the file says what makes sense.
 NOT_LOOKED_AT = {
@@ -380,9 +381,8 @@ class Requests(unittest.TestCase):
 
     @staticmethod
     def of_tokenize() -> "List[Tuple[str, str]]":
-        """The fields of the two kinds of request there are, of a text and of a conversation."""
-        of_both = [f"#/components/schemas/{kind}" for kind in ("TokenizeTextRequest", "TokenizeChatRequest")]
-        return [entry for kind in of_both for entry in fields(kind).items()]
+        """The fields of each alternative, including the limits on a list of parts."""
+        return [entry for kind in SCHEMAS.at("#/components/schemas/TokenizeRequest")["oneOf"] for entry in fields(kind["$ref"]).items()]
 
     def test_chats(self):
         self.compare(CHAT)
@@ -672,6 +672,14 @@ class Replies(unittest.TestCase):
     def tokens_and_models(self) -> None:
         tiny = self.serve(tiny_fixture(), "--served-model-name", MODEL, "org/tiny", "--profile", "moe")
         tiny.ask("/tokenize", {"prompt": "x"})
+        parts = ["x", "", "Hé", "x"]
+        batch = tiny.ask("/tokenize", {"x_prompt_parts": parts, "return_token_strs": True}).json
+        singles = [tiny.ask("/tokenize", {"prompt": part, "add_special_tokens": False, "return_token_strs": True}).json for part in parts]
+        self.assertEqual(batch["x_part_lengths"], [item["count"] for item in singles])
+        for key in ("tokens", "token_strs"):
+            self.assertEqual(batch[key], [token for item in singles for token in item[key]])
+        for extra in ({"prompt": "x"}, {"messages": [USER]}, {"add_special_tokens": True}):
+            tiny.ask("/tokenize", {"x_prompt_parts": parts, **extra}, 400)
         tokens = tiny.ask("/tokenize", {**QUESTION, "return_token_strs": True}).json
         self.assertEqual(tiny.ask("/detokenize", {"tokens": tokens["tokens"]}).json["prompt"], "".join(tokens["token_strs"]))
         names = [model["id"] for model in tiny.send("GET", "/v1/models").json["data"]]

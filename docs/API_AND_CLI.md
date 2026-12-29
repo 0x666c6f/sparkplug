@@ -1534,6 +1534,14 @@ chat endpoint, and what that refuses in it is refused here. A prompt may be long
 `/detokenize` takes `{"tokens": […]}` and returns `{"prompt": "…"}`, control tokens by name. Neither
 waits for the engine.
 
+For several independent texts, send `{"x_prompt_parts": ["ab", "c"]}` to `/tokenize`. The server tokenizes each
+string separately with `add_special_tokens: false`, then returns the token IDs in order. A token never spans two
+parts. The extra field `x_part_lengths` gives the number of tokens in each part, including zero for an empty
+string. Its entries sum to `count`. With `return_token_strs: true`, the same boundaries apply to `token_strs`.
+
+Send 1 to 256 strings. The usual request size limit applies. Combining parts with `prompt`, `messages` or
+`add_special_tokens: true` returns 400. Each text follows the model's usual rules for control token names.
+
 ---
 
 ### 6.13 `POST /selfcheck`

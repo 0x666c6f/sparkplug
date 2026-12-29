@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Type, TypeVar, 
 from urllib.parse import quote, urlsplit
 
 from ._answers import Tokens
-from ._errors import BadRequestError, DeadlineExceeded, NotFoundError, SparkplugError, TimedOut, TransportError, error_of_reply
+from ._errors import BadRequestError, DeadlineExceeded, NotFoundError, RequestTooLargeError, SparkplugError, TimedOut, TransportError, error_of_reply
 from ._formats import Control, Prompt
 from ._http import Reply, request_bytes, seconds_of
 from ._net import Address, AsyncConnection, BlockingConnection, Pool
@@ -67,7 +67,11 @@ class Core:
         tls: Optional[ssl.SSLContext],
         keep_alive: int = 0,
         deadline: Optional[float] = None,
+        batch_prompt_parts: bool = False,
     ) -> None:
+        if not isinstance(batch_prompt_parts, bool):
+            raise ValueError("batch_prompt_parts must be a boolean")
+        self._batch_prompt_parts = batch_prompt_parts
         url = urlsplit(base_url)
         if "@" in url.netloc:
             raise ValueError("base_url has a user in it, and sparkplug has none; the key goes into api_key")
@@ -251,7 +255,7 @@ class Core:
             raise ValueError(f"this is a prompt for {prompt.format.name}, and the server has a model with other control tokens")
         # A prompt without any text is asked for as well: the reply says how long one can be.
         texts = list(dict.fromkeys(part for part in parts if not isinstance(part, Control))) or [""]
-        replies = {text: await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}, until=until) for text in texts}
+        replies = await self._parts(texts, body, until)
         tokens: List[int] = []
         strings: List[str] = []
         for part in parts:
@@ -259,6 +263,21 @@ class Core:
             tokens += [ids[part]] if control else replies[part].tokens
             strings += [str(part)] if control else replies[part].token_strs or []
         return Tokens(len(tokens), tokens, strings if body.get("return_token_strs") else None, replies[texts[0]].max_model_len)
+
+    async def _parts(self, texts: List[str], body: Dict[str, Any], until: Optional[float]) -> Dict[str, Tokens]:
+        """Keep the deadline and the model check of the individual requests, even on an older server."""
+        if self._batch_prompt_parts and 1 < len(texts) <= 256 and body.keys() <= {"prompt", "model", "return_token_strs"}:
+            batch = {key: value for key, value in body.items() if key != "prompt"}
+            batch["x_prompt_parts"] = texts
+            try:
+                return await self.ask("POST", "/tokenize", lambda raw: split_parts(raw, texts, bool(body.get("return_token_strs"))), batch, until=until)
+            except RequestTooLargeError:
+                pass  # Each text may still fit by itself.
+            except BadRequestError as e:
+                # Earlier servers reject the new field in strict mode or ignore it and ask for a prompt.
+                if (e.code, e.param) not in (("unsupported_parameter", "x_prompt_parts"), ("invalid_value", "prompt")):
+                    raise
+        return {text: await self.ask("POST", "/tokenize", Tokens.of, {**body, "prompt": text, "add_special_tokens": False}, until=until) for text in texts}
 
     # -- Streams --------------------------------------------------------------------------------------
 
@@ -287,6 +306,23 @@ async def next_item(reply: Reply, reader: Any) -> Any:
     except SparkplugError as e:
         e.answer = reader.answer
         raise
+
+
+def split_parts(raw: Any, texts: List[str], with_strings: bool) -> Dict[str, Tokens]:
+    """Only reconstruct a prompt if every token belongs to exactly one of the requested parts."""
+    lengths, ids, strings = raw["x_part_lengths"], raw["tokens"], raw["token_strs"]
+    if not isinstance(lengths, list) or len(lengths) != len(texts) or any(type(n) is not int or n < 0 for n in lengths):
+        raise ValueError("invalid prompt part lengths")
+    if not isinstance(ids, list) or sum(lengths) != len(ids) or raw["count"] != len(ids):
+        raise ValueError("invalid prompt part tokens")
+    if with_strings and (not isinstance(strings, list) or len(strings) != len(ids)):
+        raise ValueError("invalid prompt part strings")
+    result, start = {}, 0
+    for text, n in zip(texts, lengths):
+        end = start + n
+        result[text] = Tokens(n, ids[start:end], strings[start:end] if with_strings else None, raw["max_model_len"])
+        start = end
+    return result
 
 
 def understood(said: Any, read: "Callable[[Any], T]") -> T:

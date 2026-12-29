@@ -5534,6 +5534,9 @@
           },
           "messages": {
             "type": "null"
+          },
+          "x_prompt_parts": {
+            "type": "null"
           }
         }
       },
@@ -5583,11 +5586,62 @@
                   null
                 ],
                 "description": "`false` is refused: the prompt ends where the answer begins."
+              },
+              "x_prompt_parts": {
+                "type": "null"
               }
             }
           }
         ],
         "description": "The body of a chat request as it is, with or without the fields that do not change its prompt."
+      },
+      "TokenizePartsRequest": {
+        "type": "object",
+        "required": [
+          "x_prompt_parts"
+        ],
+        "properties": {
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of the names in `GET /v1/models`, if it is there."
+          },
+          "x_prompt_parts": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "items": {
+              "type": "string"
+            },
+            "description": "Tokenize each text separately without adding special tokens, then concatenate the token lists in order.",
+            "x-sparkplug-extension": true
+          },
+          "return_token_strs": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the reply has the text of each token. Default: false."
+          },
+          "prompt": {
+            "type": "null"
+          },
+          "messages": {
+            "type": "null"
+          },
+          "add_special_tokens": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "enum": [
+              false,
+              null
+            ]
+          }
+        }
       },
       "TokenizeRequest": {
         "oneOf": [
@@ -5596,6 +5650,9 @@
           },
           {
             "$ref": "#/components/schemas/TokenizeChatRequest"
+          },
+          {
+            "$ref": "#/components/schemas/TokenizePartsRequest"
           }
         ]
       },
@@ -5637,6 +5694,17 @@
               }
             ],
             "description": "The text of each token, if `return_token_strs` asked for it."
+          },
+          "x_part_lengths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Only for x_prompt_parts. Token counts in input order, including zeros for empty parts.",
+            "x-sparkplug-extension": true
           }
         }
       },

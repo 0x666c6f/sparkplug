@@ -311,6 +311,8 @@ All notable changes to this project are documented in this file. The format is b
 - [DSA verification](tools/ci/README.md#selecting-a-backend-for-dsa-verification) reports tests that still need
   a GPU when the device is busy. The K11 scan test now also runs on the CPU in the kernel checks.
 - [gpuq](tools/gpuq/README.md) queues local GPU commands by priority and runs benchmarks alone under the shared GPU lock.
+- `/tokenize` can tokenize independent texts together with `x_prompt_parts`. The Python clients use this for
+  rendered prompts when constructed with `batch_prompt_parts=True`, saving a round trip for each additional text.
 
 ### Changed
 
