@@ -74,6 +74,19 @@ print(answer.text)
 read why, and the failure is logged as a warning. To look at a call before it is run, go through
 `answer.tool_calls`: each has a `name`, `kwargs()`, and `result(value)`, which makes the message.
 
+If repeating the first call would have side effects, use `Client(require_complete_batch=True)` or
+`AsyncClient(require_complete_batch=True)`. On Chat requests this sends the
+`x-sparkplug-require-complete-batch: true` header. Read the stream to the end before running tools.
+With calls present, `run_tools` and `arun_tools` raise `ValueError` before the first callback unless the chosen
+Chat answer ended with `tool_calls`, or the Response and every function call have status `completed`.
+For `prompt.read(completion)`, the selected completion must have finished with `stop`. A length limit or
+missing finish reason still blocks dispatch even if the first call has valid JSON. Pass the completion object
+to `read` to keep this check. Plain strings carry no client policy or server finish reason.
+You can still inspect the calls and usage. Other choices are independent.
+
+This option checks the server's completion signal. It cannot detect a cut hidden by a server that ignores
+the header, validate all arguments in advance or roll back a tool that already ran. The default stays off.
+
 [`agent.py`](../sdk/python/examples/agent.py) answers questions about the files in a folder that way:
 
 ```
@@ -207,6 +220,12 @@ go into `chat_template_kwargs`. `read` makes of a completion what `chat` would h
   control token from a user who writes `[/INST]`. If the server has another model, there is a `ValueError`.
 - **`read` needs `logprobs=0`.** The text of a completion has no control tokens, and so does not say what is reasoning and
   what is a call. The server draws the tokens of such a request more slowly: where `chat` will do, use `chat`.
+- With `echo=True`, the raw completion includes the prompt. `prompt.read` checks the echoed tokens against the
+  prompt and reads only what follows. A listing cut short while scoring the prompt has no generated answer.
+  A mismatched echo raises `ValueError`. Pass the completion or one of its choices to keep the token scores.
+- A stop string can end the text partway through a token. The scores still list the whole token.
+  `prompt.read` keeps only the returned text and raises `ValueError` if it finds tool calls in a reply
+  cut this way. Omit stop strings when asking for calls.
 - `tokenize` takes such a prompt too.
 
 ## asyncio

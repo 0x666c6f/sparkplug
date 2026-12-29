@@ -66,6 +66,25 @@ static void run_warp(uint32_t w) {
       Fiber* g = f[(first + i * step) & 31u];
       if (g->state == RUN) resume(g);
     }
+    // K11 ballots before a masked match. Other lanes may already be at the next ballot or barrier.
+    // Resume only the matching lanes, leaving the full-warp checks below unchanged.
+    uint32_t matching = 0;
+    for (uint32_t i = 0; i < 32; i++)
+      if (f[i]->state == MATCH) matching |= 1u << i;
+    if (matching) {
+      for (uint32_t i = 0; i < 32; i++) {
+        if (f[i]->state != MATCH) continue;
+        B.cur = f[i];
+        if (f[i]->lane.in[0] != matching) stop("the match mask disagrees with the participating lanes");
+        uint32_t peers = 0;
+        for (uint32_t j = 0; j < 32; j++)
+          if ((matching & (1u << j)) && f[j]->lane.in[1] == f[i]->lane.in[1]) peers |= 1u << j;
+        f[i]->lane.out[0] = peers;
+        f[i]->state = RUN;
+      }
+      B.cur = nullptr;
+      continue;
+    }
     uint32_t at = 0;
     for (uint32_t i = 0; i < 32; i++) at += f[i]->state == WARP;
     if (at == 0) return;

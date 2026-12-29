@@ -92,6 +92,17 @@ class Answers(unittest.TestCase):
         self.assertEqual((answer.text, answer.tool_calls), ("It is 18 °C and clear in Paris.", []))
         self.assertGreater(answer.usage.cached_tokens, 100)
 
+    def test_complete_arguments_can_still_belong_to_an_incomplete_response(self):
+        # The last token of WEATHER closes the JSON. One more token would end the turn.
+        options = dict(tools=[get_weather], temperature=0, max_output_tokens=len(WEATHER["user"]))
+        client = Client(self.weather.url, require_complete_batch=True)
+        cut = client.respond("Weather?", **options)
+        self.assertEqual((cut.status, cut.tool_calls[0].kwargs()), ("incomplete", {"city": "Paris"}))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            cut.run_tools([get_weather])
+        ordinary = Client(self.weather.url).respond("Weather?", **options)
+        self.assertEqual(ordinary.run_tools([get_weather])[0]["output"], "18 °C in Paris")
+
     @for_each_client
     def test_a_stream_adds_up_to_the_whole_answer(self, kind):
         for server, method, prompt, options in [

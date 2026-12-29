@@ -198,7 +198,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_batch.cu`, `k08_prefill.cu`, `k08_columns.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; W1 of a step of 2 to 32 rows `k_expert_batch_mxfp4`; from 33 rows `k_expert_mxfp4_gemm`; W2 by column: `k_w2_columns`, from 601 rows `k_w2_columns_gemm` (reordered by `spk_rt_w2_columns`: `k_columns_scales`, `k_columns_codes`); packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
-| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; in a step `k_dsa_scan_step` and `k_dsa_select_step`; from 32 rows of one entry `k_dsa_scan_rows`; with `--mtp-reuse-selection` `k_dsa_extend` |
+| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; in a step `k_dsa_scan_step` and `k_dsa_select_step`; from 32 rows of one entry `k_dsa_scan_rows`; for long prefill groups `k_dsa_select_prefill`; with `--mtp-reuse-selection` `k_dsa_extend` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
 | K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
 | K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, `k_pick_draw`, and the rescore kernels |
@@ -447,13 +447,13 @@ around its MMAs, so it now does less of that for each row:
   registers a thread. The weights, their decoded operands and the way of the activations through shared memory
   (79,872 B with the scales) serve half as many rows again. No thread spills.
 - INT4 codes become BF16 operands by one addition to a pair of them, without a table: `0x4300 | c` is 128 + c in BF16,
-  and the sums with −(128 + zero point) are exact. The MXFP8 codes keep their table.
+  and the sums with −(128 + zero point) are exact. For MXFP8, the kernel converts each pair of E4M3 codes to FP16 and then to BF16 through FP32. Each conversion of a finite code is exact.
 - The outputs go from the registers through two shuffles into `Y`, a 32-byte sector of a row at a time (`gemm_put`), and
   not through shared memory. The rotation needs 64 outputs of a row at once and goes the old way, and so do a `Y` that is
   not aligned to 8 bytes and a clamp that is no power of two.
 - The clamped ReLU² takes the steps of `tanhf` on a value that keeps its scale (`clamp_tanh` in `common.cuh`), with less
   than half of the instructions and the same result for each of the 2³² inputs.
-- A slab's activations fit 6 MiB, a quarter of L2.
+- The grid groups activation tiles into slabs sized for 10 MiB of L2.
 
 Every output has the bits it had. With 9 to 145 rows the mixers' in-projection takes about 0.05 ms longer a launch, since
 its 72 blocks are two rounds on 48 SMs where 48 were one. The times of the three prefill kernels are in §5.
@@ -828,8 +828,9 @@ shape of K07's kernel instead, one block of 24 warps an SM:
 
 - A block takes its next item from the stage's queue, as the kernel for a step does: experts have very different numbers of
   routes, so blocks with a fixed share would end at different times.
-- An item of W1 is up to 96 routes of an expert by 384 of its rows, in windows of 192 columns; one of W2 is up to 48
-  routes by 384 rows, in windows of 256. A route's inputs are read once an item, and the codes once for all its routes.
+- An item of W1 is up to 96 routes of an expert by 384 of its rows. Two buffers of 96 columns let the kernel
+  load the next window as it computes the current one. Row-major W2 processes up to 48 routes by 384 rows
+  in windows of 256 columns. The by-column W2 kernel uses two buffers of 128 columns each. A route's inputs are read once an item, and the codes once for all its routes.
 - The order of every sum is `k_expert`'s: two chained MMAs from zero for each 32 columns, then the scale in FP32. W2's
   four ranges of 1,024 columns are summed apart and added at the end, so `h`, `y` and `out` have the same bits
   (`tests/experts.rs`).
@@ -1122,11 +1123,11 @@ threshold followed by a position-ordered compaction; ties at the threshold go to
 the reference backend and on the device (`dot_lanes64`): 64 strided partial sums, pairs `2l, 2l + 1`
 added, then a pairwise reduction of the 32 values at strides 16, 8, 4, 2, 1. One warp per output
 reproduces it with one full-line load per 64 elements, which is what keeps index keys bit-exact at 41 µs
-per mixer instead of 247 µs; it needs `d_model` to be a multiple of 64. (2) Selection is an exact
-four-pass radix select over the FP32 scores kept in a scratch buffer (`SpkDsaIndexArgs.scores`), not a
-two-pass histogram; ties still go to the higher position. (3) The append is two launches (`k_dsa_dots`, or
+per mixer instead of 247 µs; it needs `d_model` to be a multiple of 64. (2) Selection uses the FP32 scores kept in a scratch buffer
+(`SpkDsaIndexArgs.scores`). All radix selectors give ties to the higher position and return the chosen
+positions in ascending order. (3) The append is two launches (`k_dsa_dots`, or
 `k_dsa_dots_rows` with four rows a block in passes of four rows or more, then `k_dsa_append`) and the top-k
-two (`k_dsa_scan`, `k_dsa_select`), per group of 256 rows in prefill, where
+two (a scan and a selector), per group of 256 rows in prefill, where
 the scan is skipped while no row of a group sees more than `topk` positions. (4) A scan block takes 256
 positions at a time; their key records are contiguous (33,792 B) and are copied into shared memory as
 264 whole lines before each thread scores its position from there, in the same order as before:
@@ -1241,8 +1242,14 @@ Every text was the same with both. In tok/s that is 103.3 instead of 96.3 for on
 63.9 for each of four, and 81.8 instead of 59.2 for one at 522,013.
 
 At 3,000 positions K11 takes about 3 µs a launch longer for one stream than before `[MEASURED]`; up to `topk` positions there is
-nothing to choose. Prefill keeps `k_dsa_scan_rows` and `k_dsa_select`: for 256 rows the new select takes 83 µs instead of 64 at 6,000
-positions and 231 instead of 294 at 32,000 `[MEASURED]`, so the prefill of a long prompt could gain from it. That is not built.
+nothing to choose.
+
+**Long prefill groups.** The launcher chooses a selector for each group using the number of visible
+positions at the end of that group, including a partial final group. Through 4,608 positions it uses
+`k_dsa_select`. Above that it uses `k_dsa_select_prefill` when its scratch space fits in 48 KiB.
+The new selector groups equal histogram updates within a warp. It normally reads the scores twice,
+refining the threshold bucket when more than 2,048 candidates remain. Larger scratch requirements
+fall back to `k_dsa_select`. Decode and commit keep their existing selector paths.
 
 **As built (a drafter's pass without an index).** With `--mtp-reuse-selection` the drafter's passes `j ≥ 1` run `k_dsa_extend`
 (`SPK_DSA_EXTEND = 8`) in place of the append, the scan and the select. It stores the row's KV row and no key, and
@@ -1308,11 +1315,13 @@ negative entries and entries past the capacity count for nothing, in any order. 
 256 and a multiple of 4, at most 16 heads. Measured per mixer: 28 µs in decode at 300 positions and
 about 45 µs with all 2,048 selections in use; 53 ms for a 5,961-row prefill (the first kernel: 410 ms).
 
-**KV rows by the sector.** A `head_dim` that is a multiple of 32, as the model's is, takes `k_smqa_tc`: the walk
-of `k_smqa` with both products on the tensor core (BF16 operands), in 26,440 B of shared memory. It copies the
-KV rows in 16-byte pieces, and only the 17 sectors of 32 bytes that a row touches, 544 bytes and not the 640
-of its five lines: the rest of them belongs to other positions. L2 evicts these lines first
-(`spk_ld_gather16`; `-DSPK_L2HINT_K12=0` copies whole lines as before). This has not been timed.
+**KV row copies.** For a head dimension divisible by 32, `k_smqa_tc` computes both products on
+the tensor cores with BF16 operands. With L2 hints enabled and both the base and row size aligned to
+16 bytes, it copies the next chunk asynchronously while computing the current one. The two buffers
+each hold 32 rows. A 528-byte row needs 33 copies of 16 bytes, including the scale tail.
+The cache hint favors keeping rows when the launch has more than eight query rows in total,
+including batched decode. Smaller launches favor eviction. Unaligned inputs use synchronous loads.
+Disabling K12 hints also switches the gather to whole-line loads.
 
 **Through a page table.** A selected position's KV row is where the slot record says: `smqa_row` turns the
 chunk's positions into records as it reads them (K11 above, "As built (page tables …)"). `k_smqa` and

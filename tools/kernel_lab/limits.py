@@ -206,7 +206,7 @@ def k02(g, rows):
 LINEAR_SMEM = 98304
 U4_WARPS, U4_BLOCKS, U4_ROWS_BLOCKS, U4_MAX_ROWS = 24, 96, 48, 4
 FMT = {"int4": 0, "mxfp8": 1, "bf16": 2}
-GEMM_ROWS, GEMM_WARPS, GEMM_SLAB_BYTES = 144, 16, 6 << 20
+GEMM_ROWS, GEMM_WARPS, GEMM_SLAB_BYTES, FP8_SLAB_BYTES = 144, 16, 10 << 20, 6 << 20
 GEMM_SMEM = 4 * (512 + GEMM_WARPS * 64) + GEMM_ROWS * 256 * 2
 LINEAR_PARTS_BYTES = 4 * STEP_ROWS * 16 * 2304
 
@@ -387,7 +387,7 @@ def linear_fp8(g, m, rows, epilogue=EPI_NONE):
     if not linear_fp8_takes(m, epilogue):
         return linear(m, rows, steps=False)
     blocks = ceil_div(rows, GEMM_ROWS)
-    slab = min(blocks, max(GEMM_SLAB_BYTES // (m.k + FP8_ROW_TAIL) // GEMM_ROWS, 1))
+    slab = min(blocks, max(FP8_SLAB_BYTES // (m.k + FP8_ROW_TAIL) // GEMM_ROWS, 1))
     smem = fp8_smem(m.fmt)
     return [
         launch("k_fp8_quant", min(rows, g.sm_count * FP8_QUANT_BLOCKS), FP8_QUANT_THREADS),
@@ -490,7 +490,7 @@ def k08_gemm_words(stage):
     routes, columns = (96, 192) if stage == 1 else (48, 256)
     rows, groups = 24 * 16, columns // 32
     window = rows * groups * 4 + rows * (24 if stage == 1 else groups) // 4 + routes * columns // 2
-    return max(window, 48 * (rows + 4)) + routes, routes
+    return max(window, 48 * (rows + 4)) + (2 * routes if stage == 1 else routes), routes
 
 
 RING_PLACES, RING_ROUTES, RING_STAGE = 24, 96, 19200  # k07_ring.cu: places of routes; the words a block stages
@@ -774,6 +774,7 @@ SCAN_ROWS_SMEM = 4 * (16 * 257 * 4 + SCAN_ROWS * 4 * 65 + 256)  # keys, queries 
 
 
 SEL_TOP, SEL_WARPS = 13, 16  # k_dsa_select_step: the bits its first read counts by, and its threads by 32
+SEL_PF_TOP, SEL_PF_MIN_VIS = 12, 4608  # k_dsa_select_prefill: 2-read prefill select above 4,608 visible tokens
 
 
 def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True, step=True):
@@ -805,8 +806,11 @@ def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True, step=Tru
             else:
                 out.append(launch(f"k_dsa_scan<{share}>", g.sm_count * 2, 256, keys + share * q))
         smem = 4 * ((1 << SEL_TOP) + g.idx_topk + 2 * SEL_WARPS + 4 + 256)
+        pf_smem = 4 * ((1 << SEL_PF_TOP) + g.idx_topk + 2 * SEL_WARPS + 4 + 256)
         if step and start is None and smem <= BLOCK_SHARED_DEFAULT:
             out.append(launch("k_dsa_select_step", group, 32 * SEL_WARPS, smem))
+        elif start is not None and start + first + group > SEL_PF_MIN_VIS and pf_smem <= BLOCK_SHARED_DEFAULT:
+            out.append(launch("k_dsa_select_prefill", group, 32 * SEL_WARPS, pf_smem))
         else:
             out.append(launch("k_dsa_select", group, 512))
         first += group
@@ -836,10 +840,11 @@ def k12(g, rows, parts_floats=None, entry_rows=0):
     ng = ceil_div(g.head_dim, 128)
     row = (2 * g.head_dim + 8 * ng) // 4
     if g.head_dim % 32 == 0:
-        kernel, words = "k_smqa_tc", 2 * SMQA_HEADS * SMQA_CHUNK + ng * SMQA_HEADS * 40
+        words = 2 * SMQA_HEADS * SMQA_CHUNK + ng * SMQA_HEADS * 40
+        out = [launch("k_smqa_tc", (rows, blocks), 256, 4 * (2 * SMQA_CHUNK * row + words + 2 * SMQA_CHUNK + 3 * SMQA_HEADS + 4), LINEAR_SMEM)]
     else:
-        kernel, words = "k_smqa", SMQA_HEADS * 256 + SMQA_HEADS * SMQA_CHUNK + ng * SMQA_CHUNK * SMQA_HEADS
-    out = [launch(kernel, (rows, blocks), 256, 4 * (SMQA_CHUNK * row + words + SMQA_CHUNK + 3 * SMQA_HEADS + 2))]
+        words = SMQA_HEADS * 256 + SMQA_HEADS * SMQA_CHUNK + ng * SMQA_CHUNK * SMQA_HEADS
+        out = [launch("k_smqa", (rows, blocks), 256, 4 * (SMQA_CHUNK * row + words + SMQA_CHUNK + 3 * SMQA_HEADS + 2))]
     if blocks > 1:
         out.append(launch("k_smqa_merge", (rows, g.attn_heads), 256, 4 * (2 * blocks + 16)))
     return out

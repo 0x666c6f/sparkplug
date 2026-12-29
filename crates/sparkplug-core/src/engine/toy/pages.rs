@@ -193,6 +193,42 @@ fn an_answer_goes_on_to_the_last_row_it_has_a_page_for() {
     settled(&e);
 }
 
+/// The CLI's full 16-page quantum. Each prompt needs one more page for itself. With 33 pages the
+/// second request waits. With 34 both start, and neither can write row 4352 until one gives up its
+/// pages. The first sample uses row 253, so both can still finish a budget of exactly 4099.
+#[test]
+fn the_initial_4096_positions_do_not_bound_the_answer() {
+    for (pages, budget, waits, short) in [(33, 4100, 1, 0), (34, 4099, 0, 0), (34, 4100, 0, 1)] {
+        let mut backend = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(|c| c.family() == "K14"));
+        let gate = backend.gate.clone();
+        let arch = Arc::new(Counting::new(8192));
+        let cfg = PoolConfig { slots: 2, capacity_tokens: 8192, checkpoint_budget: 0, turn_keep: 0 };
+        let kv = KvPoolConfig::of(pages * KvPoolConfig::PAGE);
+        let pool = Box::new(HostStatePool::shared(arch.state_geometry(), cfg, kv, &mut backend).unwrap());
+        let cfg = EngineConfig { max_context: 8192, max_concurrency: 2, max_prefill_rows: 512, ..config() };
+        let e = Engine::open(cfg, EngineParts { arch, weights: Arc::new(Tables::new()), backend: Box::new(backend), pool }).unwrap();
+        let e = GatedEngine::new(&gate, e);
+        let first = e.submit(bypass(1, 254, budget)).unwrap();
+        gate.wait_paused();
+        let second = e.submit(bypass(2, 254, budget)).unwrap();
+        gate.open();
+        // Drain both event queues as they run. Neither answer fits in one queue.
+        let both = std::thread::scope(|s| [first, second].map(|g| s.spawn(move || g.collect_blocking())).map(|t| t.join().unwrap()));
+        settled(&e);
+        let stats = e.stats();
+        assert_eq!((stats.waited_for_pages, stats.ended_for_pages, stats.completed, stats.failed), (waits, short, 2, 0));
+        let mut lengths = vec![];
+        for (events, id) in both.iter().zip([1, 2]) {
+            assert_eq!(finish_reason(events), Some(FinishReason::Length));
+            let ids = emitted_tokens(events);
+            assert_eq!(ids, counted(&text(id, 254), ids.len()));
+            lengths.push(ids.len() as u32);
+        }
+        lengths.sort_unstable();
+        assert_eq!(lengths, [budget - short as u32, budget]);
+    }
+}
+
 /// Only the first sample after the reader stops goes to the gate. The host can look two drafts ahead,
 /// so a step at position p asks for rows through p + 7 (exclusive).
 fn stalled_with(kv_grow_ready_only: bool, on_ensure: impl Fn(u32, Position) + Send + Sync + 'static) -> (Gate, GatedEngine, Generation, Arc<AtomicU32>) {

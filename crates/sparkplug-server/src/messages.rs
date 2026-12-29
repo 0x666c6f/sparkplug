@@ -25,7 +25,7 @@ use axum::Router;
 use sparkplug_core::engine::GenerateRequest;
 use sparkplug_core::{CacheKey, CachePolicy, CacheRetention, ChatDialect};
 
-use crate::chat::{answer, json_response, max_tool_calls, read, unless_left, Asked, Choice, Item, Reading, Received, Run, Shape, UsageOut};
+use crate::chat::{answer, json_response, max_tool_calls, read, unless_left, Asked, Item, Reading, Received, Run, Shape, UsageOut};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::panics::caught;
@@ -1275,21 +1275,6 @@ fn block_json(item: &Item) -> Json {
     }
 }
 
-/// `stop_reason` and `stop_sequence` of an answer that is over.
-///
-/// An answer that its budget, or the context, cut short says that also if it has calls: the last of them may be half
-/// written, and a client runs the calls of an answer that says `tool_use`. `to_the_end`: the context ends before the budget.
-fn stop_json(choice: &Choice, to_the_end: bool) -> [(&'static str, Json); 2] {
-    let (reason, sequence) = match choice.turn.stop_string() {
-        Some(stop) => ("stop_sequence", Some(stop)),
-        None if choice.cut_short && to_the_end => ("model_context_window_exceeded", None),
-        None if choice.cut_short => ("max_tokens", None),
-        None if choice.turn.tool_calls().next().is_some() => ("tool_use", None),
-        None => ("end_turn", None),
-    };
-    [("stop_reason", reason.into()), ("stop_sequence", sequence.map_or(Json::Null, Json::from))]
-}
-
 /// Writes an event. Its name is there twice: as SSE has it, and in the data.
 fn event<const N: usize>(name: &str, fields: [(&str, Json); N], out: &mut Vec<Bytes>) {
     let mut data = Json::object([("type", name.into())]);
@@ -1302,6 +1287,8 @@ struct Messages {
     /// Whether what the prompt has beyond the cache counts as written to it: the request asked for that
     /// ([`CacheControlHints::any`]), and leaves its prompt in the cache.
     writes: bool,
+    /// The requested `max_tokens`, before limiting it to the room behind the prompt.
+    budget: u32,
     /// Whether `max_tokens` is more than the context has room for behind the prompt.
     to_the_end: bool,
     /// Include the parser's thinking count in the final usage.
@@ -1316,6 +1303,23 @@ struct Messages {
 }
 
 impl Messages {
+    /// A matched stop sequence comes first. A length stop takes precedence over calls, since the last may be incomplete.
+    fn stop_json(&self, run: &Run) -> [(&'static str, Json); 2] {
+        let choice = &run.choices[0];
+        let (reason, sequence) = match choice.turn.stop_string() {
+            Some(stop) => ("stop_sequence", Some(stop)),
+            None if choice.cut_short => {
+                // Even a budget that fits can outlast the pages of a shared pool. Only the pool's size is stable:
+                // another request may have returned pages by the time we read the last event.
+                let context = self.to_the_end || (choice.turn.consumed < self.budget && run.s.engine().stats().kv_pages.total > 0);
+                (if context { "model_context_window_exceeded" } else { "max_tokens" }, None)
+            }
+            None if choice.turn.tool_calls().next().is_some() => ("tool_use", None),
+            None => ("end_turn", None),
+        };
+        [("stop_reason", reason.into()), ("stop_sequence", sequence.map_or(Json::Null, Json::from))]
+    }
+
     /// `usage`. The three counts of the prompt add up to its tokens: what came from the cache, and the rest either
     /// as written to it or as plain input.
     fn usage(&self, usage: &UsageOut, output: u32) -> Json {
@@ -1343,7 +1347,7 @@ impl Messages {
         let mut message = Json::object([("id", run.meta.id.as_str().into()), ("type", "message".into()), ("role", "assistant".into())]);
         message.insert("model", run.meta.model.as_str().into());
         message.insert("content", if whole { choice.turn.items.iter().map(block_json).collect::<Vec<_>>().into() } else { Json::Array(vec![]) });
-        let stop = if whole { stop_json(choice, self.to_the_end) } else { [("stop_reason", Json::Null), ("stop_sequence", Json::Null)] };
+        let stop = if whole { self.stop_json(run) } else { [("stop_reason", Json::Null), ("stop_sequence", Json::Null)] };
         stop.into_iter().for_each(|(name, value)| message.insert(name, value));
         let mut counts = self.usage(&usage, if whole { usage.completion } else { 0 });
         if whole {
@@ -1437,7 +1441,7 @@ impl Shape for Messages {
         let totals = run.usage();
         let mut usage = Json::object([("output_tokens", totals.completion.into())]);
         self.output_details(&mut usage, &totals);
-        event("message_delta", [("delta", Json::object(stop_json(&run.choices[0], self.to_the_end))), ("usage", usage)], out);
+        event("message_delta", [("delta", Json::object(self.stop_json(run))), ("usage", usage)], out);
         event("message_stop", [], out);
     }
 
@@ -1471,7 +1475,8 @@ fn ask(s: &AppState, body: &[u8], sub_agent: bool, count_thinking: bool, per_tur
     let to_the_end = budget > s.engine().info().max_context - tokens.len() as u32;
     let mut generate = GenerateRequest { constraint, pictures, ..s.generate(tokens, Some(budget), None, &common) };
     generate.fork_parent = sub_agent && s.config().fork_sub_agents;
-    let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, to_the_end, count_thinking, begun: 0, open: None, blanks: None };
+    let writes = cache.any() && common.cache == CachePolicy::UseAndStore;
+    let shape = Messages { writes, budget, to_the_end, count_thinking, begun: 0, open: None, blanks: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, held: is_held(&prompt), stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading, whole_listing: false })
