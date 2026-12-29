@@ -7175,6 +7175,7 @@
     "tools/eagle3_hass_train/test_resume.py": "a2bdef69769867b060f26dff639dcb9dd8cc076743d6e6cef24a103e53f8f6b7",
     "tools/eagle3_hass_train/test_train.py": "9a754a1446abc2491d7d1a32a35eb56e3d7a9f29f52c0ae55631af11a3c1edda",
     "tools/eagle3_hass_train/train_hass.py": "57eb2bf9a5094505ccf08b18a337b246e6d4097600751a542184206a9b3b50fe",
+    "tools/gpuq/gpuq.py": "99cd9370b59bfac2b68970367a5cdf850bb6f77161ec0b07aa81d879b97e7430",
     "tools/kernel_lab/anatomy.py": "2cdc7c214520ba8d525f1b76cc9907cd8227eaa622cab0db6492532a3e93e1fa",
     "tools/kernel_lab/budget.json": "e00eac0f2595b6be790bccf5c87eba4a81e79330b01b2ca5ef10a286c8435c16",
     "tools/kernel_lab/certified_select.py": "a45eaa12f86e93f427bbe646d833227978213ba284c57a348bd736cb212834c7",
