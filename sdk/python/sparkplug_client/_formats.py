@@ -126,7 +126,11 @@ class Prompt:
         A call that the model makes without having been given a tool ends the answer, as it ends that of `chat`.
         """
         said = Said()
-        complete = self.format._read([*self.pieces[self._turn:], *self._cut(answer)], self._tools, said)
+        pieces = self._cut(answer)
+        stopped = isinstance(answer, CompletionChoice) and self._trim_stop(answer, pieces)
+        complete = self.format._read([*self.pieces[self._turn:], *pieces], self._tools, said)
+        if stopped and said.calls:
+            raise ValueError("a stop string cut the completion while reading tool calls")
         message: Dict[str, Any] = {"role": "assistant", "content": said.text or (None if said.calls else "")}
         if said.reasoning:
             message["reasoning"] = said.reasoning
@@ -146,14 +150,78 @@ class Prompt:
             return [Control(piece) if i % 2 else piece for i, piece in enumerate(found)]
         if answer.logprobs is None:
             raise ValueError("a completion has its control tokens in `logprobs`: ask for it with `logprobs=0`")
+        tokens = answer.logprobs["tokens"]
+        scores = answer.logprobs.get("token_logprobs")
+        # Only an echoed prompt starts with an unscored token. A model can repeat the prompt on its own.
+        if scores and scores[0] is None:
+            tokens = self._after_echo(tokens)
         pieces, text = [], b""
-        for token in answer.logprobs["tokens"]:
+        for token in tokens:
             if token in marks:
                 pieces += [text.decode("utf-8", "replace"), Control(token)]
                 text = b""
             elif not re.fullmatch(r"<special_\d+>", token):  # So the server calls one without a meaning in an answer.
                 text += _bytes_of(token)
         return [*pieces, text.decode("utf-8", "replace")]
+
+    def _trim_stop(self, answer: CompletionChoice, pieces: List[str]) -> bool:
+        """The scores can run ahead of the visible text while matching a stop string."""
+        listing = answer.logprobs
+        if answer.finish_reason not in (None, "stop") or not listing or not listing.get("text_offset"):
+            return False
+        if listing["tokens"] and listing["tokens"][-1] in self.format.end_tokens:
+            return False
+        visible = answer.text
+        scores = listing.get("token_logprobs")
+        if scores and scores[0] is None:
+            visible = visible.removeprefix(_utf8(str(self)).decode())
+        # The completion spells the text of all channels, without their control tokens.
+        offset = 0
+        for i, piece in enumerate(pieces):
+            if isinstance(piece, Control):
+                continue
+            end = offset + len(piece)
+            if not piece.startswith(visible[offset:end]):
+                raise ValueError("the completion text does not match its listed tokens")
+            if end > len(visible):
+                pieces[i:] = [visible[offset:]]
+                # A pending match may yet be released in the next chunk.
+                return answer.finish_reason == "stop"
+            offset = end
+        return False
+
+    def _after_echo(self, tokens: Sequence[str]) -> Iterable[str]:
+        """Match the prompt as sent, before decoding any of it as an answer."""
+        remaining = iter(tokens)
+        for piece in self.pieces:
+            if isinstance(piece, Control):
+                token = next(remaining, None)
+                if token is None:
+                    return ()
+                if token != piece:
+                    raise ValueError("the echoed control token does not match the prompt")
+                continue
+            # The client tokenizes each text separately. A character can span tokens, but no token spans pieces.
+            expected, offset = _utf8(piece), 0
+            for token in remaining:
+                part = _bytes_of(token)
+                if token in self.format._marks or not expected.startswith(part, offset):
+                    raise ValueError("the echoed text does not match the prompt")
+                offset += len(part)
+                if offset == len(expected):
+                    break
+            else:
+                return ()  # Still scoring the prompt when the stream or the pool ran out.
+        return remaining
+
+
+def _utf8(text: str) -> bytes:
+    """Half of a surrogate pair is no character, and no JSON may have one. A model can write it into the arguments of a call
+    all the same, and what a tool makes of them goes into the next request. The server reads one as U+FFFD, and so it is sent."""
+    try:
+        return text.encode()
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode()
 
 
 def _bytes_of(token: str) -> bytes:

@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from ._answers import Tokens
 from ._errors import BadRequestError, DeadlineExceeded, NotFoundError, RequestTooLargeError, SparkplugError, TimedOut, TransportError, error_of_reply
-from ._formats import Control, Prompt
+from ._formats import Control, Prompt, _utf8
 from ._http import Reply, request_bytes, seconds_of
 from ._net import Address, AsyncConnection, BlockingConnection, Pool
 
@@ -331,12 +331,3 @@ def understood(said: Any, read: "Callable[[Any], T]") -> T:
         return read(said)
     except (ValueError, LookupError, TypeError, AttributeError, RecursionError) as e:
         raise TransportError(f"this is not a sparkplug server: it answers {said[:80]!r}") from e
-
-
-def _utf8(text: str) -> bytes:
-    """Half of a surrogate pair is no character, and no JSON may have one. A model can write it into the arguments of a call
-    all the same, and what a tool makes of them goes into the next request. The server reads one as U+FFFD, and so it is sent."""
-    try:
-        return text.encode()
-    except UnicodeEncodeError:
-        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode()
