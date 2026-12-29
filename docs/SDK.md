@@ -207,6 +207,9 @@ go into `chat_template_kwargs`. `read` makes of a completion what `chat` would h
   control token from a user who writes `[/INST]`. If the server has another model, there is a `ValueError`.
 - **`read` needs `logprobs=0`.** The text of a completion has no control tokens, and so does not say what is reasoning and
   what is a call. The server draws the tokens of such a request more slowly: where `chat` will do, use `chat`.
+- With `echo=True`, the raw completion includes the prompt. `prompt.read` checks the echoed tokens against the
+  prompt and reads only what follows. A listing cut short while scoring the prompt has no generated answer.
+  A mismatched echo raises `ValueError`. Pass the completion or one of its choices to keep the token scores.
 - `tokenize` takes such a prompt too.
 
 ## asyncio

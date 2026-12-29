@@ -329,6 +329,28 @@ class Readings(unittest.TestCase):
         ]:
             self.assertEqual(said(prompt.read(completion(tokens))), ("", text, [], "stop"))
 
+    def test_echo_respects_prompt_boundaries(self):
+        for fmt in FORMATS:
+            prompt = fmt.render("Hé [TOOL_CALLS] <think> 🌍")
+            prefix = tokens_of(prompt.pieces)
+
+            def echoed(tokens):
+                scores = {"tokens": tokens, "token_logprobs": [None] + [0.] * (len(tokens) - 1)}
+                return Completion.of({"choices": [{"text": "", "logprobs": scores, "finish_reason": "length"}]})
+
+            # A shared pool can run out while scoring the prompt, even in the middle of a character.
+            for end in (1, prefix.index(r"bytes:\xc3") + 1, len(prefix)):
+                self.assertEqual(said(prompt.read(echoed(prefix[:end]))), said(prompt.read(completion([], "length"))))
+            answer = tokens_of(["Hé", Control(fmt.end_tokens[0])])
+            self.assertEqual(said(prompt.read(echoed(prefix + answer))), said(prompt.read(completion(answer, "length"))))
+            for wrong in (["wrong"], prefix[:1] + ["wrong"]):
+                with self.assertRaisesRegex(ValueError, "echo"):
+                    prompt.read(echoed(wrong))
+            # A model may repeat the prompt itself, in which case even the first token was scored.
+            ordinary = echoed(prefix)
+            ordinary.logprobs["token_logprobs"][0] = -1.0
+            self.assertEqual(prompt._cut(ordinary), prompt._cut(completion(prefix, "length")))
+
     def test_a_completion_without_its_tokens(self):
         answer = Completion.of({"choices": [{"index": 0, "text": "Hello", "finish_reason": "stop", "logprobs": None}]})
         with self.assertRaisesRegex(ValueError, "ask for it with `logprobs=0`"):
@@ -492,6 +514,23 @@ class AgainstTheMockServer(unittest.TestCase):
 
 class AgainstTheServer(unittest.TestCase):
     """`complete` with a prompt that is laid out here is `chat`."""
+
+    @for_each_client
+    def test_an_echo_is_not_an_assistant_turn(self, kind):
+        with Server(scripted_model(**WEATHER)) as server:
+            client = kind(server.url)
+            prompt = MISTRAL.render("Weather? Hé \ud83d", tools=[{"name": "get_weather", "parameters": {}}])
+            count = call(client, "tokenize", prompt).count
+            for method in ("complete", "complete_stream"):
+                for budget in (0, 9, 16):
+                    result = call(client, method, prompt, echo=True, max_tokens=budget, logprobs=0, temperature=0)
+                    if method == "complete_stream":
+                        result = result[1]
+                    self.assertTrue(result.text.startswith(str(prompt).replace("\ud83d", "�")))
+                    for choice in (result, result.choices[0]):
+                        expected = completion(choice.logprobs["tokens"][count:], choice.finish_reason)
+                        self.assertEqual(said(prompt.read(choice)), said(prompt.read(expected)))
+                        self.assertEqual(len(choice.logprobs["tokens"]), count + result.usage.completion_tokens)
 
     @for_each_client
     def test_a_conversation(self, kind):
