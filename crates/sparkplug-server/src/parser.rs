@@ -130,6 +130,11 @@ pub trait Reader: Send {
     /// Tokens of reasoning: its text and the markup around it.
     fn reasoning_tokens(&self) -> u32;
 
+    /// A later call began but was cut before it could be announced. Its name must stay private.
+    fn cut_in_later_call(&self) -> bool {
+        false
+    }
+
     /// Whether the model has closed its last thought, also after [`Reader::finish`]. A format whose answers cannot
     /// be continued need not say.
     fn thought_closed(&self) -> bool {
@@ -153,6 +158,9 @@ impl Reader for Parser {
     fn reasoning_tokens(&self) -> u32 {
         self.reasoning_tokens
     }
+    fn cut_in_later_call(&self) -> bool {
+        self.cut_in_later_call
+    }
     fn thought_closed(&self) -> bool {
         self.thought_closed
     }
@@ -169,6 +177,7 @@ pub struct Parser {
     calls: usize,
     reasoning_tokens: u32,
     thought_closed: bool,
+    cut_in_later_call: bool,
     ids: IdSource,
 }
 
@@ -186,6 +195,7 @@ impl Parser {
             calls: 0,
             reasoning_tokens: 0,
             thought_closed: false,
+            cut_in_later_call: false,
             ids: IdSource::new(seed),
         };
         let mut first = vec![];
@@ -323,6 +333,10 @@ impl Parser {
         if self.state == State::End {
             return;
         }
+        // The next [TOOL_CALLS] starts a batch even before [ARGS] gives the client a second call.
+        // ToolCallId also discards arguments after a blank name, which is not a call.
+        self.cut_in_later_call =
+            !complete && self.calls > 0 && (self.state == State::ToolName || self.state == State::ToolCallId && !self.name.trim().is_empty());
         if complete && matches!(self.state, State::ToolName | State::ToolCallId) {
             self.close_call(out);
         }
@@ -589,6 +603,27 @@ mod tests {
             no_ids(&parse(&["[TOOL_CALLS]", "f", "[CALL_ID]", "abc", "[TOOL_CALLS]", "g", "[CALL_ID]", "def", "</s>"])),
             vec![call(0, "f"), args(0, "{}"), call(1, "g"), args(1, "{}")]
         );
+    }
+
+    #[test]
+    fn a_cut_before_the_next_announcement_keeps_the_first_call_alone() {
+        let t = tekken_like();
+        for (tail, cut) in [
+            (&[][..], false),
+            (&["[TOOL_CALLS]"], true),
+            (&["[TOOL_CALLS]", "g"], true),
+            (&["[TOOL_CALLS]", "g", "[CALL_ID]", "abc"], true),
+            (&["[TOOL_CALLS]", " ", "[ARGS]", "1"], false),
+            (&["[TOOL_CALLS]", " ", "[CALL_ID]"], false),
+        ] {
+            let (mut p, mut out) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, ANY, 7);
+            for id in ids(&t, &[&["[TOOL_CALLS]", "f", "[ARGS]", "{}"][..], tail].concat()) {
+                assert_eq!(p.push(id, &mut out), Flow::Continue);
+            }
+            p.finish(false, &mut out);
+            assert_eq!(p.cut_in_later_call(), cut, "{tail:?}");
+            assert_eq!(no_ids(&out), vec![call(0, "f"), args(0, "{}")]);
+        }
     }
 
     #[test]

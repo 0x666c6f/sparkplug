@@ -879,6 +879,10 @@ All notable changes to this project are documented in this file. The format is b
   A clock sampler that outlives a killed run no longer keeps the lock.
 - At extremely low positive temperatures, CPU residual sampling now chooses the best token when scaling the top logit overflows.
   This matches the GPU and prevents an incorrect token 0 after a sampled draft.
+- `/v1/messages` now reports `model_context_window_exceeded` when the shared KV pool runs out of pages before the
+  answer spends its token budget. This applies to both the complete response and the final `message_delta`.
+- Chat with `x-sparkplug-require-complete-batch: true` now reports `length` if a limit cuts a second automatic
+  Mistral call before its arguments begin. The incomplete name stays out of the reply.
 
 ## [0.1.0] - 2026-12-22
 

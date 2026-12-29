@@ -458,6 +458,105 @@ async fn an_answer_ends_for_one_of_four_reasons() {
     assert!(m.contains("sparkplug_requests_total{outcome=\"length\"}"), "{m}");
 }
 
+/// Three template tokens and 221 bytes that the fixture never merges. Ask for one byte per token.
+fn page_request(rig: &Rig, budget: usize) -> Value {
+    let a = rig.byte(b'a').to_string();
+    json!({
+        "messages": user(&"~".repeat(221)), "max_tokens": budget, "x_cache": "bypass",
+        "x_mtp_k": 0, "ignore_eos": true, "temperature": 0, "logit_bias": { (a): 100 }
+    })
+}
+
+/// The full quantum is exercised in engine::toy::pages. Here each slot gets just the page its
+/// prompt needs. With 224 input tokens, the first sample reads row 223 and the 33rd reads row 255.
+/// Both requests fit the context. Only one can get a second page and spend the whole budget.
+async fn page_pair(streaming: bool) {
+    let options = EngineOptions { kv_pool: 512, quantum: 0, pause_on: Some(decode_start()), ..Default::default() };
+    let rig = real(ServerConfig { keep_alive: Duration::ZERO, ..server_config() }, options);
+    let fields = with(&page_request(&rig, 34), json!({"stream": streaming}));
+    let (status, _, count) = post(&rig, COUNT, &body(fields.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], 224);
+    assert_eq!(rig.engine.info().max_context, 512);
+    let ask = || {
+        let (app, request) = (rig.app.clone(), sent(PATH, &[VERSION], &message(fields.clone())));
+        tokio::spawn(async move { call(&app, request).await })
+    };
+    let first = ask();
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let second = ask();
+    until("the second message is queued", || rig.engine.stats().queued == 1).await;
+    rig.gate.open();
+
+    let mut replies = vec![];
+    for task in [first, second] {
+        let (status, _, text) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        replies.push(if streaming { assembled(&events_of(&text)) } else { serde_json::from_str(&text).unwrap() });
+    }
+    let s = rig.engine.stats();
+    assert_eq!((s.max_active, s.waited_for_pages, s.ended_for_pages, s.completed, s.failed, s.generated_tokens), (2, 0, 1, 2, 0, 67));
+    replies.sort_by_key(|v| v["usage"]["output_tokens"].as_u64().unwrap());
+    for (v, (n, reason)) in replies.iter().zip([(33, "model_context_window_exceeded"), (34, "max_tokens")]) {
+        assert_eq!(v["usage"], usage(224, 0, 0, n));
+        assert_eq!(v["content"], json!([{"type": "text", "text": "a".repeat(n)}]));
+        assert_eq!(v["stop_reason"], reason);
+        assert_eq!(v["stop_sequence"], Value::Null);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_distinguish_the_last_page_from_the_last_token() {
+    page_pair(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_distinguish_the_last_page_from_the_last_token_in_a_stream() {
+    page_pair(true).await;
+}
+
+/// With one reader the last 32 tokens all fit. Only a strictly larger budget outlasts the context.
+#[tokio::test]
+async fn messages_keep_the_budget_on_a_tie_with_the_context() {
+    let rig = real(server_config(), EngineOptions { max_context: 256, kv_pool: 512, ..Default::default() });
+    for (budget, reason) in [(32, "max_tokens"), (33, "model_context_window_exceeded")] {
+        let fields = page_request(&rig, budget);
+        let whole = answer(&rig, fields.clone()).await;
+        assert_eq!(whole["stop_reason"], reason);
+        assert_eq!(whole["usage"], usage(224, 0, 0, 32));
+        assert_eq!(comparable(&assembled(&stream(&rig, fields).await)), comparable(&whole));
+    }
+    assert_eq!(rig.engine.stats().ended_for_pages, 0);
+}
+
+#[tokio::test]
+async fn messages_keep_stop_and_tool_precedence_with_shared_pages() {
+    let rig = scripted_over(server_config(), EngineOptions { kv_pool: 1024, ..Default::default() });
+    let call: &[&str] = &["[TOOL_CALLS]", "get_weather", "[ARGS]", r#"{"city":"#, r#""Paris"}"#, "</s>"];
+    let cut = &call[..4];
+    let n = rig.ids(cut).len();
+    for (tokens, budget, reason, stop) in [
+        (cut, n + 1, "model_context_window_exceeded", Value::Null),
+        (cut, n, "max_tokens", Value::Null),
+        (call, 64, "tool_use", Value::Null),
+        (&["Yes.", "</s>"][..], 64, "end_turn", Value::Null),
+        (&["Yes.STOP"][..], 64, "stop_sequence", json!("STOP")),
+    ] {
+        let fields = json!({"messages": user("q"), "tools": [weather()], "max_tokens": budget, "stop_sequences": ["STOP"]});
+        rig.say(&[tokens]);
+        let whole = answer(&rig, fields.clone()).await;
+        assert_eq!(whole["stop_reason"], reason, "{whole}");
+        assert_eq!(whole["stop_sequence"], stop);
+        if tokens == cut {
+            assert_eq!(whole["content"][0]["type"], "tool_use");
+            assert_eq!(whole["usage"]["output_tokens"], n);
+        }
+        rig.say(&[tokens]);
+        assert_eq!(comparable(&assembled(&stream(&rig, fields).await)), comparable(&whole));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The request.
 // ---------------------------------------------------------------------------------------------

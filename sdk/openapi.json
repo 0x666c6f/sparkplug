@@ -59,7 +59,7 @@
               "type": "boolean",
               "default": false
             },
-            "description": "Send true once to report finish_reason length when a token limit cuts short a choice with multiple automatic tool calls. The whole reply and final stream chunk agree. Call IDs and arguments are unchanged."
+            "description": "Send true once to report finish_reason length when a token limit cuts short a choice with multiple automatic tool calls. In Mistral's format this includes a cutoff after the next [TOOL_CALLS] marker and before the call is announced. The whole reply and final stream chunk agree. Call IDs and arguments are unchanged."
           },
           {
             "$ref": "#/components/parameters/x-sparkplug-size-errors"
@@ -6968,7 +6968,7 @@
               "tool_use",
               null
             ],
-            "description": "`max_tokens`: the budget ended the answer, and the last call may be cut short. `model_context_window_exceeded`: the same, but the context ended before the budget. Null in `message_start`."
+            "description": "Spending the budget gives `max_tokens`, even at the context limit. Reaching the context limit first, including running out of shared KV pages, gives `model_context_window_exceeded`. Either limit can cut a tool call short. Null in `message_start`."
           },
           "stop_sequence": {
             "type": [
@@ -7219,7 +7219,8 @@
                   "model_context_window_exceeded",
                   "stop_sequence",
                   "tool_use"
-                ]
+                ],
+                "description": "Spending the budget gives `max_tokens`, even at the context limit. Reaching the context limit first, including running out of shared KV pages, gives `model_context_window_exceeded`. Either limit can cut a tool call short."
               },
               "stop_sequence": {
                 "type": [
