@@ -128,14 +128,18 @@ class Item:
         return {"content": f"QUOTE: {self.expected['quote']}\nANSWER: {self.expected['answers'][0]}", "calls": []}
 
 
-def judge(item: Item, message: dict, finish_reason: str | None = None, markers: Iterable[str] = ()) -> Verdict:
-    """Whether a reply is right. ``markers`` are the model's control tokens, which never belong into an answer."""
+def judge(
+    item: Item, message: dict, finish_reason: str | None = None, markers: Iterable[str] = (),
+    tokens: int | None = None, max_tokens: int | None = None,
+) -> Verdict:
+    """Whether a reply is right. ``markers`` are the model's control tokens, which never belong into an answer. A reply
+    that was cut off is not right, whatever it has so far: what is missing could have made it wrong."""
     content = message.get("content") or ""
     if leaked := next((marker for marker in markers if marker in content), None):
         return Verdict("control token", f"the answer has {leaked} in it")
     verdict = item.check(message)
-    if not verdict.right and finish_reason == "length":
-        return Verdict("cut off", f"max_tokens ended the reply; {verdict.detail}")
+    if cut := kit.cut_off(finish_reason, tokens, max_tokens):
+        return Verdict("cut off", f"{cut}; {verdict.detail or 'what there is of it would be right'}")
     return verdict
 
 

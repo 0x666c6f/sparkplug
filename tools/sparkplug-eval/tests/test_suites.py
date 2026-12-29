@@ -313,11 +313,35 @@ class VerdictsTest(unittest.TestCase):
             self.assertEqual(suites.judge(item, called).reason, "arguments are not JSON")
             self.assertIn("it has more than 256 levels", suites.nonconforming(item, called))
 
-    def test_only_a_wrong_answer_can_have_been_cut_off(self):
+    def test_an_answer_that_was_cut_off_is_not_right(self):
         cut = suites.judge(ORDER, saying('{"name": "Ada", "pri'), "length")
         self.assertEqual(cut.reason, "cut off")
         self.assertIn("max_tokens ended the reply", cut.detail)
-        self.assertTrue(suites.judge(PUMP, message_of(PUMP.solution()), "length").right)
+        for item in (PUMP, ORDER, ALL["tools"][0]):
+            whole = message_of(item.solution())
+            for finish, tokens, right in (
+                ("stop", 20, True), ("stop", 64, True), ("tool_calls", 20, True), (None, None, True),
+                ("tool_calls", 64, True), ("length", 64, False), ("length", 20, False), ("length", None, False),
+            ):
+                with self.subTest(item.id, finish=finish, tokens=tokens):
+                    self.assertEqual(suites.judge(item, whole, finish, (), tokens, 64).right, right)
+        no_room = suites.judge(PUMP, message_of(PUMP.solution()), "length", (), 20, 64)
+        self.assertEqual((no_room.reason, no_room.detail), (
+            "cut off", "the server ended the reply after 20 of 64 tokens; what there is of it would be right"))
+
+    def test_what_a_cut_hides_would_have_been_wrong(self):
+        """Each begins with a right answer. Whole they are wrong, so what is left of them after a cut proves nothing."""
+        form, quote = ALL["json"][0], ALL["quote"][0]
+        tool = next(item for item in ALL["tools"] if len(item.expected) == 1)
+        twice = message_of({**tool.solution(), "calls": tool.solution()["calls"] * 2})
+        for item, begun, whole in (
+            (form, message_of(form.solution()), saying(form.solution()["content"] + "\nOr perhaps not.")),
+            (quote, message_of(quote.solution()), saying(quote.solution()["content"] + " or perhaps not")),
+            (tool, message_of(tool.solution()), twice),
+        ):
+            with self.subTest(item.id):
+                self.assertFalse(suites.judge(item, whole, "stop").right)
+                self.assertEqual(suites.judge(item, begun, "length").reason, "cut off")
 
     def test_where_two_values_differ(self):
         for expected, given, said in (

@@ -6322,9 +6322,9 @@
       "edf550d2d5d87d02987e92b7e3dc81ea2f011851261f14fe23df89f0fcd5e6f7"
     ],
     "tools/prod_bench/src/needle.rs": [
-      1,
+      2,
       0,
-      "3fc00f0919ddc15c9cb44b781767e148a69f902bd10bc2419b6254900e27f30a"
+      "495c67c20f65df57273277b82a84e94df5afa31bcc38ef90ee10c12651983b28"
     ],
     "tools/prod_bench/src/openai.rs": [
       10,
@@ -7267,12 +7267,12 @@
     "tools/prod_bench/src/http.rs": "77b52440f6cced0d64264b168af5815418d1900b060d4e9c87067dbca2119409",
     "tools/prod_bench/src/k.rs": "229ca01ca857b56d98efefbc80255dbdddd15f3822ed02c538aba198628de2f4",
     "tools/prod_bench/src/load.rs": "d1e7bb60246aa49a2da6aed255824027c4446738e4fef093b75c75b681620951",
-    "tools/prod_bench/src/long.rs": "835208c03148bf5d6c00f681a11c2fec08657f4823506c87ba39292d5c2d4db7",
+    "tools/prod_bench/src/long.rs": "7b06226db045d8f48e175b199ed46f1293da3ca91b7b2263664f532e4254b81d",
     "tools/prod_bench/src/main.rs": "b09405c4253249f33f7b14139716ac63fe200b8b358ee525506b41503ddce677",
     "tools/prod_bench/src/matrix.rs": "b43e9f3aa13ecf5a6301312600dd30360a7d7ef933539a3260d21300e83c0109",
     "tools/prod_bench/src/matrix_paths.rs": "edda530378ef78029bce39bbf207c9798fe0293a67a8262167c7b47f8a7faff6",
     "tools/prod_bench/src/mock.rs": "f7c7f66a0d110d191e0a6a42c9a8dc48320221f5e4beb4312cc4a16329990a55",
-    "tools/prod_bench/src/needle.rs": "622aa8eee05b4d61d83720110f715c3ae84bd88d04c141f5e1502b0fc33b7eb4",
+    "tools/prod_bench/src/needle.rs": "817c15928dd88e142aba0f088b52b13b23cfba7b0cc2dc4e6a29fbf20f384c24",
     "tools/prod_bench/src/openai.rs": "e996b7c1cc2af934f8908c7c465865d67fdfa983055094c933b146dcdac0a143",
     "tools/prod_bench/src/prompts.rs": "c282c31383ae072374b769cb77389330a53f7754af3ed4d710028a9d5eb98ff3",
     "tools/prod_bench/src/real_bench.rs": "fa096e7f8f2ce164090c057df666110b040ffd910f7bdd633bcd28b7845d8d2b",

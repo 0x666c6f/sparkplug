@@ -30,7 +30,7 @@ import concurrency_probe as probe
 import evalkit as kit
 import needle_suite as needle
 import openai_parity as parity
-from mock_openai import FAULTS, MAIN_LACKS, MockServer
+from mock_openai import FAULTS, MAIN_LACKS, MockServer, pieces
 
 
 def chunk(delta: dict, finish: str | None = None, index: int = 0, **more) -> dict:
@@ -1018,6 +1018,39 @@ class NeedleRunTest(HarnessTest):
             code = self.run_needle(server, "--contexts", "2k", "--depths", "50", "--max-tokens", 5)
             self.assertEqual(code, kit.GATE_FAILED)
         self.assertIn("nothing (cut off by max_tokens)", self.out)
+
+    def test_a_code_that_a_cut_follows_is_no_exact_answer(self):
+        """The boundary of a context, with a prompt of about 16K. Each limit leaves the answer another room."""
+        case = needle.build(16_000, 50, 42, 55)
+        asked = ("--contexts", "16k", "--depths", "50", "--gate")
+        for said in (case.code, f"{case.code} is what I found first, but Willow has another."):
+            with MockServer(max_model_len=200_000, answers={"project Willow": said}) as server:
+                self.run_needle(server, *asked)
+                usage = self.results["cases"][0]
+                prompt, spent = usage["prompt_tokens"], usage["completion_tokens"]
+                code_at = len(pieces("Let me think about that. ")) + 1
+                exact = said == case.code
+                self.assertEqual(usage["outcome"], kit.PASS if exact else "miss")
+                fit, budget, context = (kit.OK, kit.PASS), (kit.GATE_FAILED, "miss"), (kit.NOT_JUDGED, kit.UNJUDGED)
+                ends = [
+                    # room, max_tokens, what becomes of it
+                    (1024, 1024, fit if exact else budget),      # the answer has all it was promised
+                    (1023, 1024, fit if exact else budget),      # it has not, and ends by itself: nothing is missing
+                    (spent + 1, 1024, fit if exact else budget),
+                    (code_at, 1024, context),                    # the context ends it, right after the code
+                    (code_at, code_at, budget),                  # so does max_tokens, which had room
+                    (1, 1024, context),
+                    (0, 1024, context),                          # the server refuses the prompt
+                ]
+                for room, max_tokens, (code, outcome) in ends:
+                    server.max_model_len = prompt + room
+                    with self.subTest(said, room=room, max_tokens=max_tokens):
+                        self.assertEqual(self.run_needle(server, *asked, "--max-tokens", max_tokens), code, self.out)
+                        found = self.results["cases"][0]
+                        self.assertEqual(found["outcome"], outcome)
+                        if (room, max_tokens) == (code_at, 1024):
+                            self.assertEqual((found["answer"], found["finish_reason"]), (case.code, "length"))
+                            self.assertIn(f"the server ended the reply after {code_at} of 1,024 tokens", self.out)
 
     def test_what_does_not_fit_is_not_judged_and_never_shortened(self):
         with MockServer(max_model_len=40000) as server:
