@@ -245,6 +245,9 @@ def main():
     args = p.parse_args()
     os.environ["CARGO_TERM_COLOR"] = "never"
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    if args.shard is not None:
+        # Keep file and line numbers for backtraces in the sharded builds.
+        os.environ.setdefault("CARGO_PROFILE_TEST_DEBUG", "line-tables-only")
     may_skip = WAIVED | NEED_MODEL_FILES if args.no_model_files else WAIVED
 
     metadata = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version=1", "--locked"], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)

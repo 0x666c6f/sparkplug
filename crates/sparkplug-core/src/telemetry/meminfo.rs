@@ -140,8 +140,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn memory_is_committed_when_allocated_and_anonymous_when_touched() {
+        // /proc/self/status counts every thread. A concurrent test can free more than
+        // this one allocates between two reads. Run just this test in a fresh process.
+        const CHILD: &str = "SPARKPLUG_TEST_MEMORY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap();
+            let out =
+                std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && log.contains("test result: ok. 1 passed;"), "{log}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
         const BYTES: usize = 256 << 20;
-        // Other tests of this binary allocate meanwhile, far less than this.
         let near = |now: u64, before: u64, gained: usize| (now as i64 - before as i64 - gained as i64).abs() < BYTES as i64 / 2;
         let before = ProcessMemory::read().unwrap();
         let mut block = vec![0u8; BYTES];

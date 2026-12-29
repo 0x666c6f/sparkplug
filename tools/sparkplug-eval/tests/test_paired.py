@@ -32,6 +32,11 @@ EVERY_GATE = {f"{what}@{axis}" for what in ("answers", "same-text") for axis in 
 def nemo(**more) -> MockServer:
     """A server that says it serves the baseline, and that knows the answers."""
     usual = {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8", "mtp_k": "auto", "step_s": 0.0005}
+    # The mock keeps one prompt per lane. When a cache fault is injected, another
+    # stream must not evict the primed prompt before its question is scored.
+    # The client still uses eight streams and the serial comparison still uses one.
+    if any(fault.startswith("cache_") for fault in more.get("faults", ())):
+        usual["max_concurrency"] = len(QUESTIONS)
     return MockServer(**{**usual, "items": QUESTIONS, **more})
 
 

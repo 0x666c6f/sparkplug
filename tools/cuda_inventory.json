@@ -7197,7 +7197,7 @@
     "tools/agent_eval/test_eval.py": "a88c1423f79b4a6415634893f01f432c1e1d3378e66e3295782d3c1541273df5",
     "tools/check_log.py": "05855468305954b96e45192cd7b0dad3ddfc6ab1c7e83dad1e0d9fa5d79f38d5",
     "tools/ci/ci.sh": "17155419baef50db30bc8733d27abdbb9f51d68f8adf66f7936da20204c12da1",
-    "tools/ci/cpu_suite.py": "ce1bb211980ce2be8f2fce1536aecd44a9dbeb73d89d4175273f7fd3f68f7e17",
+    "tools/ci/cpu_suite.py": "3500e595b9cfae765009e3761d6cf1dee7d28ce774063ea8921bc8fdcfe87d80",
     "tools/ci/test_analysis.py": "1a5a91cdc1dfd5069710197304af556f0ecc1cae4509062ab6b732cae702a121",
     "tools/ci/test_ci.py": "3a80f780e1910f866bd1e2bc50b5d3416b353acbebbc6775e3b2c02a5b70dd09",
     "tools/ci/test_cpu_suite.py": "47df2cbf1deb88ef45f1dfafb58f0b9b68370f36f986bfa9b71b5a7d05170694",
