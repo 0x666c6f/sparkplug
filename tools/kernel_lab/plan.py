@@ -739,11 +739,17 @@ class Reading:
 
 @functools.lru_cache(maxsize=None)
 def prefill_plans(rows, build):
-    """The launches of each pass there may be over so many rows, [(with the drafter's rows, launches)]. Where a pass starts
-    only shows in how many of its first groups of rows need no scan, as they see no more positions than the indexer picks."""
-    groups = min(ceil_div(rows, limits.SCORE_ROWS), NANO.idx_topk // limits.SCORE_ROWS)
-    starts = [NANO.idx_topk - n * limits.SCORE_ROWS for n in range(groups + 1)]
-    return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), starts)]
+    """One start per distinct sequence of scans and selectors, with and without the drafter's rows."""
+    # K11 compares the visible length at each group's end to both thresholds. Include the first
+    # position past each boundary, even for a short final group. A single start governs both tests.
+    starts = {0}
+    for end in itertools.accumulate(limits.split_rows(rows, limits.SCORE_ROWS)):
+        if end > limits.SEL_PF_MIN_VIS:
+            break
+        for threshold in (NANO.idx_topk, limits.SEL_PF_MIN_VIS):
+            if end <= threshold:
+                starts.add(threshold - end + 1)
+    return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), sorted(starts))]
 
 
 def prefill_passes(eager, fit=EXACT, build=Build()):

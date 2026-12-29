@@ -115,14 +115,19 @@ class WithTools:
 
     tool_calls: List[ToolCall]
 
+    def _check_batch(self) -> None:
+        """Check the whole choice before calling even its first tool."""
+        raise NotImplementedError
+
     def run_tools(self, functions: Iterable[Tool]) -> List[Dict[str, Any]]:
         """Calls the functions the model asks for, one after the other, and returns their results in the
         form in which they go into the conversation.
 
         What goes wrong is a result as well, for the model to read and do better: a function that is not
         there, arguments that do not fit, an exception, a value that JSON does not have. That is also
-        logged, as a warning.
+        logged, as a warning. With require_complete_batch, a cut batch raises ValueError before any call.
         """
+        self._check_batch()
         by_name = _by_name(functions)
         for name, function in by_name.items():
             if inspect.iscoroutinefunction(function):
@@ -144,6 +149,7 @@ class WithTools:
 
     async def arun_tools(self, functions: Iterable[Tool]) -> List[Dict[str, Any]]:
         """`run_tools` under asyncio: the functions may be coroutine functions, which run side by side."""
+        self._check_batch()
         by_name = _by_name(functions)
 
         async def run(call: ToolCall) -> Dict[str, Any]:

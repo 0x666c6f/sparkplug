@@ -310,9 +310,14 @@ All notable changes to this project are documented in this file. The format is b
   records to check token parity and match memory samples to warm passes against a frozen baseline.
 - [DSA verification](tools/ci/README.md#selecting-a-backend-for-dsa-verification) reports tests that still need
   a GPU when the device is busy. The K11 scan test now also runs on the CPU in the kernel checks.
+- [gpuq](tools/gpuq/README.md) queues local GPU commands by priority and runs benchmarks alone under the shared GPU lock.
+- Python clients can opt into `require_complete_batch=True` to prevent `run_tools` and `arun_tools` from
+  running the first tool of an unfinished Chat choice, Response or completion read with `prompt.read`.
 
 ### Changed
 
+- Long prompts on GB10 use a dedicated selector above 4,608 visible positions and overlap KV and
+  expert data copies with computation. The selection order and tie rule stay the same.
 - A shared KV admission or growth with no source prefix now checks unreserved page availability directly, without
   allocating and scanning a vector of zero reference counts. Decisions and reservations are unchanged.
 
@@ -883,6 +888,13 @@ All notable changes to this project are documented in this file. The format is b
   grown. No other conversation could use that memory, so a request that fitted could be refused. All of it now goes back.
 - With `--on-demand-kv`, a device that does not take memory back after a slot failed to grow is now reported as a device
   fault, which stops the engine. The request heard "retry later", and idle conversations could lose their cached text.
+- `/v1/messages` now reports `model_context_window_exceeded` when the shared KV pool runs out of pages before the
+  answer spends its token budget. This applies to both the complete response and the final `message_delta`.
+- Chat with `x-sparkplug-require-complete-batch: true` now reports `length` if a limit cuts a second automatic
+  call before its arguments begin in Mistral, Qwen4 or Muse-Glimmer. The incomplete name stays out of the reply.
+- In the Python SDK, `prompt.read` no longer returns an echoed question or tool definition as assistant text.
+  It also keeps text hidden by a stop string out of the answer and refuses tool calls cut this way.
+  The original completion and its scores stay intact.
 - `paired_eval.py`, `needle_suite.py`, `prod-bench needle` and `prod-bench long` no longer count a reply as right that
   `max_tokens` or the context cut off, though what there is of it would be. `needle_suite.py` does not judge an answer
   that the server ended before `max_tokens`. A reply that ends by itself is whole, also with less room than was asked for.

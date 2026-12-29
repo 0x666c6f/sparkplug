@@ -96,6 +96,12 @@ class ChatChoice(WithTools):
     message: Raw = field(repr=False)
     logprobs: Optional[Raw] = field(repr=False)
 
+    _require_complete_batch: bool = field(default=False, repr=False, compare=False, kw_only=True)
+
+    def _check_batch(self) -> None:
+        if self._require_complete_batch and self.tool_calls and self.finish_reason != "tool_calls":
+            raise ValueError(f"incomplete tool batch (finish_reason={self.finish_reason!r})")
+
     @staticmethod
     def _fields(raw: Raw) -> Dict[str, Any]:
         message = raw["message"]
@@ -119,9 +125,12 @@ class ChatAnswer(ChatChoice):
     raw: Raw = field(repr=False)
 
     @classmethod
-    def of(cls, raw: Raw) -> ChatAnswer:
-        choices = [ChatChoice(**ChatChoice._fields(choice)) for choice in raw["choices"]]
-        return cls(**ChatChoice._fields(raw["choices"][0]), usage=Usage.of(raw.get("usage")), choices=choices, raw=raw)
+    def of(cls, raw: Raw, *, require_complete_batch: bool = False) -> ChatAnswer:
+        choices = [ChatChoice(**ChatChoice._fields(choice), _require_complete_batch=require_complete_batch) for choice in raw["choices"]]
+        return cls(
+            **ChatChoice._fields(raw["choices"][0]), usage=Usage.of(raw.get("usage")),
+            choices=choices, raw=raw, _require_complete_batch=require_complete_batch,
+        )
 
 
 def _reasoning(message: Mapping[str, Any]) -> str:
@@ -141,6 +150,8 @@ class CompletionChoice:
     finish_reason: Optional[str]
     logprobs: Optional[Raw] = field(repr=False)
 
+    _require_complete_batch: bool = field(default=False, repr=False, compare=False, kw_only=True)
+
     @staticmethod
     def _fields(raw: Raw) -> Dict[str, Any]:
         return {"text": _text(raw["text"]), "finish_reason": raw.get("finish_reason"), "logprobs": raw.get("logprobs")}
@@ -155,9 +166,12 @@ class Completion(CompletionChoice):
     raw: Raw = field(repr=False)
 
     @classmethod
-    def of(cls, raw: Raw) -> Completion:
-        choices = [CompletionChoice(**CompletionChoice._fields(choice)) for choice in raw["choices"]]
-        return cls(**CompletionChoice._fields(raw["choices"][0]), usage=Usage.of(raw.get("usage")), choices=choices, raw=raw)
+    def of(cls, raw: Raw, *, require_complete_batch: bool = False) -> Completion:
+        choices = [CompletionChoice(**CompletionChoice._fields(choice), _require_complete_batch=require_complete_batch) for choice in raw["choices"]]
+        return cls(
+            **CompletionChoice._fields(raw["choices"][0]), usage=Usage.of(raw.get("usage")),
+            choices=choices, raw=raw, _require_complete_batch=require_complete_batch,
+        )
 
 
 # -- Responses ----------------------------------------------------------------------------------------
@@ -177,8 +191,15 @@ class Response(WithTools):
     output: List[Raw] = field(repr=False)
     raw: Raw = field(repr=False)
 
+    _require_complete_batch: bool = field(default=False, repr=False, compare=False, kw_only=True)
+
+    def _check_batch(self) -> None:
+        if self._require_complete_batch and self.tool_calls:
+            if self.status != "completed" or any(item.get("status") != "completed" for item in self.output if item["type"] == "function_call"):
+                raise ValueError(f"incomplete tool batch (response status={self.status!r})")
+
     @classmethod
-    def of(cls, raw: Raw) -> Response:
+    def of(cls, raw: Raw, *, require_complete_batch: bool = False) -> Response:
         output = raw["output"]
 
         def texts(kind: str) -> str:
@@ -193,6 +214,7 @@ class Response(WithTools):
             status=raw["status"],
             usage=Usage.of(raw.get("usage")),
             output=output,
+            _require_complete_batch=require_complete_batch,
             raw=raw,
         )
 
@@ -243,7 +265,8 @@ def _settled(value: Any) -> Any:
 class ChatReader:
     """Adds the chunks of a chat up to the reply that the request would have had without a stream."""
 
-    def __init__(self) -> None:
+    def __init__(self, require_complete_batch: bool = False) -> None:
+        self._require_complete_batch = require_complete_batch
         self.over = False
         self._reply: Raw = {}
         self._choices: Dict[int, Raw] = {}
@@ -295,13 +318,14 @@ class ChatReader:
         for message in [choice["message"] for choice in choices]:
             if "tool_calls" in message:
                 message["content"] = message["content"] or None
-        return ChatAnswer.of({**self._reply, "choices": choices})
+        return ChatAnswer.of({**self._reply, "choices": choices}, require_complete_batch=self._require_complete_batch)
 
 
 class CompletionReader:
     """`ChatReader` for the chunks of a completion."""
 
-    def __init__(self) -> None:
+    def __init__(self, require_complete_batch: bool = False) -> None:
+        self._require_complete_batch = require_complete_batch
         self.over = False
         self._reply: Raw = {}
         self._choices: Dict[int, Raw] = {}
@@ -332,13 +356,15 @@ class CompletionReader:
     def answer(self) -> Optional[Completion]:
         if not self._choices:
             return None
-        return Completion.of({**self._reply, "choices": [_settled(self._choices[index]) for index in sorted(self._choices)]})
+        choices = [_settled(self._choices[index]) for index in sorted(self._choices)]
+        return Completion.of({**self._reply, "choices": choices}, require_complete_batch=self._require_complete_batch)
 
 
 class ResponseReader:
     """Follows the events of a response: the last one says all of it, the others what is new."""
 
-    def __init__(self) -> None:
+    def __init__(self, require_complete_batch: bool = False) -> None:
+        self._require_complete_batch = require_complete_batch
         self.over = False
         self._response: Raw = {}
         # Whether to use the output reported by the terminal event instead of the collected deltas.
@@ -386,7 +412,8 @@ class ResponseReader:
     def answer(self) -> Optional[Response]:
         if not self._response:
             return None
-        return Response.of(self._response if self._use_reported_output else {**self._response, "output": _settled(self._output)})
+        raw = self._response if self._use_reported_output else {**self._response, "output": _settled(self._output)}
+        return Response.of(raw, require_complete_batch=self._require_complete_batch)
 
 
 def _readable(item: Raw) -> Raw:

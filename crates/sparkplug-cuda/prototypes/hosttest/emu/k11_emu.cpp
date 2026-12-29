@@ -20,6 +20,7 @@ static void k11_ptx(const char* text, uint32_t& h, uint32_t codes) {
 #define __align__(n) __attribute__((aligned(n)))
 static inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return {x, y, z, w}; }
 static inline float __fsub_rn(float a, float b) { return emu::add_rn(a, -b); }
+static inline int __ffs(uint32_t v) { return __builtin_ffs((int)v); }
 static inline uint32_t __clz(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
 /* A block's fibers take turns, so that nothing comes between the load and the store. */
 static inline uint32_t atomicAdd(uint32_t* p, uint32_t v) {
@@ -48,7 +49,7 @@ SpkStatus k11_emu_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
 }
 
 /* The selection alone, over scores a test made up: `rows` rows of a window at ctl->position, `stride` scores apart. */
-void k11_emu_select(int of_a_step, const float* scores, uint32_t stride, uint32_t rows, const SpkStepCtl* ctl, const SpkSlotView* slot, uint32_t topk, int32_t* sel) {
+void k11_emu_select(int selector, const float* scores, uint32_t stride, uint32_t rows, const SpkStepCtl* ctl, const SpkSlotView* slot, uint32_t topk, int32_t* sel) {
   emu::shared_region(keysm, sizeof keysm);
   DsaP p = {};
   p.scores = (float*)scores;
@@ -62,7 +63,8 @@ void k11_emu_select(int of_a_step, const float* scores, uint32_t stride, uint32_
   p.rows = p.group = rows;
   p.stride = stride;
   p.topk = topk;
-  if (of_a_step) emu::launch(nullptr, k_dsa_select_step, rows, kSelWarps * 32u, sel_step_smem(topk), p);
+  if (selector == 2) emu::launch(nullptr, k_dsa_select_prefill, rows, kSelWarps * 32u, sel_pf_smem(topk), p);
+  else if (selector == 1) emu::launch(nullptr, k_dsa_select_step, rows, kSelWarps * 32u, sel_step_smem(topk), p);
   else emu::launch(nullptr, k_dsa_select, rows, kSelWarps * 32u, 0, p);
 }
 }
