@@ -243,7 +243,7 @@ In prefill `M ≤ 8,192` (`max_prefill_rows`, the baseline's `--max-num-batched-
 reason: BF16 between its steps moves its result by 5e-2 to 1.5e-1 on the published weights. Its activations are FP32 and
 not BF16 (rule 4), and it has a RoPE, in two dimensions, as an epilogue of the products for q and k (rule 7). Nor
 does the register budget of rule 6 fit them, since they are bound by arithmetic and not by streaming: an SM holds two blocks
-of `k_vis_linear` with 256 threads of 128 registers, or one of `k_vis_attend` with 256 threads of 254.
+of `k_vis_linear` with 256 threads of 128 registers, or one of `k_vis_attend` with 256 threads of 220.
 [P6_VISION_GPU.md](P6_VISION_GPU.md) has the kernels, the memory, the checks and the times.
 
 ---
