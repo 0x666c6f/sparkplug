@@ -467,6 +467,84 @@ fn k14_samples_a_row_behind_a_sampled_draft_as_the_reference_does() {
     assert!(plain_rows > 400);
 }
 
+/// Temperatures so small that the best logit over them overflows, or nearly does, behind sampled drafts: K14 takes the best
+/// token, ties to the lower id, and the host's sample of the full row (`sampled_drafts::coupled_token`) is the same.
+#[test]
+fn k14_and_the_host_take_the_same_token_at_a_vanishing_temperature() {
+    use sparkplug_core::sampled_drafts::{coupled_token, Draft, Records, DRAFT_BYTES, GEN_BYTES, HEADER_BYTES, SLOT_BYTES};
+    use sparkplug_core::sampler::{RowSampler, SamplingParams};
+    let mut dev = CudaBackend::new().unwrap();
+    let mut rng = Rng(123);
+    let (mut host, mut infinite, mut finite) = (RowSampler::default(), 0u32, 0u32);
+    for case in 0..240u32 {
+        let (rows, cap) = (8usize, 64usize);
+        let ids: Vec<u32> = (0..rows).flat_map(|_| 0..cap as u32).collect();
+        // Rows on a coarse grid, with ties for the best token: above 0, below it, or with 0 as the best.
+        let mut lg: Vec<f32> = (0..rows * cap).map(|_| (rng.bell() * 8.0).round() * 2.5).collect();
+        for row in lg.chunks_mut(cap) {
+            let shift = row.iter().copied().fold(f32::MIN, f32::max) - rng.pick(&[40.0f32, 17.5, 0.0, -2.5]);
+            row.iter_mut().for_each(|l| *l -= shift);
+        }
+        // The border for a best logit of 40, 17.5 or -2.5, a few floats to both sides of it, and temperatures far from it.
+        let border = (rng.pick(&[40.0f32, 17.5, 2.5]) / f32::MAX).to_bits() + case % 7 - 3;
+        let temperature = if case % 2 == 0 { f32::from_bits(border) } else { rng.pick(&[1e-45f32, 1e-39, 1e-38, 1e-37, 3e-37, 1e-36, 1e-3]) };
+        let p = SamplingParams {
+            temperature,
+            top_k: rng.pick(&[0u32, 0, 1, 3]),
+            top_p: rng.pick(&[1.0f32, 0.9, 0.3]),
+            min_p: rng.pick(&[0.005f32, 0.05, 1.0]),
+            seed: rng.next(),
+            ..Default::default()
+        };
+        let mut ctl = SpkStepCtl {
+            position: rng.next() % 1_000,
+            rows: rows as u32,
+            k_drafts: rows as u32 - 1,
+            temperature,
+            draft_temperature: 1.0,
+            top_k: p.top_k,
+            top_p: p.top_p,
+            min_p: p.min_p,
+            request_seed: p.seed,
+            ..Default::default()
+        };
+        let mut records = vec![0u8; SLOT_BYTES as usize];
+        records[..8].copy_from_slice(&ctl.position.to_le_bytes());
+        let mut drafts = vec![];
+        for r in 0..rows - 1 {
+            let token = rng.next() as u32 % 80;
+            let dist = if rng.next() % 8 == 0 { vec![(token + 1, 1.0f32)] } else { vec![(token, 1.0f32), (token + 1, 0.25), (0, 0.5)] };
+            let draft = Draft { token, dist };
+            ctl.window_ids[r + 1] = token;
+            let to = HEADER_BYTES + r * DRAFT_BYTES;
+            assert!(to + DRAFT_BYTES <= GEN_BYTES);
+            records[to..to + DRAFT_BYTES].copy_from_slice(&Records::draft_bytes(&draft));
+            drafts.push(draft);
+        }
+        let ops = SPK_SV_SAMPLE | SPK_SV_VERIFY | SPK_SV_COUPLED;
+        let cands = Some((ids, lg.clone(), vec![cap as u32; rows]));
+        let c = Case { logits: vec![0.0; 4], vocab: cap, rows, cands, cap: cap as u32, ctl, ops, records: Some(records) };
+        let got = launch(&mut dev, &c);
+        assert_eq!(got, launch(&mut ReferenceBackend::new(), &c), "case {case}: T {temperature:e}, {p:?}");
+        for (r, row) in lg.chunks(cap).enumerate() {
+            let at = ctl.position + 1 + r as u64;
+            let token = match drafts.get(r) {
+                Some(draft) => coupled_token(&mut host, row, &p, at, draft),
+                None => host.token(row, &p, at),
+            };
+            assert_eq!(got.0[r], token, "case {case}, row {r}: T {temperature:e}, {p:?}, {:?}", drafts.get(r));
+            let best = (1..cap).fold(0, |b, i| if row[i] > row[b] { i } else { b });
+            if (row[best] / temperature).is_finite() {
+                finite += 1;
+            } else {
+                assert_eq!(token, best as u32, "case {case}, row {r}: T {temperature:e}");
+                infinite += 1;
+            }
+        }
+    }
+    assert!(infinite > 300 && finite > 300, "{infinite} and {finite} rows on the two sides of the border");
+}
+
 /// The greedy pick over full logits runs on every SM first, a slice of each row per block, and
 /// K14 folds the slices' picks: still the largest logit, ties to the lower id even when the tied
 /// logits sit in different slices, NaN never picked unless it is the first logit, -inf a

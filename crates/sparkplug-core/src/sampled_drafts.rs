@@ -21,7 +21,7 @@ use crate::backend::{Dev, SpkStepCtl};
 use crate::error::BackendError;
 use crate::ids::{Position, TokenId};
 use crate::numerics::philox4x32_10;
-use crate::sampler::{draw, kept_candidates, weight, Kept, RowSampler, SamplingParams, SCREEN_MIN_P};
+use crate::sampler::{best_of, draw, kept_candidates, weight, Kept, RowSampler, SamplingParams, SCREEN_MIN_P};
 
 /// How the MTP drafts of a request are made and verified (`--draft-rule`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -261,8 +261,8 @@ fn coupled_kept(kept: &[Kept], top_k: u32, top_p: f32, seed: u64, position: Posi
 pub fn coupled_token(rows: &mut RowSampler, logits: &[f32], p: &SamplingParams, position: Position, draft: &Draft) -> TokenId {
     let kept = rows.kept(logits, p);
     if kept.is_empty() {
-        let first = kept_candidates(std::iter::once((0, logits[0])), p.temperature, p.min_p);
-        return coupled_kept(&first, p.top_k, p.top_p, p.seed, position, draft);
+        // No weight is a number, so nothing can be drawn. K14 takes the best token then, whatever the draft is.
+        return best_of(logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l))).expect("no logits to sample from").0;
     }
     coupled_kept(kept, p.top_k, p.top_p, p.seed, position, draft)
 }
@@ -565,6 +565,43 @@ mod tests {
             let all = logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
             assert_eq!(coupled_token(&mut rows, &logits, &p, 50, &draft), coupled_bounded(all, &ctl, 50, u32::MAX, &draft).0, "case {case}");
         }
+    }
+
+    /// A temperature that sends the best logit to infinity leaves no weight that is a number, and K14 takes the best
+    /// token, ties to the lower id. The host used to take token 0 there. Right at the border both draw as ever.
+    #[test]
+    fn at_a_vanishing_temperature_the_host_takes_k14s_token() {
+        let long: Vec<f32> = (0..1_000).map(|i| if i == 777 || i == 901 { 40.0 } else { (i % 80) as f32 * -0.25 }).collect();
+        let sound = [vec![-3.0f32, 9.0, 40.0, 7.0], vec![1.0, 40.0, 3.0, 40.0, 40.0], vec![-9.0, -2.0, -5.0, -2.0], vec![-3.0, 0.0, -1.0, -0.0], long];
+        let none = [vec![f32::NAN; 3], vec![f32::NEG_INFINITY; 3], vec![1.0, f32::INFINITY, 2.0]];
+        let (mut rows, mut infinite, mut finite) = (RowSampler::default(), 0, 0);
+        for logits in sound.iter().chain(&none) {
+            let all = logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
+            let best = all.clone().reduce(|b, c| if c.1 > b.1 { c } else { b }).unwrap();
+            // The largest temperature that still overflows is one of the five about this one.
+            let border = (best.1.abs() / f32::MAX).to_bits();
+            let near = (border.saturating_sub(2)..=border.saturating_add(2)).map(f32::from_bits);
+            for t in near.chain([1e-45, 1e-39, 1e-38, 1e-37, 1e-36, 0.6]).filter(|t| *t > 0.0 && *t <= 1.0) {
+                for (case, (top_k, top_p, min_p)) in [(0, 1.0, 0.005), (1, 1.0, 0.005), (3, 0.5, 0.02), (0, 0.9, 1.0)].into_iter().enumerate() {
+                    let p = SamplingParams { temperature: t, top_k, top_p, min_p, seed: case as u64, ..Default::default() };
+                    let ctl = SpkStepCtl { temperature: t, min_p, top_k, top_p, request_seed: p.seed, ..Default::default() };
+                    for token in (0..logits.len().min(5) as TokenId).chain([777, 901, 5_000]) {
+                        for dist in [vec![(token, 1.0f32), (token + 1, 0.5)], vec![(token + 1, 0.5)]] {
+                            let draft = Draft { token, dist };
+                            let got = coupled_token(&mut rows, logits, &p, 50, &draft);
+                            assert_eq!(got, coupled_bounded(all.clone(), &ctl, 50, u32::MAX, &draft).0, "T {t:e}, best {best:?}, {p:?}, {draft:?}");
+                            if (best.1 / t).is_finite() {
+                                finite += 1;
+                            } else {
+                                assert_eq!(got, best.0, "T {t:e}");
+                                infinite += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(infinite > 1_000 && finite > 1_000, "{infinite} and {finite} draws on the two sides of the border");
     }
 
     #[test]

@@ -2276,6 +2276,12 @@
     ],
     [
       "crates/sparkplug-cuda/tests/sample.rs",
+      "k14_and_the_host_take_the_same_token_at_a_vanishing_temperature",
+      false,
+      472
+    ],
+    [
+      "crates/sparkplug-cuda/tests/sample.rs",
       "k14_draws_the_token_of_the_reference_from_candidates",
       false,
       259
@@ -2302,7 +2308,7 @@
       "crates/sparkplug-cuda/tests/sample.rs",
       "the_greedy_pick_over_slices_of_a_row_is_the_pick_of_the_whole_row",
       false,
-      474
+      552
     ],
     [
       "crates/sparkplug-cuda/tests/smoke.rs",
@@ -3498,9 +3504,9 @@
       "7304b7544787013bc133c70be9caab022a164cbfcc3e96f7a1b153fad5e95660"
     ],
     "crates/sparkplug-core/src/sampled_drafts.rs": [
-      9,
+      10,
       0,
-      "141594b78ac4ed0c36657038374edbaedfe5a555187f8eee6e240a09f27689e1"
+      "0971327eab39dae2f5893713eaa032caedf1887b58dc018522cb50cd638c0d29"
     ],
     "crates/sparkplug-core/src/sampler.rs": [
       28,
@@ -3951,7 +3957,7 @@
       0
     ],
     "crates/sparkplug-cuda/tests/sample.rs": [
-      7,
+      8,
       0
     ],
     "crates/sparkplug-cuda/tests/smoke.rs": [
@@ -5161,9 +5167,9 @@
       "b9e4d1f9bf854853dcc8e7cbaf446f3aa5b364ca91017300343a340eff88f9e7"
     ],
     "crates/sparkplug-models/tests/sampled_drafts.rs": [
-      10,
+      11,
       0,
-      "2085c3c89018d7344af4205ceb0694bfe65e116d0f9a6ca3208b080a26923dc9"
+      "398d0d2b09d04174e3c8902e3d9ff9e9f98315ba08eca58cf060c1381b299088"
     ],
     "crates/sparkplug-models/tests/sampling.rs": [
       16,
@@ -6469,8 +6475,8 @@
     "crates/sparkplug-core/src/reference/v3/tests/muse.rs": "b7ebf07fe47b18490352d38cbe15f8e9d38250bd9aa020d15b6f3f042834528d",
     "crates/sparkplug-core/src/reference/vision.rs": "4fbcb44bbc888fccd884762f891fe889e9ef11fcf35caafb9f9318de1047052f",
     "crates/sparkplug-core/src/reference/vision_preprocess.rs": "2575ba36f4be9d0b38ff89d2bcfc28d2ad12ca94308f8e9f7427a78e9a2422b2",
-    "crates/sparkplug-core/src/sampled_drafts.rs": "84b85637ba97218137283f36d8ac90deff6c20b0c18e09a4c9d67ee5cd80890a",
-    "crates/sparkplug-core/src/sampler.rs": "cbad94e1ae0f4f97b7612a5dcd614afda8658542ac47b8485a97ae5261f62bac",
+    "crates/sparkplug-core/src/sampled_drafts.rs": "8ddc14e1cab750ac96f1e097ff2cf1b44d2dbc0b0b3e9297722b76a53d832f16",
+    "crates/sparkplug-core/src/sampler.rs": "18beda3afc99f5d8d7a094b00b52dbf1d57d402801bc118e3cba0cf850d9278d",
     "crates/sparkplug-core/src/speculation.rs": "d9326e6ea68b614e934c69b5d12f1341941d81d549a8f66f7e957deff90748e3",
     "crates/sparkplug-core/src/state.rs": "62de738ca25d48dcec76b4b2f2585d3032b3f73d5b81ef1babd2c018e01d4239",
     "crates/sparkplug-core/src/state/arena.rs": "b16dfb92f73493db154d5536581bd25122faf5d72926237f12cd9b7017cbb594",
@@ -6671,7 +6677,7 @@
     "crates/sparkplug-cuda/tests/prefill.rs": "74e147767d78783c6d18113f6c89ee457a06386e6481c2b10ab1b2349dd9f8ef",
     "crates/sparkplug-cuda/tests/prefill_rows.rs": "1b548fae1000685073538735aa4cc39e10d35f532a5ec944cbe61847cc23cab9",
     "crates/sparkplug-cuda/tests/router.rs": "ee394a222243d3c3fc74636dc3f7fba51a6055c796416960808212440b6288cd",
-    "crates/sparkplug-cuda/tests/sample.rs": "ba6e8e3123fdaca58f0ec48295ad69fe54f60055dfa262f4da30b6d6e2873d3a",
+    "crates/sparkplug-cuda/tests/sample.rs": "0483e58fd3c608b1f95c56ab92641e6b9a79c4c7062d891a3a8caa93ddeacd2f",
     "crates/sparkplug-cuda/tests/smoke.rs": "430e2527c5322cd55ca3f8f3ee89ac262b8291a8b4c774d314cc4a2e864602a3",
     "crates/sparkplug-cuda/tests/vision.rs": "9b0108b58b6990e126a8aa4bc2f1c5dfd54b73dcc68a022c8ccac83de8309ae2",
     "crates/sparkplug-cuda/tests/vision/fixture.rs": "586012867b9f60847c72f78f4d9b62b03e6c34f96961b34b797aeb8cfc3793f9",
@@ -6921,7 +6927,7 @@
     "crates/sparkplug-models/tests/qwen4_state.rs": "6256b634965e76a1f4be8a44a627da8135510af642fae1a243670e143efd1cc2",
     "crates/sparkplug-models/tests/rope.rs": "023c1bd23e5474999103c90f5d0e40fd76650c7c27c27f1d9003e95691f7708f",
     "crates/sparkplug-models/tests/router_flags.rs": "c50487a60849328bff4c6ebeafe0688cb1b594c6ddcf402315a3f3bf91bda51d",
-    "crates/sparkplug-models/tests/sampled_drafts.rs": "3476d060b5ed539452238d4ee67ca8d71c02449fd9d86d8ec071b90ccf050406",
+    "crates/sparkplug-models/tests/sampled_drafts.rs": "5adc9128d2d577235843a290515420df4624e9195a09c0b44b0f4453a8560ab1",
     "crates/sparkplug-models/tests/sampling.rs": "8c98d916fe57a82f3a3b46eea60e594c512e14ed81aeda04f3dffcceb6445e99",
     "crates/sparkplug-models/tests/scheduler.rs": "702339245a99eb4abb9dd9ebfab44818244c509aa1603a76ee40780012407935",
     "crates/sparkplug-models/tests/screen.rs": "e84e965744dbc60ceea1da3fb3912888c88871d37f19599b39ba2f3b7a459f98",

@@ -875,6 +875,8 @@ All notable changes to this project are documented in this file. The format is b
 - `prototypes/run_gpu.sh` no longer runs its command when the GPU lock is missing, cannot be opened or cannot be taken: it
   exits with 75. It opened the lock for writing, which Linux can refuse for another user's file in `/tmp`, and went on without it.
   A clock sampler that outlives a killed run no longer keeps the lock.
+- At extremely low positive temperatures, CPU residual sampling now chooses the best token when scaling the top logit overflows.
+  This matches the GPU and prevents an incorrect token 0 after a sampled draft.
 
 ## [0.1.0] - 2026-12-22
 
