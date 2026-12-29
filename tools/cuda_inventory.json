@@ -7198,7 +7198,7 @@
     "tools/check_log.py": "05855468305954b96e45192cd7b0dad3ddfc6ab1c7e83dad1e0d9fa5d79f38d5",
     "tools/ci/ci.sh": "17155419baef50db30bc8733d27abdbb9f51d68f8adf66f7936da20204c12da1",
     "tools/ci/cpu_suite.py": "ce1bb211980ce2be8f2fce1536aecd44a9dbeb73d89d4175273f7fd3f68f7e17",
-    "tools/ci/inventory_preflight.py": "826d9429d15121621cfcdb6f783a64bea1c6f757112594b25b6f4dcbe091a6f3",
+    "tools/ci/inventory_preflight.py": "caacd9756d5702190dd4439b80c6e65ae6ed7b239af6f181e8dbbc874486d897",
     "tools/ci/test_analysis.py": "1a5a91cdc1dfd5069710197304af556f0ecc1cae4509062ab6b732cae702a121",
     "tools/ci/test_ci.py": "3a80f780e1910f866bd1e2bc50b5d3416b353acbebbc6775e3b2c02a5b70dd09",
     "tools/ci/test_cpu_suite.py": "47df2cbf1deb88ef45f1dfafb58f0b9b68370f36f986bfa9b71b5a7d05170694",

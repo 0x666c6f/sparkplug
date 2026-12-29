@@ -12,8 +12,8 @@ import tempfile
 import time
 
 TEST = "tools/test_cuda_inventory.py"
-# Reviewed on Sparkplug 442bc26e. Only the data pin may vary without review.
-RULES = "10cffeee9c1b45a3cedf321649e8bead3c68c7448cc49e907cd34d72fc416a9b"
+# Reviewed on Sparkplug 10db4540. Only the data pin may vary without review.
+RULES = "bffcc15e214efa06245c2cecc55a6fed8637ead88ae454b37d3005e192475c0c"
 PIN = re.compile(rb'(?m)^BASELINE_SHA256 = "([0-9a-f]{64})"$')
 ENV = dict(PATH=os.defpath, LANG="C.UTF-8", CUDA_VISIBLE_DEVICES="",
            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
