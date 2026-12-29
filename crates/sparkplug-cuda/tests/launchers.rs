@@ -691,9 +691,11 @@ fn k11_prefill_switches_only_beyond_4608_visible_positions() {
     let plain = "k_dsa_select";
     let long = "k_dsa_select_prefill";
     let tile = "k_dsa_scan_rows";
+    let tc: &[&str] = &["k_dsa_scan_tc", "k_dsa_select_tc", "k_dsa_tc_repair"];
     for (visible, select) in [(4607, plain), (4608, plain), (4609, long)] {
         let pass = SpkDsaIndexArgs { start_position: visible - 256, ..index_pass(256) };
-        launches(launcher, &pass, &[tile, select]);
+        let expected: &[&str] = if visible > 4608 { tc } else { &[tile, select] };
+        launches(launcher, &pass, expected);
         // Three groups of 256, 256 and 1. Neither the pass end nor the scratch capacity decides for all three.
         let tail = SpkDsaIndexArgs { start_position: visible - 513, ..index_pass(513) };
         launches(launcher, &tail, &[tile, plain, tile, plain, "k_dsa_scan", select]);
