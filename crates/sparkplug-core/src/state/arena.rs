@@ -73,7 +73,9 @@ impl Arena {
     }
 
     /// Gives positions `[0, upto)` their memory in every layer, zeroed where it is new. If the machine has none
-    /// left, what this call took goes back and the arena is as it was: [`BackendError::OutOfMemory`].
+    /// left, what this call took goes back and the arena is as it was: [`BackendError::OutOfMemory`]. A device that
+    /// does not take it back is at fault, and its error is the one to hear: what stays there is zeros, and is no
+    /// position's.
     pub fn ensure_positions(&mut self, upto: Position, backend: &mut dyn Backend) -> Result<(), BackendError> {
         let upto = upto.min(self.positions);
         if !self.demand || upto <= self.committed {
@@ -85,10 +87,11 @@ impl Arena {
             // The buffer that failed is as it was. The ones before it give back what is past the old end, to the
             // end of the buffer: a range that ended at `upto` would leave the chunk that `upto` lies in. A chunk
             // they share with the old end stays, and was zeroed when it came.
+            let mut back = Ok(());
             for (buf, w) in self.parts().take(done) {
-                let _ = backend.release_range(buf, had * w, buf.bytes - had * w);
+                back = back.and(backend.release_range(buf, had * w, buf.bytes - had * w));
             }
-            return Err(e);
+            return Err(back.err().unwrap_or(e));
         }
         self.committed = upto;
         Ok(())
