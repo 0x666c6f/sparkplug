@@ -14,6 +14,7 @@ import os
 import random
 import sys
 import time
+import threading
 import unittest
 from unittest import mock
 
@@ -210,6 +211,21 @@ def right(item: suites.Item) -> dict:
     return saying(content=solution["content"], **({"tool_calls": calls} if calls else {}))
 
 
+def pool_page(pages: int | None, ended: float | None, requests: int = 5) -> kit.Metrics:
+    """What ``/metrics`` says of a KV pool. ``None`` is not said."""
+    said = {"sparkplug_kv_pool_pages": pages, "sparkplug_kv_pool_ended_total": ended,
+            'sparkplug_requests_total{outcome="stop"}': requests}
+    return kit.Metrics("\n".join(f"{name} {value}" for name, value in said.items() if value is not None))
+
+
+POOL_OF_NONE = pool_page(0, 0)
+
+
+def scraped(*pages: kit.Metrics | None):
+    """What the server's counters say, one scrape after another."""
+    return mock.patch.object(kit.Target, "metrics", side_effect=[*pages])
+
+
 class ReplyTest(unittest.TestCase):
     """``ask`` alone, with a server that has one reply to everything."""
 
@@ -282,6 +298,95 @@ class ReplyTest(unittest.TestCase):
             with self.subTest(reason, finish="length"):
                 self.assertEqual(row["reason"], "cut off")
                 self.assertNotIn("broken", row, "a reply that was cut off broke nothing")
+
+    def test_a_call_that_may_have_been_cut_off_is_neither_right_nor_lost(self):
+        """sparkplug says ``tool_calls`` as soon as there is a call, also where the budget or the context ended the
+        reply. Its tokens have the end token among them, so a whole reply can be as long as one that was cut off."""
+        item = next(item for item in self.questions.items if item.suite == "tools" and item.expected)
+        self.questions.meet(kit.Target(TARGET.client, {**TARGET.entry, "max_model_len": 2000, "x_sparkplug": {"k": 1}}))
+        served, held = paired.ARMS["served"], paired.ARMS["held"]
+        spent, full = "it has all 1,024 tokens of max_tokens", "tokens and its {} fill the context of 2,000"
+        silent = "the reply does not say how many tokens"
+        for arm, finish, prompt, tokens, why in (
+            (served, "tool_calls", 900, 40, None), (served, "tool_calls", 900, 1023, None),
+            (served, "tool_calls", 900, 1024, spent), (served, "tool_calls", 1900, 99, None),
+            (served, "tool_calls", 1900, 100, full.format(100)), (served, "tool_calls", 1900, 101, full.format(101)),
+            (served, "tool_calls", None, 40, silent), (served, "tool_calls", 900, None, silent),
+            # That the model ended these is what `stop` says, and `tool_calls` where the reply is held to its tools.
+            (served, "stop", 1900, 100, None), (served, "stop", None, None, None),
+            (held, "tool_calls", 1900, 100, None), (held, "tool_calls", None, None, None),
+        ):
+            body = right(item)
+            body["choices"][0]["finish_reason"] = finish
+            body["usage"] = {"prompt_tokens": prompt, "completion_tokens": tokens}
+            with self.subTest(arm.name, finish=finish, prompt=prompt, tokens=tokens), scraped(*[POOL_OF_NONE] * 2):
+                row, message = self.ask(json.dumps(body).encode(), arm, item)
+                self.assertEqual((row["right"], row.get("undecided", False)), (why is None, why is not None), row)
+                self.assertEqual(row["reason"], why and "not judged")
+                self.assertIn(why or "", row["detail"] or "")
+                line = read(paired.Journal.line(arm, row, message).decode())
+                self.assertEqual(paired.reread(self.questions, arm, item, line)[0], row)
+        wrong = right(item)
+        wrong["choices"][0].update(finish_reason="tool_calls")
+        wrong["choices"][0]["message"]["tool_calls"] *= 2
+        wrong["usage"] = {"prompt_tokens": 1900, "completion_tokens": 100}
+        row, _ = self.ask(json.dumps(wrong).encode(), served, item)
+        self.assertEqual((row["reason"], "undecided" in row), ("a call too many", False), "more would not mend it")
+
+    def test_a_call_that_a_full_pool_may_have_ended_is_not_judged(self):
+        """With tokens to spare. The server's counter tells of a reply only that none was ended while it was made."""
+        items = {suite: next(item for item in self.questions.items if item.suite == suite and item.expected)
+                 for suite in ("tools", "json")}
+        self.questions.meet(kit.Target(TARGET.client, {**TARGET.entry, "x_sparkplug": {"k": 1}}))
+        served, held = paired.ARMS["served"], paired.ARMS["held"]
+        silent, page = "do not show that no full KV pool ended it", pool_page
+        for name, before, after, ended, why in (
+            ("no pool", page(0, 0), page(0, 0), 0, None),
+            ("no pool, and no counter of it", page(0, None), page(0, None), 0, None),
+            ("no pool, and another counter that went down", page(0, 0, 9), page(0, 0, 1), 0, None),
+            ("no word of the pool but its counter", page(None, 3), page(None, 3), None, silent),
+            ("none ended meanwhile", page(4, 3), page(4, 3), 0, None),
+            ("one ended", page(4, 3), page(4, 4), 1, "a full KV pool ended 1 of"),
+            ("more ended", page(4, 3), page(4, 9), 6, "a full KV pool ended 6 of"),
+            ("the counter went down", page(4, 3), page(4, 0), None, silent),
+            ("another one went down", page(4, 3, 9), page(4, 3, 1), None, silent),
+            ("no counter", page(4, None), page(4, None), None, silent),
+            ("a counter that is gone", page(0, 0), page(0, None), None, silent),
+            ("a counter that is new", page(4, None), page(4, 1), None, silent),
+            ("a pool that is new", page(0, None), page(4, None), None, silent),
+            ("no number", page(4, 3), page(4, NAN), None, silent),
+            ("nothing about a pool", page(None, None), page(None, None), None, silent),
+            ("no page before", None, page(4, 3), None, silent), ("no page after", page(4, 3), None, None, silent),
+            ("no pages", None, None, None, silent),
+        ):
+            body = right(items["tools"])
+            body["choices"][0]["finish_reason"] = "tool_calls"
+            with self.subTest(name):
+                with scraped(before, after):
+                    row, message = self.ask(json.dumps(body).encode(), served, items["tools"])
+                self.assertEqual((row["right"], row.get("undecided", False)), (why is None, why is not None), row)
+                self.assertEqual(row.get("pool_ended"), ended)
+                self.assertIn(why or "", row["detail"] or "")
+                line = read(paired.Journal.line(served, row, message).decode())
+                self.assertEqual(paired.reread(self.questions, served, items["tools"], line)[0], row)
+                body["choices"][0]["finish_reason"] = "stop"
+                with scraped(before, after):
+                    self.assertTrue(self.ask(json.dumps(body).encode(), served, items["tools"])[0]["right"])
+        for arm, suite, finish in ((held, "tools", "tool_calls"), (served, "json", "stop")):
+            body = right(items[suite])
+            body["choices"][0]["finish_reason"] = finish
+            with self.subTest(arm.name, suite=suite), scraped() as pages:
+                self.assertTrue(self.ask(json.dumps(body).encode(), arm, items[suite])[0]["right"])
+                pages.assert_not_called()
+
+    def test_a_server_without_such_a_pool_is_not_asked_about_it(self):
+        item = next(item for item in self.questions.items if item.suite == "tools" and item.expected)
+        self.questions.meet(kit.Target(TARGET.client, {"id": "m", "owned_by": "vllm"}))
+        body = right(item)
+        body["choices"][0]["finish_reason"] = "tool_calls"
+        with scraped() as pages:
+            self.assertTrue(self.ask(json.dumps(body).encode(), paired.ARMS["served"], item)[0]["right"])
+            pages.assert_not_called()
 
     def test_what_json_and_utf_8_do_not_have_is_written_down_all_the_same(self):
         for arm, item in self.ways:
@@ -434,6 +539,255 @@ class ShortRunTest(HarnessTest):
 
     def rows(self, arm: str = "served") -> dict[str, dict]:
         return {row["id"]: row for row in self.results["arms"][arm]["rows"]}
+
+
+class CutRunTest(ShortRunTest):
+    def test_an_answer_that_a_cut_follows_is_not_right_though_it_would_be_so_far(self):
+        """A report of about 16K tokens on the smallest context that is taken for it, and a model that rambles. Where
+        its budget ends right after the right answer, nobody knows how that would have gone on."""
+        item = suites.build("quote", count=1, document_tokens=16_000)[0]
+        answer, question = item.solution()["content"], item.messages[0]["content"]
+        tokens = len(mock_openai.pieces("Let me think about that. \n" + answer))
+        asked = ("--suites", "quote", "--items", 1, "--document-tokens", 16_000, "--compare", "none")
+        room = 16_000 + 1024 + 500
+        for name, before, after, finish, reason in (
+            ("whole", 0, "", "stop", None),
+            ("nearly-cut", 1023 - tokens, "", "stop", None),
+            ("wrong", 0, " or perhaps not", "stop", "wrong answer"),
+            ("cut", 1024 - tokens, " or perhaps not", "length", "cut off"),
+        ):
+            said = " ".join(["so"] * before) + "\n" + answer + after
+            with self.subTest(name), twisted(
+                lambda _, body: body, items=[], answers={question: said}, max_model_len=room,
+            ) as server:
+                self.assertIn(self.go(server, *asked, folder=name), (kit.OK, kit.NOT_JUDGED), self.err)
+                row, seen = self.rows()[item.id], len(server.seen)
+                self.assertEqual((row["finish_reason"], row["right"], row["reason"]), (finish, reason is None, reason))
+                if name == "cut":
+                    self.assertEqual(row["completion_tokens"], 1024)
+                    self.assertEqual(row["detail"], "max_tokens ended the reply; what there is of it would be right")
+                self.go(server, *asked, "--resume", folder=name)
+                self.assertEqual((self.rows()[item.id], len(server.seen)), (row, seen), "its line says the same")
+        with nemo(step_s=0, max_model_len=room - 1) as server:
+            self.assertEqual(self.go(server, *asked, folder="no-room"), kit.USAGE)
+            self.assertFalse(server.seen, "a report that may not fit is not asked about")
+
+
+class ContextRunTest(ShortRunTest):
+    """Tools alone, which no server is too small for beforehand."""
+
+    ASKED = ("--suites", "tools", "--items", 1, "--compare", "none", "--gate")
+
+    def setUp(self):
+        super().setUp()
+        self.item = suites.build("tools", count=1)[0]
+        with twisted(self.counted) as server:
+            self.assertEqual(self.go(server, *self.ASKED, folder="first"), kit.OK, self.err)
+        self.prompt, self.tokens = (self.row()[name] for name in ("prompt_tokens", "completion_tokens"))
+
+    @staticmethod
+    def counted(_, body: dict) -> dict:
+        return body
+
+    def row(self) -> dict:
+        return self.rows()[self.item.id]
+
+    def test_a_call_at_the_end_of_the_context_is_not_judged_whether_it_was_cut_off_or_not(self):
+        calls = [(call["name"], call["arguments"]) for call in self.item.solution()["calls"]]
+        self.assertEqual(len(calls), 1)
+        for made, room, code, reason in (
+            (1, 1, kit.OK, None),                           # One token of the context is left: the model ended this.
+            (1, 0, kit.NOT_JUDGED, "not judged"),
+            (2, 500, kit.OK, "a call too many"),            # What the model says if it can.
+            (2, 0, kit.NOT_JUDGED, "not judged"),           # The same reply as the second one, and wrong but for a cut.
+        ):
+            name = f"{made}-{room}"
+            with self.subTest(name), twisted(self.counted) as server:
+                server.max_model_len = self.prompt + self.tokens + room
+                with mock.patch.object(server, "recall", return_value=("", calls * made)):
+                    self.assertEqual(self.go(server, *self.ASKED, folder=name), code, self.err)
+                row = self.row()
+                self.assertEqual((row["finish_reason"], row["right"], row["reason"]),
+                                 ("tool_calls", reason is None, reason))
+                self.assertLess(row["completion_tokens"], 1024, "it was not max_tokens")
+                if code == kit.NOT_JUDGED:
+                    self.assertEqual((row["prompt_tokens"], row["completion_tokens"]), (self.prompt, self.tokens))
+                    self.assertIn(f"fill the context of {server.max_model_len:,}", self.gates["whole-replies"]["reason"])
+                    self.assertIn("| not judged | 1 |", self.out)
+                else:
+                    self.assertNotIn("whole-replies", self.gates)
+
+    def test_a_resumed_run_does_not_make_it_right(self):
+        with twisted(self.counted) as server:
+            server.max_model_len = self.prompt + self.tokens
+            self.assertEqual(self.go(server, *self.ASKED), kit.NOT_JUDGED, self.err)
+            row, seen = self.row(), len(server.seen)
+            path = self.scratch / "out" / "paired.jsonl"
+            line = {**self.lines()[0], "right": True, "reason": None, "detail": None}
+            del line["undecided"]  # So an earlier version wrote it.
+            path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+            self.assertEqual(self.go(server, *self.ASKED, "--resume"), kit.NOT_JUDGED, self.err)
+            self.assertEqual((self.row(), len(server.seen)), (row, seen))
+
+    def test_without_its_usage_a_call_is_not_judged_and_text_is(self):
+        def silent(_, body: dict) -> dict:
+            return {name: value for name, value in body.items() if name != "usage"}
+
+        with twisted(silent) as server:
+            self.assertEqual(self.go(server, *self.ASKED, folder="tools"), kit.NOT_JUDGED, self.err)
+            self.assertIn("does not say how many tokens", self.gates["whole-replies"]["reason"])
+            json_too = ("--suites", "json", *self.ASKED[2:])
+            self.assertEqual(self.go(server, *json_too, folder="json"), kit.OK, self.err)
+
+    def test_no_comparison_passes_on_replies_that_may_have_been_cut_off(self):
+        with twisted(self.counted) as server:
+            server.max_model_len = self.prompt + self.tokens
+            asked = (*self.ASKED[:4], "--compare", "k,constraint")
+            self.go(server, *asked, folder="now")
+            for axis in ("k", "constraint"):
+                found = self.results["compared"][axis]["all"]
+                self.assertEqual((found["items"], found["lost"], found["undecided"]), (0, [], [self.item.id]))
+                self.assertEqual(self.verdicts[f"answers@{axis}"], kit.UNJUDGED)
+                self.assertIn(f"that to {self.item.id}", self.gates[f"answers@{axis}"]["reason"])
+            # A report from before this was looked at has it as right. It is not lost now.
+            path = self.scratch / "now" / "paired.json"
+            report = json.loads(path.read_text(encoding="utf-8"))
+            old = report["results"]["arms"]["served"]["rows"][0]
+            old.update(right=True, reason=None, detail=None)
+            del old["undecided"]
+            path.write_text(json.dumps(report), encoding="utf-8")
+            self.go(server, *asked[:-2], "--compare", "none", "--before", path, folder="later")
+            found = self.results["compared"]["before"]["all"]
+            self.assertEqual((found["lost"], found["undecided"]), ([], [self.item.id]))
+
+
+class PoolRunTest(ShortRunTest):
+    """Tools on a server whose requests share a KV pool, with room in the context and in the budget."""
+
+    ASKED = ("--suites", "tools", "--items", 3, "--streams", 2, "--compare", "none", "--gate")
+
+    def setUp(self):
+        super().setUp()
+        self.items = [item for item in suites.build("tools") if len(item.expected) == 1][:3]
+        self.ids = [item.id for item in self.items]
+        chosen = mock.patch.object(suites, "build", return_value=self.items)
+        chosen.start()
+        self.addCleanup(chosen.stop)
+
+    def crowded(self) -> MockServer:
+        """The pool is full while the first two questions are answered. It ends the reply to the first, whose second call
+        is then missing. The third is asked when that is over."""
+        server = nemo(step_s=0, items=self.items)
+        server.kv_pool_pages = 4
+        both, over, real = threading.Barrier(2, timeout=20), threading.Event(), server.choose
+
+        def choose(request, index):
+            made = real(request, index)
+            name = next(item.id for item in self.items if item.messages[-1]["content"] == request.question[0])
+            if request.budget == 1 or name == self.ids[2] and over.wait(20):
+                return made
+            both.wait()
+            if name == self.ids[0]:
+                with server.lock:
+                    server.counters["pool_ended"] += 1
+                over.set()
+            else:
+                self.assertTrue(over.wait(20))
+            return made
+
+        server.choose = choose
+        return server
+
+    def reasons(self) -> list[str | None]:
+        rows = self.rows()
+        return [rows[name]["reason"] for name in self.ids]
+
+    def test_nobody_says_which_of_two_replies_the_pool_ended(self):
+        with self.crowded() as server:
+            self.assertEqual(self.go(server, *self.ASKED), kit.NOT_JUDGED, self.err)
+            self.assertEqual(self.reasons(), ["not judged", "not judged", None], "the peer was whole, and may not be")
+            for row in self.rows().values():
+                self.assertEqual(row["finish_reason"], "tool_calls")
+                self.assertLess(row["completion_tokens"], 1024)
+                self.assertLess(row["prompt_tokens"] + row["completion_tokens"], server.max_model_len)
+            self.assertEqual([self.rows()[name]["pool_ended"] for name in self.ids], [1, 1, 0])
+            self.assertIn("a full KV pool ended 1 of", self.gates["whole-replies"]["reason"])
+            # A later session does not know more, whatever the counter says by then.
+            server.counters["pool_ended"], rows, seen = 0, self.rows(), len(server.seen)
+            self.assertEqual(self.go(server, *self.ASKED, "--resume"), kit.NOT_JUDGED, self.err)
+            self.assertEqual((self.rows(), len(server.seen)), (rows, seen))
+
+    def test_a_pool_that_ends_nothing_and_none_at_all_leave_the_verdicts(self):
+        for pages in (4, 0):
+            with self.subTest(pages=pages), nemo(step_s=0, items=self.items) as server:
+                server.kv_pool_pages, server.counters["pool_ended"] = pages, 7 if pages else 0
+                self.assertEqual(self.go(server, *self.ASKED, folder=f"{pages}"), kit.OK, self.err)
+                self.assertEqual(self.reasons(), [None] * 3)
+                self.assertNotIn("whole-replies", self.gates)
+
+    def test_lines_and_reports_from_before_say_nothing_of_a_pool(self):
+        with nemo(step_s=0, items=self.items) as server:
+            self.assertEqual(self.go(server, *self.ASKED, folder="new"), kit.OK, self.err)
+            self.assertEqual(self.go(server, *self.ASKED, "--resume", folder="new"), kit.OK, self.err)
+            compared = (*self.ASKED[:-3], "--must-see", 100, "--compare", "none", "--gate", "--before")
+            self.go(server, *compared, self.scratch / "new", folder="known")
+            self.assertEqual(self.results["compared"]["before"]["all"]["undecided"], [])
+            path = self.scratch / "new" / "paired.json"
+            report = json.loads(path.read_text(encoding="utf-8"))
+            for row in report["results"]["arms"]["served"]["rows"]:
+                del row["pool_ended"]
+            path.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(self.go(server, *compared, self.scratch / "new", folder="old"), kit.NOT_JUDGED, self.err)
+            whole = self.results["compared"]["before"]["all"]
+            self.assertEqual((whole["items"], whole["lost"], sorted(whole["undecided"])), (0, [], sorted(self.ids)))
+            self.assertEqual(self.reasons(), [None] * 3, "what is asked now is known")
+            lines = [{name: value for name, value in line.items() if name != "pool_ended"} for line in self.lines("new")]
+            (self.scratch / "new" / "paired.jsonl").write_text(
+                "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+            seen = len(server.seen)
+            self.assertEqual(self.go(server, *self.ASKED, "--resume", folder="new"), kit.NOT_JUDGED, self.err)
+            self.assertEqual((self.reasons(), len(server.seen)), (["not judged"] * 3, seen))
+
+    def test_without_the_counters_calls_are_not_judged(self):
+        with nemo(step_s=0, items=self.items) as server:
+            server.kv_pool_pages, page = 4, server.metrics
+            server.metrics = lambda: "\n".join(line for line in page().split("\n") if "kv_pool" not in line)
+            self.assertEqual(self.go(server, *self.ASKED), kit.NOT_JUDGED, self.err)
+            self.assertEqual(self.reasons(), ["not judged"] * 3)
+
+
+class PoolCutTest(ShortRunTest):
+    def test_only_the_call_that_the_pool_cut_loses_its_verdict(self):
+        """As on a server with four pages, where such a reply has 51 of its 67 tokens. All suites, some answers wrong."""
+        item = next(ITEMS[name] for name in IDS if ITEMS[name].suite == "tools" and len(ITEMS[name].expected) == 1)
+        cut, runs = item.id, {}
+
+        def twist(asked: dict, whole: dict) -> dict:
+            if name_of(asked) != cut or arm_of(asked) != "served":
+                return whole
+            calls = right(item)["choices"][0]["message"]["tool_calls"]
+            if server.kv_pool_pages:
+                with server.lock:
+                    server.counters["pool_ended"] += 1
+            else:
+                calls *= 2  # What it goes on to say if it can, and is wrong for.
+            whole["choices"][0] = {"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": calls},
+                                   "finish_reason": "tool_calls"}
+            whole["usage"].update(prompt_tokens=462, completion_tokens=51 if server.kv_pool_pages else 67)
+            return whole
+
+        for pages in (0, 4):
+            server = twisted(twist, wrong=30)
+            server.kv_pool_pages = pages
+            with server:
+                self.go(server, "--compare", "constraint", "--streams", 1, folder=f"{pages}")
+                self.assertEqual("whole-replies" in self.gates, pages > 0, self.err)
+            runs[pages] = {(arm, name): (row["right"], row["reason"], row["detail"], row["text"])
+                           for arm in ("served", "held") for name, row in self.rows(arm).items()}
+        known, crowded = runs[0], runs[4]
+        self.assertEqual((known["served", cut][1], crowded["served", cut][:2]), ("a call too many", (False, "not judged")))
+        self.assertEqual([key for key in known if known[key] != crowded[key]], [("served", cut)])
+        self.assertEqual({right for right, *_ in known.values()}, {True, False}, "there is something of either kind")
 
 
 class MalformedRunTest(ShortRunTest):
@@ -1762,18 +2116,35 @@ class DamagedBeforeTest(ShortRunTest):
         self.assertTrue(all(count > 50 for count in seen.values()), seen)
 
     def test_a_report_with_numbers_that_are_none(self):
+        """Without its tokens a text is right all the same, and nobody knows whether calls were cut off."""
+        for spoilt, code, items in ((EACH, kit.OK, 11), (0, kit.NOT_JUDGED, 10)):
+            report = copy.deepcopy(self.old)
+            served = report["results"]["arms"]["served"]
+            served["rows"][spoilt]["prompt_tokens"] = served["facts"]["prompt_tokens"] = NAN
+            report["target"]["max_model_len"], report["label"] = INF, "\ud800"
+            failed = {name: served["rows"][1][name] for name in ("id", "digest", "kind")}
+            served["rows"][1] = {**failed, "right": False, "error": "gone"}
+            (self.scratch / "old" / "paired.json").write_text(json.dumps(report), encoding="utf-8")
+            with self.subTest(IDS[spoilt]), nemo(step_s=0) as server:
+                found = self.go(server, "--compare", "none", "--before", self.scratch / "old", "--gate", "--overwrite")
+                self.assertEqual(found, code, self.err)
+                whole = self.results["compared"]["before"]["all"]
+                self.assertEqual((whole["items"], whole["undecided"]), (items, [] if spoilt else IDS[:1]))
+                self.assertIsNone(self.results["before"]["target"]["max_model_len"])
+
+    def test_what_was_cut_off_before_was_not_right_then(self):
+        """In a report from when that did not matter. Now every reply is whole, and none is lost for it."""
         report = copy.deepcopy(self.old)
-        served = report["results"]["arms"]["served"]
-        served["rows"][0]["prompt_tokens"] = served["facts"]["prompt_tokens"] = NAN
-        report["target"]["max_model_len"], report["label"] = INF, "\ud800"
-        failed = {name: served["rows"][1][name] for name in ("id", "digest", "kind")}
-        served["rows"][1] = {**failed, "right": False, "error": "gone"}
+        rows, limit = report["results"]["arms"]["served"]["rows"], report["target"]["max_model_len"]
+        rows[EACH].update(finish_reason="length", completion_tokens=1024)
+        rows[0].update(prompt_tokens=limit - rows[0]["completion_tokens"])
         (self.scratch / "old" / "paired.json").write_text(json.dumps(report), encoding="utf-8")
         with nemo(step_s=0) as server:
             code = self.go(server, "--compare", "none", "--before", self.scratch / "old", "--gate")
-        self.assertEqual(code, kit.OK, self.err)
-        self.assertEqual(self.results["compared"]["before"]["all"]["items"], 11)
-        self.assertIsNone(self.results["before"]["target"]["max_model_len"])
+        self.assertEqual(code, kit.NOT_JUDGED, self.err)
+        whole = self.results["compared"]["before"]["all"]
+        self.assertEqual((whole["lost"], whole["gained"], whole["undecided"]), ([], [IDS[EACH]], IDS[:1]))
+        self.assertNotIn("whole-replies", self.gates, "that is about the replies of now")
 
 
 if __name__ == "__main__":

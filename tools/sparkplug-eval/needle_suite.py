@@ -61,7 +61,8 @@ def size_name(tokens: int) -> str:
 
 
 def ask(target: kit.Target, case: Case, max_tokens: int) -> dict:
-    """Runs one case. ``outcome`` is ``pass``, ``miss``, ``failed``, or ``not judged`` if the prompt does not fit."""
+    """Runs one case. ``outcome`` is ``pass``, ``miss``, ``failed``, or ``not judged`` if the prompt or
+    the answer does not fit."""
     result = {
         "context": case.context,
         "depth": case.depth,
@@ -84,9 +85,14 @@ def ask(target: kit.Target, case: Case, max_tokens: int) -> dict:
     prompt_tokens, cached = stream.usage("prompt_tokens"), stream.cached_tokens
     prefilled = None if prompt_tokens is None else max(0, prompt_tokens - (cached or 0))
     ttft = stream.ttft_ms
+    # A code that the end of the budget or of the context follows may be the beginning of a longer answer.
+    whole = stream.finish_reason == "stop"
+    outcome = kit.PASS if whole and answer.strip() == case.code else "miss"
+    cut = kit.cut_off(stream.finish_reason, stream.tokens, max_tokens)
+    no_room = cut if cut != kit.BUDGET_ENDED else None
     return {
         **result,
-        "outcome": kit.PASS if answer.strip() == case.code else "miss",
+        "outcome": kit.UNJUDGED if no_room else outcome,
         "answer": answer,
         "contained": case.code in answer,
         "finish_reason": stream.finish_reason,
@@ -98,7 +104,7 @@ def ask(target: kit.Target, case: Case, max_tokens: int) -> dict:
         "prefill_tok_s": prefilled * 1000 / ttft if prefilled and ttft else None,
         "decode_tok_s": stream.decode_tok_s,
         "latency_s": stream.end - stream.sent,
-        "error": None,
+        "error": no_room,
     }
 
 
