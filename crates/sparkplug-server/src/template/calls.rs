@@ -346,6 +346,8 @@ pub(super) struct Calls {
     ids: IdSource,
     /// Calls announced so far, and how many the response may have.
     announced: usize,
+    /// An outer tool marker opened a group whose first name has yet to arrive.
+    awaiting_name: bool,
     most: usize,
     /// What was read and may be the beginning of a tag.
     rest: String,
@@ -359,16 +361,32 @@ pub(super) struct Calls {
 impl Calls {
     pub fn new(tags: &'static Tags, signatures: Arc<Signatures>, most: usize, seed: u64) -> Calls {
         let ids = IdSource::new(seed);
-        Calls { tags, signatures, ids, announced: 0, most, rest: String::new(), at: At::Outside, name: String::new(), parameters: 0 }
+        Calls { tags, signatures, ids, announced: 0, awaiting_name: false, most, rest: String::new(), at: At::Outside, name: String::new(), parameters: 0 }
     }
 
     /// Whether the response may have no further call.
-    pub fn enough(&self) -> bool {
+    fn enough(&self) -> bool {
         self.announced >= self.most
+    }
+
+    /// A Qwen4 tool marker or a Muse message addressed to a tool.
+    pub fn open(&mut self) -> Flow {
+        if self.enough() {
+            return Flow::Enough;
+        }
+        self.awaiting_name = true;
+        Flow::Continue
+    }
+
+    /// Several calls may also share one group. In that case the next invocation tag
+    /// starts a new call, but an unfinished parameter or ordinary trailing text does not.
+    pub fn cut_in_later_call(&self) -> bool {
+        self.announced > 0 && !self.enough() && (self.awaiting_name || matches!(self.at, At::Outside) && self.rest.starts_with(self.tags.call))
     }
 
     /// A call begins whose name is known.
     pub fn begin(&mut self, name: &str, out: &mut Vec<Piece>) {
+        self.awaiting_name = false;
         self.name = name.trim().to_owned();
         (self.at, self.parameters) = (At::Call, 0);
         if !self.name.is_empty() {
@@ -404,6 +422,7 @@ impl Calls {
             self.end_call(out);
         }
         self.at = At::Outside;
+        self.awaiting_name = false;
         self.rest.clear();
     }
 

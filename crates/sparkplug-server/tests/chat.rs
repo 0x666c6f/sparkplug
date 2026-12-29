@@ -1847,6 +1847,67 @@ async fn a71_calls_of_either_format_come_back_as_json_with_the_declared_types() 
     }
 }
 
+/// A later call can have started without a name that the client can use.
+#[tokio::test]
+async fn native_batches_cut_before_the_second_announcement() {
+    for grammar in FORMATS {
+        let rig = native(grammar, server_config());
+        let (first, next, name, end, other): (&[&str], &[&str], &str, &[&str], &[&str]) = match grammar {
+            Grammar::Qwen4 => (
+                &["</think>", "<tool_call>", "<function=edit></function>"],
+                &["</tool_call>", "<tool_call>"],
+                "<function=ed",
+                &["</tool_call>"],
+                &["</tool_call>", "\n"],
+            ),
+            Grammar::MuseGlimmer => (
+                &[" to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\"></atem:invoke>"],
+                &["</atem:function_calls>", "<|eom|>", "<|start|>", "assistant to=edit", "<|message|>"],
+                "<atem:invoke name=\"ed",
+                &["</atem:function_calls>", "<|eom|>"],
+                &["</atem:function_calls>", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>"],
+            ),
+        };
+        let name = &[name][..];
+        for (tail, cut) in [(next.to_vec(), true), ([next, name].concat(), true), (name.to_vec(), true), (end.to_vec(), false), (other.to_vec(), false)] {
+            let ids = rig.ids(&[first, &tail].concat());
+            let request = body(&format!(r#"{EDIT}, "max_tokens": {}"#, ids.len()));
+            rig.source.script(vec![ids.clone()]);
+            let plain = rig.complete(&request).await;
+            assert_eq!(finish(&plain), "tool_calls");
+            assert_eq!(plain["usage"]["completion_tokens"], ids.len());
+            let first_call = json!({"name":"edit", "arguments":"{}"});
+            let expected = if cut { "length" } else { "tool_calls" };
+            for stream in [false, true] {
+                let mut v: Value = serde_json::from_str(&request).unwrap();
+                if stream {
+                    v["stream"] = true.into();
+                    v["stream_options"] = json!({"include_usage": true});
+                }
+                let mut req = chat(&v.to_string());
+                req.headers_mut().insert("x-sparkplug-require-complete-batch", "true".parse().unwrap());
+                rig.source.script(ids.chunks(7).map(<[TokenId]>::to_vec).collect());
+                let (status, _, text) = call(&rig.app, req).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                if stream {
+                    let a = assemble(&chunks_of(&sse_events(&text)));
+                    assert_eq!(a.finish_reason.as_deref(), Some(expected), "{grammar:?} {tail:?}");
+                    assert_eq!(a.usage.as_ref(), Some(&plain["usage"]));
+                    assert_eq!(a.tool_calls.len(), 1);
+                    assert_eq!((a.tool_calls[0].1.as_str(), a.tool_calls[0].2.as_str()), ("edit", "{}"));
+                } else {
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(finish(&reply), expected, "{grammar:?} {tail:?}");
+                    assert_eq!(reply["usage"], plain["usage"]);
+                    let calls = message(&reply)["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0]["function"], first_call);
+                }
+            }
+        }
+    }
+}
+
 /// However the steps cut it, a stream brings what the whole answer has.
 #[tokio::test]
 async fn a72_streams_of_either_format_bring_the_same_answer() {

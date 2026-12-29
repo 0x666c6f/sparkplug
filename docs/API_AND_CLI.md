@@ -1075,6 +1075,9 @@ when the budget or context runs out after the model has begun several calls with
 choice, in the whole reply or its final stream chunk, even if all the arguments parse as JSON. Call IDs, arguments and
 usage stay intact. In Mistral's format a second `[TOOL_CALLS]` starts another call. If the limit falls there or in the
 name or call ID before `[ARGS]`, the first call is still the only one returned, with `length` for the choice.
+For Qwen4, a second `<tool_call>` opens another call. For Muse-Glimmer, the recipient must be known to be
+a tool at `<|message|>`. Within one group of calls, a new `<function=` or `<atem:invoke` also counts if
+the limit cuts the name. A partial name is never sent as a call.
 Single calls, forced calls, EOS, stop strings and the limit from `parallel_tool_calls: false` keep
 their usual finish. Only a single header with the value `true` enables this.
 

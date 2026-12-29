@@ -59,7 +59,7 @@
               "type": "boolean",
               "default": false
             },
-            "description": "Send true once to report finish_reason length when a token limit cuts short a choice with multiple automatic tool calls. In Mistral's format this includes a cutoff after the next [TOOL_CALLS] marker and before the call is announced. The whole reply and final stream chunk agree. Call IDs and arguments are unchanged."
+            "description": "Send true once to report finish_reason length when a token limit cuts short a choice with multiple automatic tool calls. This includes a cutoff before the next call is announced, after [TOOL_CALLS] in Mistral, <tool_call> in Qwen4 or a message addressed to a tool in Muse-Glimmer. Another invocation tag within a group also starts a call. The whole reply and final stream chunk agree. Call IDs and arguments are unchanged."
           },
           {
             "$ref": "#/components/parameters/x-sparkplug-size-errors"

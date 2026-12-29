@@ -884,7 +884,7 @@ All notable changes to this project are documented in this file. The format is b
 - `/v1/messages` now reports `model_context_window_exceeded` when the shared KV pool runs out of pages before the
   answer spends its token budget. This applies to both the complete response and the final `message_delta`.
 - Chat with `x-sparkplug-require-complete-batch: true` now reports `length` if a limit cuts a second automatic
-  Mistral call before its arguments begin. The incomplete name stays out of the reply.
+  call before its arguments begin in Mistral, Qwen4 or Muse-Glimmer. The incomplete name stays out of the reply.
 
 ## [0.1.0] - 2026-12-22
 
