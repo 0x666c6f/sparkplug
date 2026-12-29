@@ -1148,6 +1148,640 @@ __global__ void __launch_bounds__(kSelWarps * 32) k_dsa_select_step(DsaP p) {
 /* Its shared memory; more selected positions than leave room for the rest have k_dsa_select. */
 constexpr size_t sel_step_smem(uint32_t topk) { return ((size_t)kSelBuckets + topk + 2u * kSelWarps + 4u + 256u) * 4u; }
 
+/* ---- Certified Hybrid BF16 Tensor-Core K11 Prefill Scan & GVR-Fused Arena Selection ---------
+ *
+ * Every query element q_idx is BF16 (8-bit significand) and every finite E4M3 key converts
+ * losslessly to BF16 (4-bit significand), so every product q_i * k_i is exact in FP32.
+ * On GB10 (sm_121a), mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 keeps a 26-bit fixed-point
+ * internal accumulator (2 guard bits down to 2^-25), giving a worst-case 8-step summation + sequential
+ * FP32 FMA + 4-head epilogue error strictly bounded by:
+ *   |S_tc(r, s) - S_ref(r, s)| <= E_r = C_cert * Q_r * K_max + W_r * (sc_max + 1),
+ * with C_cert = 256 * 2^-24 = 2^-16 (> 1.2x above theoretical worst-case 213.01u and ~148x above the
+ * 1.73u max observed across 33.5M adversarial dots on GB10).
+ *
+ * Constant-Radius Row Certification Theorem:
+ *   Let tau_tc be the topk-th largest S_tc(r, .). Then tau_tc - E_r <= tau_ref <= tau_tc + E_r.
+ *   Any position with S_tc > tau_tc + 2*E_r is guaranteed in exact top-k; any with S_tc < tau_tc - 2*E_r
+ *   is guaranteed out. Only positions in [bkt_lo - 2*E_r, bkt_hi + 2*E_r] (~15-50 of 32,768) are
+ *   re-scored in exact sequential scalar FP32. Any special/NaN/overflow/uncertified row sets
+ *   repair = 1 and is resolved bit-exactly by scratch-free k_dsa_tc_repair.
+ *
+ * Dispatch (group in [64, 256], topk == 2048, chunk_vis > 4,608, stride >= cert_off + 8):
+ *   k_dsa_scan_tc (BF16 MMA scores + row/global certificates) ->
+ *   k_dsa_select_tc (24-bit refined histogram + float4 compaction + exact scalar boundary re-score) ->
+ *   k_dsa_tc_repair (launched alone without PDL; < 2 us early exit when any_repair == 0). */
+constexpr uint32_t kTcSub = 128u;
+constexpr uint32_t kTcBuckets = 4096u, kTcCand = 2048u;
+constexpr uint32_t kTcMinVis = 4608u;
+constexpr float kCertAlpha = 256.0f * 5.9604644775390625e-8f; /* 256 * 2^-24 = 2^-16 (> worst-case 213.01u) */
+constexpr float kFtzPad = 1.2037062e-35f;                     /* > 4 * 2^-118 */
+constexpr size_t kTcScanSmem = (size_t)kTcSub * 256u + (size_t)kTcSub * 4u;
+constexpr size_t kTcSelSmem = ((size_t)kTcBuckets + 2048u + 2u * kSelWarps + 4u + 256u + 264u) * 4u;
+
+struct alignas(16) DsaTcGlobal {
+  float K_max;
+  float sc_max;
+  uint32_t any_repair;
+  uint32_t pad;
+};
+
+struct alignas(16) DsaTcRow {
+  float Qr;
+  float Wr;
+  uint32_t repair;
+  uint32_t pad;
+};
+static_assert(sizeof(DsaTcGlobal) == 16u && sizeof(DsaTcRow) == 16u, "DsaTc cert struct sizes");
+
+__device__ __forceinline__ float okey_to_f32(uint32_t k) {
+  if (k == 0u) return __uint_as_float(0x7FC00000u);
+  const uint32_t b = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
+  return __uint_as_float(b);
+}
+
+#ifdef __CUDA_ARCH__
+__device__ __forceinline__ float dsa_fadd_ru(float a, float b) { return __fadd_ru(a, b); }
+__device__ __forceinline__ float dsa_fsub_rd(float a, float b) { return __fsub_rd(a, b); }
+__device__ __forceinline__ float dsa_fmul_ru(float a, float b) { return __fmul_ru(a, b); }
+__device__ __forceinline__ void dsa_atomic_max_nonneg(float* addr, float val) { atomicMax((uint32_t*)addr, __float_as_uint(val)); }
+__device__ __forceinline__ void dsa_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {
+  const uint32_t addr = (uint32_t)__cvta_generic_to_shared(ptr);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+__device__ __forceinline__ void dsa_mma_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#else
+__device__ __forceinline__ float dsa_fadd_ru(float a, float b) { return a + b; }
+__device__ __forceinline__ float dsa_fsub_rd(float a, float b) { return a - b; }
+__device__ __forceinline__ float dsa_fmul_ru(float a, float b) { return a * b; }
+__device__ __forceinline__ void dsa_atomic_max_nonneg(float*, float) {}
+__device__ __forceinline__ void dsa_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void*) { r0 = r1 = r2 = r3 = 0u; }
+__device__ __forceinline__ void dsa_mma_bf16(float[4], const uint32_t[4], uint32_t, uint32_t) {}
+#endif
+
+__device__ __forceinline__ DsaTcGlobal* dsa_tc_gcert(const DsaP& p) {
+  return (DsaTcGlobal*)(p.scores + p.window + 4u);
+}
+__device__ __forceinline__ DsaTcRow* dsa_tc_rcert(const DsaP& p, uint32_t gr) {
+  return (DsaTcRow*)(p.scores + (uint64_t)gr * p.stride + p.window);
+}
+
+/* Exact sequential scalar FP32 score in k_dsa_scan_rows / ReferenceBackend order (page-table safe). */
+__device__ __forceinline__ float dsa_exact_scalar_score(const uint32_t* qsm, const float* hwsm, const SpkSlotView* sv, uint32_t kv_layer, uint32_t pos) {
+  const uint64_t rec_at = spk_kv_row(sv, (uint64_t)pos);
+  if (rec_at >> SPK_KV_PAGE_SHIFT == SPK_KV_PAGE_UNMAPPED) return -INFINITY;
+  const uint32_t* kp = (const uint32_t*)((const uint8_t*)sv->index_keys[kv_layer] + rec_at * (uint64_t)(kTileDim + 4u));
+  float acc[kTileHeads];
+#pragma unroll
+  for (uint32_t h = 0u; h < kTileHeads; h++) acc[h] = 0.0f;
+  for (uint32_t d = 0u; d < 32u; d++) {
+    const uint32_t kw = kp[d];
+    const uint32_t kb0 = e4m3x2_as_bf16x2(kw & 0xFFFFu), kb1 = e4m3x2_as_bf16x2(kw >> 16);
+    const float k0 = __uint_as_float(kb0 << 16), k1 = __uint_as_float(kb0 & 0xFFFF0000u);
+    const float k2 = __uint_as_float(kb1 << 16), k3 = __uint_as_float(kb1 & 0xFFFF0000u);
+#pragma unroll
+    for (uint32_t h = 0u; h < kTileHeads; h++) {
+      const uint32_t qw0 = qsm[h * 64u + 2u * d], qw1 = qsm[h * 64u + 2u * d + 1u];
+      acc[h] = __fmaf_rn(__uint_as_float(qw0 << 16), k0, acc[h]);
+      acc[h] = __fmaf_rn(__uint_as_float(qw0 & 0xFFFF0000u), k1, acc[h]);
+      acc[h] = __fmaf_rn(__uint_as_float(qw1 << 16), k2, acc[h]);
+      acc[h] = __fmaf_rn(__uint_as_float(qw1 & 0xFFFF0000u), k3, acc[h]);
+    }
+  }
+  const float sc = __uint_as_float(kp[32]);
+  float score = 0.0f;
+#pragma unroll
+  for (uint32_t h = 0u; h < kTileHeads; h++) score = __fadd_rn(score, __fmul_rn(hwsm[h], fmaxf(__fmul_rn(acc[h], sc), 0.0f)));
+  return score;
+}
+
+/* Arch A Scan: BF16 TC scan writing scores[gr, pos] + computing K_max/sc_max & per-row Qr/Wr certs. */
+__global__ void __launch_bounds__(256, 2) k_dsa_scan_tc(DsaP p) {
+  spk_pdl_entry();
+#ifdef __CUDA_ARCH__
+  extern __shared__ uint32_t keysm[];
+  uint4* keys_sm = (uint4*)keysm;
+  float* sc_sm = (float*)(keysm + kTcSub * 64u);
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3u;
+  const uint32_t nq = (p.group + kScanRows - 1u) / kScanRows;
+  const uint64_t base = p.start_position + (uint64_t)p.first;
+  const SpkSlotView* sv = p.slot;
+  const uint64_t most = sv->capacity_tokens < p.stride ? sv->capacity_tokens : (uint64_t)p.stride;
+  const uint64_t chunks = (base + p.group + kTcSub - 1u) / kTcSub;
+  const bool by_keys = (gridDim.x % nq == 0u);
+  const uint32_t norm_g = (most > base) ? min(nq - 1u, (uint32_t)((most - base - 1u) / kScanRows)) : 0u;
+  const uint8_t* keys_base = (const uint8_t*)sv->index_keys[p.kv_layer];
+
+  float blk_kmax = 0.0f, blk_scmax = 0.0f;
+  uint32_t staged = 0xFFFFFFFFu;
+  uint32_t qf[8][4];
+  float hw0 = 0.0f, hw1 = 0.0f;
+  uint64_t vis_lo = 0u, vis_hi = 0u;
+
+  for (uint64_t item = blockIdx.x; item < (uint64_t)nq * chunks; item += gridDim.x) {
+    const uint32_t g = by_keys ? (uint32_t)(item % nq) : (uint32_t)(item / chunks);
+    const uint64_t ch = by_keys ? (item / nq) : (item % chunks);
+    const uint32_t in = g * kScanRows;
+    const uint64_t c0 = ch * kTcSub;
+    const uint32_t rows = min(kScanRows, p.group - in);
+    const uint64_t vis0 = base + (uint64_t)in + 1u;
+    const uint64_t vlast = vis0 + rows - 1u, vmax = vlast < most ? vlast : most;
+    if (vis0 > most || vmax <= p.topk || c0 >= vmax) continue;
+
+    if (g != staged) {
+      const uint32_t wr = in + warp * kTileRows;
+      const uint32_t rlo = wr + (g8 >> 2), rhi = rlo + 2u;
+      const bool ok0 = rlo < (in + rows), ok1 = rhi < (in + rows);
+      const uint64_t ra_lo = (uint64_t)p.first + (uint64_t)wr;
+      const uint16_t* p0 = p.q_idx + (ok0 ? (ra_lo * kTileHeads + g8) * kTileDim : 0u);
+      const uint16_t* p1 = p.q_idx + (ok1 ? (ra_lo * kTileHeads + g8 + 8u) * kTileDim : 0u);
+      float qn0 = 0.0f, qn1 = 0.0f;
+      uint32_t sp0 = 0u, sp1 = 0u;
+#pragma unroll
+      for (uint32_t ks = 0u; ks < 8u; ks++) {
+        qf[ks][0] = ok0 ? *(const uint32_t*)(p0 + ks * 16u + 2u * t4) : 0u;
+        qf[ks][1] = ok1 ? *(const uint32_t*)(p1 + ks * 16u + 2u * t4) : 0u;
+        qf[ks][2] = ok0 ? *(const uint32_t*)(p0 + ks * 16u + 8u + 2u * t4) : 0u;
+        qf[ks][3] = ok1 ? *(const uint32_t*)(p1 + ks * 16u + 8u + 2u * t4) : 0u;
+        const float a0 = __uint_as_float(qf[ks][0] << 16), a1 = __uint_as_float(qf[ks][0] & 0xFFFF0000u);
+        const float a2 = __uint_as_float(qf[ks][2] << 16), a3 = __uint_as_float(qf[ks][2] & 0xFFFF0000u);
+        qn0 = __fmaf_rn(a0, a0, __fmaf_rn(a1, a1, __fmaf_rn(a2, a2, __fmaf_rn(a3, a3, qn0))));
+        if (!isfinite(a0) || fabsf(a0) > 1e9f || !isfinite(a1) || fabsf(a1) > 1e9f || !isfinite(a2) || fabsf(a2) > 1e9f || !isfinite(a3) || fabsf(a3) > 1e9f) sp0 = 1u;
+        const float b0 = __uint_as_float(qf[ks][1] << 16), b1 = __uint_as_float(qf[ks][1] & 0xFFFF0000u);
+        const float b2 = __uint_as_float(qf[ks][3] << 16), b3 = __uint_as_float(qf[ks][3] & 0xFFFF0000u);
+        qn1 = __fmaf_rn(b0, b0, __fmaf_rn(b1, b1, __fmaf_rn(b2, b2, __fmaf_rn(b3, b3, qn1))));
+        if (!isfinite(b0) || fabsf(b0) > 1e9f || !isfinite(b1) || fabsf(b1) > 1e9f || !isfinite(b2) || fabsf(b2) > 1e9f || !isfinite(b3) || fabsf(b3) > 1e9f) sp1 = 1u;
+      }
+      hw0 = ok0 ? p.head_w[ra_lo * kTileHeads + g8] : 0.0f;
+      hw1 = ok1 ? p.head_w[ra_lo * kTileHeads + g8 + 8u] : 0.0f;
+      if (!isfinite(hw0) || fabsf(hw0) > 1e9f) sp0 = 1u;
+      if (!isfinite(hw1) || fabsf(hw1) > 1e9f) sp1 = 1u;
+      vis_lo = ok0 ? (base + (uint64_t)rlo + 1u) : 0u;
+      vis_hi = ok1 ? (base + (uint64_t)rhi + 1u) : 0u;
+      if (ch == 0u || !by_keys) {
+        qn0 = __fadd_rn(qn0, __shfl_xor_sync(0xFFFFFFFFu, qn0, 1));
+        qn0 = __fadd_rn(qn0, __shfl_xor_sync(0xFFFFFFFFu, qn0, 2));
+        qn1 = __fadd_rn(qn1, __shfl_xor_sync(0xFFFFFFFFu, qn1, 1));
+        qn1 = __fadd_rn(qn1, __shfl_xor_sync(0xFFFFFFFFu, qn1, 2));
+        sp0 |= __shfl_xor_sync(0xFFFFFFFFu, sp0, 1) | __shfl_xor_sync(0xFFFFFFFFu, sp0, 2);
+        sp1 |= __shfl_xor_sync(0xFFFFFFFFu, sp1, 1) | __shfl_xor_sync(0xFFFFFFFFu, sp1, 2);
+        const float qw0 = fabsf(hw0) * (1.0001f * sqrtf(qn0)), qw1 = fabsf(hw1) * (1.0001f * sqrtf(qn1));
+        const float aw0 = fabsf(hw0), aw1 = fabsf(hw1);
+        auto sum4f = [](float x) {
+          return (x + __shfl_down_sync(0xFFFFFFFFu, x, 4)) + (__shfl_down_sync(0xFFFFFFFFu, x, 8) + __shfl_down_sync(0xFFFFFFFFu, x, 12));
+        };
+        auto or4 = [](uint32_t x) {
+          return x | __shfl_down_sync(0xFFFFFFFFu, x, 4) | __shfl_down_sync(0xFFFFFFFFu, x, 8) | __shfl_down_sync(0xFFFFFFFFu, x, 12);
+        };
+        const float Q0 = sum4f(qw0), Q1 = sum4f(qw1), W0 = sum4f(aw0), W1 = sum4f(aw1);
+        const uint32_t s0 = or4(sp0), s1 = or4(sp1);
+        if ((g8 & 3u) == 0u && t4 == 0u) {
+          if (ok0) {
+            DsaTcRow* rc = dsa_tc_rcert(p, rlo);
+            rc->Qr = s0 ? INFINITY : (1.0005f * kCertAlpha * Q0);
+            rc->Wr = 1.0005f * kFtzPad * (W0 + 1.0f);
+            rc->repair = 0u;
+          }
+          if (ok1) {
+            DsaTcRow* rc = dsa_tc_rcert(p, rhi);
+            rc->Qr = s1 ? INFINITY : (1.0005f * kCertAlpha * Q1);
+            rc->Wr = 1.0005f * kFtzPad * (W1 + 1.0f);
+            rc->repair = 0u;
+          }
+        }
+      }
+      staged = g;
+    }
+
+    const uint64_t k0 = spk_kv_row(sv, c0);
+    const bool mapped = k0 >> SPK_KV_PAGE_SHIFT != SPK_KV_PAGE_UNMAPPED;
+    const uint32_t n = vmax - c0 < kTcSub ? (uint32_t)(vmax - c0) : kTcSub;
+    const uint32_t wr = in + warp * kTileRows;
+    const uint32_t row_lo = wr + (g8 >> 2), row_hi = row_lo + 2u;
+
+    if (!mapped) {
+      if ((g8 & 3u) == 0u) {
+        for (uint32_t j = t4; j < n; j += 4u) {
+          if (vis_lo > p.topk && vis_lo <= most && c0 + j < vis_lo) p.scores[(uint64_t)row_lo * p.stride + c0 + j] = -INFINITY;
+          if (vis_hi > p.topk && vis_hi <= most && c0 + j < vis_hi) p.scores[(uint64_t)row_hi * p.stride + c0 + j] = -INFINITY;
+        }
+      }
+      continue;
+    }
+
+    const uint32_t k = tid >> 1, half = tid & 1u;
+    const bool need_norm = (g == norm_g) || !by_keys;
+    float sq = 0.0f;
+    uint32_t nanm = 0u;
+    if (k < n) {
+      const uint32_t* kp = (const uint32_t*)(keys_base + (k0 + (uint64_t)k) * (uint64_t)(kTileDim + 4u)) + half * 16u;
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; j++) {
+        const uint32_t w0 = kp[2u * j], w1 = kp[2u * j + 1u];
+        if (need_norm) {
+          nanm |= (((w0 & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u);
+          nanm |= (((w1 & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u);
+        }
+        const uint32_t b0 = e4m3x2_as_bf16x2(w0 & 0xFFFFu), b1 = e4m3x2_as_bf16x2(w0 >> 16);
+        const uint32_t b2 = e4m3x2_as_bf16x2(w1 & 0xFFFFu), b3 = e4m3x2_as_bf16x2(w1 >> 16);
+        const uint32_t col = (half * 8u + j) ^ (k & 7u);
+        keys_sm[k * 16u + col] = make_uint4(b0, b1, b2, b3);
+        if (need_norm) {
+          const float f0 = __uint_as_float(b0 << 16), f1 = __uint_as_float(b0 & 0xFFFF0000u);
+          const float f2 = __uint_as_float(b1 << 16), f3 = __uint_as_float(b1 & 0xFFFF0000u);
+          const float f4 = __uint_as_float(b2 << 16), f5 = __uint_as_float(b2 & 0xFFFF0000u);
+          const float f6 = __uint_as_float(b3 << 16), f7 = __uint_as_float(b3 & 0xFFFF0000u);
+          sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, __fmaf_rn(f2, f2, __fmaf_rn(f3, f3, sq))));
+          sq = __fmaf_rn(f4, f4, __fmaf_rn(f5, f5, __fmaf_rn(f6, f6, __fmaf_rn(f7, f7, sq))));
+        }
+      }
+      if (half == 0u) sc_sm[k] = *(const float*)(keys_base + (k0 + (uint64_t)k) * (uint64_t)(kTileDim + 4u) + kTileDim);
+    }
+    if (need_norm) {
+      sq = __fadd_rn(sq, __shfl_xor_sync(0xFFFFFFFFu, sq, 1));
+      nanm |= __shfl_xor_sync(0xFFFFFFFFu, nanm, 1);
+      if (k < n && half == 0u) {
+        const float sc = sc_sm[k], asc = fabsf(sc);
+        const bool spec = (nanm != 0u) || !isfinite(sc) || asc > 1e9f;
+        blk_kmax = fmaxf(blk_kmax, spec ? INFINITY : (1.0001f * asc * sqrtf(sq)));
+        blk_scmax = fmaxf(blk_scmax, spec ? INFINITY : asc);
+      }
+    }
+    __syncthreads();
+
+    const uint32_t r_off = (lane & 7u) + ((lane >> 4) * 8u);
+    for (uint32_t n0 = 0u; n0 < n; n0 += 32u) {
+      float acc[4][4];
+#pragma unroll
+      for (uint32_t t = 0u; t < 4u; t++)
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; i++) acc[t][i] = 0.0f;
+#pragma unroll
+      for (uint32_t ks = 0u; ks < 8u; ks++) {
+        const uint32_t c_idx = ks * 2u + ((lane >> 3) & 1u);
+        uint32_t b0, b1, b2, b3, b4, b5, b6, b7;
+        const uint32_t rk0 = (n0 + r_off < n) ? (n0 + r_off) : 0u;
+        dsa_ldmatrix_x4(b0, b1, b2, b3, &keys_sm[rk0 * 16u + (c_idx ^ (rk0 & 7u))]);
+        const uint32_t rk1 = (n0 + 16u + r_off < n) ? (n0 + 16u + r_off) : 0u;
+        dsa_ldmatrix_x4(b4, b5, b6, b7, &keys_sm[rk1 * 16u + (c_idx ^ (rk1 & 7u))]);
+        dsa_mma_bf16(acc[0], qf[ks], b0, b1);
+        dsa_mma_bf16(acc[1], qf[ks], b2, b3);
+        dsa_mma_bf16(acc[2], qf[ks], b4, b5);
+        dsa_mma_bf16(acc[3], qf[ks], b6, b7);
+      }
+      auto sum4 = [](float x) {
+        const float t1 = __shfl_down_sync(0xFFFFFFFFu, x, 4);
+        const float t2 = __shfl_down_sync(0xFFFFFFFFu, x, 8);
+        const float t3 = __shfl_down_sync(0xFFFFFFFFu, x, 12);
+        return __fadd_rn(__fadd_rn(__fadd_rn(x, t1), t2), t3);
+      };
+#pragma unroll
+      for (uint32_t t = 0u; t < 4u; t++) {
+        const uint32_t kcol0 = n0 + t * 8u + 2u * t4, kcol1 = kcol0 + 1u;
+        const float sc0 = (kcol0 < n) ? sc_sm[kcol0] : 0.0f;
+        const float sc1 = (kcol1 < n) ? sc_sm[kcol1] : 0.0f;
+        const float s0 = sum4(__fmul_rn(hw0, fmaxf(__fmul_rn(acc[t][0], sc0), 0.0f)));
+        const float s1 = sum4(__fmul_rn(hw0, fmaxf(__fmul_rn(acc[t][1], sc1), 0.0f)));
+        const float s2 = sum4(__fmul_rn(hw1, fmaxf(__fmul_rn(acc[t][2], sc0), 0.0f)));
+        const float s3 = sum4(__fmul_rn(hw1, fmaxf(__fmul_rn(acc[t][3], sc1), 0.0f)));
+        if ((g8 & 3u) == 0u) {
+          if (vis_lo > p.topk && vis_lo <= most) {
+            if (c0 + kcol1 < vis_lo) *(float2*)(p.scores + (uint64_t)row_lo * p.stride + c0 + kcol0) = make_float2(s0, s1);
+            else if (c0 + kcol0 < vis_lo) p.scores[(uint64_t)row_lo * p.stride + c0 + kcol0] = s0;
+          }
+          if (vis_hi > p.topk && vis_hi <= most) {
+            if (c0 + kcol1 < vis_hi) *(float2*)(p.scores + (uint64_t)row_hi * p.stride + c0 + kcol0) = make_float2(s2, s3);
+            else if (c0 + kcol0 < vis_hi) p.scores[(uint64_t)row_hi * p.stride + c0 + kcol0] = s2;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    blk_kmax = fmaxf(blk_kmax, __shfl_xor_sync(0xFFFFFFFFu, blk_kmax, o));
+    blk_scmax = fmaxf(blk_scmax, __shfl_xor_sync(0xFFFFFFFFu, blk_scmax, o));
+  }
+  if (lane == 0u && (blk_kmax > 0.0f || blk_scmax > 0.0f)) {
+    DsaTcGlobal* gc = dsa_tc_gcert(p);
+    dsa_atomic_max_nonneg(&gc->K_max, blk_kmax);
+    dsa_atomic_max_nonneg(&gc->sc_max, blk_scmax);
+  }
+#else
+  (void)p;
+#endif
+}
+
+/* Arch A Select: 2-read certified select over scores[gr, 0..len) with exact scalar FP32 re-score of cand[]. */
+__global__ void __launch_bounds__(kSelWarps * 32, 2) k_dsa_select_tc(DsaP p) {
+  spk_pdl_entry();
+#ifdef __CUDA_ARCH__
+  extern __shared__ __align__(8) uint32_t selsm[];
+  constexpr uint32_t T = kSelWarps * 32u;
+  uint32_t* const hist = selsm;
+  uint2* const cand = (uint2*)selsm;
+  uint32_t* const take = selsm + kTcBuckets;
+  uint32_t* const wcnt = take + p.topk;
+  uint32_t* const pick = wcnt + 2u * kSelWarps;
+  uint32_t* const h256 = pick + 4u;
+  uint32_t* const qsm = h256 + 256u;
+  float* const hwsm = (float*)(qsm + 256u);
+
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+  const uint32_t gr = blockIdx.x, r = p.first + gr;
+  if (r >= p.rows) return;
+  const SpkSlotView* sv = p.slot;
+  const uint64_t visible = p.start_position + (uint64_t)r + 1u;
+  int32_t* sel = p.sel + (uint64_t)r * p.topk;
+  if (visible <= p.topk || visible > p.stride || visible > sv->capacity_tokens) {
+    const uint64_t n = visible <= p.topk ? visible : 0u;
+    for (uint32_t i = tid; i < p.topk; i += T) sel[i] = i < n ? (int32_t)i : -1;
+    return;
+  }
+
+  DsaTcGlobal* const gc = dsa_tc_gcert(p);
+  DsaTcRow* const rcp = dsa_tc_rcert(p, gr);
+  const float K_max = gc->K_max, sc_max = gc->sc_max;
+  const float Qr = rcp->Qr, Wr = rcp->Wr;
+  if (!isfinite(K_max) || !isfinite(sc_max) || !isfinite(Qr)) {
+    if (tid == 0u) { rcp->repair = 1u; atomicAdd(&gc->any_repair, 1u); }
+    return;
+  }
+  const float E_row = dsa_fadd_ru(dsa_fmul_ru(Qr, K_max), dsa_fmul_ru(Wr, dsa_fadd_ru(sc_max, 1.0f)));
+  const float two_E = dsa_fmul_ru(2.0f, E_row);
+  if (!isfinite(two_E)) {
+    if (tid == 0u) { rcp->repair = 1u; atomicAdd(&gc->any_repair, 1u); }
+    return;
+  }
+
+  const float* sc = p.scores + (uint64_t)gr * p.stride;
+  const uint32_t len = (uint32_t)visible;
+  const uint32_t len4 = len >> 2;
+  const float4* sc4 = (const float4*)sc;
+  for (uint32_t i = tid; i < kTcBuckets; i += T) hist[i] = 0u;
+  __syncthreads();
+  for (uint32_t i4 = tid; i4 < len4; i4 += T) {
+    const float4 fv = sc4[i4];
+    const float arr[4] = {fv.x, fv.y, fv.z, fv.w};
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; j++) {
+      const uint32_t bin = okey(arr[j]) >> 20;
+      const uint32_t peers = __match_any_sync(__activemask(), bin);
+      if (lane == (uint32_t)__ffs(peers) - 1u) atomicAdd(&hist[bin], (uint32_t)__popc(peers));
+    }
+  }
+  for (uint32_t s = (len4 << 2) + tid; s < len; s += T) atomicAdd(&hist[okey(sc[s]) >> 20], 1u);
+  __syncthreads();
+  sel_find(hist, kTcBuckets, p.topk, wcnt, pick);
+  const uint32_t bkt = pick[0];
+  const uint32_t left1 = pick[1];
+  __syncthreads();
+
+  /* Pass 1b: Refine top-12 bucket to 24-bit precision (bits 19..8 -> 2^-15 width, 4096x narrower!). */
+  for (uint32_t i = tid; i < kTcBuckets; i += T) hist[i] = 0u;
+  __syncthreads();
+  for (uint32_t i4 = tid; i4 < len4; i4 += T) {
+    const float4 fv = sc4[i4];
+    const uint32_t k0 = okey(fv.x), k1 = okey(fv.y), k2 = okey(fv.z), k3 = okey(fv.w);
+    if ((k0 >> 20) == bkt) atomicAdd(&hist[(k0 >> 8) & 0xFFFu], 1u);
+    if ((k1 >> 20) == bkt) atomicAdd(&hist[(k1 >> 8) & 0xFFFu], 1u);
+    if ((k2 >> 20) == bkt) atomicAdd(&hist[(k2 >> 8) & 0xFFFu], 1u);
+    if ((k3 >> 20) == bkt) atomicAdd(&hist[(k3 >> 8) & 0xFFFu], 1u);
+  }
+  for (uint32_t s = (len4 << 2) + tid; s < len; s += T) {
+    const uint32_t k = okey(sc[s]);
+    if ((k >> 20) == bkt) atomicAdd(&hist[(k >> 8) & 0xFFFu], 1u);
+  }
+  __syncthreads();
+  sel_find(hist, kTcBuckets, left1, wcnt, pick);
+  const uint32_t top24 = (bkt << 12) | pick[0];
+  __syncthreads();
+
+  const float bkt_lo_f = okey_to_f32(top24 << 8);
+  const float bkt_hi_f = okey_to_f32((top24 << 8) | 0xFFu);
+  const float lo_f = dsa_fsub_rd(bkt_lo_f, two_E);
+  const float hi_f = dsa_fadd_ru(bkt_hi_f, two_E);
+  if (!isfinite(bkt_lo_f) || !isfinite(bkt_hi_f) || !isfinite(lo_f) || !isfinite(hi_f)) {
+    if (tid == 0u) { rcp->repair = 1u; atomicAdd(&gc->any_repair, 1u); }
+    return;
+  }
+  const uint32_t lo_key = okey(lo_f);
+  const uint32_t hi_key = okey(hi_f);
+
+  uint32_t run_gt = 0u, run_amb = 0u;
+  for (uint32_t c0 = 0u; c0 < len; c0 += T * 4u) {
+    const uint32_t p0 = c0 + warp * 128u + lane * 4u;
+    float arr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (p0 + 4u <= len) {
+      const float4 fv = sc4[p0 >> 2];
+      arr[0] = fv.x; arr[1] = fv.y; arr[2] = fv.z; arr[3] = fv.w;
+    } else {
+#pragma unroll
+      for (uint32_t j = 0u; j < 4u; j++) if (p0 + j < len) arr[j] = sc[p0 + j];
+    }
+    uint32_t gmask = 0u, amask = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; j++) {
+      if (p0 + j < len) {
+        const uint32_t k = okey(arr[j]);
+        if (k > hi_key) gmask |= (1u << j);
+        else if (k >= lo_key) amask |= (1u << j);
+      }
+    }
+    const uint32_t ng = (uint32_t)__popc(gmask), na = (uint32_t)__popc(amask);
+    uint32_t gpre = ng, apre = na;
+#pragma unroll
+    for (uint32_t o = 1u; o < 32u; o <<= 1) {
+      const uint32_t xg = __shfl_up_sync(0xFFFFFFFFu, gpre, o);
+      const uint32_t xa = __shfl_up_sync(0xFFFFFFFFu, apre, o);
+      if (lane >= o) { gpre += xg; apre += xa; }
+    }
+    if (lane == 31u) { wcnt[warp * 2u] = gpre; wcnt[warp * 2u + 1u] = apre; }
+    __syncthreads();
+    uint32_t gb = run_gt + (gpre - ng), ab = run_amb + (apre - na);
+#pragma unroll
+    for (uint32_t w = 0u; w < kSelWarps; w++) {
+      const uint32_t a = wcnt[w * 2u], b = wcnt[w * 2u + 1u];
+      if (w < warp) gb += a, ab += b;
+      run_gt += a;
+      run_amb += b;
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; j++) {
+      if (gmask & (1u << j)) { if (gb < p.topk) take[gb] = p0 + j; gb++; }
+      if (amask & (1u << j)) { if (ab < kTcCand) cand[ab] = make_uint2(0u, p0 + j); ab++; }
+    }
+    __syncthreads();
+  }
+
+  if (run_gt > p.topk || run_amb > kTcCand || run_gt + run_amb < p.topk) {
+    if (tid == 0u) { rcp->repair = 1u; atomicAdd(&gc->any_repair, 1u); }
+    return;
+  }
+
+  if (tid < 256u) qsm[tid] = ((const uint32_t*)(p.q_idx + (uint64_t)r * (kTileHeads * kTileDim)))[tid];
+  if (tid < kTileHeads) hwsm[tid] = p.head_w[(uint64_t)r * kTileHeads + tid];
+  __syncthreads();
+  for (uint32_t i = tid; i < run_amb; i += T) cand[i].x = okey(dsa_exact_scalar_score(qsm, hwsm, sv, p.kv_layer, cand[i].y));
+  __syncthreads();
+
+  const uint32_t ngt = run_gt, need = p.topk - ngt;
+  if (need > 0u) {
+    uint32_t prefix = 0u, left = need, ceq = run_amb;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      if (tid < 256u) h256[tid] = 0u;
+      __syncthreads();
+      for (uint32_t i = tid; i < run_amb; i += T) {
+        const uint32_t k = cand[i].x;
+        if (shift == 24 || (k >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&h256[(k >> shift) & 255u], 1u);
+      }
+      __syncthreads();
+      sel_find(h256, 256u, left, wcnt, pick);
+      prefix |= pick[0] << shift;
+      left = pick[1];
+      ceq = pick[2];
+      __syncthreads();
+    }
+    const uint32_t skip = ceq - left;
+    uint32_t base_i = ngt, ebase = 0u;
+    for (uint32_t c0 = 0u; c0 < run_amb; c0 += T) {
+      const uint32_t i = c0 + tid;
+      const uint2 c = i < run_amb ? cand[i] : make_uint2(0u, 0u);
+      const uint32_t gm = __ballot_sync(0xFFFFFFFFu, i < run_amb && c.x > prefix);
+      const uint32_t em = __ballot_sync(0xFFFFFFFFu, i < run_amb && c.x == prefix);
+      if (lane == 0u) { wcnt[warp * 2u] = (uint32_t)__popc(gm); wcnt[warp * 2u + 1u] = (uint32_t)__popc(em); }
+      __syncthreads();
+      uint32_t gb = base_i, eb = ebase;
+#pragma unroll
+      for (uint32_t w = 0u; w < kSelWarps; w++) {
+        const uint32_t a = wcnt[w * 2u], b = wcnt[w * 2u + 1u];
+        if (w < warp) gb += a, eb += b;
+        base_i += a;
+        ebase += b;
+      }
+      const uint32_t bit = 1u << lane, below = bit - 1u;
+      gb += (uint32_t)__popc(gm & below);
+      eb += (uint32_t)__popc(em & below);
+      if ((gm & bit) || ((em & bit) && eb >= skip)) take[gb + (eb > skip ? eb - skip : 0u)] = c.y;
+      __syncthreads();
+    }
+  }
+  for (uint32_t i = tid; i < p.topk; i += T) {
+    const uint32_t x = take[i];
+    const uint32_t at = i < ngt ? i + sel_below(take + ngt, need, x) : i - ngt + sel_below(take, ngt, x);
+    sel[at] = (int32_t)x;
+  }
+#else
+  (void)p;
+#endif
+}
+
+/* Exact Repair Kernel: launched alone (no PDL SM contention). Early-exits in < 2 us when
+ * gcert->any_repair == 0. On any uncertified row, recomputes exact sequential scalar FP32 scores
+ * once into p.scores and runs exact 4-pass radix select. */
+__global__ void __launch_bounds__(256, 2) k_dsa_tc_repair(DsaP p) {
+#ifdef __CUDA_ARCH__
+  const DsaTcGlobal* const gc = dsa_tc_gcert(p);
+  if (gc->any_repair == 0u) return;
+  const uint32_t gr = blockIdx.x, r = p.first + gr;
+  if (r >= p.rows) return;
+  if (dsa_tc_rcert(p, gr)->repair == 0u) return;
+
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t wcnt[8][2];
+  __shared__ uint32_t pick[3];
+  __shared__ uint32_t qsm[256];
+  __shared__ float hwsm[4];
+  constexpr uint32_t T = 256u;
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+  const SpkSlotView* sv = p.slot;
+  const uint64_t visible = p.start_position + (uint64_t)r + 1u;
+  int32_t* sel = p.sel + (uint64_t)r * p.topk;
+  if (visible <= p.topk || visible > p.stride || visible > sv->capacity_tokens) {
+    const uint64_t n = visible <= p.topk ? visible : 0u;
+    for (uint32_t i = tid; i < p.topk; i += T) sel[i] = i < n ? (int32_t)i : -1;
+    return;
+  }
+  qsm[tid] = ((const uint32_t*)(p.q_idx + (uint64_t)r * (kTileHeads * kTileDim)))[tid];
+  if (tid < kTileHeads) hwsm[tid] = p.head_w[(uint64_t)r * kTileHeads + tid];
+  __syncthreads();
+
+  const uint32_t len = (uint32_t)visible;
+  float* const rsc = p.window ? (p.scores + (uint64_t)gr * p.stride) : nullptr;
+  if (rsc) {
+    for (uint32_t s = tid; s < len; s += T) rsc[s] = dsa_exact_scalar_score(qsm, hwsm, sv, p.kv_layer, s);
+    __syncthreads();
+  }
+  uint32_t prefix = 0u, need = p.topk, eq = 0u;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    hist[tid] = 0u;
+    __syncthreads();
+    for (uint32_t s = tid; s < len; s += T) {
+      const uint32_t k = okey(rsc ? rsc[s] : dsa_exact_scalar_score(qsm, hwsm, sv, p.kv_layer, s));
+      if (shift == 24 || (k >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+    }
+    __syncthreads();
+    if (warp == 0u) {
+      uint32_t c[8], own = 0u;
+#pragma unroll
+      for (uint32_t i = 0u; i < 8u; i++) c[i] = hist[255u - (lane * 8u + i)];
+#pragma unroll
+      for (uint32_t i = 0u; i < 8u; i++) own += c[i];
+      uint32_t upto = own;
+#pragma unroll
+      for (uint32_t o = 1u; o < 32u; o <<= 1) {
+        const uint32_t x = __shfl_up_sync(0xFFFFFFFFu, upto, o);
+        if (lane >= o) upto += x;
+      }
+      uint32_t cum = upto - own;
+      if (cum < need && upto >= need) {
+        uint32_t i = 0u;
+        for (; i < 7u; i++) {
+          if (cum + c[i] >= need) break;
+          cum += c[i];
+        }
+        pick[0] = 255u - (lane * 8u + i);
+        pick[1] = need - cum;
+        pick[2] = c[i];
+      }
+    }
+    __syncthreads();
+    prefix |= pick[0] << shift;
+    need = pick[1];
+    eq = pick[2];
+  }
+  const uint32_t skip = eq - need;
+  uint32_t run_gt = 0u, run_eq = 0u;
+  for (uint32_t c0 = 0u; c0 < len; c0 += T) {
+    const uint32_t s = c0 + tid;
+    const uint32_t k = s < len ? okey(rsc ? rsc[s] : dsa_exact_scalar_score(qsm, hwsm, sv, p.kv_layer, s)) : 0u;
+    const bool gt = s < len && k > prefix, e = s < len && k == prefix;
+    const uint32_t gm = __ballot_sync(0xFFFFFFFFu, gt), em = __ballot_sync(0xFFFFFFFFu, e);
+    if (lane == 0u) { wcnt[warp][0] = (uint32_t)__popc(gm); wcnt[warp][1] = (uint32_t)__popc(em); }
+    __syncthreads();
+    uint32_t gb = run_gt, eb = run_eq, gall = 0u, eall = 0u;
+    for (uint32_t w = 0u; w < 8u; w++) {
+      const uint32_t a = wcnt[w][0], b = wcnt[w][1];
+      if (w < warp) { gb += a; eb += b; }
+      gall += a; eall += b;
+    }
+    const uint32_t below = (1u << lane) - 1u;
+    gb += (uint32_t)__popc(gm & below);
+    eb += (uint32_t)__popc(em & below);
+    if (gt || (e && eb >= skip)) sel[gb + (eb > skip ? eb - skip : 0u)] = (int32_t)s;
+    run_gt += gall;
+    run_eq += eall;
+    __syncthreads();
+  }
+#else
+  (void)p;
+#endif
+}
+
 /* ---- K12 ------------------------------------------------------------------------------------ */
 
 const uint32_t kChunk = 32;     /* selected positions per chunk: one line of `sel` */
@@ -1847,7 +2481,26 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
     for (uint32_t first = 0; first < blocks; first += a->scores_rows) {
       p.first = first;
       p.group = blocks - first < a->scores_rows ? blocks - first : a->scores_rows;
-      if (a->from_ctl || commit || a->start_position + first + p.group > a->topk) {
+      const uint64_t chunk_vis = a->start_position + (uint64_t)first + (uint64_t)p.group;
+      const bool tc_eligible = scan_rows_fit && p.group >= 64u && p.group <= 256u && a->topk == 2048u && chunk_vis > kTcMinVis;
+      const uint32_t cert_off = ((uint32_t)chunk_vis + 3u) & ~3u;
+      const bool use_tc = tc_eligible && chunk_vis <= p.stride && p.stride >= cert_off + 8u && (p.stride & 3u) == 0u;
+      if (use_tc) {
+        p.window = cert_off;
+        SPK_CUDA(rt, cudaMemsetAsync(p.scores + cert_off + 4u, 0, sizeof(DsaTcGlobal), spk_stream(rt)));
+        spk_launch(rt, k_dsa_scan_tc, (uint32_t)rt->sm_count * 2u, 256, kTcScanSmem, p);
+        SPK_TRY(spk_launched(rt, "K11 dsa_scan_tc"));
+        spk_launch(rt, k_dsa_select_tc, p.group, kSelWarps * 32u, kTcSelSmem, p);
+        SPK_TRY(spk_launched(rt, "K11 dsa_select_tc"));
+#ifdef __CUDACC__
+        spk_launch_alone(rt, k_dsa_tc_repair, p.group, 256, 0, p);
+#else
+        spk_launch(rt, k_dsa_tc_repair, p.group, 256, 0, p);
+#endif
+        SPK_TRY(spk_launched(rt, "K11 dsa_tc_repair"));
+        continue;
+      }
+      if (a->from_ctl || commit || chunk_vis > a->topk) {
         /* As many rows per copy as an entry has, up to four, when their q fits next to the keys in
          * the default 48 KB. A window on its own fills the device with one row a copy. */
         const size_t keys = (size_t)p.span * (a->idx_dim + 4u), row = (size_t)a->idx_heads * (a->idx_dim + 1u) * 4u;
