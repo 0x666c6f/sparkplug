@@ -126,7 +126,11 @@ class Prompt:
         A call that the model makes without having been given a tool ends the answer, as it ends that of `chat`.
         """
         said = Said()
-        complete = self.format._read([*self.pieces[self._turn:], *self._cut(answer)], self._tools, said)
+        pieces = self._cut(answer)
+        stopped = isinstance(answer, CompletionChoice) and self._trim_stop(answer, pieces)
+        complete = self.format._read([*self.pieces[self._turn:], *pieces], self._tools, said)
+        if stopped and said.calls:
+            raise ValueError("a stop string cut the completion while reading tool calls")
         message: Dict[str, Any] = {"role": "assistant", "content": said.text or (None if said.calls else "")}
         if said.reasoning:
             message["reasoning"] = said.reasoning
@@ -159,6 +163,31 @@ class Prompt:
             elif not re.fullmatch(r"<special_\d+>", token):  # So the server calls one without a meaning in an answer.
                 text += _bytes_of(token)
         return [*pieces, text.decode("utf-8", "replace")]
+
+    def _trim_stop(self, answer: CompletionChoice, pieces: List[str]) -> bool:
+        """A stop string ends the returned text, even inside a token that is listed in full."""
+        listing = answer.logprobs
+        if answer.finish_reason != "stop" or not listing or not listing.get("text_offset"):
+            return False
+        if listing["tokens"] and listing["tokens"][-1] in self.format.end_tokens:
+            return False
+        visible = answer.text
+        scores = listing.get("token_logprobs")
+        if scores and scores[0] is None:
+            visible = visible.removeprefix(_utf8(str(self)).decode())
+        # The completion spells the text of all channels, without their control tokens.
+        offset = 0
+        for i, piece in enumerate(pieces):
+            if isinstance(piece, Control):
+                continue
+            end = offset + len(piece)
+            if not piece.startswith(visible[offset:end]):
+                raise ValueError("the completion text does not match its listed tokens")
+            if end > len(visible):
+                pieces[i:] = [visible[offset:]]
+                return True
+            offset = end
+        return False
 
     def _after_echo(self, tokens: Sequence[str]) -> Iterable[str]:
         """Match the prompt as sent, before decoding any of it as an answer."""

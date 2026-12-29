@@ -884,7 +884,8 @@ All notable changes to this project are documented in this file. The format is b
 - With `--on-demand-kv`, a device that does not take memory back after a slot failed to grow is now reported as a device
   fault, which stops the engine. The request heard "retry later", and idle conversations could lose their cached text.
 - In the Python SDK, `prompt.read` no longer returns an echoed question or tool definition as assistant text.
-  The original completion still includes the prompt and its scores.
+  It also keeps text hidden by a stop string out of the answer and refuses tool calls cut this way.
+  The original completion and its scores stay intact.
 
 ## [0.1.0] - 2026-12-22
 

@@ -516,6 +516,31 @@ class AgainstTheServer(unittest.TestCase):
     """`complete` with a prompt that is laid out here is `chat`."""
 
     @for_each_client
+    def test_stop_strings_in_listed_tokens(self, kind):
+        for words, stop, visible in [
+            (["A café at noon."], "fé", "A ca"),
+            (["A café", " at noon."], "é at", "A caf"),
+            (["A café"], "A", ""),
+            (["A café"], "never", "A café"),
+            (WEATHER["user"], "Paris", None),
+        ]:
+            with Server(scripted_model(user=words)) as server:
+                client = kind(server.url)
+                prompt = MISTRAL.render("Where?", tools=[{"name": "get_weather", "parameters": {}}])
+                for method in ("complete", "complete_stream"):
+                    for echo in (False, True):
+                        result = call(client, method, prompt, echo=echo, stop=stop, max_tokens=16, logprobs=0, temperature=0)
+                        if method == "complete_stream":
+                            result = result[1]
+                        self.assertNotIn(stop, result.text.removeprefix(str(prompt)))
+                        for choice in (result, result.choices[0]):
+                            if visible is None:
+                                with self.assertRaisesRegex(ValueError, "stop string"):
+                                    prompt.read(choice)
+                            else:
+                                self.assertEqual(said(prompt.read(choice)), ("", visible, [], "stop"))
+
+    @for_each_client
     def test_an_echo_is_not_an_assistant_turn(self, kind):
         with Server(scripted_model(**WEATHER)) as server:
             client = kind(server.url)
