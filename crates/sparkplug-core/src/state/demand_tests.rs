@@ -434,6 +434,54 @@ fn what_a_refused_growth_took_is_there_for_the_next_one() {
     assert_eq!(r.mem.stats().committed_bytes, 0);
 }
 
+/// A device that will not take back what a refused growth took is at fault, and that is what is said. What was there is as
+/// it was, and what stays behind it is zeros that the next growth takes over.
+#[test]
+fn a_way_back_that_the_device_refuses_is_a_fault() {
+    let mut b = DemandBackend::new(ReferenceBackend::new(), CHUNK, u64::MAX);
+    let mem = b.memory();
+    let mut arena = Arena::new(&geom(), CAPACITY, &mut b).unwrap();
+    let [rows, keys] = arena.layers[0];
+    let read = |b: &DemandBackend<ReferenceBackend>, from: u64, to: u64| b.inner.mem().read(rows.dev + from * ROW, ((to - from) * ROW) as usize).unwrap();
+    arena.ensure_positions(100, &mut b).unwrap();
+    b.write(rows.dev, &[0xAB; 100 * ROW as usize]).unwrap();
+    let runs = |buf: Buf| mem.committed(buf.dev).iter().map(|r| (r.start, r.end)).collect::<Vec<_>>();
+    let held = mem.stats().committed_bytes;
+    assert_eq!(runs(rows), [(0, 2 * CHUNK)]);
+    // Rows for 512 positions find memory and their keys do not; of the seven new chunks of rows the first two stay.
+    mem.set_budget(chunks_of(512) - 1);
+    mem.refuse_releases(2);
+    let refused = arena.ensure_positions(512, &mut b);
+    assert_eq!((arena.committed(), mem.stats().committed_bytes), (100, held + 2 * CHUNK));
+    assert_eq!(runs(rows), [(0, 4 * CHUNK)]);
+    assert!(read(&b, 0, 100).iter().all(|&x| x == 0xAB) && read(&b, 100, 4 * CHUNK / ROW).iter().all(|&x| x == 0));
+    assert!(matches!(refused, Err(BackendError::Device(_))), "{refused:?}");
+    // The device is well again: no chunk is counted twice, and all of them go.
+    mem.set_budget(chunks_of(512));
+    arena.ensure_positions(512, &mut b).unwrap();
+    assert_eq!(mem.stats().committed_bytes, chunks_of(512));
+    assert!(read(&b, 100, 512).iter().all(|&x| x == 0));
+    arena.release_from(0, &mut b).unwrap();
+    let st = mem.stats();
+    assert_eq!((st.committed_bytes, st.chunks_released, runs(keys)), (0, st.chunks_committed, vec![]));
+}
+
+/// Such a fault costs nobody's conversation: idle slots give their memory for a lack of it, and for nothing else.
+#[test]
+fn a_fault_on_the_way_back_takes_no_idle_conversation() {
+    let mut r = Rig::new(2, u64::MAX);
+    let idle = r.turn(&seq(1, 300), CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA).slot;
+    let next = r.p.acquire(&seq(2, 400), CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_ne!(next.slot, idle);
+    // The rows of 512 positions and of 400 find memory beside it, and their keys do not.
+    r.mem.set_budget(chunks_of(300) + chunks_of(400) - 1);
+    r.mem.refuse_releases(1);
+    let refused = r.p.ensure_kv(&next, 400, &mut r.b);
+    assert_eq!((r.p.stats().kv_slots_reclaimed, r.p.stats().kv_growth_refused, r.p.history(idle).len()), (0, 0, 300), "{refused:?}");
+    assert!(matches!(refused, Err(StateError::Backend(BackendError::Device(_)))), "{refused:?}");
+    assert!(r.holds(idle, 300, 0xAA));
+}
+
 /// A fork that finds no memory for its copy ends before the lease begins: no slot is taken, and the slot it
 /// would have copied from is whole.
 #[test]
