@@ -533,6 +533,8 @@ struct DemandBooks {
     held: std::collections::BTreeMap<Dev, (Buf, Vec<bool>)>,
     stats: DemandMemoryStats,
     audit: bool,
+    /// So many of the next chunks that are to go stay.
+    kept: u64,
 }
 
 impl DemandMemory {
@@ -542,6 +544,11 @@ impl DemandMemory {
     /// The most bytes that can have memory at once, from now on. What has memory keeps it.
     pub fn set_budget(&self, bytes: u64) {
         self.0.lock().unwrap().budget = bytes;
+    }
+    /// The device will not take back the next `chunks` chunks that a release is about: each stays where it is, with what it
+    /// holds, and the release that wanted it does the rest and fails, as the CUDA backend's does (`shim/vmm.h`).
+    pub fn refuse_releases(&self, chunks: u64) {
+        self.0.lock().unwrap().kept = chunks;
     }
     /// The byte ranges of the buffer at `dev` that have memory, as offsets, neighbours joined.
     pub fn committed(&self, dev: Dev) -> Vec<std::ops::Range<u64>> {
@@ -581,7 +588,7 @@ impl<B: Backend> DemandBackend<B> {
     /// Over `inner`, in chunks of `chunk` bytes, of which `budget` bytes can have memory at once.
     pub fn new(inner: B, chunk: u64, budget: u64) -> Self {
         let stats = DemandMemoryStats { enabled: true, chunk_bytes: chunk, ..Default::default() };
-        let books = DemandBooks { chunk: chunk.max(1), budget, held: Default::default(), stats, audit: true };
+        let books = DemandBooks { chunk: chunk.max(1), budget, held: Default::default(), stats, audit: true, kept: 0 };
         DemandBackend { inner, memory: DemandMemory(Arc::new(Mutex::new(books))) }
     }
     pub fn memory(&self) -> DemandMemory {
@@ -661,7 +668,9 @@ impl<B: Backend> Backend for DemandBackend<B> {
             let (start, len) = (*i as u64 * books.chunk, books.place(&held, *i).1 as u64);
             start >= offset && start + len <= end
         };
-        let going: Vec<usize> = (0..chunks.len()).filter(|&i| chunks[i]).filter(inside).collect();
+        let mut going: Vec<usize> = (0..chunks.len()).filter(|&i| chunks[i]).filter(inside).collect();
+        let kept = going.drain(..going.len().min(books.kept as usize)).count();
+        books.kept -= kept as u64;
         let places: Vec<(Dev, usize)> = going.iter().map(|&i| books.place(&held, i)).collect();
         for &i in &going {
             books.held.get_mut(&buf.dev).unwrap().1[i] = false;
@@ -669,7 +678,11 @@ impl<B: Backend> Backend for DemandBackend<B> {
         books.stats.committed_bytes -= places.iter().map(|p| p.1 as u64).sum::<u64>();
         books.stats.chunks_released += going.len() as u64;
         drop(books);
-        places.into_iter().try_for_each(|(at, len)| self.fill(at, len, UNCOMMITTED))
+        places.into_iter().try_for_each(|(at, len)| self.fill(at, len, UNCOMMITTED))?;
+        if kept > 0 {
+            return Err(BackendError::Device(format!("{kept} chunks of memory on demand were not taken back")));
+        }
+        Ok(())
     }
     fn zero_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
         let books = self.memory.0.lock().unwrap();
