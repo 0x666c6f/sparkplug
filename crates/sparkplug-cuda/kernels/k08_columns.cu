@@ -433,12 +433,12 @@ constexpr uint32_t kPassRows = 600u;
  * Shared, 4-byte words: cs[4][KW / 4][32] codes | xs[8][KW / 8][32] h, a batch each | ss[KW / 32][64] exponents, bytes |
  * rix[64] | ctl[4] | pre[2 · (maxg + 1)]. At the end of an item part[W][8][68], the sums, is where cs and xs were. */
 struct Pass {
-  static constexpr uint32_t W = 16u, NB = 2u, KW = 256u; /* warps; batches of a warp; columns of a window */
+  static constexpr uint32_t W = 16u, NB = 2u, KW = 128u; /* warps; batches of a warp; columns of a window (double-buffered: 2 * 128 = 256) */
   static constexpr uint32_t Batches = W / 4u * NB, Routes = Batches * 8u, Subs = kLat / kTile, Grp = KW / 32u;
-  static constexpr uint32_t Cs = KW * 32u, Xs = Routes * KW / 2u, Ss = Grp * 64u, Row = 68u, Part = W * 8u * Row;
-  static constexpr uint32_t Area = Cs + Xs > Part ? Cs + Xs : Part;
-  static uint32_t smem(uint32_t maxg) { return 4u * (Area + Ss + Routes + 4u + 2u * (maxg + 1u)); }
-  static_assert(1024u % KW == 0 && Routes % W == 0 && KW % (W * 4u) == 0 && KW == 256u && Ss == W * 32u, "the maps of k_w2_columns_gemm");
+  static constexpr uint32_t Cs = KW * 32u, Xs = Routes * KW / 2u, Ss = Grp * 64u, Buf = Cs + Xs + Ss, Row = 68u, Part = W * 8u * Row;
+  static constexpr uint32_t Area = 2u * Buf > Part ? 2u * Buf : Part;
+  static uint32_t smem(uint32_t maxg) { return 4u * (Area + Routes + 4u + 2u * (maxg + 1u)); }
+  static_assert(1024u % KW == 0 && Routes % W == 0 && KW % (W * 4u) == 0 && KW == 128u && Ss * 2u == W * 32u, "the maps of k_w2_columns_gemm");
 };
 
 __global__ void __launch_bounds__(Pass::W * 32u, 1) k_w2_columns_gemm(ExpP p) {
@@ -448,7 +448,7 @@ __global__ void __launch_bounds__(Pass::W * 32u, 1) k_w2_columns_gemm(ExpP p) {
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, q = lane >> 2, tq = lane & 3u;
   const uint32_t ow = warp & 3u, set = warp >> 2; /* the warp's outputs 64·ow …, its batches NB·set … */
-  uint32_t *cs = smem, *xs = smem + M::Cs, *ss = smem + M::Area, *rix = ss + M::Ss, *ctl = rix + M::Routes, *pre = ctl + 4u;
+  uint32_t *rix = smem + M::Area, *ctl = rix + M::Routes, *pre = ctl + 4u;
   float* part = (float*)smem + warp * 8u * M::Row;
   const uint32_t size = min((uint32_t)max(p.g_size[0], 0), p.maxg);
   if (tid == 0) {
@@ -504,78 +504,82 @@ __global__ void __launch_bounds__(Pass::W * 32u, 1) k_w2_columns_gemm(ExpP p) {
     const uint8_t *codes = rec + p.off_codes + tile * (kTile / 2u), *plane = rec + p.off_scales + tile * kPart;
     if (tid < kDeltas / 128u) ask(plane + tid * 128u);
 
-    /* The routes this warp stages: r ≡ warp (mod W). */
-    const uint16_t* xrow[M::Routes / W];
-    bool on[M::Routes / W];
-#pragma unroll
-    for (uint32_t i = 0; i < M::Routes / W; i++) {
-      const uint32_t r = warp + i * W;
-      on[i] = false;
-      xrow[i] = p.x;
+    if (tid < M::Routes) {
       uint32_t at = ~0u;
-      if (r < cnt) {
-        const uint32_t t = (uint32_t)p.g_token[ent0 + r], s = (uint32_t)p.g_slot[ent0 + r];
-        if (t < p.rows && s < p.top_k) {
-          on[i] = true;
-          at = t * p.top_k + s;
-          xrow[i] = p.x + (uint64_t)at * kMid + lane * 8u;
-        }
+      if (tid < cnt) {
+        const uint32_t t = (uint32_t)p.g_token[ent0 + tid], s = (uint32_t)p.g_slot[ent0 + tid];
+        if (t < p.rows && s < p.top_k) at = t * p.top_k + s;
       }
-      if (lane == 0) rix[r] = at;
+      rix[tid] = at;
     }
-    /* The exponents a thread unpacks a window: those of four outputs, in group tid / 64 of the window. */
+    /* The exponents a thread unpacks a window (first 256 threads: 4 groups * 64 quads). */
     const uint32_t four = tid % 64u;
     const uint32_t base = __ldg((const uint32_t*)(plane + kBaseAt) + four), far_no = __ldg((const uint32_t*)(plane + kFarNoAt) + four);
     const bool crowded = __ldg(plane + kMarkAt) != kFar;
     uint32_t fm = crowded ? 15u : 0u;
 #pragma unroll
     for (uint32_t o = 0; o < 4u; o++) fm |= (uint32_t)(((base >> (8u * o)) & 255u) == kFar) << o;
+    __syncthreads(); /* rix[] visible for window 0 issue */
 
     float tot[NB][4][4], sum[NB][4][4]; /* a range's sums (outputs m and 4 + m of the lane's eight, routes 2tq and 2tq + 1), and those before it */
 #pragma unroll
     for (uint32_t j = 0; j < NB * 16u; j++) tot[j >> 4][(j >> 2) & 3u][j & 3u] = 0.0f;
     const bool live = set * NB * 8u < cnt;
     constexpr uint32_t nw = kMid / KW;
-    for (uint32_t w = 0; w < nw; w++) {
+
+    auto issue = [&](uint32_t w) {
+      uint32_t* bbase = smem + (w & 1u) * M::Buf;
+      uint32_t *csb = bbase, *xsb = bbase + M::Cs, *ssb = xsb + M::Xs;
       const uint32_t k0 = w * KW;
 #pragma unroll
       for (uint32_t i = 0; i < KW / (W * 4u); i++) {
         const uint32_t c = i * W * 4u + warp * 4u + (lane >> 3), j = lane & 7u; /* column c of the window, sixteenth byte 16·j of its line */
-        cp_async16(cs + ((((j >> 1) * (KW / 4u) + ((c >> 3) << 1 | (c & 1u))) * 4u + ((c >> 1) & 3u)) * 2u + (j & 1u)) * 4u, codes + (uint64_t)((k0 + c) * kColBytes) + j * 16u);
+        cp_async16(csb + ((((j >> 1) * (KW / 4u) + ((c >> 3) << 1 | (c & 1u))) * 4u + ((c >> 1) & 3u)) * 2u + (j & 1u)) * 4u, codes + (uint64_t)((k0 + c) * kColBytes) + j * 16u);
       }
+      /* 64 routes * 16 chunks of 16 bytes (128 FP16 cols) = 1,024 copies across 512 threads: 2 copies per thread. */
 #pragma unroll
-      for (uint32_t i = 0; i < M::Routes / W; i++) {
-        const uint32_t r = warp + i * W;
+      for (uint32_t i = 0; i < M::Routes / (W * 2u); i++) {
+        const uint32_t r = i * (W * 2u) + warp * 2u + (lane >> 4), ch = lane & 15u;
         if (r >= staged) break;
-        cp_async16z(xs + (((r >> 3) * (KW / 8u) + lane) * 8u + (r & 7u)) * 4u, xrow[i] + k0, on[i] ? 16u : 0u);
+        const uint32_t at = rix[r];
+        const bool ok = at != ~0u;
+        cp_async16z(xsb + (((r >> 3) * (KW / 8u) + ch) * 8u + (r & 7u)) * 4u, p.x + (uint64_t)(ok ? at : 0u) * kMid + k0 + ch * 8u, ok ? 16u : 0u);
       }
-      cp_commit();
-      /* The exponents, while the copies are on their way. */
-      const uint32_t group = k0 / 32u + tid / 64u;
-      uint32_t d = __ldg(plane + group * (kTile / 4u) + four); /* four deltas, spread to four bytes */
-      d = (d | d << 12) & 0x000F000Fu;
-      d = (d | d << 6) & 0x03030303u;
-      uint32_t four_ex = base + d;
-      for (uint32_t m = fm; m; m &= m - 1u) {
-        const uint32_t o = (uint32_t)__ffs(m) - 1u;
-        const uint8_t* row = plane + (crowded ? four * 4u + o : kFarAt / kGroups + ((far_no >> (8u * o)) & 255u)) * kGroups;
-        four_ex = (four_ex & ~(255u << (8u * o))) | (uint32_t)__ldg(row + group) << (8u * o);
+      if (tid < M::Ss) {
+        const uint32_t group = k0 / 32u + tid / 64u;
+        uint32_t d = __ldg(plane + group * (kTile / 4u) + four); /* four deltas, spread to four bytes */
+        d = (d | d << 12) & 0x000F000Fu;
+        d = (d | d << 6) & 0x03030303u;
+        uint32_t four_ex = base + d;
+        for (uint32_t m = fm; m; m &= m - 1u) {
+          const uint32_t o = (uint32_t)__ffs(m) - 1u;
+          const uint8_t* row = plane + (crowded ? four * 4u + o : kFarAt / kGroups + ((far_no >> (8u * o)) & 255u)) * kGroups;
+          four_ex = (four_ex & ~(255u << (8u * o))) | (uint32_t)__ldg(row + group) << (8u * o);
+        }
+        ssb[tid] = four_ex;
       }
-      ss[tid] = four_ex;
+    };
+
+    issue(0u);
+    cp_commit();
+    for (uint32_t w = 0; w < nw; w++) {
+      const uint32_t k0 = w * KW;
       cp_wait<0>();
       __syncthreads();
-      if (w + 1u < nw) { /* the next window's lines, while this one is multiplied */
-        ahead(codes, w + 1u);
-#pragma unroll
-        for (uint32_t i = 0; i < M::Routes / W; i++)
-          if (on[i] && lane < KW / 64u) ask(xrow[i] - lane * 8u + k0 + KW + lane * 64u);
+      if (w + 1u < nw) {
+        issue(w + 1u);
+        cp_commit();
       }
+      if (w + 2u < nw) ahead(codes, w + 2u);
       if (w == nw - 2u && ctl[0] < total) { /* the first lines of the item after this one */
         const uint32_t gn = group_of(ctl[0]), en = (uint32_t)p.g_expert[gn];
         if (en < p.n_experts) ahead(p.rec + (uint64_t)en * p.stride + p.off_codes + (ctl[0] - pre[2u * gn]) % M::Subs * (kTile / 2u), 0u);
       }
       if (live) {
-        const uint32_t* cw = cs + ow * 8u * KW + tq * 8u + q;
+        const uint32_t* bbase = smem + (w & 1u) * M::Buf;
+        const uint32_t *csb = bbase, *xsb = bbase + M::Cs, *ssb = xsb + M::Xs;
+        const uint32_t* cw = csb + ow * 8u * KW + tq * 8u + q;
+#pragma unroll 1
         for (uint32_t g = 0; g < M::Grp; g++) {
           uint32_t pair[4][2]; /* two columns' codes of one output make a byte: the even outputs' of a word, and the odd ones' */
 #pragma unroll
@@ -588,11 +592,11 @@ __global__ void __launch_bounds__(Pass::W * 32u, 1) k_w2_columns_gemm(ExpP p) {
           uint32_t x[NB][2][2];
 #pragma unroll
           for (uint32_t b = 0; b < NB; b++) {
-            const uint32_t* xw = xs + ((set * NB + b) * (KW / 8u) + g * 4u) * 32u + lane;
+            const uint32_t* xw = xsb + ((set * NB + b) * (KW / 8u) + g * 4u) * 32u + lane;
 #pragma unroll
             for (uint32_t z = 0; z < 4u; z++) x[b][z >> 1][z & 1u] = xw[z * 32u];
           }
-          const uint32_t* ew = ss + g * 64u + ow * 16u + q * 2u;
+          const uint32_t* ew = ssb + g * 64u + ow * 16u + q * 2u;
           const uint32_t ex[2] = {ew[0], ew[1]};
           /* E8M0 as FP32: no exponent is 0 or 255 (k_columns_scales). */
           auto scale = [&](uint32_t o) {
@@ -631,8 +635,8 @@ __global__ void __launch_bounds__(Pass::W * 32u, 1) k_w2_columns_gemm(ExpP p) {
           }
         }
       }
-      __syncthreads();
     }
+    __syncthreads(); /* epilogue reuses smem */
 
     /* A batch at a time through the warp's part of shared memory: output 8·i + s of its 64 is at 8·s + i. */
 #pragma unroll

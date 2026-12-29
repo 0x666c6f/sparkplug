@@ -56,7 +56,7 @@ extern "C" {
     fn k03_emu_small(rt: *mut SpkRt, a: *const SpkLinearArgs, c: *const SpkSmallCut) -> c_int;
     pub fn k03_emu_code_pair(codes: u32) -> u32;
     fn k11_emu_index(rt: *mut SpkRt, a: *const SpkDsaIndexArgs) -> c_int;
-    fn k11_emu_select(of_a_step: c_int, scores: *const f32, stride: u32, rows: u32, ctl: *const SpkStepCtl, slot: *const SpkSlotView, topk: u32, sel: *mut i32);
+    fn k11_emu_select(selector: c_int, scores: *const f32, stride: u32, rows: u32, ctl: *const SpkStepCtl, slot: *const SpkSlotView, topk: u32, sel: *mut i32);
     pub fn k08_emu_moe(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
     pub fn k08_emu_line(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
     pub fn k08_emu_batch_w1(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
@@ -539,15 +539,23 @@ impl Linear {
     }
 }
 
-/// The selection of K11 over made-up scores: rows of `stride` scores, row `r` of a window at `position`. `of_a_step`: by
-/// the kernel for a step, or by the one for prefill.
-pub fn select(of_a_step: bool, scores: &[f32], stride: usize, position: u64, topk: usize) -> Vec<i32> {
+/// The production kernel to exercise directly in k11_emu_select.
+#[derive(Clone, Copy, Debug)]
+#[repr(i32)]
+pub enum Selector {
+    Plain = 0,
+    Step = 1,
+    Prefill = 2,
+}
+
+/// The selection of K11 over made-up scores: rows of `stride` scores, row `r` of a window at `position`.
+pub fn select(selector: Selector, scores: &[f32], stride: usize, position: u64, topk: usize) -> Vec<i32> {
     let rows = scores.len() / stride;
     let ctl = SpkStepCtl { position, ..Default::default() };
     let slot = SpkSlotView { capacity_tokens: stride as u64, ..Default::default() };
     let mut sel = Buf::new(rows * topk * 4);
     unsafe {
-        k11_emu_select(of_a_step as c_int, scores.as_ptr(), stride as u32, rows as u32, &ctl, &slot, topk as u32, sel.bytes_mut().as_mut_ptr() as *mut i32)
+        k11_emu_select(selector as c_int, scores.as_ptr(), stride as u32, rows as u32, &ctl, &slot, topk as u32, sel.bytes_mut().as_mut_ptr() as *mut i32)
     };
     assert!(sel.intact(), "a write past `sel`");
     sel.i32s()
