@@ -338,3 +338,36 @@ fn a_host_range_lies_inside_its_allocation() {
         assert_eq!(at(dev, len), None, "{dev:#x} + {len:#x}");
     }
 }
+
+/// Entries share the full LM head exactly where that saves a read of it, and no other call with FULL is shared.
+#[test]
+fn entries_share_the_full_head_where_that_saves_a_read() {
+    let head = SpkWeight { format: TensorFormat::Int4G32T16 as u32, n: 262_144, k: 3072, ..Default::default() };
+    let mut shared = 0;
+    for (n, e) in (1..=SPK_MAX_ENTRIES).flat_map(|n| (1..=8).map(move |e| (n, e))).filter(|(n, e)| n * e <= SPK_STEP_ROWS) {
+        let a = SpkHeadArgs { head, x: 1 << 20, logits: 1 << 30, ctl: 1 << 12, ops: SPK_HEAD_FULL, rows: n * e, entry_rows: e, ..Default::default() };
+        let saves = match e {
+            4 | 8 => false,
+            3 | 7 => n >= 4,
+            _ => n >= 2,
+        };
+        assert_eq!(serves_entries(&KernelCall::HeadScreen(&a)), saves, "{n} entries of {e}");
+        shared += saves as u32;
+        let screen = SPK_HEAD_SCREEN | SPK_HEAD_RESCORE;
+        for other in [
+            SpkHeadArgs { ops: SPK_HEAD_FULL | screen, ..a },
+            SpkHeadArgs { ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX, argmax_out: 1 << 13, ..a },
+            SpkHeadArgs { row_sel: SPK_ROWS_COMMIT, ..a },
+            SpkHeadArgs { ctl: 0, ..a },
+            SpkHeadArgs { shortlist: 1 << 14, ..a },
+            SpkHeadArgs { reserved: SPK_M2_HEAD_DRAFT, ..a },
+            SpkHeadArgs { entry_rows: 0, ..a },
+            SpkHeadArgs { head: SpkWeight { n: 44_800, ..head }, ..a },
+            SpkHeadArgs { head: SpkWeight { k: 4096, ..head }, ..a },
+            SpkHeadArgs { head: SpkWeight { format: TensorFormat::Mxfp8T16 as u32, ..head }, ..a },
+        ] {
+            assert!(!serves_entries(&KernelCall::HeadScreen(&other)), "{n} entries of {e}: {other:?}");
+        }
+    }
+    assert_eq!(shared, 47);
+}

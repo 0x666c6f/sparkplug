@@ -11,7 +11,7 @@ shared memory. A launcher that would refuse the rows raises DoesNotFit. test_lim
 launchers against a recording stand-in for the CUDA runtime and compares launch by launch, so a
 change of a launcher's plan that is not repeated here fails there.
 
-"Rows" are the activation rows of one call: for K09, K14 and the full head the window of one entry (1 + K),
+"Rows" are the activation rows of one call: for K09, K14 and a full head by entry the window of one entry (1 + K),
 for the drafter's launchers one row per entry, for the others all rows of a step (entries x window), and
 in prefill the rows of a pass. An entry is one stream's window in a step.
 """
@@ -890,18 +890,42 @@ def k13_screen(g, rows, entry_rows=0, cap=SCREEN_CAP, collect=True, shapes=SCREE
     return out
 
 
-def head_post(g, m, rows, argmax):
+def head_post(g, m, rows, argmax, kernel="k_head_post"):
     want = 1 if argmax else ceil_div(m.n * rows, 262144) * 32
-    return launch("k_head_post", min(max(want, 1), g.sm_count), 1024)
+    return launch(kernel, min(max(want, 1), g.sm_count), 1024)
 
 
-def k13_full(g, rows):
-    m = matrices(g)["head"]
-    return [*linear(m, rows), head_post(g, m, rows, argmax=False)]
+def shares_full_head(g, entries, window):
+    """Whether device.rs hands K13 the bare full head of all entries at once: the released head, where the rows together
+    take fewer reads of it (`shares_full_head`). A step's other full heads are launched by entry."""
+    rows = entries * window
+    released = (g.vocab, g.d_model) == (NANO.vocab, NANO.d_model)
+    return released and rows <= STEP_ROWS and entries <= MAX_ENTRIES and ceil_div(rows, U4_MAX_ROWS) < entries * ceil_div(window, U4_MAX_ROWS)
 
 
-def l1_full(g, rows):
+def k13_full(g, rows, entry_rows=0):
+    """The bare full head. Of several entries its rows are one window, with one check for all their control blocks."""
+    m, shared = matrices(g)["head"], 0 < entry_rows < rows
+    if shared and (rows % entry_rows or rows > STEP_ROWS or rows // entry_rows > MAX_ENTRIES):
+        raise DoesNotFit(f"K13: {rows} rows, {entry_rows} an entry: not a full head that entries can share")
+    return [*linear(m, rows), head_post(g, m, rows, argmax=False, kernel="k_head_check" if shared else "k_head_post")]
+
+
+def one_entry(rows, entry_rows):
+    """A full head with a screen or an argmax has one control block or none to write."""
+    if 0 < entry_rows < rows:
+        raise DoesNotFit(f"K13: {rows} rows, {entry_rows} an entry: not a full head that entries can share")
+
+
+def k13_audit(g, rows, entry_rows=0):
+    """The full head and the screen in one call."""
+    one_entry(rows, entry_rows)
+    return [*k13_full(g, rows), *k13_screen(g, rows, entry_rows)]
+
+
+def l1_full(g, rows, entry_rows=0):
     """The draft head without its screen: the full INT4 head and an argmax."""
+    one_entry(rows, entry_rows)
     m = matrices(g)["draft_head"]
     return [*linear(m, rows), head_post(g, m, rows, argmax=True)]
 
@@ -967,8 +991,9 @@ def _each(entries, window):
 
 LINEARS = "wqkv_gate", "gdp_o_proj", "mlp_w1", "mlp_w2", "shared_w1", "shared_w2", "eagle", "dsa_qkv", "dsa_o_proj", "wq_b", "latent_down", "latent_up"
 
-# {name: (what its rows are, plan(geometry, entries, window))}, in kernel order. K14 and the full head are launched
-# entry by entry (device.rs); the plan is one entry's. The engine uses neither L2 nor the glue.
+# {name: (what its rows are, plan(geometry, entries, window))}, in kernel order. K14 is launched entry by entry (device.rs),
+# and so is the full head in an audit; the plan is one entry's. "k13 shared head" is the bare full head as a step has it: one
+# launch plan for all entries where that saves a read, else one entry's. The engine uses neither L2 nor the glue.
 STEP = (
     {
         "k01 embed": ("step", lambda g, n, w: k01(g, n * w, w)),
@@ -988,6 +1013,7 @@ STEP = (
         "k12 attention": ("step", lambda g, n, w: k12(g, n * w, entry_rows=_each(n, w))),
         "k13 screen": ("step", lambda g, n, w: k13_screen(g, n * w, _each(n, w))),
         "k13 full head": ("window", lambda g, n, w: k13_full(g, w)),
+        "k13 shared head": ("step", lambda g, n, w: k13_full(g, n * w, w) if shares_full_head(g, n, w) else k13_full(g, w)),
         "k14 sample": ("window", lambda g, n, w: k14(g, w)),
         "k14 from logits": ("window", lambda g, n, w: k14(g, w, logits=True)),
         "l1 draft screen": ("entries", lambda g, n, w: l1(g, n, _each(n, 1))),

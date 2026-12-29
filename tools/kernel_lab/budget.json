@@ -160,6 +160,7 @@
       "k_smqa_tc": {"registers": 125, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 43472}
     },
     "k13_head.cu": {
+      "k_head_check": {"registers": 12, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
       "k_head_post": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 0}
     },
     "k13_screen.cu": {

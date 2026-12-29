@@ -486,6 +486,9 @@ All notable changes to this project are documented in this file. The format is b
   picture that arrives during such a pass waits for its last part.
 - The CUDA image encoder loads each block of queries once and shares attention weights across lanes. This speeds up
   large images while keeping the same order of FP32 operations.
+- Without the head screen, the requests of a batch share the reads of the full LM head: four at eight requests with one draft
+  each, not eight. Logits and per-request numeric faults keep their bits. With `--no-head-screen` and the `mxfp4` recipe that is
+  19 to 22 % more tokens a second for eight and sixteen requests with drafts, and 59 % for sixteen without `[MEASURED]`.
 
 ### Fixed
 

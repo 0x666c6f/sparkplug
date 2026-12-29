@@ -230,6 +230,25 @@ class CommandLine(unittest.TestCase):
         self.assertRegex(out, r"(?m)^ *1 +2 x 3 rows, 2 drafts, whole head +1 ")
         self.assertRegex(out, r"(?m)^whole head +main +4 ")
 
+    def test_batches_that_share_the_whole_head(self):
+        """Its launches and bytes are those that ran, four reads or eight, whichever way the build has; the step of one stream
+        has another check, and is a step all the same."""
+        for build, says, launches, mb in ((Build(), "today's source", 4 + 1, "1,862.3"), (Build(full_head="by entry"), "full head by entry", 8 + 8, "3,724.5")):
+            with self.subTest(says):
+                self.kernels = []
+                for i, shape in enumerate(((1, 2, 2), (8, 1, 1), (8, 1, 1))):
+                    self.kernels += fake_export.play(Step(Shape(*shape, "full"), build), i * 100_000, correlation=1 + 2 * i)
+                for boundary in "k_head_post", "k_head_check":
+                    status, out, err = self.anatomy("--boundary", boundary, "--by", "call")
+                    self.assertEqual((status, err), (0, ""))
+                    self.assertIn(f"3 steps; lanes from plan.py; build: {says}\n", out)
+                    self.assertRegex(out, r"(?m)^ *1 +8 x 2 rows, 1 draft, whole head +2 ")
+                    self.assertRegex(out, r"(?m)^ *2 +1 x 3 rows, 2 drafts, whole head +1 ")
+                    self.assertRegex(out, rf"(?m)^whole head +main +{launches} .* {mb} +\d+$")
+                kernels = self.anatomy("--boundary", "k_head_post")[1]
+                self.assertRegex(kernels, rf"(?m)^{'k_head_check +main +1' if launches == 5 else 'k_head_post +main +8'} ")
+                self.assertNotRegex(kernels, rf"(?m)^{'k_head_post' if launches == 5 else 'k_head_check'} ")
+
     def test_refuses_a_boundary_outside_the_steps(self):
         self.kernels = [k._replace(node=0) if k.name == "k_head_order" else k for k in self.kernels]
         status, out, err = self.anatomy()

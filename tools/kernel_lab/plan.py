@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import limits  # noqa: E402
 from byte_budget import MEAN_ROUTES, MXFP4_EXPERT, PRACTICAL_BW, W25_EXPERT, int4, mxfp8, parse_pattern  # noqa: E402
-from exports import STEP_BOUNDARY, BadExport, Export  # noqa: E402
+from exports import FULL_HEAD_ENDS, STEP_BOUNDARY, BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
 from limits import MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, DoesNotFit, ceil_div, launch  # noqa: E402
 
@@ -94,6 +94,10 @@ HISTORY = {
         "by entry",
     ),
     "draft_screen": (True, False),  # lever L1; without it the whole INT4 draft head is read
+    "full_head": (
+        "one window",  # entries share the reads of the bare full head, and one k_head_check, where that saves a read
+        "by entry",  # before k_head_check: each entry read it on its own, with a k_head_post
+    ),
 }
 
 
@@ -110,10 +114,11 @@ class Build:
     k03: str = "once"
     heads: str = "once"
     draft_screen: bool = True
+    full_head: str = "one window"
 
     def __str__(self):
         flags = {"dual": "one lane", "draft_screen": "whole draft head"}
-        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k08": "K08 ", "k11": "DSA scan with ", "k03": "K03 ", "heads": "heads "}
+        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k08": "K08 ", "k11": "DSA scan with ", "k03": "K03 ", "heads": "heads ", "full_head": "full head "}
         said = [flags.get(name) or names[name] + getattr(self, name) for name, ways in HISTORY.items() if getattr(self, name) != ways[0]]
         return "; ".join(said) or "today's source"
 
@@ -317,7 +322,7 @@ class Step(Program):
             self.dsa_attend(self.window)
 
     def per_entry(self, plan):
-        """device.rs launches K14 and the whole head of a batch entry by entry."""
+        """device.rs launches K14 of a batch entry by entry, and the whole head but where its entries share it."""
         return plan * self.streams
 
     def by_batch(self, plan, window, batch):
@@ -416,7 +421,8 @@ class Step(Program):
     # ---- the head and the sampler
 
     def head(self):
-        """One call, also of an audited step. device.rs splits one with the whole head by entry, and its screen with it."""
+        """One call, also of an audited step, which device.rs splits by entry, and its screen with it. The whole head alone
+        is one window for all entries where that saves a read of it, and split where not."""
         g, w, mode = self.g, self.window, self.shape.head
         older = {} if self.build.heads == "once" else {"threads": 512}
         if self.build.heads in ("spilling", "by entry"):
@@ -425,7 +431,8 @@ class Step(Program):
         if mode == "screen":
             what, launches = "head screen", self.by_batch(screen, w, self.build.heads != "by entry")
         elif mode == "full":
-            what, launches = "whole head", self.per_entry(limits.k13_full(g, w))
+            shared = self.build.full_head == "one window" and limits.shares_full_head(g, self.streams, w)
+            what, launches = "whole head", self.by_batch(limits.k13_full, w, shared)
         else:
             what, launches = "whole head + screen", self.per_entry([*limits.k13_full(g, w), *screen(g, w)])
         whole, q2 = weight_bytes(self.m["head"]), self.q2_bytes(g.vocab)
@@ -614,9 +621,10 @@ def drafts_made(kernels):
 
 
 def head_of(kernels):
-    """The head a step ran, by its kernels up to the sampler: the drafter may have a whole head too."""
+    """The head a step ran, by its kernels up to the sampler: the drafter may have a whole head too. Which check a whole
+    head ends in is the build's, not the step's."""
     ran = {k.name for k in itertools.takewhile(lambda k: k.name != "k_sample_verify", kernels)}
-    return "screen" if "k_head_post" not in ran else "audit" if STEP_BOUNDARY in ran else "full"
+    return "screen" if not ran & FULL_HEAD_ENDS else "audit" if STEP_BOUNDARY in ran else "full"
 
 
 def shapes_of(kernels):
@@ -771,10 +779,10 @@ def prefill_passes(eager, fit=EXACT, build=Build()):
     return passes, loose
 
 
-def check(path):
+def check(path, boundary=STEP_BOUNDARY):
     """Prints how an export compares with the plan. True if every step is as planned."""
     export = Export(path)
-    reading = Reading(export)
+    reading = Reading(export, boundary)
     counted, good = Counter(), 0
     for (graphs, step), fit in zip(reading.steps, reading.fits):
         ran = tuple(map(len, graphs))
@@ -807,12 +815,12 @@ def check(path):
     return good == len(reading.steps)
 
 
-def check_all(paths):
+def check_all(paths, boundary=STEP_BOUNDARY):
     """The exit status of --check. An export that cannot be read keeps no other back."""
     status = 0
     for path in paths:
         try:
-            status = max(status, 0 if check(path) else 1)
+            status = max(status, 0 if check(path, boundary) else 1)
             print()
         except BadExport as e:
             print(f"plan: {e}", file=sys.stderr)
@@ -902,10 +910,11 @@ def main(argv=None):
     ap.add_argument("--context", type=int, default=5633, help="positions before the step, for the KV rows and the indexer")
     ap.add_argument("--list", action="store_true", help="every launch of one step")
     ap.add_argument("--check", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node")
+    ap.add_argument("--boundary", default=STEP_BOUNDARY, metavar="KERNEL", help="for --check, the kernel every step has: k_head_post in a run without the screen, which also means k_head_check")
     a = ap.parse_args(argv)
     try:
         if a.check:
-            return check_all(a.check)
+            return check_all(a.check, a.boundary)
         one = len(a.streams) == len(a.k) == 1
         if a.list or a.drafts is not None or one:
             if not one:

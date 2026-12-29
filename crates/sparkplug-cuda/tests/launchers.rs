@@ -43,6 +43,8 @@ fn host_code(file: &str) -> String {
             let name = declaration.split(|c: char| !c.is_alphanumeric() && c != '_').find(|word| word.starts_with("k_"));
             // A kernel of K10's prefill also says the record layout in its argument.
             let layout = if declaration.contains("(GdpP p)") { " laid_out(p.rech, p.voff);" } else { "" };
+            // A kernel of K03 that takes nothing else also says its window.
+            let layout = if declaration.contains("(LinP p)") { " windowed(p.x, p.y, p.m);" } else { layout };
             out += &format!("{{ ran(\"{}\");{layout} }}", name.unwrap_or_else(|| panic!("a kernel without a name: {declaration}")));
         } else {
             out.push(';');
@@ -858,6 +860,62 @@ fn the_single_row_router_gate_is_isolated_and_checked() {
     let direct = SpkLinearArgs { epilogue: SPK_EPI_F32, ..linear(weight(RawBf16, 512, 3072), 1) };
     launches("spk_k_linear_prefill", &direct, &["k_linear_gemm"]);
     launches("spk_k_linear_decode", &direct, &["k_linear_decode_bf16"]);
+}
+
+/// The full head of a batch: every row is read from where its entry's own call reads it and written where that writes it,
+/// four rows to a launch across the entries, and then one check of all of them.
+#[test]
+fn the_full_head_of_a_batch_is_one_window_over_its_entries_rows() {
+    let next_window: unsafe extern "C" fn(*mut u64) -> c_int = function("next_window");
+    // The rows of the launches since the last call, as (x, y), and how many launches they were.
+    let rows_of = || {
+        let (mut window, mut rows, mut launches) = ([0u64; 3], vec![], 0);
+        // SAFETY: it writes three words.
+        while unsafe { next_window(window.as_mut_ptr()) } != 0 {
+            launches += 1;
+            rows.extend((0..window[2]).map(|r| (window[0] + r * 3072 * 2, window[1] + r * 262_144 * 4)));
+        }
+        (rows, launches)
+    };
+    let mut legal = 0;
+    for (n, e) in (1..=SPK_MAX_ENTRIES).flat_map(|n| (1..=8).map(move |e| (n, e))).filter(|(n, e)| n * e <= SPK_STEP_ROWS) {
+        legal += 1;
+        let a = SpkHeadArgs { ctl: mem(), rows: n * e, entry_rows: e, ..full_head() };
+        rows_of();
+        let got = call("spk_k_head_screen", &words(&a));
+        assert_eq!(got.status, SPK_OK, "{n} entries of {e}: {}", got.error);
+        let check = if n > 1 { "k_head_check" } else { "k_head_post" };
+        assert_eq!(got.kernels.iter().filter(|&&k| k == check).count(), 1, "{got:?}");
+        assert_eq!(got.kernels.last(), Some(&check));
+        let (shared, reads) = rows_of();
+        for own in KernelCall::HeadScreen(&a).split_entries().unwrap().unwrap() {
+            let OwnedCall::HeadScreen(own) = own else { panic!("expected a head") };
+            assert_eq!(call("spk_k_head_screen", &words(&own)).status, SPK_OK);
+        }
+        let (split, split_reads) = rows_of();
+        assert_eq!(shared, split, "{n} entries of {e}");
+        assert_eq!((reads, split_reads), ((n * e).div_ceil(4), n * e.div_ceil(4)), "{n} entries of {e}");
+        assert_eq!(got.kernels.len() as u32, reads + 1, "{got:?}");
+    }
+    assert_eq!(legal, 69);
+}
+
+/// Every other head with FULL has one control block to write: of several entries it launches nothing.
+#[test]
+fn only_the_bare_full_head_takes_a_batch() {
+    let a = SpkHeadArgs { ctl: mem(), rows: 16, entry_rows: 2, ..full_head() };
+    let audit = SpkHeadArgs { logits: mem(), ops: SPK_HEAD_FULL | SPK_HEAD_SCREEN | SPK_HEAD_RESCORE, rows: 16, entry_rows: 2, ..screen(262_144) };
+    for other in [
+        audit,
+        SpkHeadArgs { ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX, argmax_out: mem(), ..a },
+        SpkHeadArgs { ctl: 0, ..a },
+        SpkHeadArgs { row_sel: SPK_ROWS_COMMIT, ..a },
+        SpkHeadArgs { rows: 15, ..a },
+        SpkHeadArgs { rows: 34, ..a },
+        SpkHeadArgs { rows: 17, entry_rows: 1, ..a },
+    ] {
+        refused("spk_k_head_screen", &other, SPK_E_INVALID, "not a full head that entries can share");
+    }
 }
 
 /// K13 loads the Q2 parameters by 16 bytes, like the codes.

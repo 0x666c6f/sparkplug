@@ -45,11 +45,23 @@ fn serves_entries(call: &KernelCall<'_>) -> bool {
         KernelCall::GdpDecode(_) => true,
         KernelCall::DsaIndex(a) => a.row_sel == SPK_ROWS_ALL,
         KernelCall::SmqaAttend(a) => a.row_sel == SPK_ROWS_ALL,
-        // The Q2 screens of the main head and of the draft head. The full head runs per entry: it raises NUMERIC_FAULT
-        // in one control block, and that has to be the block of the entry whose logits are not numbers.
-        KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0,
+        // The Q2 screens of the main head and of the draft head, and the full head where that saves reading it.
+        KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0 || shares_full_head(a),
         _ => false,
     }
+}
+
+/// Rows of the LM head's shape that K03 computes in one read of the matrix (`launch_u4_window`).
+const FULL_HEAD_ROWS: u32 = 4;
+
+/// Whether the entries' rows, taken together, need fewer reads of the full LM head than entry by entry. Only the bare
+/// full head of the released shape: an audit, a pick or another matrix is launched by entry.
+fn shares_full_head(a: &SpkHeadArgs) -> bool {
+    let (rows, e) = (a.rows, a.entry_rows);
+    let bare = a.ops == SPK_HEAD_FULL && a.row_sel == SPK_ROWS_ALL && a.reserved == 0 && a.shortlist == 0 && a.ctl != 0;
+    let released = a.head.format == TensorFormat::Int4G32T16 as u32 && (a.head.n, a.head.k) == (262_144, 3072);
+    let whole = e != 0 && rows % e == 0 && rows <= SPK_STEP_ROWS && rows / e <= SPK_MAX_ENTRIES;
+    bare && released && whole && rows.div_ceil(FULL_HEAD_ROWS) < rows / e * e.div_ceil(FULL_HEAD_ROWS)
 }
 
 pub struct Device {

@@ -100,6 +100,10 @@ What `--check` takes for a step, and what it leaves out:
 - **The head's mode is part of a step's shape**, read from the kernels up to the sampler: the screen, the whole head,
   or both. By default every 128th screened step computes the whole head as well (`--head-audit`), and such a step is
   planned as an audited one.
+- **A run without the screen** (`--no-head-screen`) has no `k_head_order`: give `--boundary k_head_post`, to `anatomy.py`
+  as well. It also means `k_head_check`, the one check of a batch that shares the whole head, since such a run can have
+  steps with either. A build before `k_head_check` is found as `full head by entry`, by its batches; a screened run,
+  audits included, looks the same in both.
 - **The last step is left out if the trace ended in it**: it lacks `k_head_order`, or it is the start of a plan and
   nothing more, as when the trace ended in the drafter. If a fork ran then, either lane has only its first kernels. A
   trace can also end between the samplers of two entries, and what is left looks like a whole step of fewer streams

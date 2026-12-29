@@ -777,6 +777,192 @@ fn a_nan_is_the_fault_of_its_own_entry() {
     }
 }
 
+/// Where two buffers first differ in a byte or in length. None: they are the same bits, those of a NaN included, of which
+/// [`same_f32`] takes one for another.
+fn first_other_byte(a: &[u8], b: &[u8]) -> Option<usize> {
+    let common = a.iter().zip(b).position(|(p, q)| p != q);
+    common.or((a.len() != b.len()).then_some(a.len().min(b.len())))
+}
+
+/// What the test below rests on: one bit of a logit or of a control block is a difference, wherever it is.
+#[test]
+fn a_bit_of_a_full_head_is_a_difference() {
+    let logits: Vec<u8> = [1.0f32, f32::from_bits(0x7FC0_0000), 0.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let controls = control_blocks(2);
+    for buffer in [&logits, &controls] {
+        assert_eq!(first_other_byte(buffer, buffer), None);
+        for bit in 0..buffer.len() * 8 {
+            let mut other = buffer.clone();
+            other[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!((first_other_byte(buffer, &other), first_other_byte(&other, buffer)), (Some(bit / 8), Some(bit / 8)), "bit {bit}");
+        }
+        let short = &buffer[..buffer.len() - 1];
+        assert_eq!((first_other_byte(buffer, short), first_other_byte(short, buffer)), (Some(short.len()), Some(short.len())));
+    }
+    // Another NaN passes for the same value elsewhere in this file, and not here.
+    let mut nan = logits.clone();
+    nan[4] ^= 1;
+    same_f32(&logits, &nan, "a NaN");
+    assert_eq!(first_other_byte(&logits, &nan), Some(4));
+}
+
+/// The full LM head of a batch at its released shape, where entries share a read of it: the logits and the control blocks
+/// are those of a call per entry to the bit, also with a row that is not a number at either side of every entry's boundary.
+#[test]
+fn the_full_head_of_a_batch_is_its_entries_full_heads() {
+    let mut b = CudaBackend::new().unwrap();
+    let (v, d) = (262_144usize, 3072usize);
+    let h = head(&mut b, v, d, 3);
+    for (entries, e) in [(8usize, 2usize), (16, 2), (16, 1), (5, 3), (6, 5), (4, 7), (8, 4)] {
+        let rows = entries * e;
+        let clean: Vec<f32> = (0..rows * d).map(|i| noise(i * 31 + 5)).collect();
+        let edges = (0..rows).filter(|r| r % e == 0 || r % e == e - 1);
+        let a = SpkHeadArgs {
+            head: h.head,
+            x: put(&mut b, &vec![0u8; rows * d * 2], MemClass::Scratch),
+            logits: put(&mut b, &vec![0u8; rows * v * 4], MemClass::Scratch),
+            ctl: put(&mut b, &control_blocks(entries), MemClass::Control),
+            ops: SPK_HEAD_FULL,
+            rows: rows as u32,
+            row_sel: SPK_ROWS_ALL,
+            entry_rows: e as u32,
+            ..Default::default()
+        };
+        for bad in std::iter::once(None).chain(edges.flat_map(|r| [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].map(|v| Some((r, v))))) {
+            let mut x = clean.clone();
+            if let Some((r, value)) = bad {
+                x[r * d + 77] = value;
+            }
+            b.write(a.x, &f32_to_bf16_bytes(&x)).unwrap();
+            let mut run = |split: bool| {
+                b.write(a.logits, &vec![0xAA; rows * v * 4]).unwrap();
+                b.write(a.ctl, &control_blocks(entries)).unwrap();
+                launch(&mut b, KernelCall::HeadScreen(&a), split);
+                (read(&mut b, a.logits, rows * v * 4), read(&mut b, a.ctl, entries * SpkStepCtl::BYTES))
+            };
+            let (got, want) = (run(false), run(true));
+            let what = format!("{entries} entries of {e}, {bad:?}");
+            assert_eq!((got.0.len(), got.1.len()), (rows * v * 4, entries * SpkStepCtl::BYTES), "{what}");
+            assert_eq!(first_other_byte(&got.0, &want.0), None, "{what}: a byte of the logits");
+            assert_eq!(first_other_byte(&got.1, &want.1), None, "{what}: a byte of the control blocks");
+            let faulty = |i: &usize| SpkStepCtl::from_bytes(&got.1[i * SpkStepCtl::BYTES..][..SpkStepCtl::BYTES]).flags_out & CTL_NUMERIC_FAULT != 0;
+            assert_eq!((0..entries).filter(faulty).collect::<Vec<_>>(), bad.map(|(r, _)| r / e).into_iter().collect::<Vec<_>>(), "{what}");
+        }
+    }
+}
+
+/// The bare full head of `entries` entries of `e` rows, with an input, logits and control blocks of its own.
+fn full_head_call(b: &mut CudaBackend, head: SpkWeight, entries: usize, e: usize) -> SpkHeadArgs {
+    let (rows, v, d) = (entries * e, head.n as usize, head.k as usize);
+    SpkHeadArgs {
+        head,
+        x: put(b, &vec![0u8; rows * d * 2], MemClass::Scratch),
+        logits: put(b, &vec![0u8; rows * v * 4], MemClass::Scratch),
+        ctl: put(b, &control_blocks(entries), MemClass::Control),
+        ops: SPK_HEAD_FULL,
+        rows: rows as u32,
+        row_sel: SPK_ROWS_ALL,
+        entry_rows: e as u32,
+        ..Default::default()
+    }
+}
+
+/// The same head as the engine runs it: captured once, and replayed over whatever its buffers hold by then. Two captures, one
+/// window for all entries and a call per entry, against calls per entry that no graph has, each with buffers of its own.
+/// Every replay finds another input, other logits and other control blocks, so what an earlier one left is a difference.
+#[test]
+fn a_captured_full_head_of_a_batch_replays_its_entries_full_heads() {
+    let mut b = CudaBackend::new().unwrap();
+    let (v, d) = (262_144usize, 3072usize);
+    let h = head(&mut b, v, d, 3);
+    for (entries, e) in [(8usize, 2usize), (16, 2)] {
+        let rows = entries * e;
+        let fill = |round: usize| vec![[0xAAu8, 0x55][round % 2]; rows * v * 4];
+        let controls = |round: usize| {
+            let mut blocks = control_blocks(entries);
+            blocks.chunks_exact_mut(SpkStepCtl::BYTES).for_each(|c| c[..8].copy_from_slice(&(round as u64 + 1).to_le_bytes())); // request_seed
+            blocks
+        };
+        let reset = |b: &mut CudaBackend, a: &SpkHeadArgs, x: &[u8], round: usize| {
+            b.write(a.x, x).unwrap();
+            b.write(a.logits, &fill(round)).unwrap();
+            b.write(a.ctl, &controls(round)).unwrap();
+        };
+        let outputs = |b: &mut CudaBackend, a: &SpkHeadArgs| (read(b, a.logits, rows * v * 4), read(b, a.ctl, entries * SpkStepCtl::BYTES));
+
+        let [eager, shared, split] = [(); 3].map(|_| full_head_call(&mut b, h.head, entries, e));
+        let eager_calls = KernelCall::HeadScreen(&eager).split_entries().unwrap().expect("a batched call");
+        let split_calls = KernelCall::HeadScreen(&split).split_entries().unwrap().expect("a batched call");
+        for a in [&shared, &split] {
+            reset(&mut b, a, &vec![0u8; rows * d * 2], 0);
+        }
+        b.sync().unwrap();
+        // Between begin and end there are launches and nothing else.
+        b.begin_graph().unwrap();
+        b.launch(&KernelCall::HeadScreen(&shared)).unwrap();
+        let window = b.end_graph().unwrap();
+        // The device cuts a capture behind its 16th call. Sixteen entries, a call each, would leave the second part empty, so
+        // they are two graphs. The engine has one call for all of them.
+        let mut by_entry = vec![];
+        for calls in split_calls.chunks(8) {
+            b.begin_graph().unwrap();
+            for call in calls {
+                b.launch(&call.as_call()).unwrap();
+            }
+            by_entry.push(b.end_graph().unwrap());
+        }
+        let captured = [("one window", shared, vec![window]), ("a call per entry", split, by_entry)];
+        for (name, a, _) in &captured {
+            assert!(outputs(&mut b, a) == (fill(0), controls(0)), "{entries} entries of {e}, {name}: the capture ran what it recorded");
+        }
+
+        // Clean; a fault in every row, each of which is at a boundary of its entry; clean; one on either side of every
+        // boundary between two entries; one in the first and the last row; clean.
+        let mut rounds: Vec<Vec<usize>> = vec![vec![]];
+        rounds.extend((0..rows).map(|r| vec![r]));
+        rounds.push(vec![]);
+        rounds.extend((1..entries).map(|entry| vec![entry * e - 1, entry * e]));
+        rounds.extend([vec![0, rows - 1], vec![]]);
+        let mut before: Vec<u8> = vec![];
+        for (round, faults) in rounds.iter().enumerate() {
+            let what = format!("{entries} entries of {e}, replay {round}, faults in rows {faults:?}");
+            let mut x: Vec<f32> = (0..rows * d).map(|i| noise(i * 31 + 5 + round * 7919)).collect();
+            let mut want_ctl = controls(round);
+            for (i, &r) in faults.iter().enumerate() {
+                x[r * d + 77] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][(round + i) % 3];
+                let block = &mut want_ctl[r / e * SpkStepCtl::BYTES..][..SpkStepCtl::BYTES];
+                let mut ctl = SpkStepCtl::from_bytes(block);
+                ctl.flags_out |= CTL_NUMERIC_FAULT;
+                block.copy_from_slice(&ctl.to_bytes());
+            }
+            let x = f32_to_bf16_bytes(&x);
+            for a in [&eager, &shared, &split] {
+                reset(&mut b, a, &x, round);
+            }
+            for call in &eager_calls {
+                b.launch(&call.as_call()).unwrap();
+            }
+            b.sync().unwrap();
+            let want = outputs(&mut b, &eager);
+            assert!(want.1 == want_ctl, "{what}: eager, byte {:?} of the control blocks", first_other_byte(&want.1, &want_ctl));
+            assert!(want.0 != before, "{what}: the logits of the replay before would pass");
+            for (name, a, graphs) in &captured {
+                let unrun = outputs(&mut b, a);
+                assert!(unrun == (fill(round), controls(round)), "{what}: another call wrote the buffers of {name}");
+                assert!(unrun.0 != want.0 && (faults.is_empty() || unrun.1 != want.1), "{what}: {name} would pass without a replay");
+                for &graph in graphs {
+                    b.run_graph(graph).unwrap();
+                }
+                b.sync().unwrap();
+                let got = outputs(&mut b, a);
+                assert!(got.0 == want.0, "{what}: {name}, byte {:?} of the logits", first_other_byte(&got.0, &want.0));
+                assert!(got.1 == want.1, "{what}: {name}, byte {:?} of the control blocks", first_other_byte(&got.1, &want.1));
+            }
+            before = want.0;
+        }
+    }
+}
+
 /// L1's screen of the draft head: one row per entry, the pick into a field of every control block.
 #[test]
 fn the_draft_screen_of_a_batch_is_its_entries_screens() {

@@ -13,12 +13,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fake_export  # noqa: E402
+import limits  # noqa: E402
 import plan  # noqa: E402
 from exports import BadExport, Export  # noqa: E402
 from lab import export  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
+FULL_BY_ENTRY = Build(full_head="by entry")  # main before k_head_check
 A_ROW_ALONE = Build(k05="in flight", k11="one to four rows a copy")  # main before k_dsa_scan_step and k_dsa_select_step
 COPIES = Build(k05="in flight", k11="one, three or four rows a copy")  # main before 6562d82
 NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 5fcf539
@@ -132,6 +134,36 @@ class Launches(unittest.TestCase):
             self.assertEqual([x.kernel for x in audited.launches], [*entry] * 8)
             self.assertEqual((audited.once, audited.read), (whole.once + screen.once, 8 * (whole.once + screen.once)))
             self.assertEqual(*([c for c in step.calls if c.block != "head"] for step in steps[::2]))
+
+    def test_the_whole_head_of_a_batch(self):
+        """Entries share its reads where that saves one, and then one check. Every other step, and every step of the build
+        before, reads it entry by entry."""
+        for n in range(1, plan.MAX_ENTRIES + 1):
+            for w in range(1, min(plan.MAX_WINDOW, plan.STEP_ROWS // n) + 1):
+                split, shared = n * -(-w // 4), -(-n * w // 4)
+                for build, reads in (TODAY, min(split, shared)), (FULL_BY_ENTRY, split):
+                    with self.subTest(streams=n, rows=w, build=str(build)):
+                        call = next(c for c in Step(Shape(n, w - 1, -1, "full"), build).calls if c.block == "head")
+                        self.assertEqual((call.once, call.read), (465_567_744, reads * 465_567_744))
+                        ends = [x.kernel for x in call.launches if not x.kernel.startswith("k_linear_u4")]
+                        self.assertEqual(ends, ["k_head_check"] if reads < split else ["k_head_post"] * n)
+                        self.assertEqual(len(call.launches), reads + len(ends))
+        for shape, less in ((8, 1, 1, "full"), 1_862_270_976), ((16, 1, 1, "full"), 3_724_541_952):
+            one, by_entry = (sum(c.read for c in Step(Shape(*shape), build).calls if c.block == "head") for build in (TODAY, FULL_BY_ENTRY))
+            self.assertEqual(by_entry - one, less)
+
+    def test_only_the_bare_whole_head_is_shared(self):
+        """Not that of an audit, nor the drafter's, nor one of another shape; and a screened step has none."""
+        for shape in (8, 1, 1), (8, 1, 1, "audit"), (16, 1, 1, "audit"), (4, 3, 3, "full"), (2, 2, 2, "full"), (1, 7, 7, "full"):
+            for older in {}, {"draft_screen": False}, {"heads": "by entry"}:
+                with self.subTest(shape, **older):
+                    one, by_entry = (Step(Shape(*shape), replace(build, **older)) for build in (TODAY, FULL_BY_ENTRY))
+                    self.assertEqual(one.calls, by_entry.calls)
+                    self.assertNotIn("k_head_check", {x.kernel for x in one.launches})
+        drafter = [x.kernel for c in Step(Shape(8, 1, 1, "full"), replace(TODAY, draft_screen=False)).calls if c.what == "draft head" for x in c.launches]
+        self.assertEqual(drafter, ["k_linear_u4", "k_head_post"] * 8)
+        other = Step(Shape(8, 1, 1, "full"), g=replace(limits.NANO, vocab=limits.NANO.vocab // 2))
+        self.assertNotIn("k_head_check", {x.kernel for x in other.launches})
 
     def test_only_who_samples_looks_at_the_logits(self):
         """Without the screen K14 makes a pre-pass over them. The plan had one in front of its verification too."""
@@ -344,13 +376,14 @@ class AgainstAnExport(unittest.TestCase):
 
     def test_any_mix_of_options_is_found(self):
         """Trial builds mix old and new ways. A step of 24 rows and one of three streams show every option but K05's
-        gate for few rows, which the step of one stream shows. Without a side lane there is no first matrix behind a fork."""
+        gate for few rows, which the step of one stream shows, and the whole head's, which one without the screen does.
+        Without a side lane there is no first matrix behind a fork."""
         rng = random.Random(12)
-        for _ in range(12):
-            build = Build(**{name: rng.choice(ways) for name, ways in plan.HISTORY.items()})
+        for i in range(12):
+            build = Build(**{name: rng.choice(ways) for name, ways in plan.HISTORY.items() if name != "full_head"}, full_head=plan.HISTORY["full_head"][i % 2])
             if not build.dual and build.k03 == "48 blocks":
                 build = replace(build, k03="once")
-            kinds = [fake_export.play(Step(Shape(*shape), build)) for shape in ((8, 2, 2), (4, 2, 2), (3, 2, 2), (3, 1, 1), (1, 2, 2))]
+            kinds = [fake_export.play(Step(Shape(*shape), build)) for shape in ((8, 2, 2), (4, 2, 2), (3, 2, 2), (3, 1, 1), (1, 2, 2), (8, 1, 1, "full"))]
             self.assertEqual(plan.Reading.find_build(kinds), (build, {id(ks): plan.EXACT for ks in kinds}))
 
     def test_the_build_fits_every_step(self):
@@ -382,6 +415,108 @@ class AgainstAnExport(unittest.TestCase):
                     self.assertIn("3 steps, 3 as planned", out)
                     self.assertRegex(out, rf"(?m)^{name} +2 ")
                     self.assertRegex(out, rf"(?m)^{name}, audited +1 ")
+
+    def whole_heads(self, kernels, status, *says):
+        """--check of a run without the screen."""
+        self.path.unlink(missing_ok=True)
+        got, out = run("--check", fake_export.write(self.path, kernels), "--boundary", "k_head_post")
+        self.assertEqual(got, status, out)
+        for text in says:
+            self.assertIn(text, out)
+        return out
+
+    def test_a_run_without_the_screen(self):
+        """Steps of one stream end their head in k_head_post and most batches in k_head_check. Neither is in every step, and
+        16 rows can be eight streams, sixteen or four. A build before k_head_check is known by its batches."""
+        shapes = {"1 x 3 rows, 2 drafts": (1, 2, 2), "8 x 2 rows, 1 draft": (8, 1, 1), "16 x 1 row, 1 draft": (16, 0, 1), "4 x 4 rows, 3 drafts": (4, 3, 3), "16 x 2 rows, 1 draft": (16, 1, 1)}
+        for older in {}, {"draft_screen": False}:
+            for build in replace(TODAY, **older), replace(FULL_BY_ENTRY, **older):
+                with self.subTest(str(build)):
+                    out = self.whole_heads(self.steps(*((*shape, "full") for shape in shapes.values()), build=build), 0, f"5 steps, 5 as planned; build: {build}\n")
+                    for name in shapes:
+                        self.assertRegex(out, rf"(?m)^{name}, whole head +1 ")
+                    self.assertIn("0 in steps cut off by the trace", out)
+
+    def test_a_screened_run_does_not_tell_how_the_whole_head_was_read(self):
+        """An audit is split in either build, so such a run counts as of the nearest one."""
+        for build in TODAY, FULL_BY_ENTRY:
+            self.path.unlink(missing_ok=True)
+            status, out = self.check(self.steps((8, 1, 1), (8, 1, 1, "audit"), (8, 1, 1), build=build))
+            self.assertEqual(status, 0, out)
+            self.assertIn("3 steps, 3 as planned; build: today's source\n", out)
+            self.assertRegex(out, r"(?m)^8 x 2 rows, 1 draft, audited +1 ")
+            self.assertNotIn("whole head", out)
+
+    def test_the_head_of_a_step(self):
+        """By the kernels up to the sampler, in every build."""
+        for build in TODAY, FULL_BY_ENTRY, replace(TODAY, draft_screen=False), replace(FULL_BY_ENTRY, draft_screen=False):
+            for shape in (1, 2, 2), (8, 1, 1), (16, 1, 1), (4, 3, 3):
+                for head in "screen", "full", "audit":
+                    self.assertEqual(plan.head_of(fake_export.play(Step(Shape(*shape, head), build))), head, (str(build), shape))
+
+    def test_whole_heads_that_no_build_has(self):
+        """The two ways are not mixed in a step, no read goes missing, and nobody shares the head of an audit or where it
+        saves nothing. Each is reported, and not taken for the plan that is next to it."""
+        one, by_entry, fours = (self.steps((*shape, "full"), build=build) for shape, build in (((8, 1, 1), TODAY), ((8, 1, 1), FULL_BY_ENTRY), ((4, 3, 3), TODAY)))
+        at = next(i for i, k in enumerate(one) if k.name == "k_head_check")
+        posts, four = ([i for i, k in enumerate(kernels) if k.name == "k_head_post"] for kernels in (by_entry, fours))
+        self.assertEqual((len(posts), len(four)), (8, 4))
+        for name, kernels in {
+            "one window, and the check of an entry": [k._replace(name="k_head_post") if i == at else k for i, k in enumerate(one)],
+            "one window without one of its reads": one[: at - 1] + one[at:],
+            "one window without its check, which another step has": [k for i, k in enumerate(one) if i != at],
+            "a read an entry, and one check": [k._replace(name="k_head_check") if i == posts[-1] else k for i, k in enumerate(by_entry) if i not in posts[:-1]],
+            "a check for all, of rows that save no read": [k._replace(name="k_head_check") if i == four[-1] else k for i, k in enumerate(fours) if i not in four[:-1]],
+        }.items():
+            with self.subTest(name):
+                good = [k._replace(start=k.start + 10**9, end=k.end + 10**9, correlation=k.correlation + 10) for k in one]
+                self.whole_heads(kernels + good, 1, "2 steps, 1 as planned", "NOT AS PLANNED: kernel")
+        audit = self.steps((8, 1, 1, "audit"))
+        shared = [k._replace(name="k_head_check") if k.name == "k_head_post" else k for k in audit]
+        self.assertEqual(plan.head_of(shared), "audit")
+        self.path.unlink(missing_ok=True)
+        status, out = self.check(shared)
+        self.assertEqual(status, 1, out)
+        self.assertIn("is k_head_check", out)
+
+    def test_a_whole_head_behind_a_screened_step(self):
+        """The head a step runs again when its screen did not serve it is a graph of its own, without an embedding. It is no
+        step with a whole head, and it hides in none: the step it follows is not as planned."""
+        first = self.steps((8, 1, 1))
+        last = [k._replace(start=k.start + 10**9, end=k.end + 10**9, correlation=k.correlation + 10) for k in first]
+        head = [k for k, c in zip(self.steps((8, 1, 1, "full")), Step(Shape(8, 1, 1, "full")).call_of_each) if c.block == "head"]
+        self.assertEqual(len(head), 5)
+        again = [k._replace(start=first[-1].end + 1000 * (i + 1), end=first[-1].end + 1000 * (i + 2), correlation=1005, node=100 + i) for i, k in enumerate(head)]
+        self.assertEqual(plan.head_of(first + again), "screen")
+        self.path.unlink(missing_ok=True)
+        status, out = self.check(first + again + last)
+        self.assertEqual(status, 1, out)
+        self.assertIn("2 steps, 1 as planned", out)
+        self.assertNotIn("whole head", out)
+
+    def test_the_trace_cut_off_a_whole_head(self):
+        """Without its check the step is left out as one that never ended, behind it as the start of a plan. By entry the first
+        check is there long before the last."""
+        for build in TODAY, FULL_BY_ENTRY:
+            kernels = self.steps((8, 1, 1, "full"), (8, 1, 1, "full"), build=build)
+            one = len(kernels) // 2
+            ends = [i for i, k in enumerate(kernels) if k.name in ("k_head_post", "k_head_check") and i >= one]
+            self.assertEqual(len(ends), 1 if build == TODAY else 8)
+            for ran in ends[0] - 1, ends[0], ends[0] + 1, ends[-1], ends[-1] + 1, ends[-1] + 3:
+                with self.subTest(str(build), ran=ran - one):
+                    self.whole_heads(kernels[:ran], 0, f"1 steps, 1 as planned; build: {build}\n", f"{ran - one} in steps cut off by the trace")
+
+    def test_the_boundary_of_a_run_without_the_screen(self):
+        """It has no k_head_order, and a screened run has no whole head: each is refused by the other's boundary."""
+        whole = self.steps((8, 1, 1, "full"))
+        status, out = self.check(whole)
+        self.assertEqual(status, 2, out)
+        self.assertIn(f"none of its {len(whole)} kernels is k_head_order", out)
+        for boundary in "k_head_post", "k_head_check":
+            self.path.unlink()
+            status, out = run("--check", fake_export.write(self.path, self.steps((8, 1, 1))), "--boundary", boundary)
+            self.assertEqual(status, 2, out)
+            self.assertIn(f"none of its 795 kernels is {boundary}", out)
 
     def test_the_trace_cut_off_an_audited_step(self):
         """Every entry has a boundary kernel of its own there, so the step may lack the heads of the others."""

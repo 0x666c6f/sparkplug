@@ -408,6 +408,10 @@ def step_calls(g):
             yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window} 1", lambda r=rows, w=window: limits.k05(g, r, w)
             yield f"head {g.vocab} {g.d_model} {rows} {window} 512 0", lambda r=rows, w=window: limits.k13_screen(g, r, w)
             yield f"draft {g.shortlist} {g.d_model} {rows} {window} 256 0", lambda r=rows, w=window: limits.l1(g, r, w, cap=256)
+            if window:  # the full head: alone, with the screen, and the drafter's with its argmax; without entries, below
+                yield f"head {g.vocab} {g.d_model} {rows} {window} 512 1", lambda r=rows, w=window: limits.k13_full(g, r, w)
+                yield f"head {g.vocab} {g.d_model} {rows} {window} 512 2", lambda r=rows, w=window: limits.k13_audit(g, r, w)
+                yield f"draft {g.shortlist} {g.d_model} {rows} {window} 512 1", lambda r=rows, w=window: limits.l1_full(g, r, w)
             yield f"dsa 0 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_append(g, r, entry_rows=w)
             yield f"dsa 1 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_topk(g, r, entry_rows=w)
             for floats in (parts, parts // 5, 0):
@@ -425,7 +429,7 @@ def step_calls(g):
         yield f"sample {rows} {g.vocab} 1 1", lambda r=rows: limits.k14(g, r, logits=True)
         yield f"sample {rows} {g.vocab} 1 0", lambda r=rows: limits.k14(g, r)  # verifies, and leaves the logits alone
         yield f"head {g.vocab} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.k13_full(g, r)
-        yield f"head {g.vocab} {g.d_model} {rows} 0 512 2", lambda r=rows: [*limits.k13_full(g, r), *limits.k13_screen(g, r)]  # audited
+        yield f"head {g.vocab} {g.d_model} {rows} 0 512 2", lambda r=rows: limits.k13_audit(g, r)
         yield f"draft {g.shortlist} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.l1_full(g, r)
         for drafts in (0, 7, 8):
             yield f"glue {rows} {drafts}", lambda r=rows, k=drafts: limits.glue(r, k)
@@ -942,6 +946,28 @@ class Model(unittest.TestCase):
                 over = limits.k11_topk(replace(NANO, idx_topk=topk + 1), rows, start=start)
                 self.assertEqual(fit[-1], limits.launch(kernel, rows, 512, 49_152))
                 self.assertEqual(over[-1], limits.launch("k_dsa_select", rows, 512))
+
+    def test_who_shares_the_full_head(self):
+        """device.rs `shares_full_head`: 47 of the 69 steps there are, and only of the released head. An audit and the argmax
+        of the drafter's full head have no kernel for several entries."""
+        steps = [(n, w) for n in range(1, limits.MAX_ENTRIES + 1) for w in range(1, limits.MAX_WINDOW + 1) if n * w <= limits.STEP_ROWS]
+        shared = [(n, w) for n, w in steps if limits.shares_full_head(NANO, n, w)]
+        self.assertEqual((len(steps), len(shared)), (69, 47))
+        self.assertEqual(shared, [(n, w) for n, w in steps if w not in (4, 8) and n >= (4 if w in (3, 7) else 2)])
+        for n, w in shared:
+            self.assertEqual([x.kernel for x in limits.k13_full(NANO, n * w, w)][-1:], ["k_head_check"])
+            for refuses in limits.k13_audit, limits.l1_full:
+                with self.assertRaises(DoesNotFit):
+                    refuses(NANO, n * w, w)
+        for n, w in (17, 1), (8, 5), (1, 8), (1, 1):
+            self.assertFalse(limits.shares_full_head(NANO, n, w), (n, w))
+        for other in dict(vocab=44800), dict(d_model=4096):
+            self.assertFalse(limits.shares_full_head(replace(NANO, **other), 8, 2), other)
+        for rows, window in (17, 1), (15, 2), (34, 2):
+            with self.assertRaises(DoesNotFit):
+                limits.k13_full(NANO, rows, window)
+        for window in 0, 8:  # one entry
+            self.assertEqual(limits.k13_full(NANO, 8, window)[-1].kernel, "k_head_post")
 
     def test_wide_programs_keep_the_batch_kernels(self):
         self.assertEqual({limits.k08(NANO, rows)[0].kernel for rows in (16, 17, 32)}, {"k_expert_batch_mxfp4"})

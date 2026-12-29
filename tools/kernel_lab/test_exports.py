@@ -214,6 +214,16 @@ class Steps(Made):
         self.assertEqual(self.steps(*lost, *self.WHOLE), [lost, one])
         self.assertEqual(self.steps(*self.WHOLE, *lost), [one])
 
+    def test_either_check_of_the_full_head_ends_a_step(self):
+        """Asked for one, both count, and no other kernel does; asked for another, neither does."""
+        post, check, other = ([[STEP_START, "k_a"], [name]] for name in ("k_head_post", "k_head_check", "k_head_collect"))
+        path = self.write([k for i, g in enumerate((*other, *post, *check, *other)) for k in graph(i + 1, *g, start=1000 * (i + 1))])
+        for boundary in "k_head_post", "k_head_check":
+            self.assertEqual(names(Export(path).steps(boundary)), [other, post, check])
+        self.assertEqual(names(Export(path).steps("k_head_collect")), [other, post, check, other])
+        with self.assertRaisesRegex(BadExport, f"kernels is {STEP_BOUNDARY}, so there is no decode step"):
+            Export(path).steps()
+
     def test_no_whole_step(self):
         for graphs in ([("k_a", STEP_BOUNDARY)], [(STEP_START, "k_a")] * 3 + [("k_x", "k_a")]):
             path = self.write([ONE._replace(name=STEP_BOUNDARY)] + [k for i, g in enumerate(graphs) for k in graph(10 + i, *g)])
