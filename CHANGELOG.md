@@ -886,6 +886,10 @@ All notable changes to this project are documented in this file. The format is b
   grown. No other conversation could use that memory, so a request that fitted could be refused. All of it now goes back.
 - With `--on-demand-kv`, a device that does not take memory back after a slot failed to grow is now reported as a device
   fault, which stops the engine. The request heard "retry later", and idle conversations could lose their cached text.
+- `/v1/messages` now reports `model_context_window_exceeded` when the shared KV pool runs out of pages before the
+  answer spends its token budget. This applies to both the complete response and the final `message_delta`.
+- Chat with `x-sparkplug-require-complete-batch: true` now reports `length` if a limit cuts a second automatic
+  call before its arguments begin in Mistral, Qwen4 or Muse-Glimmer. The incomplete name stays out of the reply.
 - In the Python SDK, `prompt.read` no longer returns an echoed question or tool definition as assistant text.
   It also keeps text hidden by a stop string out of the answer and refuses tool calls cut this way.
   The original completion and its scores stay intact.

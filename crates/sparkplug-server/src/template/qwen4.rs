@@ -138,7 +138,7 @@ impl Reader for Qwen4 {
         if opens(self.call) {
             // A call ends the reasoning, whether the model said so or not.
             self.switch(At::Call, out);
-            if self.calls.enough() {
+            if self.calls.open() == Flow::Enough {
                 self.at = At::End;
                 return Flow::Enough;
             }
@@ -179,6 +179,10 @@ impl Reader for Qwen4 {
             self.calls.close(out);
         }
         self.at = At::End;
+    }
+
+    fn cut_in_later_call(&self) -> bool {
+        self.calls.cut_in_later_call()
     }
 
     fn in_content(&self) -> bool {

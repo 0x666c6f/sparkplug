@@ -3309,9 +3309,9 @@
       "62524f489ac528e416ee3443cfa9917e1bb69075fe6981bd54171c1a17179158"
     ],
     "crates/sparkplug-core/src/engine/toy/pages.rs": [
-      15,
+      16,
       0,
-      "9df756da1da278fe3d4cfa44701fa351b3184cb9820df6f853586d521a4187b9"
+      "e28e0122e75257963d63fe32de261bcd10ac0bf57d8e3cd7974805b7d982ba92"
     ],
     "crates/sparkplug-core/src/engine/toy/pages/residents.rs": [
       6,
@@ -5505,9 +5505,9 @@
       0
     ],
     "crates/sparkplug-server/src/parser.rs": [
-      17,
+      18,
       0,
-      "43a5c79486dfa43190548365bfbe7938a6802ba633c7ba2d52540a5c126a12c5"
+      "89f40266b982ef8b37b14d789fd71fc3bc2b9e4a78f9e00281d85c7839fa13c9"
     ],
     "crates/sparkplug-server/src/pictures.rs": [
       14,
@@ -6446,7 +6446,7 @@
     "crates/sparkplug-core/src/engine/prefill.rs": "36325c7ad307f17cdd66e7be928fe801cb77f80774a1b8a5bd25b2f3fc9199ca",
     "crates/sparkplug-core/src/engine/prefix.rs": "9adc840c22a2a654976dcb9e97e4ab0969c99675a9a257818b1863df3c86ebbc",
     "crates/sparkplug-core/src/engine/toy.rs": "82843a7bb1a90fa2177825b97e279fa3fbd20b62032ae330d10765748d21d0c5",
-    "crates/sparkplug-core/src/engine/toy/pages.rs": "8b446d3e7330560ca7e4439afe8c92365f8f75a6e0ffb8d61737fa89cc4aab1a",
+    "crates/sparkplug-core/src/engine/toy/pages.rs": "ef00a873233d84a7afc407ded9553631054311477f57bdc32ed99fdd9586a06a",
     "crates/sparkplug-core/src/engine/toy/pages/residents.rs": "05a6fc9e0b9e407d6993ee4974498f4ef14553af3e0db62bdce79af63d54e2c2",
     "crates/sparkplug-core/src/engine/window.rs": "091222f088c90988b67bc88aead16d6c0e6bfec46162b64b9d65570297413e95",
     "crates/sparkplug-core/src/engine/workers.rs": "8421643dfdf933796fb8b4250d684bc80c0793abf37a4ed024af773a25407ab7",
@@ -7016,7 +7016,7 @@
     "crates/sparkplug-server/src/no_reasoning.rs": "8292f37bd1cfbb00db1211bec819d5d760fbf84eed6093bb2f9f583d8f0ada78",
     "crates/sparkplug-server/src/outbox.rs": "bbb83ae9e100bd871f4ece70675830785d6caa7623a29a225c1ce98a4297905a",
     "crates/sparkplug-server/src/panics.rs": "79bbb4768718f95910ee59795c1917dafd8a354337130d124aed822c7c24d0c0",
-    "crates/sparkplug-server/src/parser.rs": "ba5519b360eb858cfe30acda17473dd811db3714e7c0057fca2df0bc81ff96cc",
+    "crates/sparkplug-server/src/parser.rs": "82ad785d83e30f417ca136461c58e169eaaf158d8f8e00094d71c4a89e9763a6",
     "crates/sparkplug-server/src/pictures.rs": "7533813d58beda74ffb75740b4265e033e61857977054816842871859e8e95da",
     "crates/sparkplug-server/src/places.rs": "c8471fde914caeecd6596b5b6448c091d7ba26f4fb844b4337a34b8aff6cad43",
     "crates/sparkplug-server/src/prompt.rs": "7ea46ad35c55fad5cd6546c6f00053840218045dae61502e2b6895909e02aba4",
@@ -7026,7 +7026,7 @@
     "crates/sparkplug-server/src/schema.rs": "c39462ddb1ad40bbc4a8710bf711f8a2acad8493bf03a2d39cf457467a8ba56b",
     "crates/sparkplug-server/src/selfcheck.rs": "695da7283f31d553066fa0202ab810ac593fa00728e942ba6c7c226e731409ad",
     "crates/sparkplug-server/src/stop.rs": "d5da14623d196428497b9129155037634d99b7dd05622857b7cff8b097de895b",
-    "crates/sparkplug-server/src/template/calls.rs": "327733b0d37c020460de57d1d654883131add1d334e5fcfa292bdba876eb770b",
+    "crates/sparkplug-server/src/template/calls.rs": "f0e1b2bb02ef4a2e609bf03d192f83c47504f1fcfba4b3d57b89da122bf8f1f4",
     "crates/sparkplug-server/src/template/format.rs": "771e81a99c75184ed847c918028d4cbb7e9c2f1888b893d9c7574214742f01e1",
     "crates/sparkplug-server/src/template/mod.rs": "8872d1ad181233ea7e43d1a0f635515aa639f6827d26ad8b55b83cbc41724388",
     "crates/sparkplug-server/src/template/muse.rs": "53f6a1009c49dbeaf18aac178fea59fdbdc442f7675327c77e5f32fd470cdbb3",
@@ -7038,7 +7038,7 @@
     "crates/sparkplug-server/src/tokenize.rs": "b8bd4e9350034a1a7400555ef0a18ccaec6695ee16d0a52a428b8fae3fb218c3",
     "crates/sparkplug-server/tests/agents.rs": "11c90f7e3d817cb67daa20c025e5ce90460403321b029d49d888927db2ecc1e3",
     "crates/sparkplug-server/tests/body_growth.rs": "705b62e7f33edbd9be605a0a7773a5b7b5b41d5deba3d54b183c8e95c14fa5bd",
-    "crates/sparkplug-server/tests/chat.rs": "76b1a7fdfe4371d81e31b926704b8a600339c0a6fe587874bbca2404ca89d02d",
+    "crates/sparkplug-server/tests/chat.rs": "02ccc589172d31b271fe73fa487f2c27891e27fea849d2abd92c03975f3dac73",
     "crates/sparkplug-server/tests/clients.rs": "4518652dd1dc8826dfd169fdba6f67ff99e1ccfa89b299091062ba66b1a07b80",
     "crates/sparkplug-server/tests/common/mod.rs": "ee1442fa956411b69d3defd3f361e27d3ac4c0a667ed309b00d58a89fe4ab3b9",
     "crates/sparkplug-server/tests/completions.rs": "1658c708ad4379386c90623625d1e80960e697ab3145aff6db41bf31ac38ed3e",
@@ -7048,7 +7048,7 @@
     "crates/sparkplug-server/tests/large.rs": "0c328b893e324a6f4e471eafc9d99a0222073b152a84df9e7571b7d1bf5577e4",
     "crates/sparkplug-server/tests/logs.rs": "8a751eec346166a467af2e4e6ad00182e5ef1122b5dc3d43466ff92dacd8e6aa",
     "crates/sparkplug-server/tests/memory.rs": "36dcc43a9235085e37b5c70307c621d7145aa4faf931bdc4111a5c915e52ca65",
-    "crates/sparkplug-server/tests/messages.rs": "859c909faed3747e3b84754555a497c80b5ca846dbb904b2e8f1e40df2507d93",
+    "crates/sparkplug-server/tests/messages.rs": "edc17c0fea4f4c9026909873dccabf3d5b0c0339d9ef3780a980b92775cd94cb",
     "crates/sparkplug-server/tests/metrics.rs": "a1ad1c5ae277dc9b5c8ed5f4f080a7ebb9bf1e1831ffdce61875c5161aba3bae",
     "crates/sparkplug-server/tests/no_reasoning.rs": "22219ec514445d241b83e27a5dc7e4badafc503cfc382f51b0eeb0b868bb3e56",
     "crates/sparkplug-server/tests/picture_files.rs": "69dd47383a1d8ffbc5d4f6c081b4ad35b52ac67507b4454ec22d8d6b28d30574",

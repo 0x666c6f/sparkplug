@@ -572,6 +572,77 @@ async fn a24_arguments_that_are_not_json_are_still_returned_and_counted() {
     assert!(m.contains("sparkplug_tool_call_invalid_json_total 3\n"), "the cut one, `oops` and the empty one: {m}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cut_in_the_second_automatic_name_marks_the_batch_incomplete() {
+    for stream in [false, true] {
+        // Queue both choices behind a one-token request so each gets one 256-row page before either can grow.
+        let rig = real(
+            ServerConfig { keep_alive: Duration::ZERO, ..server_config() },
+            EngineOptions { kv_pool: 512, quantum: 0, pause_on: Some(decode_start()), ..Default::default() },
+        );
+        let first = rig.engine.submit(sparkplug_core::engine::GenerateRequest::greedy(vec![rig.byte(b'q')], 1)).unwrap();
+        let gate = rig.gate.clone();
+        tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+
+        // The reference backend samples a complete f({}) and the next marker and name.
+        // 250 prompt tokens leave six rows plus the token sampled on the last row.
+        let mut body = json!({
+            "model":"spark","messages":[{"role":"user","content":"~".repeat(162)}],
+            "n":2,"temperature":1,"seed":191,"x_cache":"bypass","x_mtp_k":0,"max_tokens":11,
+            "tool_choice":"auto","tools":[{"type":"function","function":{"name":"f"}}],"parallel_tool_calls":true,
+            "logprobs":true,"frequency_penalty":2,"presence_penalty":2,
+            "logit_bias":{"9":70.69526,"118":70.44413,"15":69.80636,"139":69.40777,"141":69.64649},"stream":stream
+        });
+        if stream {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        let mut req = chat(&body.to_string());
+        req.headers_mut().insert("x-sparkplug-require-complete-batch", "true".parse().unwrap());
+        let app = rig.app.clone();
+        let task = tokio::spawn(async move { call(&app, req).await });
+        until("both choices queued", || rig.engine.stats().queued == 2).await;
+        rig.gate.open();
+        tokio::task::spawn_blocking(move || first.collect_blocking()).await.unwrap();
+        let (status, _, raw) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let stats = rig.engine.stats();
+        assert_eq!((stats.max_active, stats.ended_for_pages, stats.waited_for_pages), (2, 1, 0));
+
+        let (chunks, usage) = if stream {
+            let chunks = chunks_of(&sse_events(&raw));
+            let choices = assemble_choices(&chunks, 2);
+            let calls = &choices[0].tool_calls;
+            assert_eq!(calls.len(), 1);
+            assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("f", "{}"));
+            assert!(is_alphanumeric(&calls[0].0, 9));
+            assert_eq!(choices[0].finish_reason.as_deref(), Some("length"));
+            (chunks, choices[1].usage.clone().unwrap())
+        } else {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let calls = &v["choices"][0]["message"]["tool_calls"];
+            assert_eq!(calls.as_array().unwrap().len(), 1);
+            assert_eq!(calls[0]["function"], json!({"name":"f","arguments":"{}"}));
+            assert!(is_alphanumeric(calls[0]["id"].as_str().unwrap(), 9));
+            assert_eq!(v["choices"][0]["finish_reason"], "length");
+            let usage = v["usage"].clone();
+            (vec![v], usage)
+        };
+        let tokens: Vec<_> = chunks
+            .iter()
+            .map(|v| &v["choices"][0])
+            .filter(|c| c["index"] == 0)
+            .flat_map(|c| c["logprobs"]["content"].as_array().into_iter().flatten())
+            .map(|t| t["token"].as_str().unwrap())
+            .collect();
+        assert_eq!(tokens, ["[TOOL_CALLS]", "f", "[ARGS]", "{", "}", "[TOOL_CALLS]", "f"]);
+        assert_eq!(
+            usage,
+            json!({"prompt_tokens":250,"completion_tokens":18,"total_tokens":268,
+            "prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":details(0)})
+        );
+    }
+}
+
 #[tokio::test]
 async fn only_an_opted_in_chat_reports_length_for_a_cut_batch_of_automatic_calls() {
     const HEADER: &str = "x-sparkplug-require-complete-batch";
@@ -1773,6 +1844,67 @@ async fn a71_calls_of_either_format_come_back_as_json_with_the_declared_types() 
         let v = rig.complete(&body(EDIT)).await;
         let cut = message(&v)["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
         assert_eq!(cut, if grammar == Grammar::Qwen4 { r#"{"path": "75"# } else { "" });
+    }
+}
+
+/// A later call can have started without a name that the client can use.
+#[tokio::test]
+async fn native_batches_cut_before_the_second_announcement() {
+    for grammar in FORMATS {
+        let rig = native(grammar, server_config());
+        let (first, next, name, end, other): (&[&str], &[&str], &str, &[&str], &[&str]) = match grammar {
+            Grammar::Qwen4 => (
+                &["</think>", "<tool_call>", "<function=edit></function>"],
+                &["</tool_call>", "<tool_call>"],
+                "<function=ed",
+                &["</tool_call>"],
+                &["</tool_call>", "\n"],
+            ),
+            Grammar::MuseGlimmer => (
+                &[" to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\"></atem:invoke>"],
+                &["</atem:function_calls>", "<|eom|>", "<|start|>", "assistant to=edit", "<|message|>"],
+                "<atem:invoke name=\"ed",
+                &["</atem:function_calls>", "<|eom|>"],
+                &["</atem:function_calls>", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>"],
+            ),
+        };
+        let name = &[name][..];
+        for (tail, cut) in [(next.to_vec(), true), ([next, name].concat(), true), (name.to_vec(), true), (end.to_vec(), false), (other.to_vec(), false)] {
+            let ids = rig.ids(&[first, &tail].concat());
+            let request = body(&format!(r#"{EDIT}, "max_tokens": {}"#, ids.len()));
+            rig.source.script(vec![ids.clone()]);
+            let plain = rig.complete(&request).await;
+            assert_eq!(finish(&plain), "tool_calls");
+            assert_eq!(plain["usage"]["completion_tokens"], ids.len());
+            let first_call = json!({"name":"edit", "arguments":"{}"});
+            let expected = if cut { "length" } else { "tool_calls" };
+            for stream in [false, true] {
+                let mut v: Value = serde_json::from_str(&request).unwrap();
+                if stream {
+                    v["stream"] = true.into();
+                    v["stream_options"] = json!({"include_usage": true});
+                }
+                let mut req = chat(&v.to_string());
+                req.headers_mut().insert("x-sparkplug-require-complete-batch", "true".parse().unwrap());
+                rig.source.script(ids.chunks(7).map(<[TokenId]>::to_vec).collect());
+                let (status, _, text) = call(&rig.app, req).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                if stream {
+                    let a = assemble(&chunks_of(&sse_events(&text)));
+                    assert_eq!(a.finish_reason.as_deref(), Some(expected), "{grammar:?} {tail:?}");
+                    assert_eq!(a.usage.as_ref(), Some(&plain["usage"]));
+                    assert_eq!(a.tool_calls.len(), 1);
+                    assert_eq!((a.tool_calls[0].1.as_str(), a.tool_calls[0].2.as_str()), ("edit", "{}"));
+                } else {
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(finish(&reply), expected, "{grammar:?} {tail:?}");
+                    assert_eq!(reply["usage"], plain["usage"]);
+                    let calls = message(&reply)["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0]["function"], first_call);
+                }
+            }
+        }
     }
 }
 
