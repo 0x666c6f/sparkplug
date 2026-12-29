@@ -138,9 +138,17 @@ class Prompt:
             message["tool_calls"] = [
                 {"id": _call_id(), "type": "function", "function": {"name": name, "arguments": arguments}} for name, arguments in said.calls
             ]
-        end = "stop" if complete else answer.finish_reason if isinstance(answer, CompletionChoice) else None
-        raw = {"message": message, "finish_reason": "tool_calls" if said.calls else end, "logprobs": None}
-        return ChatChoice(**ChatChoice._fields(raw))
+        finish = answer.finish_reason if isinstance(answer, CompletionChoice) else None
+        guard = isinstance(answer, CompletionChoice) and answer._require_complete_batch
+        end = "stop" if complete else finish
+        if said.calls:
+            # A complete first call can hide a cut inside the next name. Only a stopped completion confirms the batch.
+            if guard and finish != "stop":
+                end = "length" if finish == "length" else None
+            else:
+                end = "tool_calls"
+        raw = {"message": message, "finish_reason": end, "logprobs": None}
+        return ChatChoice(**ChatChoice._fields(raw), _require_complete_batch=guard)
 
     def _cut(self, answer: Union[str, CompletionChoice]) -> List[str]:
         """An answer as texts and control tokens."""

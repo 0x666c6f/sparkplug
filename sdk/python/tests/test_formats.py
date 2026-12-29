@@ -469,6 +469,40 @@ class AgainstTheMockServer(unittest.TestCase):
     ]
 
     @for_each_client
+    def test_read_keeps_the_batch_policy_of_each_completion(self, kind):
+        ran = []
+
+        def f():
+            ran.append("f")
+            return "ok"
+
+        prompt = MISTRAL.render("Hi", tools=[TOOL])
+        first = [Control("[TOOL_CALLS]"), "f", Control("[ARGS]"), "{}"]
+        cut = first + [Control("[TOOL_CALLS]"), "f"]
+        choices = [
+            {"index": i, "text": "", "logprobs": {"tokens": tokens_of(pieces)}, "finish_reason": reason}
+            for i, (pieces, reason) in enumerate([(cut, "length"), (first + [Control("</s>")], "stop"), (cut, None)])
+        ]
+        for guard in (True, False):
+            with Stub(reply(200, {"choices": choices}), stream(*({"choices": [c]} for c in choices), "[DONE]")) as server:
+                client = kind(server.url, model="m", require_complete_batch=guard)
+                for result in (call(client, "complete", "Hi", n=3, logprobs=0), call(client, "complete_stream", "Hi", n=3, logprobs=0)[1]):
+                    for source in [result, *result.choices]:
+                        ran.clear()
+                        answer = prompt.read(source)
+                        self.assertEqual([(t.name, t.arguments) for t in answer.tool_calls], [("f", "{}")])
+                        if guard and source.finish_reason != "stop":
+                            self.assertEqual(answer.finish_reason, source.finish_reason)
+                            with self.assertRaisesRegex(ValueError, "incomplete tool batch"):
+                                answer.run_tools([f])
+                            self.assertEqual(ran, [])
+                        else:
+                            self.assertEqual(answer.finish_reason, "tool_calls")
+                            answer.run_tools([f])
+                            self.assertEqual(ran, ["f"])
+                self.assertTrue(all("x-sparkplug-require-complete-batch" not in r.head.lower() for r in server.received))
+
+    @for_each_client
     def test_there_and_back(self, kind):
         for format, begins, ends, answer in self.ANSWERS:
             with MockModel(format, *answer) as model:
