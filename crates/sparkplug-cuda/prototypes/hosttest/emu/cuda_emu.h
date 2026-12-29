@@ -5,14 +5,14 @@
  * The .cu file is compiled a second time, by the host compiler, with production's common.cuh: number
  * formats, the Groups view and the launch macros are the real ones. What only a device has is below.
  *
- * A grid runs block by block. A block's threads are fibers; one runs until it reaches a barrier, or an
- * instruction that its whole warp executes together (shuffle, ldmatrix, mma), hands in its operands
+ * A grid runs block by block. A block's threads are fibers; one runs until it reaches a barrier, or a
+ * warp instruction (shuffle, ldmatrix, mma, masked match), hands in its operands
  * and yields. Between two barriers the warps run one after the other, in an order drawn anew each time,
  * so that a read of another warp's data without a barrier finds old data in one of the orders. A
  * cp.async leaves a pattern at its destination until the thread waits for it. Shared memory starts as
  * a pattern, and a pattern behind the launch's size must be intact at the end of every block.
  *
- * It stops the process, with a message, on: a warp instruction not all 32 lanes take part in, lanes at
+ * It stops the process, with a message, on: a warp instruction missing participating lanes, lanes at
  * different instructions, threads missing a block barrier or reaching different ones, shared addresses out
  * of bounds or not aligned as the instruction asks, an __ldg of anything but the call's weights. It does not
  * model time, L2 or the memory order of the device. */
@@ -101,7 +101,7 @@ struct Copy {
   uint32_t bytes, group;
 };
 
-enum State { RUN, WARP, BLOCK, DONE };
+enum State { RUN, WARP, MATCH, BLOCK, DONE };
 
 struct Fiber {
   jmp_buf at;
@@ -281,6 +281,12 @@ SpkRt* runtime(int sms);
 #define __syncwarp() ((void)emu::warp_op(emu::sync_warp, nullptr, 0))
 #define __shfl_xor_sync(mask, v, o) emu::shuffle<0>((mask), (v), (uint32_t)(o))
 #define __shfl_up_sync(mask, v, o) emu::shuffle<1>((mask), (v), (uint32_t)(o))
+static inline uint32_t __match_any_sync(uint32_t mask, uint32_t value) {
+  emu::B.cur->lane.in[0] = mask;
+  emu::B.cur->lane.in[1] = value;
+  emu::yield(emu::MATCH);
+  return emu::B.cur->lane.out[0];
+}
 static inline uint32_t __ballot_sync(uint32_t mask, bool p) {
   if (mask != 0xFFFFFFFFu) emu::stop("a ballot over part of a warp");
   const uint32_t in = p;

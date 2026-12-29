@@ -739,17 +739,17 @@ class Reading:
 
 @functools.lru_cache(maxsize=None)
 def prefill_plans(rows, build):
-    """The launches of each pass there may be over so many rows, [(with the drafter's rows, launches)]. Where a pass starts
-    shows in how many of its first groups need no scan (at most `idx_topk`) and how many run the scalar scan before
-    `TC_MIN_VIS` switches groups of 64..256 rows to `k_dsa_scan_tc`."""
-    starts = sorted(
-        {
-            max(0, limit - n * limits.SCORE_ROWS)
-            for limit in (NANO.idx_topk, limits.TC_MIN_VIS)
-            for n in range(min(ceil_div(rows, limits.SCORE_ROWS), limit // limits.SCORE_ROWS) + 1)
-        }
-    )
-    return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), starts)]
+    """One start per distinct sequence of scans and selectors, with and without the drafter's rows."""
+    # K11 compares the visible length at each group's end to both thresholds. Include the first
+    # position past each boundary, even for a short final group. A single start governs both tests.
+    starts = {0}
+    for end in itertools.accumulate(limits.split_rows(rows, limits.SCORE_ROWS)):
+        if end > limits.SEL_PF_MIN_VIS:
+            break
+        for threshold in (NANO.idx_topk, limits.SEL_PF_MIN_VIS):
+            if end <= threshold:
+                starts.add(threshold - end + 1)
+    return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), sorted(starts))]
 
 
 def prefill_passes(eager, fit=EXACT, build=Build()):

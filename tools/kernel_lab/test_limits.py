@@ -929,6 +929,20 @@ class Model(unittest.TestCase):
         self.assertLessEqual({"k01 embed", "k09 gdp", "k13 screen", "k14 sample", "step graph glue"}, self.refused(1, 9))
         self.assertIn("k12 attention", self.refused(16, 3))
 
+    def test_k11_selector_at_the_end_of_each_prefill_group(self):
+        plain = limits.launch("k_dsa_select", 256, 512)
+        for end in (4607, 4608, 4609):
+            with self.subTest(visible=end):
+                launches = limits.k11_topk(NANO, 513, start=end - 513)
+                tail = limits.launch("k_dsa_select_prefill", 1, 512, 25_744) if end == 4609 else limits.launch("k_dsa_select", 1, 512)
+                self.assertEqual(launches[1::2], [plain, plain, tail])
+        for topk, start, rows, kernel in [(7900, 7936, 256, "k_dsa_select_prefill"), (3804, None, 3, "k_dsa_select_step")]:
+            with self.subTest(topk=topk):
+                fit = limits.k11_topk(replace(NANO, idx_topk=topk), rows, start=start)
+                over = limits.k11_topk(replace(NANO, idx_topk=topk + 1), rows, start=start)
+                self.assertEqual(fit[-1], limits.launch(kernel, rows, 512, 49_152))
+                self.assertEqual(over[-1], limits.launch("k_dsa_select", rows, 512))
+
     def test_wide_programs_keep_the_batch_kernels(self):
         self.assertEqual({limits.k08(NANO, rows)[0].kernel for rows in (16, 17, 32)}, {"k_expert_batch_mxfp4"})
         self.assertEqual(limits.linear(limits.matrices(NANO)["wqkv_gate"], 32, True)[0].kernel, "k_linear_u4_batch<16,8>")

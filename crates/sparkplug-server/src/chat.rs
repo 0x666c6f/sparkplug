@@ -1596,7 +1596,7 @@ pub(crate) struct Chat {
 impl Chat {
     /// A client may retry all calls together, even if the arguments so far are valid JSON.
     fn finish(&self, choice: &Choice) -> Option<&'static str> {
-        if self.require_complete_batch && choice.cut_short && choice.turn.tool_calls().nth(1).is_some() {
+        if self.require_complete_batch && choice.cut_short && (choice.turn.parser.cut_in_later_call() || choice.turn.tool_calls().nth(1).is_some()) {
             Some("length")
         } else {
             choice.finish

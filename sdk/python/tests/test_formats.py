@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Se
 from support import REPOSITORY, Server, Stub, call, for_each_client, needs_the_new_server, reply, scripted_model, small_model, stream
 
 from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, BadRequestError, ChatChoice, ChatFormat, Client, Completion, UnsupportedError
+from sparkplug_client._answers import CompletionReader
 from sparkplug_client._formats import Control
 from test_openapi import WEATHER
 
@@ -329,6 +330,28 @@ class Readings(unittest.TestCase):
         ]:
             self.assertEqual(said(prompt.read(completion(tokens))), ("", text, [], "stop"))
 
+    def test_echo_respects_prompt_boundaries(self):
+        for fmt in FORMATS:
+            prompt = fmt.render("Hé [TOOL_CALLS] <think> 🌍")
+            prefix = tokens_of(prompt.pieces)
+
+            def echoed(tokens):
+                scores = {"tokens": tokens, "token_logprobs": [None] + [0.] * (len(tokens) - 1)}
+                return Completion.of({"choices": [{"text": "", "logprobs": scores, "finish_reason": "length"}]})
+
+            # A shared pool can run out while scoring the prompt, even in the middle of a character.
+            for end in (1, prefix.index(r"bytes:\xc3") + 1, len(prefix)):
+                self.assertEqual(said(prompt.read(echoed(prefix[:end]))), said(prompt.read(completion([], "length"))))
+            answer = tokens_of(["Hé", Control(fmt.end_tokens[0])])
+            self.assertEqual(said(prompt.read(echoed(prefix + answer))), said(prompt.read(completion(answer, "length"))))
+            for wrong in (["wrong"], prefix[:1] + ["wrong"]):
+                with self.assertRaisesRegex(ValueError, "echo"):
+                    prompt.read(echoed(wrong))
+            # A model may repeat the prompt itself, in which case even the first token was scored.
+            ordinary = echoed(prefix)
+            ordinary.logprobs["token_logprobs"][0] = -1.0
+            self.assertEqual(prompt._cut(ordinary), prompt._cut(completion(prefix, "length")))
+
     def test_a_completion_without_its_tokens(self):
         answer = Completion.of({"choices": [{"index": 0, "text": "Hello", "finish_reason": "stop", "logprobs": None}]})
         with self.assertRaisesRegex(ValueError, "ask for it with `logprobs=0`"):
@@ -446,6 +469,40 @@ class AgainstTheMockServer(unittest.TestCase):
     ]
 
     @for_each_client
+    def test_read_keeps_the_batch_policy_of_each_completion(self, kind):
+        ran = []
+
+        def f():
+            ran.append("f")
+            return "ok"
+
+        prompt = MISTRAL.render("Hi", tools=[TOOL])
+        first = [Control("[TOOL_CALLS]"), "f", Control("[ARGS]"), "{}"]
+        cut = first + [Control("[TOOL_CALLS]"), "f"]
+        choices = [
+            {"index": i, "text": "", "logprobs": {"tokens": tokens_of(pieces)}, "finish_reason": reason}
+            for i, (pieces, reason) in enumerate([(cut, "length"), (first + [Control("</s>")], "stop"), (cut, None)])
+        ]
+        for guard in (True, False):
+            with Stub(reply(200, {"choices": choices}), stream(*({"choices": [c]} for c in choices), "[DONE]")) as server:
+                client = kind(server.url, model="m", require_complete_batch=guard)
+                for result in (call(client, "complete", "Hi", n=3, logprobs=0), call(client, "complete_stream", "Hi", n=3, logprobs=0)[1]):
+                    for source in [result, *result.choices]:
+                        ran.clear()
+                        answer = prompt.read(source)
+                        self.assertEqual([(t.name, t.arguments) for t in answer.tool_calls], [("f", "{}")])
+                        if guard and source.finish_reason != "stop":
+                            self.assertEqual(answer.finish_reason, source.finish_reason)
+                            with self.assertRaisesRegex(ValueError, "incomplete tool batch"):
+                                answer.run_tools([f])
+                            self.assertEqual(ran, [])
+                        else:
+                            self.assertEqual(answer.finish_reason, "tool_calls")
+                            answer.run_tools([f])
+                            self.assertEqual(ran, ["f"])
+                self.assertTrue(all("x-sparkplug-require-complete-batch" not in r.head.lower() for r in server.received))
+
+    @for_each_client
     def test_there_and_back(self, kind):
         for format, begins, ends, answer in self.ANSWERS:
             with MockModel(format, *answer) as model:
@@ -492,6 +549,59 @@ class AgainstTheMockServer(unittest.TestCase):
 
 class AgainstTheServer(unittest.TestCase):
     """`complete` with a prompt that is laid out here is `chat`."""
+
+    @for_each_client
+    def test_stop_strings_in_listed_tokens(self, kind):
+        for words, stop, visible in [
+            (["A café at noon."], "fé", "A ca"),
+            (["A café", " at noon."], "é at", "A caf"),
+            (["A café"], "A", ""),
+            (["A café"], "never", "A café"),
+            (["A café", " at noon."], "café now", "A café at noon."),
+            (WEATHER["user"], "Paris", None),
+        ]:
+            with Server(scripted_model(user=words)) as server:
+                client = kind(server.url)
+                prompt = MISTRAL.render("Where?", tools=[{"name": "get_weather", "parameters": {}}])
+                for method in ("complete", "complete_stream"):
+                    for echo in (False, True):
+                        result = call(client, method, prompt, echo=echo, stop=stop, max_tokens=16, logprobs=0, temperature=0)
+                        if method == "complete_stream":
+                            chunks, result = result
+                            reader = CompletionReader()
+                            for chunk in chunks:
+                                reader.take(chunk.raw)
+                                partial = reader.answer
+                                if partial and partial.logprobs and partial.finish_reason is None:
+                                    parsed = prompt.read(partial)
+                                    if visible is not None:
+                                        self.assertEqual(parsed.text, partial.text.removeprefix(str(prompt)))
+                                    for tool in parsed.tool_calls:
+                                        self.assertNotIn(stop, tool.arguments)
+                        self.assertNotIn(stop, result.text.removeprefix(str(prompt)))
+                        for choice in (result, result.choices[0]):
+                            if visible is None:
+                                with self.assertRaisesRegex(ValueError, "stop string"):
+                                    prompt.read(choice)
+                            else:
+                                self.assertEqual(said(prompt.read(choice)), ("", visible, [], "stop"))
+
+    @for_each_client
+    def test_an_echo_is_not_an_assistant_turn(self, kind):
+        with Server(scripted_model(**WEATHER)) as server:
+            client = kind(server.url)
+            prompt = MISTRAL.render("Weather? Hé \ud83d", tools=[{"name": "get_weather", "parameters": {}}])
+            count = call(client, "tokenize", prompt).count
+            for method in ("complete", "complete_stream"):
+                for budget in (0, 9, 16):
+                    result = call(client, method, prompt, echo=True, max_tokens=budget, logprobs=0, temperature=0)
+                    if method == "complete_stream":
+                        result = result[1]
+                    self.assertTrue(result.text.startswith(str(prompt).replace("\ud83d", "�")))
+                    for choice in (result, result.choices[0]):
+                        expected = completion(choice.logprobs["tokens"][count:], choice.finish_reason)
+                        self.assertEqual(said(prompt.read(choice)), said(prompt.read(expected)))
+                        self.assertEqual(len(choice.logprobs["tokens"]), count + result.usage.completion_tokens)
 
     @for_each_client
     def test_a_conversation(self, kind):

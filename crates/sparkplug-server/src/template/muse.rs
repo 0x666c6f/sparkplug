@@ -186,7 +186,7 @@ impl Reader for Muse {
                 self.further = true;
                 match to {
                     To::Itself => self.reasoning_tokens += self.head,
-                    To::Tool if self.calls.enough() => {
+                    To::Tool if self.calls.open() == Flow::Enough => {
                         self.at = At::End;
                         return Flow::Enough;
                     }
@@ -215,6 +215,10 @@ impl Reader for Muse {
             self.calls.close(out);
         }
         self.at = At::End;
+    }
+
+    fn cut_in_later_call(&self) -> bool {
+        self.calls.cut_in_later_call()
     }
 
     fn in_content(&self) -> bool {
