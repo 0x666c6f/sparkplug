@@ -112,9 +112,12 @@ class Launches(unittest.TestCase):
 
     def test_recorded_prefill(self):
         """In these passes each of the 32 mixers still had a launch for its records and one for the recurrence. In that of
-        33 rows each of the 8 attentions was split over blocks, and had a launch that merged them."""
+        33 rows each of the 8 attentions was split over blocks, and had a launch that merged them. And before the tensor-core
+        K11 prefill scan, groups past `TC_MIN_VIS` had two launches (scan + select) rather than three (+ repair)."""
         for rows, mtp, start, launches in [(4960, True, 0, 865), (4961, False, 0, 858), (33, False, 4961, 626), (5294, True, 0, 881), (5953, True, 0, 929), (7253, True, 0, 1009)]:
-            self.assertEqual(len(Prefill(rows, mtp, start).launches) + 32 + 8 * (rows <= 48), launches, rows)
+            planned = Prefill(rows, mtp, start).launches
+            tc_repairs = sum(x.kernel == "k_dsa_tc_repair" for x in planned)
+            self.assertEqual(len(planned) - tc_repairs + 32 + 8 * (rows <= 48), launches, rows)
 
     def test_calls_do_not_depend_on_the_streams(self):
         """A step program is one list of calls, however many slots it serves; only their launches grow."""
@@ -581,11 +584,12 @@ class AgainstAnExport(unittest.TestCase):
         self.assertEqual(plan.prefill_passes(two[:609] + two[610:])[0], [(1024, True, 609)])  # the second lacks a kernel
 
     def test_prefill_selector_boundaries(self):
-        # A full group followed by a single row. Only the latter crosses 4,608 at start 4,352.
+        # A full group followed by a single row. Only the latter crosses 4,608 at start 4,352;
+        # at 4,353 the full 256-row group enters the certified TC path while the 1-row tail stays on prefill.
         for start, names in (
             (4351, ["k_dsa_select", "k_dsa_select"]),
             (4352, ["k_dsa_select", "k_dsa_select_prefill"]),
-            (4353, ["k_dsa_select_prefill", "k_dsa_select_prefill"]),
+            (4353, ["k_dsa_select_tc", "k_dsa_select_prefill"]),
         ):
             for mtp in True, False:
                 kernels = fake_export.eager(Prefill(257, mtp, start))

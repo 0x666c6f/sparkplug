@@ -448,7 +448,7 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
         yield f"ring {limits.ring_rows(g)} 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.expert_ring(g, r)
         yield f"gdp_prefill {rows} {gdp}", lambda r=rows: limits.k10(g, r)
         yield f"dsa 0 {rows} 0 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
-        for start in (0, 1000, 8192):
+        for start in (0, 1000, 8192, 24576):
             yield f"dsa 1 {rows} 0 0 {start} {dsa}", lambda r=rows, s=start: limits.k11_topk(g, r, start=s)
         yield f"smqa {rows} 0 {g.attn_heads} {g.head_dim} {g.idx_topk} 0", lambda r=rows: limits.k12(g, r, parts_floats=0)
 
