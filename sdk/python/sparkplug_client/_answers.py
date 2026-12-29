@@ -150,6 +150,8 @@ class CompletionChoice:
     finish_reason: Optional[str]
     logprobs: Optional[Raw] = field(repr=False)
 
+    _require_complete_batch: bool = field(default=False, repr=False, compare=False, kw_only=True)
+
     @staticmethod
     def _fields(raw: Raw) -> Dict[str, Any]:
         return {"text": _text(raw["text"]), "finish_reason": raw.get("finish_reason"), "logprobs": raw.get("logprobs")}
@@ -164,9 +166,12 @@ class Completion(CompletionChoice):
     raw: Raw = field(repr=False)
 
     @classmethod
-    def of(cls, raw: Raw) -> Completion:
-        choices = [CompletionChoice(**CompletionChoice._fields(choice)) for choice in raw["choices"]]
-        return cls(**CompletionChoice._fields(raw["choices"][0]), usage=Usage.of(raw.get("usage")), choices=choices, raw=raw)
+    def of(cls, raw: Raw, *, require_complete_batch: bool = False) -> Completion:
+        choices = [CompletionChoice(**CompletionChoice._fields(choice), _require_complete_batch=require_complete_batch) for choice in raw["choices"]]
+        return cls(
+            **CompletionChoice._fields(raw["choices"][0]), usage=Usage.of(raw.get("usage")),
+            choices=choices, raw=raw, _require_complete_batch=require_complete_batch,
+        )
 
 
 # -- Responses ----------------------------------------------------------------------------------------
@@ -319,7 +324,8 @@ class ChatReader:
 class CompletionReader:
     """`ChatReader` for the chunks of a completion."""
 
-    def __init__(self) -> None:
+    def __init__(self, require_complete_batch: bool = False) -> None:
+        self._require_complete_batch = require_complete_batch
         self.over = False
         self._reply: Raw = {}
         self._choices: Dict[int, Raw] = {}
@@ -350,7 +356,8 @@ class CompletionReader:
     def answer(self) -> Optional[Completion]:
         if not self._choices:
             return None
-        return Completion.of({**self._reply, "choices": [_settled(self._choices[index]) for index in sorted(self._choices)]})
+        choices = [_settled(self._choices[index]) for index in sorted(self._choices)]
+        return Completion.of({**self._reply, "choices": choices}, require_complete_batch=self._require_complete_batch)
 
 
 class ResponseReader:

@@ -79,6 +79,9 @@ If repeating the first call would have side effects, use `Client(require_complet
 `x-sparkplug-require-complete-batch: true` header. Read the stream to the end before running tools.
 With calls present, `run_tools` and `arun_tools` raise `ValueError` before the first callback unless the chosen
 Chat answer ended with `tool_calls`, or the Response and every function call have status `completed`.
+For `prompt.read(completion)`, the selected completion must have finished with `stop`. A length limit or
+missing finish reason still blocks dispatch even if the first call has valid JSON. Pass the completion object
+to `read` to keep this check. Plain strings carry no client policy or server finish reason.
 You can still inspect the calls and usage. Other choices are independent.
 
 This option checks the server's completion signal. It cannot detect a cut hidden by a server that ignores

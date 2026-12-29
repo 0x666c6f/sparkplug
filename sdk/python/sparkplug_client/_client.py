@@ -223,7 +223,7 @@ class _Settings:
 
     require_complete_batch
                      request the complete-batch signal for Chat and refuse to run tools on an unfinished
-                     Chat choice or Response. Off by default.
+                     Chat choice, Response or completion read with a prompt. Off by default.
 
     Without `keep_alive` a client holds no connection and nothing to close. With it, `close` closes those it keeps,
     and so does a `with` statement. Threads and tasks can share one.
@@ -251,6 +251,7 @@ class _Settings:
             self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context, keep_alive, deadline, require_complete_batch
         )
         self._read_chat = partial(ChatAnswer.of, require_complete_batch=require_complete_batch)
+        self._read_completion = partial(Completion.of, require_complete_batch=require_complete_batch)
         self._read_response = partial(Response.of, require_complete_batch=require_complete_batch)
 
     def close(self) -> None:
@@ -290,11 +291,12 @@ class Client(_Settings):
         `POST /v1/completions`; without `max_tokens` it ends after 16 tokens.
 
         The prompt may also be tokens, a list of either, or one that a `ChatFormat` has laid out."""
-        return run(self._core.generate(COMPLETIONS, Completion.of, completion_body(prompt, options)))
+        return run(self._core.generate(COMPLETIONS, self._read_completion, completion_body(prompt, options)))
 
     def complete_stream(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Stream[Chunk, Completion]:
         """`complete`, piece by piece as the model writes."""
-        return Stream(run(self._core.stream(COMPLETIONS, completion_body(prompt, options), WITH_USAGE)), CompletionReader())
+        data = run(self._core.stream(COMPLETIONS, completion_body(prompt, options), WITH_USAGE))
+        return Stream(data, CompletionReader(self._core.require_complete_batch))
 
     def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
         """`chat` by OpenAI's newer endpoint, `POST /v1/responses`: the conversation is a list of items."""
@@ -352,11 +354,11 @@ class AsyncClient(_Settings):
         return AsyncStream(lambda: self._core.stream(CHAT, body, WITH_USAGE), ChatReader(self._core.require_complete_batch))
 
     async def complete(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Completion:
-        return await self._core.generate(COMPLETIONS, Completion.of, completion_body(prompt, options))
+        return await self._core.generate(COMPLETIONS, self._read_completion, completion_body(prompt, options))
 
     def complete_stream(self, prompt: Text, **options: Unpack[CompletionOptions]) -> AsyncStream[Chunk, Completion]:
         body = completion_body(prompt, options)
-        return AsyncStream(lambda: self._core.stream(COMPLETIONS, body, WITH_USAGE), CompletionReader())
+        return AsyncStream(lambda: self._core.stream(COMPLETIONS, body, WITH_USAGE), CompletionReader(self._core.require_complete_batch))
 
     async def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
         return await self._core.generate(RESPONSES, self._read_response, response_body(input, options))

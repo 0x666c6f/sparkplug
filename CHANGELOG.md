@@ -311,7 +311,7 @@ All notable changes to this project are documented in this file. The format is b
 - [DSA verification](tools/ci/README.md#selecting-a-backend-for-dsa-verification) reports tests that still need
   a GPU when the device is busy. The K11 scan test now also runs on the CPU in the kernel checks.
 - Python clients can opt into `require_complete_batch=True` to prevent `run_tools` and `arun_tools` from
-  running the first tool of an unfinished Chat choice or Response.
+  running the first tool of an unfinished Chat choice, Response or completion read with `prompt.read`.
 
 ### Changed
 
