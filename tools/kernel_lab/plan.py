@@ -740,9 +740,15 @@ class Reading:
 @functools.lru_cache(maxsize=None)
 def prefill_plans(rows, build):
     """The launches of each pass there may be over so many rows, [(with the drafter's rows, launches)]. Where a pass starts
-    only shows in how many of its first groups of rows need no scan, as they see no more positions than the indexer picks."""
-    groups = min(ceil_div(rows, limits.SCORE_ROWS), NANO.idx_topk // limits.SCORE_ROWS)
-    starts = [NANO.idx_topk - n * limits.SCORE_ROWS for n in range(groups + 1)]
+    shows in how many of its first groups need no scan (at most `idx_topk`) and how many run the scalar scan before
+    `TC_MIN_VIS` switches groups of 64..256 rows to `k_dsa_scan_tc`."""
+    starts = sorted(
+        {
+            max(0, limit - n * limits.SCORE_ROWS)
+            for limit in (NANO.idx_topk, limits.TC_MIN_VIS)
+            for n in range(min(ceil_div(rows, limits.SCORE_ROWS), limit // limits.SCORE_ROWS) + 1)
+        }
+    )
     return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), starts)]
 
 
