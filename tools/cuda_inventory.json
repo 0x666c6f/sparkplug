@@ -6600,7 +6600,7 @@
     "crates/sparkplug-cuda/prototypes/p1_mxf8/mxf8.cuh": "b8dbbddb5c3b13dbd07d8b4413b335f4c7b7a8711cab88fb4f37be4aae6304d1",
     "crates/sparkplug-cuda/prototypes/p1_mxf8/p1_linear.cu": "5d98bae847297f8b1f97d697ffb5e3cffb0a243a6cef32021b34d3caeabf494a",
     "crates/sparkplug-cuda/prototypes/p1_mxf8/p1_linear.h": "0242b595816718f889e1c32e278c3b2f989636427948657f51fe2f2668316341",
-    "crates/sparkplug-cuda/prototypes/run_gpu.sh": "23bdcbd3f8724e304f2fc91f8ab66b5e6e7548c1c6c12cec57c33c49d5a592d5",
+    "crates/sparkplug-cuda/prototypes/run_gpu.sh": "18fc53c5c64080c5ca280bcbd35378cd0c41c8a5822df4ce447113a03d31a906",
     "crates/sparkplug-cuda/shim/rt.cpp": "0ce5300e9a2d3d8a4631f5895f37d3424bceb2d9fce16cef4d1025ba47e7d046",
     "crates/sparkplug-cuda/shim/rt_internal.h": "1bebef28480dd95813df0f0f900f471cf3b083b4939f3288a0be85ab7a514c02",
     "crates/sparkplug-cuda/shim/vmm.h": "83eeb8955e0e7f7e7a61358fa06e1961a732724662e33596c1db3a5ee84fe9b0",
@@ -7248,6 +7248,7 @@
     "tools/step_sim/step_sim.py": "676c30f98dccf27af0bcf6c440d1b69745c913692b227e8432122b907452e96b",
     "tools/step_sim/test_step_sim.py": "a61c39e20921d64861377e499e2afbdfcdc996fc5b82e4d8b629b1ee40209243",
     "tools/test_gpu_dispatch.py": "58029f18e7abca373c55794ccba55bd357a5e882217407ede2f34aac8eeeff66",
-    "tools/test_root_tools.py": "aba5dcd729bcf8c3957d0a27b95951fe456008a1f9550b3c09fe0130c3e74585"
+    "tools/test_root_tools.py": "aba5dcd729bcf8c3957d0a27b95951fe456008a1f9550b3c09fe0130c3e74585",
+    "tools/test_run_gpu.py": "aa5a5c5f2c92ad46bf587b6709010d4ac52adc0e5d37d996b108561782ac7f66"
   }
 }

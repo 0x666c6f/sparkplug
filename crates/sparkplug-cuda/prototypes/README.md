@@ -19,7 +19,7 @@ What the prototypes are worth, and what was measured, is in [docs/P1_P2_P3_PREP.
 | `hosttest_standalone/` | The same tests under the published emulator, by hand only: [tools/ci/README.md](../../../tools/ci/README.md#the-published-emulator) |
 | `bench/bench.cu`, `bench/mxf8.cuh` | `proto_bench`, for the lane that owns the GPU |
 | `bench/splug_slice.py` | Cuts tiles or expert records out of an artifact, read-only, for `proto_bench accuracy` and `experts --slice` |
-| `run_gpu.sh` | Runs one command on the GPU under the lane's rules: the lock, 60 GiB of free memory, 60 seconds, and the SM clock it ran at |
+| `run_gpu.sh` | Runs one command on the GPU under the lane's rules: the lock, 60 GiB of free memory, 60 seconds, and the SM clock it ran at. Without the lock it runs nothing. `tools/test_run_gpu.py` tests it without a GPU |
 | `patches/` | Changes to production files, ready for `git apply`: two for K06 and K08, three for P2, one for P3 (`patches/README.md`) |
 
 ## Without a GPU
@@ -39,6 +39,12 @@ A file that uses the FP4 instruction needs the guard `P1_HAS_MXF4` of `mxf4.cuh`
 compute_121, which does not have the instruction, and nvcc stops there.
 
 ## On the GPU, in this order
+
+`run_gpu.sh` takes `/tmp/sp-gpu.lock`, or the file that `P1_LOCK` names, and waits while another run has it. The file must exist
+and be readable; write access is not needed. If it is missing, cannot be opened or cannot be locked, nothing starts and the exit
+status is 75, as with too little memory. Every user of the GPU must name the same file. Do not wrap the script in
+`flock /tmp/sp-gpu.lock`: it would wait for its own caller. The status of the command is passed on, and is 124 after
+`P1_SECONDS`. A process that the command leaves behind keeps the lock until it ends.
 
 Only the owner of the GPU, with the quiet flag up and no server running, or through `./run_gpu.sh proto_bench …` where the
 GPU is shared. Activations and routes are always synthetic, and so are the weights unless `--slice` names a file of
