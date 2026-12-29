@@ -18,7 +18,7 @@ use common::bits::*;
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::{PrefillFp8, WindowLimits};
-use sparkplug_core::engine::{Event, HostDraftConfig};
+use sparkplug_core::engine::{Event, Health, HostDraftConfig};
 use sparkplug_core::error::EngineError;
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::StatePool;
@@ -171,4 +171,15 @@ fn a_conversation_that_lost_its_memory_goes_on_with_the_same_answers() {
             assert_eq!(got.1, resumes && i > 1, "a RAM tier of {tier} bytes, answer {i}: from the cache");
         }
     }
+}
+
+/// The device takes back none of what the refused growth of a request took: that is no lack of memory that a client could
+/// wait for, and the engine stops, as it does if a slot cannot give its memory back when a request has ended.
+#[test]
+fn a_device_that_keeps_what_a_refused_growth_took_stops_the_engine() {
+    let r = rig_with(RigOptions { on_demand: Some((CHUNK, 100)), ..small() });
+    r.memory.as_ref().unwrap().refuse_releases(u64::MAX);
+    let ev = r.run(scored(&stream(4, 150), 5));
+    assert!(matches!(ev.last(), Some(Event::Failed(EngineError::Device(_)))), "{:?}", ev.last());
+    assert_eq!((r.engine.stats().out_of_memory, r.engine.health()), (0, Health::Failed));
 }
