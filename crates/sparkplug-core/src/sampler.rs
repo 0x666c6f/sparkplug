@@ -165,7 +165,7 @@ pub fn weight(logit: f32, t: f32, best_over_t: f32) -> f64 {
 pub type Kept = (TokenId, f32, f64);
 
 /// The greedy pick of `cands`: the largest logit, ties to the lower id.
-fn best_of(cands: impl Iterator<Item = (TokenId, f32)>) -> Option<(TokenId, f32)> {
+pub(crate) fn best_of(cands: impl Iterator<Item = (TokenId, f32)>) -> Option<(TokenId, f32)> {
     cands.reduce(|best, c| if c.1 > best.1 || (c.1 == best.1 && c.0 < best.0) { c } else { best })
 }
 

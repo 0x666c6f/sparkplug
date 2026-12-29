@@ -242,6 +242,31 @@ fn sd4_the_host_redoes_a_step_against_the_drafts_it_began_with() {
     }
 }
 
+/// SD-9: a temperature so small that the trunk's best logit over it overflows. Nothing but the best token is left, and the
+/// host takes it as K14 does, also behind a draft that was sampled: the drafter's temperature is four times as high here, so
+/// that its logits still have weights where the trunk's have none.
+#[test]
+fn sd9_at_a_vanishing_temperature_the_host_takes_the_best_token_too() {
+    const CAP: u32 = 256;
+    let warmer = DraftRule::Residual { scale: 4.0 };
+    let base = rig();
+    let prompt = long_prompt(&base, 30);
+    let best = base.greedy(&prompt, 60);
+    let head = HeadConfig { margin: 2.0, cap: CAP, audit_every: 0, ..Default::default() };
+    let served = rig_k(2, warmer, RigOptions { head: head.clone(), ..Default::default() });
+    let audited = rig_k(2, warmer, RigOptions { head: HeadConfig { audit_every: 1, ..head.clone() }, ..Default::default() });
+    let redone = rig_k(2, warmer, RigOptions { head, after: Some(overflowing_screen(CAP)), ..Default::default() });
+    for temperature in [1e-45f32, 1e-39, 3e-39, 1e-38, 2e-38, 3e-38, 1e-37, 1e-36] {
+        let req = hot(&prompt, 60, 5, temperature);
+        assert_eq!(tokens(&served, req.clone()), best, "T {temperature:e}: K14");
+        assert_eq!(tokens(&redone, req.clone()), best, "T {temperature:e}: the host");
+        assert_eq!(tokens(&audited, req), best, "T {temperature:e}: audited");
+        assert_eq!(audited.engine.telemetry().head_audits().1, 0, "T {temperature:e}: the host and K14 disagree");
+    }
+    let steps = |r: &Rig| (r.engine.telemetry().sampler_steps(false), r.engine.telemetry().sampler_steps(true));
+    assert!(steps(&served).0 > 100 && steps(&served).1 == 0 && steps(&redone).0 == 0 && steps(&redone).1 > 100);
+}
+
 /// SD-5: requests side by side. Each has the records of its slot: its tokens are those it draws
 /// alone, whether its neighbours are covered by the rule or not.
 #[test]
