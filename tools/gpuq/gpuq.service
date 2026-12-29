@@ -1,0 +1,19 @@
+[Unit]
+Description=Local GPU job queue
+After=local-fs.target
+
+[Service]
+Type=simple
+User=openbot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/bin/gpuq daemon --concurrency 2 --aging-seconds 300
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=15
+NoNewPrivileges=yes
+# Share the legacy flock inode with launchers outside this service.
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target
