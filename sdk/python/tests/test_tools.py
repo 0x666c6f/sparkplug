@@ -6,7 +6,7 @@ import unittest
 import warnings
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from support import CLIENTS  # noqa: F401  First: it says where the client is.
+from support import CLIENTS, Stub, call, for_each_client, reply, stream
 
 from sparkplug_client import Response, ToolCall, function_tool
 from sparkplug_client._answers import ChatAnswer
@@ -183,6 +183,83 @@ class Run(unittest.TestCase):
         for arguments, message in [("[" * 100_000, "^the arguments are nested too deeply$"), ('"x"', "^the arguments are not a JSON object: "), ("", "Expecting value")]:
             with self.assertRaisesRegex(ValueError, message):
                 ToolCall("id0", "f", arguments).kwargs()
+
+
+class CompleteBatch(unittest.TestCase):
+    def test_only_a_bool_can_enable_the_policy(self):
+        for kind in CLIENTS:
+            with self.assertRaises(TypeError):
+                kind(require_complete_batch="false")
+
+    def test_no_tools_from_a_chat_so_far(self):
+        choice = {"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "abc", "function": {"name": "save", "arguments": "{}"}}
+        ]}}
+        with Stub(stream({"choices": [choice]}, "[DONE]")) as stub:
+            with CLIENTS[0](stub.url, model="m", require_complete_batch=True).chat_stream("Hi") as pieces:
+                next(pieces)
+                self.blocked(pieces.answer)
+
+    @for_each_client
+    def test_chat_checks_each_choice_before_any_callback(self, kind):
+        first = {"id": "abc123def", "type": "function", "function": {"name": "save", "arguments": "{} "}}
+        message = {"role": "assistant", "tool_calls": [first]}
+        choices = [{"index": i, "message": message, "finish_reason": end} for i, end in enumerate(("length", "tool_calls"))]
+        chunks = [{"choices": [{"index": c["index"], "finish_reason": c["finish_reason"],
+                                "delta": {"tool_calls": [{"index": 0, **first}]}}]} for c in choices]
+        with Stub(reply(200, {"choices": choices}), stream(*chunks, "[DONE]"), reply(200, {"choices": choices})) as stub:
+            client = kind(stub.url, model="m", require_complete_batch=True)
+            plain = kind(stub.url, model="m")
+            for answer in [call(client, "chat", "Hi"), call(client, "chat_stream", "Hi")[1]]:
+                self.assertEqual(answer.tool_calls[0].arguments, "{} ")
+                self.blocked(answer)
+                self.blocked(answer.choices[0])
+                self.allowed(answer.choices[1])
+            self.allowed(call(plain, "chat", "Hi"))
+        for request, count in zip(stub.received, (1, 1, 0), strict=True):
+            self.assertEqual(request.head.lower().count("x-sparkplug-require-complete-batch: true"), count)
+            self.assertNotIn("require_complete_batch", request.json)
+
+    @for_each_client
+    def test_responses_checks_terminal_and_item_status(self, kind):
+        first = {"type": "function_call", "name": "save", "arguments": "{}", "call_id": "abc", "status": "completed"}
+        last = dict(first, status="incomplete", call_id="def", arguments="{")
+        for status, items in [("incomplete", [first]), ("incomplete", [first, last]), ("completed", [first, last]),
+                              ("completed", [first]), ("completed", [first, dict(first, call_id="def")])]:
+            body = {"status": status, "output": items}
+            with Stub(reply(200, body), stream({"type": "response." + status, "response": body})) as stub:
+                client = kind(stub.url, model="m", require_complete_batch=True)
+                for answer in [call(client, "respond", "Hi"), call(client, "respond_stream", "Hi")[1]]:
+                    self.assertEqual(answer.output, items)
+                    if status == "completed" and last not in items:
+                        self.allowed(answer)
+                    else:
+                        self.blocked(answer)
+            for request in stub.received:
+                self.assertNotIn("x-sparkplug-require-complete-batch", request.head.lower())
+
+    def blocked(self, answer):
+        calls = []
+
+        def save():
+            calls.append("saved")
+
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            answer.run_tools([save])
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            asyncio.run(answer.arun_tools([save]))
+        self.assertEqual(calls, [])
+
+    def allowed(self, answer):
+        calls = []
+
+        def save():
+            calls.append("saved")
+            return "ok"
+
+        answer.run_tools([save])
+        asyncio.run(answer.arun_tools([save]))
+        self.assertEqual(calls, ["saved"] * (2 * len(answer.tool_calls)))
 
 
 if __name__ == "__main__":

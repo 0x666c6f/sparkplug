@@ -15,6 +15,7 @@ from ._formats import Control, Prompt
 from ._http import Reply, request_bytes, seconds_of
 from ._net import Address, AsyncConnection, BlockingConnection, Pool
 
+CHAT = "/v1/chat/completions"
 VERSION = "0.1.0"
 
 log = logging.getLogger("sparkplug_client")
@@ -67,6 +68,7 @@ class Core:
         tls: Optional[ssl.SSLContext],
         keep_alive: int = 0,
         deadline: Optional[float] = None,
+        require_complete_batch: bool = False,
     ) -> None:
         url = urlsplit(base_url)
         if "@" in url.netloc:
@@ -95,6 +97,9 @@ class Core:
             if not api_key.isascii() or not api_key.isprintable():
                 raise ValueError("api_key has characters that no HTTP header can have")
             self._headers["Authorization"] = f"Bearer {api_key}"
+        if not isinstance(require_complete_batch, bool):
+            raise TypeError("require_complete_batch must be a bool")
+        self.require_complete_batch = require_complete_batch
         self._model = model
         self._found_model: Optional[str] = None
         self._retries = retries
@@ -159,6 +164,8 @@ class Core:
         the call this is a part of, if it is not the first part."""
         until = until or self.begin()
         headers, content = dict(self._headers), b""
+        if path == CHAT and method == "POST" and self.require_complete_batch:
+            headers["x-sparkplug-require-complete-batch"] = "true"
         if body is not None:
             content = _utf8(json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
             headers["Content-Type"] = "application/json"

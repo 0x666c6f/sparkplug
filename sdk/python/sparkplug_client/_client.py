@@ -5,11 +5,12 @@ import asyncio
 import os
 import ssl
 import threading
+from functools import partial
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Generic, List, Optional, Sequence, TypeVar, Union
 from urllib.parse import quote
 
 from ._answers import ChatAnswer, ChatReader, Chunk, Completion, CompletionReader, Model, Response, ResponseEvent, ResponseReader, Tokens
-from ._core import Core, next_item, understood
+from ._core import CHAT, Core, next_item, understood
 from ._errors import TransportError
 from ._formats import Prompt
 from ._http import Reply
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 Piece = TypeVar("Piece")
 Answer = TypeVar("Answer")
 
-CHAT, COMPLETIONS, RESPONSES = "/v1/chat/completions", "/v1/completions", "/v1/responses"
+COMPLETIONS, RESPONSES = "/v1/completions", "/v1/responses"
 # The last chunk then says what the request took. A response always does.
 WITH_USAGE = {"stream_options": {"include_usage": True}}
 
@@ -220,6 +221,10 @@ class _Settings:
                      waiting in between, and reading the answer, of a stream up to its last piece. Then it ends
                      with a `DeadlineExceeded`. None, the default, sets no limit
 
+    require_complete_batch
+                     request the complete-batch signal for Chat and refuse to run tools on an unfinished
+                     Chat choice or Response. Off by default.
+
     Without `keep_alive` a client holds no connection and nothing to close. With it, `close` closes those it keeps,
     and so does a `with` statement. Threads and tasks can share one.
     """
@@ -238,10 +243,15 @@ class _Settings:
         ssl_context: Optional[ssl.SSLContext] = None,
         keep_alive: int = 0,
         deadline: Optional[float] = None,
+        require_complete_batch: bool = False,
     ) -> None:
         base_url = base_url or os.environ.get("SPARKPLUG_BASE_URL") or "http://127.0.0.1:8000"
         api_key = api_key or os.environ.get("SPARKPLUG_API_KEY") or None
-        self._core = Core(self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context, keep_alive, deadline)
+        self._core = Core(
+            self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context, keep_alive, deadline, require_complete_batch
+        )
+        self._read_chat = partial(ChatAnswer.of, require_complete_batch=require_complete_batch)
+        self._read_response = partial(Response.of, require_complete_batch=require_complete_batch)
 
     def close(self) -> None:
         """Closes the connections that are kept, and keeps none from now on: what is asked afterwards is answered over
@@ -269,11 +279,11 @@ class Client(_Settings):
         more than the API does: `tools` takes functions, `tool_choice` one of these functions, and
         `prediction` a string. `extra` has fields for the request that this client does not know.
         """
-        return run(self._core.generate(CHAT, ChatAnswer.of, chat_body(messages, options)))
+        return run(self._core.generate(CHAT, self._read_chat, chat_body(messages, options)))
 
     def chat_stream(self, messages: Messages, **options: Unpack[ChatOptions]) -> Stream[Chunk, ChatAnswer]:
         """`chat`, piece by piece as the model writes."""
-        return Stream(run(self._core.stream(CHAT, chat_body(messages, options), WITH_USAGE)), ChatReader())
+        return Stream(run(self._core.stream(CHAT, chat_body(messages, options), WITH_USAGE)), ChatReader(self._core.require_complete_batch))
 
     def complete(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Completion:
         """Goes on with a text, with no conversation around it. The options are those of
@@ -288,11 +298,11 @@ class Client(_Settings):
 
     def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
         """`chat` by OpenAI's newer endpoint, `POST /v1/responses`: the conversation is a list of items."""
-        return run(self._core.generate(RESPONSES, Response.of, response_body(input, options)))
+        return run(self._core.generate(RESPONSES, self._read_response, response_body(input, options)))
 
     def respond_stream(self, input: Messages, **options: Unpack[ResponseOptions]) -> Stream[ResponseEvent, Response]:
         """`respond`, event by event as the model writes."""
-        return Stream(run(self._core.stream(RESPONSES, response_body(input, options), {})), ResponseReader())
+        return Stream(run(self._core.stream(RESPONSES, response_body(input, options), {})), ResponseReader(self._core.require_complete_batch))
 
     def tokenize(self, text: Union[Messages, Prompt], **options: Unpack[TokenizeOptions]) -> Tokens:
         """The tokens of a text, or of a conversation as `chat` would send it to the model: with the same
@@ -335,11 +345,11 @@ class AsyncClient(_Settings):
         self.close()
 
     async def chat(self, messages: Messages, **options: Unpack[ChatOptions]) -> ChatAnswer:
-        return await self._core.generate(CHAT, ChatAnswer.of, chat_body(messages, options))
+        return await self._core.generate(CHAT, self._read_chat, chat_body(messages, options))
 
     def chat_stream(self, messages: Messages, **options: Unpack[ChatOptions]) -> AsyncStream[Chunk, ChatAnswer]:
         body = chat_body(messages, options)
-        return AsyncStream(lambda: self._core.stream(CHAT, body, WITH_USAGE), ChatReader())
+        return AsyncStream(lambda: self._core.stream(CHAT, body, WITH_USAGE), ChatReader(self._core.require_complete_batch))
 
     async def complete(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Completion:
         return await self._core.generate(COMPLETIONS, Completion.of, completion_body(prompt, options))
@@ -349,11 +359,11 @@ class AsyncClient(_Settings):
         return AsyncStream(lambda: self._core.stream(COMPLETIONS, body, WITH_USAGE), CompletionReader())
 
     async def respond(self, input: Messages, **options: Unpack[ResponseOptions]) -> Response:
-        return await self._core.generate(RESPONSES, Response.of, response_body(input, options))
+        return await self._core.generate(RESPONSES, self._read_response, response_body(input, options))
 
     def respond_stream(self, input: Messages, **options: Unpack[ResponseOptions]) -> AsyncStream[ResponseEvent, Response]:
         body = response_body(input, options)
-        return AsyncStream(lambda: self._core.stream(RESPONSES, body, {}), ResponseReader())
+        return AsyncStream(lambda: self._core.stream(RESPONSES, body, {}), ResponseReader(self._core.require_complete_batch))
 
     async def tokenize(self, text: Union[Messages, Prompt], **options: Unpack[TokenizeOptions]) -> Tokens:
         return await self._core.tokenize(tokenize_body(text, options))
