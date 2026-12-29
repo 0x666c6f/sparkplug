@@ -113,7 +113,7 @@ struct Thread {
   std::vector<Copy> copies;
   int groups;
 };
-/* A shuffle or an MMA of a warp: its lanes leave their words, the last one works for all. */
+/* A shuffle, matrix load or MMA of a warp: its lanes leave their words, the last one works for all. */
 struct Meeting {
   int came = 0, kind = 0;
   uint32_t in[32][10];
@@ -202,13 +202,24 @@ static const uint32_t* meet(int kind, const uint32_t* words, int n) {
   const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   Meeting& m = block->warps[warp];
   if (m.came == 0) m.kind = kind;
-  if (m.kind != kind) fail("a warp diverged: some lanes are in a shuffle, others in an MMA");
+  if (m.kind != kind) {
+    if (kind == 2 || m.kind == 2) fail("a warp diverged at ldmatrix");
+    fail("a warp diverged: some lanes are in a shuffle, others in an MMA");
+  }
   memcpy(m.in[lane], words, 4 * n);
   if (++m.came < 32) {
     park(MEETS);
   } else {
     if (kind == 1) {
       run_mma(m);
+    } else if (kind == 2) {
+      // Lanes 0..15 supply the row addresses of two 8x8 matrices. Four lanes share each row.
+      for (int i = 0; i < 16; i++) {
+        const uint32_t addr = m.in[i][0];
+        if (addr % 16 || (size_t)addr + 16 > block->smem_bytes)
+          fail("ldmatrix row at shared byte %u of %zu", addr, block->smem_bytes);
+        for (int j = 0; j < 4; j++) memcpy(&m.out[4 * (i % 8) + j][i / 8], smem() + addr + 4 * j, 4);
+      }
     } else {
       for (int l = 0; l < 32; l++) m.out[l][0] = m.in[m.in[l][1]][0];
     }
@@ -221,6 +232,12 @@ static const uint32_t* meet(int kind, const uint32_t* words, int n) {
 uint32_t shuffle(uint32_t v, uint32_t from_lane) {
   const uint32_t w[2] = {v, from_lane};
   return meet(0, w, 2)[0];
+}
+
+void ldmatrix_x2(uint32_t& lo, uint32_t& hi, uint32_t offset) {
+  const uint32_t* out = meet(2, &offset, 1);
+  lo = out[0];
+  hi = out[1];
 }
 
 void mma(float* c[4], const uint32_t a[4], const uint32_t b[2], const float in[4]) {

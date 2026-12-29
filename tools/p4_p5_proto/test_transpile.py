@@ -104,6 +104,12 @@ __global__ void __launch_bounds__(32, 1) k_every_rule(const uint32_t* words, uin
   asm volatile("cp.async.wait_group %0;\n" ::"n"(0) : "memory");
   expect(bad, to[12] == mine[1] && to[13] == 0u && to[14] == mine[2] && to[15] == mine[3]);
 
+  __syncthreads();
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(a), "=r"(b) : "r"(at));
+  expect(bad, a == words[lane] && b == words[lane + 32u]);
+  asm volatile("{ .reg .b8 t; cvt.u8.u32 t, %1; cvt.rn.f16x2.e2m1x2 %0, t; }" : "=r"(a) : "r"(0xABF1u));
+  expect(bad, a == 0xC6003800u);
+
   /* 16 products of one, on top of what was there. */
   const uint32_t ones = 0x3C003C00u;
   float s[4] = {(float)lane, 1.0f, 2.0f, 3.0f}, t[4];

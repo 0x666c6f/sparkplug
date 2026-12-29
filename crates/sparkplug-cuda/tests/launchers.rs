@@ -684,6 +684,40 @@ fn a_scan_that_the_tiles_do_not_take_goes_by_rows() {
     launches("spk_k_dsa_index", &SpkDsaIndexArgs { start_position: 0, ..a }, &["k_dsa_select"]);
 }
 
+/// Select by the last visible position of each actual group, including a partial final group.
+#[test]
+fn k11_prefill_switches_only_beyond_4608_visible_positions() {
+    let launcher = "spk_k_dsa_index";
+    let plain = "k_dsa_select";
+    let long = "k_dsa_select_prefill";
+    let tile = "k_dsa_scan_rows";
+    for (visible, select) in [(4607, plain), (4608, plain), (4609, long)] {
+        let pass = SpkDsaIndexArgs { start_position: visible - 256, ..index_pass(256) };
+        launches(launcher, &pass, &[tile, select]);
+        // Three groups of 256, 256 and 1. Neither the pass end nor the scratch capacity decides for all three.
+        let tail = SpkDsaIndexArgs { start_position: visible - 513, ..index_pass(513) };
+        launches(launcher, &tail, &[tile, plain, tile, plain, "k_dsa_scan", select]);
+    }
+}
+
+/// A step never borrows the prefill selector. Each selector has its own last top-k that fits in 48 KiB.
+#[test]
+fn k11_long_prefill_and_step_keep_their_own_fallbacks() {
+    let launcher = "spk_k_dsa_index";
+    let pass = SpkDsaIndexArgs { start_position: 8192 - 256, ..index_pass(256) };
+    for (topk, select) in [(7900, "k_dsa_select_prefill"), (7901, "k_dsa_select")] {
+        launches(launcher, &SpkDsaIndexArgs { topk, ..pass }, &["k_dsa_scan_rows", select]);
+    }
+    // A long group may still fit whole, in which case it must not read scores.
+    launches(launcher, &SpkDsaIndexArgs { start_position: 4609 - 256, topk: 4609, ..pass }, &["k_dsa_select_prefill"]);
+    for (topk, select) in [(3804, "k_dsa_select_step"), (3805, "k_dsa_select")] {
+        let step = SpkDsaIndexArgs { rows: 3, topk, ctl: mem(), ..pass };
+        for call in [SpkDsaIndexArgs { from_ctl: 1, ..step }, SpkDsaIndexArgs { row_sel: SPK_ROWS_COMMIT, ..step }] {
+            launches(launcher, &call, &["k_dsa_scan_step", select]);
+        }
+    }
+}
+
 /// A draft pass that reuses a selection is one launch with a row per entry, and the call has no other operation.
 #[test]
 fn a_reused_selection_is_a_call_of_its_own() {

@@ -604,7 +604,7 @@ constexpr uint32_t kGemmLut = 512;                     /* words of operand table
 constexpr uint32_t kGemmScr = 64;                      /* words of scale / zero-point scratch per warp */
 constexpr uint32_t kGemmStage = kGemmRows * kGemmKW * 2u;                       /* bytes of staged activations */
 constexpr uint32_t kGemmRedRows = kGemmStage / (kGemmCols * 4u) / 8u * 8u;      /* activation rows per epilogue round */
-constexpr uint32_t kGemmSlabBytes = 6u << 20;          /* activations a slab of the grid reads: a quarter of L2 */
+constexpr uint32_t kGemmSlabBytes = 10u << 20;         /* activations a slab of the grid reads (~42% of 24 MiB L2) */
 static_assert(kGemmRows % kGemmRedRows == 0, "the last round of the epilogue ends with the block's rows");
 
 /* D(16×8, f32) = A(16×16, bf16) · B(16×8, bf16) [+ D]; the fragment maps of `mma_m16n8k16`. */
@@ -667,18 +667,18 @@ __global__ void __launch_bounds__(128) k_linear_gate_bf16(LinP p) {
   }
 }
 
-/* The operand tables of MXFP8, BF16: [0, 256) one E4M3 code in the low half, [256, 512) the same in
- * the high half. */
-template <int FMT>
-__device__ __forceinline__ void gemm_lut(uint32_t* lut, uint32_t tid, uint32_t nthreads) {
-  if (FMT == W_MXFP8) {
-    for (uint32_t i = tid; i < 256u; i += nthreads) {
-      const uint32_t b = f32_to_bf16(e4m3_value(i));
-      lut[i] = b;
-      lut[256u + i] = b << 16;
-    }
-  }
+/* Two E4M3 codes (low byte first) → BF16 pair, exact: every E4M3 value has ≤ 3 mantissa bits so
+ * E4M3 → FP16 → FP32 → BF16 is exact, avoiding shared-memory LUT bank conflicts on sm_121a. */
+__device__ __forceinline__ uint32_t gemm_e4m3x2_bf16x2(uint32_t codes) {
+  uint32_t h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((uint16_t)codes));
+  const float lo = __half2float(__ushort_as_half((uint16_t)(h & 0xFFFFu)));
+  const float hi = __half2float(__ushort_as_half((uint16_t)(h >> 16)));
+  return __byte_perm(__float_as_uint(lo), __float_as_uint(hi), 0x7632);
 }
+
+template <int FMT>
+__device__ __forceinline__ void gemm_lut(uint32_t*, uint32_t, uint32_t) {}
 
 /* INT4 needs no table: the low nibbles of bytes 0 and 2 of `two` as a pair of BF16, less a zero
  * point. 0x4300 | c is 128 + c, and `minus` holds −(128 + zero point) twice: the sums are small
@@ -757,12 +757,12 @@ struct GemmTile<W_MXFP8> {
     q1 = __ldg(tw + 32);
     nsc = lane < G * 4u ? __ldg(ts) : 0u;
   }
-  __device__ __forceinline__ void frag(uint32_t a[4], unsigned long long q, const uint32_t* lut) {
+  __device__ __forceinline__ void frag(uint32_t a[4], unsigned long long q, const uint32_t*) {
     const uint32_t lo = (uint32_t)q, hi = (uint32_t)(q >> 32);
-    a[0] = lut[lo & 255u] | lut[256u + ((lo >> 8) & 255u)];
-    a[1] = lut[(lo >> 16) & 255u] | lut[256u + (lo >> 24)];
-    a[2] = lut[hi & 255u] | lut[256u + ((hi >> 8) & 255u)];
-    a[3] = lut[(hi >> 16) & 255u] | lut[256u + (hi >> 24)];
+    a[0] = gemm_e4m3x2_bf16x2(lo & 0xFFFFu);
+    a[1] = gemm_e4m3x2_bf16x2(lo >> 16);
+    a[2] = gemm_e4m3x2_bf16x2(hi & 0xFFFFu);
+    a[3] = gemm_e4m3x2_bf16x2(hi >> 16);
   }
   __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, const uint32_t* lut, uint32_t* scr, uint32_t a0[4], uint32_t a1[4], float& sl, float& sh) {
     if ((g & 7u) == 0u) {
@@ -822,16 +822,17 @@ struct GemmTile<W_BF16> {
 /* Group g of a tile against one batch: two MMAs chained through one temporary, whose FP32 sums the
  * group's scales take into the batch's accumulators; raw BF16 accumulates in place. */
 template <int FMT>
-__device__ __forceinline__ void gemm_batch(float tot[4], const uint32_t a0[4], const uint32_t a1[4], float sl, float sh, const unsigned long long* xb) {
-  unsigned long long q = xb[0];
+__device__ __forceinline__ void gemm_batch(float tot[4], const uint32_t a0[4], const uint32_t a1[4], float sl, float sh,
+                                           const unsigned long long* xb0, const unsigned long long* xb1) {
+  unsigned long long q = xb0[0];
   if (FMT == W_BF16) {
     mma_bf16_acc(tot, a0, (uint32_t)q, (uint32_t)(q >> 32));
-    q = xb[32];
+    q = xb1[0];
     mma_bf16_acc(tot, a1, (uint32_t)q, (uint32_t)(q >> 32));
   } else {
     float c[4];
     mma_bf16(c, a0, (uint32_t)q, (uint32_t)(q >> 32));
-    q = xb[32];
+    q = xb1[0];
     mma_bf16_acc(c, a1, (uint32_t)q, (uint32_t)(q >> 32));
     tot[0] = fmaf(sl, c[0], tot[0]);
     tot[1] = fmaf(sl, c[1], tot[1]);
@@ -996,11 +997,12 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p, GemmOut 
 
   for (uint32_t k0 = 0; k0 < p.k; k0 += kGemmKW) {
     const uint32_t kw = min(kGemmKW, p.k - k0);
-    /* Rows r ≡ warp (mod W); the lines of a row are in flight together. */
+    /* Rows r ≡ warp (mod W); XOR `(r & 7) ^ (lane >> 3)` spreads the 4 k-step quarters across all
+     * 32 SMEM banks so staging stores have zero bank conflicts while preserving exact B-fragment reads. */
     for (uint32_t r = warp; r < kGemmRows; r += kGemmW) {
       const bool in = m0 + r < p.m;
       const uint32_t* xr = (const uint32_t*)(p.x + (uint64_t)(m0 + (in ? r : 0u)) * p.k + k0) + lane;
-      uint32_t* dst = xs + ((r >> 3) * kGemmSteps * 32u + (lane >> 3) * 32u + (r & 7u) * 4u + (lane & 3u)) * 2u + ((lane >> 2) & 1u);
+      uint32_t* dst = xs + ((r >> 3) * kGemmSteps * 32u + (lane >> 3) * 32u + ((r & 7u) ^ (lane >> 3)) * 4u + (lane & 3u)) * 2u + ((lane >> 2) & 1u);
       uint32_t v[kGemmKW / 64u];
 #pragma unroll
       for (int c = 0; c < (int)(kGemmKW / 64u); c++) v[c] = (in && c * 64u + 2u * lane < kw) ? xr[c * 32] : 0u;
@@ -1013,15 +1015,17 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p, GemmOut 
         uint32_t a0[4], a1[4];
         float sl, sh;
         wt.group(k0 / 32u + gl, G, lane, lut, scr, a0, a1, sl, sh);
-        const unsigned long long* xb = xs64 + (2u * gl) * 32u + lane;
+        const uint32_t lane0 = lane ^ ((gl & 1u) << 3);
+        const unsigned long long* xb0 = xs64 + (2u * gl) * 32u + lane0;
+        const unsigned long long* xb1 = xs64 + (2u * gl + 1u) * 32u + (lane0 ^ 4u);
         if (nb_live == kGemmNB) { /* a full block, which is nearly every one: no test between the MMAs */
 #pragma unroll
-          for (uint32_t b = 0; b < kGemmNB; b++) gemm_batch<FMT>(tot[b], a0, a1, sl, sh, xb + b * kGemmSteps * 32u);
+          for (uint32_t b = 0; b < kGemmNB; b++) gemm_batch<FMT>(tot[b], a0, a1, sl, sh, xb0 + b * kGemmSteps * 32u, xb1 + b * kGemmSteps * 32u);
         } else {
 #pragma unroll
           for (uint32_t b = 0; b < kGemmNB; b++) {
             if (b >= nb_live) break;
-            gemm_batch<FMT>(tot[b], a0, a1, sl, sh, xb + b * kGemmSteps * 32u);
+            gemm_batch<FMT>(tot[b], a0, a1, sl, sh, xb0 + b * kGemmSteps * 32u, xb1 + b * kGemmSteps * 32u);
           }
         }
       }

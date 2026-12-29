@@ -314,6 +314,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Long prompts on GB10 use a dedicated selector above 4,608 visible positions and overlap KV and
+  expert data copies with computation. The selection order and tie rule stay the same.
 - A shared KV admission or growth with no source prefix now checks unreserved page availability directly, without
   allocating and scanning a vector of zero reference counts. Decisions and reservations are unchanged.
 

@@ -150,7 +150,7 @@ def strict(pairs):
 
 BUDGET = "tools/kernel_lab/budget.json"
 PATCHES = "tools/p4_p5_proto/patches/"
-BASELINE_SHA256 = "c0e7457a560ef94e08618859d53bcb03546639486ea2e26e7a00d23e6387d2cf"
+BASELINE_SHA256 = "7745bd58f5974ab9e704ad032848e484e44327fed9e2702948ecd4162e111ec6"
 
 
 def selected(rel):
@@ -369,7 +369,7 @@ class Inventory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(tracked(root))
             git("add", BUDGET)
-            self.assertEqual(len(extract(tracked(root))["budget"]), 163)
+            self.assertEqual(len(extract(tracked(root))["budget"]), 164)
             other = path.with_suffix(".copy")
             path.rename(other)
             path.symlink_to(other.name)

@@ -77,6 +77,7 @@ char* smem();                                       /* dynamic shared memory of 
 void barrier();
 uint32_t shuffle(uint32_t v, uint32_t from_lane);   /* the v of another lane of the warp */
 void mma(float* c[4], const uint32_t a[4], const uint32_t b[2], const float in[4]);
+void ldmatrix_x2(uint32_t& lo, uint32_t& hi, uint32_t offset);
 void cp_async(uint32_t shared_offset, const void* src, uint32_t bytes, uint32_t from_src);
 void cp_commit();
 void cp_wait(int groups);
@@ -172,6 +173,12 @@ namespace emu {
 inline float ex2(float v) { return std::exp2f(v); }
 inline float rcp(float v) { return 1.0f / v; }
 inline float rsqrt(float v) { return (float)(1.0 / std::sqrt((double)v)); }
+/* cvt.u8.u32 followed by cvt.rn.f16x2.e2m1x2. Preserve both signs, including negative zero. */
+inline uint32_t e2m1x2(uint32_t v) {
+  constexpr uint32_t mag[] = {0, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600};
+  return mag[v & 7] | ((v & 8) << 12) | (mag[(v >> 4) & 7] << 16) | ((v & 128) << 24);
+}
+
 /* cvt.rn.f16x2.f32 and cvt.rn.bf16x2.f32: the first operand goes to the upper half. */
 inline uint32_t f16x2(float hi, float lo) { return (uint32_t)__half_as_ushort((half)hi) << 16 | __half_as_ushort((half)lo); }
 inline uint32_t bf16(float v) {

@@ -94,7 +94,7 @@ class KvRows(unittest.TestCase):
         """Every head_dim that k_smqa_tc takes, the rows at every multiple of 4 bytes: both functions copy the rows, and
         the one with the hint loads each 16-byte piece of a selected row once and nothing else."""
         text = (KERNELS / "k11_dsa.cu").read_text()
-        source = text[text.index("__device__ __forceinline__ void kv_rows_by_sector") : text.index("const uint32_t kPaStride")]
+        source = text[text.index("__device__ __forceinline__ void kv_rows_by_sector") : text.index("/* 16-byte async copy into shared memory")]
         with tempfile.TemporaryDirectory() as tmp:
             program = Path(tmp, "run")
             made = subprocess.run(["g++", "-std=c++17", "-O1", "-Wall", "-Wno-unknown-pragmas", "-fsanitize=undefined", "-fno-sanitize-recover", "-x", "c++", "-", "-o", program],
