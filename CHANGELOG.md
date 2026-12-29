@@ -872,6 +872,9 @@ All notable changes to this project are documented in this file. The format is b
   is now marked `incomplete` when the server reports it that way.
 - Hybrid conversion now refuses unexpected checkpoint tensors by name before writing a file.
   The conversion log counts intentional omissions. With `--vision-from`, only encoder names are checked.
+- `prototypes/run_gpu.sh` no longer runs its command when the GPU lock is missing, cannot be opened or cannot be taken: it
+  exits with 75. It opened the lock for writing, which Linux can refuse for another user's file in `/tmp`, and went on without it.
+  A clock sampler that outlives a killed run no longer keeps the lock.
 
 ## [0.1.0] - 2026-12-22
 
