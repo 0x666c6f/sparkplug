@@ -165,9 +165,9 @@ class Prompt:
         return [*pieces, text.decode("utf-8", "replace")]
 
     def _trim_stop(self, answer: CompletionChoice, pieces: List[str]) -> bool:
-        """A stop string ends the returned text, even inside a token that is listed in full."""
+        """The scores can run ahead of the visible text while matching a stop string."""
         listing = answer.logprobs
-        if answer.finish_reason != "stop" or not listing or not listing.get("text_offset"):
+        if answer.finish_reason not in (None, "stop") or not listing or not listing.get("text_offset"):
             return False
         if listing["tokens"] and listing["tokens"][-1] in self.format.end_tokens:
             return False
@@ -185,7 +185,8 @@ class Prompt:
                 raise ValueError("the completion text does not match its listed tokens")
             if end > len(visible):
                 pieces[i:] = [visible[offset:]]
-                return True
+                # A pending match may yet be released in the next chunk.
+                return answer.finish_reason == "stop"
             offset = end
         return False
 

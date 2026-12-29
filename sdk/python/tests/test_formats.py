@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Se
 from support import REPOSITORY, Server, Stub, call, for_each_client, needs_the_new_server, reply, scripted_model, small_model, stream
 
 from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, BadRequestError, ChatChoice, ChatFormat, Client, Completion, UnsupportedError
+from sparkplug_client._answers import CompletionReader
 from sparkplug_client._formats import Control
 from test_openapi import WEATHER
 
@@ -522,6 +523,7 @@ class AgainstTheServer(unittest.TestCase):
             (["A café", " at noon."], "é at", "A caf"),
             (["A café"], "A", ""),
             (["A café"], "never", "A café"),
+            (["A café", " at noon."], "café now", "A café at noon."),
             (WEATHER["user"], "Paris", None),
         ]:
             with Server(scripted_model(user=words)) as server:
@@ -531,7 +533,17 @@ class AgainstTheServer(unittest.TestCase):
                     for echo in (False, True):
                         result = call(client, method, prompt, echo=echo, stop=stop, max_tokens=16, logprobs=0, temperature=0)
                         if method == "complete_stream":
-                            result = result[1]
+                            chunks, result = result
+                            reader = CompletionReader()
+                            for chunk in chunks:
+                                reader.take(chunk.raw)
+                                partial = reader.answer
+                                if partial and partial.logprobs and partial.finish_reason is None:
+                                    parsed = prompt.read(partial)
+                                    if visible is not None:
+                                        self.assertEqual(parsed.text, partial.text.removeprefix(str(prompt)))
+                                    for tool in parsed.tool_calls:
+                                        self.assertNotIn(stop, tool.arguments)
                         self.assertNotIn(stop, result.text.removeprefix(str(prompt)))
                         for choice in (result, result.choices[0]):
                             if visible is None:
