@@ -1,5 +1,5 @@
-/* k11_emu.cpp — production's k11_dsa.cu for the CPU: the index of a step, from the scan of its keys to its selection. K12
- * shares the file, and its tensor core is not here. */
+/* k11_emu.cpp — production's k11_dsa.cu for the CPU: the index of a step, from the scan of its keys to its selection, and
+ * K12 for heads that are no multiple of 32 channels. Those that are take the tensor core, which is not here. */
 #include "cuda_emu.h"
 
 /* The file's one PTX instruction in these kernels: two E4M3 codes as FP16, exactly. */
@@ -33,8 +33,12 @@ static inline uint32_t atomicAdd(uint32_t* p, uint32_t v) {
 namespace {
 constexpr size_t kRegion = 128u << 10;
 alignas(128) thread_local uint32_t keysm[kRegion / 4u];
-alignas(128) thread_local float sm[1];
+alignas(128) thread_local float sm[kRegion / 4u];
 }  // namespace
+/* k_smqa_merge names its shared memory `sm`, every other kernel here one of the three below. */
+#undef spk_launch
+#define spk_launch(rt, kernel, ...) \
+  (strcmp(#kernel, "k_smqa_merge") ? emu::shared_region(keysm, sizeof keysm) : emu::shared_region(sm, sizeof sm), emu::launch(rt, kernel, __VA_ARGS__))
 #define selsm keysm
 #define smw keysm
 #define xs keysm
@@ -47,6 +51,8 @@ SpkStatus k11_emu_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   emu::shared_region(keysm, sizeof keysm);
   return spk_k_dsa_index(rt, a);
 }
+
+SpkStatus k12_emu_attend(SpkRt* rt, const SpkSmqaArgs* a) { return spk_k_smqa_attend(rt, a); }
 
 /* The selection alone, over scores a test made up: `rows` rows of a window at ctl->position, `stride` scores apart. */
 void k11_emu_select(int selector, const float* scores, uint32_t stride, uint32_t rows, const SpkStepCtl* ctl, const SpkSlotView* slot, uint32_t topk, int32_t* sel) {

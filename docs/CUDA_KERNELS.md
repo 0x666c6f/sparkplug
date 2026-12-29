@@ -198,7 +198,7 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_batch.cu`, `k08_prefill.cu`, `k08_columns.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; W1 of a step of 2 to 32 rows `k_expert_batch_mxfp4`; from 33 rows `k_expert_mxfp4_gemm`; W2 by column: `k_w2_columns`, from 601 rows `k_w2_columns_gemm` (reordered by `spk_rt_w2_columns`: `k_columns_scales`, `k_columns_codes`); packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
-| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; in a step `k_dsa_scan_step` and `k_dsa_select_step`; from 32 rows of one entry `k_dsa_scan_rows`; for long prefill groups `k_dsa_select_prefill`; with `--mtp-reuse-selection` `k_dsa_extend` |
+| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select`; in a step `k_dsa_scan_step` and `k_dsa_select_step`; from 32 rows of one entry `k_dsa_scan_rows`; for long prefill groups `k_dsa_scan_tc`, `k_dsa_select_tc` and `k_dsa_tc_repair`, or `k_dsa_select_prefill`; with `--mtp-reuse-selection` `k_dsa_extend` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
 | K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
 | K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, `k_pick_draw`, and the rescore kernels |
@@ -1250,6 +1250,19 @@ positions at the end of that group, including a partial final group. Through 4,6
 The new selector groups equal histogram updates within a warp. It normally reads the scores twice,
 refining the threshold bucket when more than 2,048 candidates remain. Larger scratch requirements
 fall back to `k_dsa_select`. Decode and commit keep their existing selector paths.
+
+**As built (the certified scan of long prefill groups).** A group of 64 to 256 rows that sees more than 4,608 positions, at the
+model's index geometry and top-k, has its scores from the BF16 tensor core: `k_dsa_scan_tc`. Those scores are not the exact ones,
+whose sums run from left to right, and they are only used where that cannot matter. The scan also stores, behind the scores, what
+bounds their distance: `E = 512 u · Σ_h |w_h| ‖q_h‖ · max_s |scale_s| ‖k_s‖` and a pad for underflow, `u` = 2⁻²⁴. NVIDIA documents
+accumulation "with at least single precision" for `mma` and leaves order, rounding and subnormal inputs open. With truncation
+that is 256 u over the eight steps, the exact sum adds 127 u and the sum over the heads 10 u `[ESTIMATE: worst case]`.
+`k_dsa_select_tc` finds the threshold to 24 bits. A position more than 2E above it is selected, one more than 2E below is not,
+and those between are scored again exactly and ranked by that. A row has no such proof if a key, a scale or a query is NaN,
+infinite or above 10⁹, if a query element that is not 0 is below 2⁻⁶⁰ (the tensor core may take a subnormal for 0, and squares in
+`‖q‖` underflow), or if more than 2,048 positions lie between. `k_dsa_tc_repair` then scores and selects the whole row exactly.
+It returns at once if no row asked for it. The selection has the same bits as before (`tests/dsa.rs`). The certificates take up
+to eight floats behind the last visible score, so a stride without them, or one that is no multiple of 4, keeps the exact scan.
 
 **As built (a drafter's pass without an index).** With `--mtp-reuse-selection` the drafter's passes `j ≥ 1` run `k_dsa_extend`
 (`SPK_DSA_EXTEND = 8`) in place of the append, the scan and the select. It stores the row's KV row and no key, and

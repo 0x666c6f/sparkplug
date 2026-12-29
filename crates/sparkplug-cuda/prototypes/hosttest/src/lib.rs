@@ -1,7 +1,7 @@
 //! What the tests share: the emulated kernels' entry points, line-aligned buffers, synthetic records and
 //! routes, and the reference backend on the same memory.
 use sparkplug_core::backend::{
-    Backend, Dev, KernelCall, SpkColumnsStats, SpkDsaIndexArgs, SpkExpertArgs, SpkLinearArgs, SpkSlotView, SpkStepCtl, SpkWeight, SPK_DSA_TOPK, SPK_EPI_F32,
+    Backend, Dev, KernelCall, SpkColumnsStats, SpkDsaIndexArgs, SpkExpertArgs, SpkLinearArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_TOPK, SPK_EPI_F32,
     SPK_ROWS_ALL, SPK_ROWS_COMMIT,
 };
 use sparkplug_core::geometry::GroupsLayout;
@@ -56,6 +56,7 @@ extern "C" {
     fn k03_emu_small(rt: *mut SpkRt, a: *const SpkLinearArgs, c: *const SpkSmallCut) -> c_int;
     pub fn k03_emu_code_pair(codes: u32) -> u32;
     fn k11_emu_index(rt: *mut SpkRt, a: *const SpkDsaIndexArgs) -> c_int;
+    fn k12_emu_attend(rt: *mut SpkRt, a: *const SpkSmqaArgs) -> c_int;
     fn k11_emu_select(selector: c_int, scores: *const f32, stride: u32, rows: u32, ctl: *const SpkStepCtl, slot: *const SpkSlotView, topk: u32, sel: *mut i32);
     pub fn k08_emu_moe(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
     pub fn k08_emu_line(rt: *mut SpkRt, a: *const SpkExpertArgs) -> c_int;
@@ -537,6 +538,11 @@ impl Linear {
         assert!(scratch.intact(), "a write past `scratch`");
         y
     }
+}
+
+/// K12 on a device of `sms` SMs, or why its launcher refuses the call.
+pub fn attend(sms: i32, a: &SpkSmqaArgs) -> Result<(), String> {
+    status_on(sms, |rt| unsafe { k12_emu_attend(rt, a) })
 }
 
 /// The production kernel to exercise directly in k11_emu_select.

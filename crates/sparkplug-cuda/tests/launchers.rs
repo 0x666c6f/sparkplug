@@ -684,22 +684,41 @@ fn a_scan_that_the_tiles_do_not_take_goes_by_rows() {
     launches("spk_k_dsa_index", &SpkDsaIndexArgs { start_position: 0, ..a }, &["k_dsa_select"]);
 }
 
-/// Select by the last visible position of each actual group, including a partial final group.
+/// Select by the last visible position of each actual group, including a partial final group. A stride that is no multiple
+/// of four has no room for the certificates of the tensor-core scan, so these passes keep the exact one.
 #[test]
 fn k11_prefill_switches_only_beyond_4608_visible_positions() {
     let launcher = "spk_k_dsa_index";
     let plain = "k_dsa_select";
     let long = "k_dsa_select_prefill";
     let tile = "k_dsa_scan_rows";
-    let tc: &[&str] = &["k_dsa_scan_tc", "k_dsa_select_tc", "k_dsa_tc_repair"];
     for (visible, select) in [(4607, plain), (4608, plain), (4609, long)] {
-        let pass = SpkDsaIndexArgs { start_position: visible - 256, ..index_pass(256) };
-        let expected: &[&str] = if visible > 4608 { tc } else { &[tile, select] };
-        launches(launcher, &pass, expected);
+        let pass = SpkDsaIndexArgs { start_position: visible - 256, scores_stride: 262_143, ..index_pass(256) };
+        launches(launcher, &pass, &[tile, select]);
         // Three groups of 256, 256 and 1. Neither the pass end nor the scratch capacity decides for all three.
-        let tail = SpkDsaIndexArgs { start_position: visible - 513, ..index_pass(513) };
+        let tail = SpkDsaIndexArgs { start_position: visible - 513, scores_stride: 262_143, ..index_pass(513) };
         launches(launcher, &tail, &[tile, plain, tile, plain, "k_dsa_scan", select]);
     }
+}
+
+/// The tensor-core scan is for 64 rows or more of a prefill that see more than 4,608 positions, at the model's top-k and with
+/// room for the certificates behind the scores. Everything else keeps the exact scans.
+#[test]
+fn k11_certified_scan_takes_only_the_long_groups_it_has_room_for() {
+    let launcher = "spk_k_dsa_index";
+    let certified = ["k_dsa_scan_tc", "k_dsa_select_tc", "k_dsa_tc_repair"];
+    let at = |visible: u64, rows: u32| SpkDsaIndexArgs { start_position: visible - u64::from(rows), ..index_pass(rows) };
+    launches(launcher, &at(4608, 256), &["k_dsa_scan_rows", "k_dsa_select"]);
+    for (visible, rows) in [(4609, 256), (4609, 64), (32_768, 256), (262_136, 256)] {
+        launches(launcher, &at(visible, rows), &certified);
+    }
+    let exact = ["k_dsa_scan_rows", "k_dsa_select_prefill"];
+    launches(launcher, &at(8192, 63), &exact);
+    launches(launcher, &at(262_137, 256), &exact); // no room for the certificates
+    launches(launcher, &SpkDsaIndexArgs { scores_stride: 262_142, ..at(8192, 256) }, &exact);
+    launches(launcher, &SpkDsaIndexArgs { topk: 2047, ..at(8192, 256) }, &exact);
+    // The last group of a pass is judged by its own rows.
+    launches(launcher, &at(8192, 256 + 40), &[&certified[..], &exact[..]].concat());
 }
 
 /// A step never borrows the prefill selector. Each selector has its own last top-k that fits in 48 KiB.

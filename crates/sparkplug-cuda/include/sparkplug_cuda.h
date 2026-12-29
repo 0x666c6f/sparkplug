@@ -447,9 +447,15 @@ typedef struct SpkSmqaArgs {
   const SpkStepCtl* ctl;  const SpkSlotView* slot;
   uint32_t rows, kv_layer, heads, head_dim, topk, row_sel;
   /* M1: f32 scratch [parts_floats] of the CUDA kernel. With it, the selected positions of a row
-   * are split over several blocks and a second launch merges their partial sums; without it (or
-   * when it is too small for two blocks per row) one block per row walks them all. Sized by the
-   * caller: rows × (pad32(2·heads·B) + B·heads·pad32(head_dim)) floats let a row use B blocks.
+   * are split over B blocks and a second launch merges their partial sums; without it one block
+   * per row walks them all. n rows of B blocks take
+   *   F(n, B) = n × (pad32(2·heads·B) + B·heads·pad32(head_dim)) floats.
+   * F(rows, ceil(topk / 32)) is always enough, `rows` being all rows of the call. With less:
+   *   - A call without entries (`entry_rows` 0) uses fewer blocks, and one below F(rows, 2).
+   *   - The rows of a batch are split as those of one entry alone are, by what F(entry_rows, B)
+   *     leaves room for: the split is the order of a row's sums. The records of all `rows` have to
+   *     fit as well. If they do not, the call is refused with SPK_E_INVALID and writes nothing.
+   *     Below F(entry_rows, 2) there is one block per row, and no refusal.
    * The reference backend ignores it. */
   void* parts;  uint32_t parts_floats, entry_rows;
 } SpkSmqaArgs;

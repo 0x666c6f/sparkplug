@@ -51,6 +51,10 @@ name = "k11"
 path = "../hosttest/tests/k11.rs"
 
 [[test]]
+name = "k12"
+path = "../hosttest/tests/k12.rs"
+
+[[test]]
 name = "ldmatrix"
 path = "../hosttest/tests/ldmatrix.rs"
 

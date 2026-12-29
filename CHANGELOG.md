@@ -895,6 +895,11 @@ All notable changes to this project are documented in this file. The format is b
 - In the Python SDK, `prompt.read` no longer returns an echoed question or tool definition as assistant text.
   It also keeps text hidden by a stop string out of the answer and refuses tool calls cut this way.
   The original completion and its scores stay intact.
+- The tensor-core scan of the attention index in a long prefill proved its selection by a bound that did not hold for very
+  small queries: below 2^-63 their squares underflow, and NVIDIA leaves open what `mma` makes of subnormal inputs. A row with
+  a query element that is not 0 and below 2^-60 is now scored exactly, and the bound allows for all that the documented
+  precision permits. With made-up queries on the CPU, up to 21 of 64 rows had selected other positions, depending on how the
+  device is taken to round `[MEASURED-CPU]`; no answer of the model is known to have changed.
 
 ## [0.1.0] - 2026-12-22
 

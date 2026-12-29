@@ -907,8 +907,10 @@ pub struct SpkSmqaArgs {
     pub topk: u32,
     pub row_sel: u32,
     /// M1 addition: f32 scratch of `parts_floats` floats for the CUDA kernel's per-block partial
-    /// sums (see [`smqa_parts_floats`]); null, or too small for two blocks per row, means one
-    /// block per row. The reference backend ignores it.
+    /// sums; null means one block per row. [`smqa_parts_floats`] of all rows and `topk.div_ceil(32)`
+    /// blocks is always enough. A call without entries makes do with less. A batch is split as one
+    /// entry alone would be, and is refused if all its rows do not fit that way. The reference
+    /// backend ignores it.
     pub parts: Dev,
     pub parts_floats: u32,
     /// Rows per entry (`SPK_MAX_ENTRIES`).

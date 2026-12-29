@@ -672,11 +672,9 @@ fn a_steps_selection_is_the_references_whatever_the_scores() {
     assert_eq!(chosen, 9 * (1 + 3 + 3 + 2 + 4 + 5 + 8 + 12 + 8 + 12));
 }
 
-/// Certified hybrid BF16 tensor-core K11 prefill scan and 24-bit refined certified select
-/// (`k_dsa_scan_tc`, `k_dsa_select_tc`, `k_dsa_tc_repair`) produce selections identical bit for bit
-/// to the exact sequential scalar FP32 oracle across realistic long contexts (6K to 32K), unmapped
-/// KV pages, massive boundary ties, all-equal scores, E4M3 NaN keys, negative head weights, and
-/// extreme scales.
+/// The tensor-core scan of a long prefill group selects what the exact scan of a step selects, bit for bit: over 5,900 to
+/// 32,768 positions, unmapped pages, ties at the threshold, equal scores, a NaN key, negative head weights, one scale of 2^60,
+/// and queries with subnormal elements or so small that their squares underflow, which have no certificate.
 #[test]
 fn certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contexts() {
     const CAP: usize = 33_280;
@@ -699,22 +697,29 @@ fn certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contex
         NanKey,
         AllEqual,
         ExtremeScaleNegHw,
+        Subnormal,
+        Times2Pow(i32),
     }
-    let cases: [(&str, usize, usize, Kind); 14] = [
-        ("archA_random_6k_tail72", 5_900, 72, Kind::Random),
-        ("archA_random_8k_256", 8_000, 256, Kind::Random),
-        ("archA_random_16k_256", 16_384, 256, Kind::Random),
-        ("archA_ties_6k", 5_900, 128, Kind::Period61Ties),
-        ("archA_paged_unmapped_6k", 5_900, 128, Kind::PagedUnmapped),
-        ("archA_nan_key_6k", 5_900, 128, Kind::NanKey),
-        ("archA_all_equal_6k", 5_900, 128, Kind::AllEqual),
-        ("archA_extreme_scale_6k", 5_900, 128, Kind::ExtremeScaleNegHw),
-        ("archB_random_24k_256", 24_320, 256, Kind::Random),
-        ("archB_random_32k_256", 32_512, 256, Kind::Random),
-        ("archB_random_32k_tail72", 32_512, 72, Kind::Random),
-        ("archB_ties_24k", 24_320, 128, Kind::Period61Ties),
-        ("archB_paged_unmapped_24k", 24_320, 128, Kind::PagedUnmapped),
-        ("archB_nan_key_24k", 24_320, 128, Kind::NanKey),
+    let cases = [
+        ("random_6k_tail72", 5_900, 72, Kind::Random),
+        ("random_8k_256", 8_000, 256, Kind::Random),
+        ("random_16k_256", 16_384, 256, Kind::Random),
+        ("ties_6k", 5_900, 128, Kind::Period61Ties),
+        ("paged_unmapped_6k", 5_900, 128, Kind::PagedUnmapped),
+        ("nan_key_6k", 5_900, 128, Kind::NanKey),
+        ("all_equal_6k", 5_900, 128, Kind::AllEqual),
+        ("extreme_scale_6k", 5_900, 128, Kind::ExtremeScaleNegHw),
+        ("random_24k_256", 24_320, 256, Kind::Random),
+        ("random_32k_256", 32_512, 256, Kind::Random),
+        ("random_32k_tail72", 32_512, 72, Kind::Random),
+        ("ties_24k", 24_320, 128, Kind::Period61Ties),
+        ("paged_unmapped_24k", 24_320, 128, Kind::PagedUnmapped),
+        ("nan_key_24k", 24_320, 128, Kind::NanKey),
+        ("all_equal_24k", 24_320, 64, Kind::AllEqual),
+        ("extreme_scale_24k", 24_320, 64, Kind::ExtremeScaleNegHw),
+        ("subnormal_queries_6k", 5_900, 128, Kind::Subnormal),
+        ("queries_times_2^-62_6k", 5_900, 64, Kind::Times2Pow(-62)),
+        ("queries_times_2^-76_6k", 5_900, 64, Kind::Times2Pow(-76)),
     ];
 
     for (name, start, rows, kind) in cases {
@@ -729,6 +734,17 @@ fn certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contex
                 Kind::AllEqual => {
                     rec[..IDIM as usize].fill(0x38u8);
                     rec[IDIM as usize..].copy_from_slice(&0.5f32.to_le_bytes());
+                }
+                // Keys of 0 and 448, so that what a flushed query element is worth shows in the score.
+                Kind::Subnormal => {
+                    for (d, c) in rec[..IDIM as usize].iter_mut().enumerate() {
+                        *c = match h(i * 131 + d) & 1 {
+                            1 => 0x7E,
+                            _ if d < 8 => 0x70,
+                            _ => 0,
+                        };
+                    }
+                    rec[IDIM as usize..].copy_from_slice(&1f32.to_le_bytes());
                 }
                 _ => {
                     for (d, c) in rec[..IDIM as usize].iter_mut().enumerate() {
@@ -761,10 +777,18 @@ fn certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contex
             sv.page_table = put(&mut b, &tbl_bytes, MemClass::Control);
         }
         let slot_dev = put(&mut b, &sv.to_bytes(), MemClass::Control);
-        let q: Vec<f32> = (0..rows * (IH * IDIM) as usize).map(|i| noise(i + 17) * 2.0).collect();
+        let q: Vec<f32> = (0..rows * (IH * IDIM) as usize)
+            .map(|i| match kind {
+                Kind::Subnormal if i % IDIM as usize >= 8 => f32::from_bits(0x007F_0000),
+                Kind::Subnormal => (1.5 + 0.49 * noise(i + 17)) * 2f32.powi(-121),
+                Kind::Times2Pow(e) => noise(i + 17) * 2f32.powi(e),
+                _ => noise(i + 17) * 2.0,
+            })
+            .collect();
         let w: Vec<f32> = (0..rows * IH as usize)
             .map(|i| match kind {
                 Kind::ExtremeScaleNegHw if i % 4 == 3 => -0.04,
+                Kind::Subnormal => 1.0,
                 _ => 0.02 + 0.015 * noise(i + 31),
             })
             .collect();
@@ -796,9 +820,9 @@ fn certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contex
             idx_dim: IDIM,
             ..Default::default()
         };
-        // Candidate: prefill TC / GVR path (from_ctl = 0)
+        // The prefill path.
         b.launch(&KernelCall::DsaIndex(&base_args)).unwrap();
-        // Exact scalar FP32 oracle on device: step path (from_ctl = 1, chunked 8 rows at a time to fit step scratch)
+        // The exact scan and selection of a step, 8 rows at a time.
         for chunk_first in (0..rows).step_by(8) {
             let n = (rows - chunk_first).min(8);
             b.write(ctl_dev, &SpkStepCtl { position: (start + chunk_first) as u64, ..Default::default() }.to_bytes()).unwrap();
@@ -817,75 +841,5 @@ fn certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contex
         let got = read(&mut b, sel_tc, (rows * TOPK as usize * 4) as u64);
         let want = read(&mut b, sel_ref, (rows * TOPK as usize * 4) as u64);
         assert!(got == want, "{name}: certified TC selection differs from exact scalar FP32 oracle");
-    }
-
-    // Extra Arch B all-equal + extreme-scale adversarial checks
-    for (name, kind) in [("archB_all_equal_24k", Kind::AllEqual), ("archB_extreme_scale_24k", Kind::ExtremeScaleNegHw)] {
-        let (start, rows) = (24_320usize, 64usize);
-        let vis_max = start + rows;
-        let mut keys = vec![0u8; CAP * ikb];
-        for (i, rec) in keys.chunks_exact_mut(ikb).enumerate().take(vis_max) {
-            match kind {
-                Kind::AllEqual => {
-                    rec[..IDIM as usize].fill(0x38u8);
-                    rec[IDIM as usize..].copy_from_slice(&0.5f32.to_le_bytes());
-                }
-                _ => {
-                    for (d, c) in rec[..IDIM as usize].iter_mut().enumerate() {
-                        let v = h(i * 131 + d) as u8;
-                        *c = if v & 0x7F == 0x7F { v & 0xF7 } else { v };
-                    }
-                    let sc = if i == 19_001 { 2f32.powi(60) } else { 2f32.powi(-((h(i + 5) % 9) as i32)) };
-                    rec[IDIM as usize..].copy_from_slice(&sc.to_le_bytes());
-                }
-            }
-        }
-        let keys_dev = put(&mut b, &keys, MemClass::State);
-        let mut sv = SpkSlotView { capacity_tokens: CAP as u64, kv_layers: 1, ..Default::default() };
-        sv.index_keys[0] = keys_dev;
-        let slot_dev = put(&mut b, &sv.to_bytes(), MemClass::Control);
-        let q: Vec<f32> = (0..rows * (IH * IDIM) as usize).map(|i| noise(i + 41) * 2.0).collect();
-        let w: Vec<f32> = (0..rows * IH as usize).map(|i| if i % 4 == 3 { -0.04 } else { 0.02 }).collect();
-        let q_dev = put(&mut b, &f32_to_bf16_bytes(&q), MemClass::Scratch);
-        let w_dev = put(&mut b, &w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), MemClass::Scratch);
-        let args = SpkDsaIndexArgs {
-            q_idx: q_dev,
-            head_w: w_dev,
-            sel: sel_tc,
-            scores: scores_dev,
-            scores_stride: STRIDE as u32,
-            scores_rows: rows as u32,
-            ctl: ctl_dev,
-            slot: slot_dev,
-            start_position: start as u64,
-            ops: SPK_DSA_TOPK,
-            rows: rows as u32,
-            topk: TOPK,
-            row_sel: SPK_ROWS_ALL,
-            q_heads: QH,
-            head_dim: HD,
-            idx_heads: IH,
-            idx_dim: IDIM,
-            ..Default::default()
-        };
-        b.launch(&KernelCall::DsaIndex(&args)).unwrap();
-        for chunk_first in (0..rows).step_by(8) {
-            let n = (rows - chunk_first).min(8);
-            b.write(ctl_dev, &SpkStepCtl { position: (start + chunk_first) as u64, ..Default::default() }.to_bytes()).unwrap();
-            let oracle = SpkDsaIndexArgs {
-                q_idx: q_dev + (chunk_first * (IH * IDIM) as usize * 2) as u64,
-                head_w: w_dev + (chunk_first * IH as usize * 4) as u64,
-                sel: sel_ref + (chunk_first * TOPK as usize * 4) as u64,
-                scores_rows: n as u32,
-                rows: n as u32,
-                from_ctl: 1,
-                start_position: 0,
-                ..args
-            };
-            b.launch(&KernelCall::DsaIndex(&oracle)).unwrap();
-        }
-        let got = read(&mut b, sel_tc, (rows * TOPK as usize * 4) as u64);
-        let want = read(&mut b, sel_ref, (rows * TOPK as usize * 4) as u64);
-        assert!(got == want, "{name}: certified GVR repair selection differs from exact scalar FP32 oracle");
     }
 }

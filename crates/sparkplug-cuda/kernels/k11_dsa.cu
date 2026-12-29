@@ -1310,14 +1310,16 @@ __global__ void __launch_bounds__(kSelWarps * 32, 2) k_dsa_select_prefill(DsaP p
  *
  * Every query element q_idx is BF16 (8-bit significand) and every finite E4M3 key converts
  * losslessly to BF16 (4-bit significand), so every product q_i * k_i is exact in FP32.
- * On GB10 (sm_121a), mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 keeps a 26-bit fixed-point
- * internal accumulator (2 guard bits down to 2^-25), giving a worst-case 8-step summation + sequential
- * FP32 FMA + 4-head epilogue error strictly bounded by:
+ * The tensor core's order and rounding of the sums are not specified, so the scores it gives are taken as estimates:
  *   |S_tc(r, s) - S_ref(r, s)| <= E_r = C_cert * Q_r * K_max + W_r * (sc_max + 1),
- * with C_cert = 256 * 2^-24 = 2^-16 (> 1.2x above theoretical worst-case 213.01u and ~148x above the
- * 1.73u max observed across 33.5M adversarial dots on GB10).
+ * Q_r being the sum over the heads of |head weight| * ||q||, K_max the largest |scale| * ||key||, W_r a pad for products that
+ * leave FP32's normal range. C_cert = 512 u (u = 2^-24) rests on what NVIDIA documents alone, accumulation "with at least
+ * single precision" (PTX ISA 9.5, mma): 16 additions in each of 8 steps are 128 u to nearest or 256 u truncated, the
+ * reference's own 127 u and the sum over the heads 10 u, 393 u in all.
+ * "Handling of subnormal inputs" is not specified either, and the squares in ||q|| underflow below 2^-63. A row with a
+ * query element that is not 0 and below 2^-60 therefore has no certificate: k_dsa_tc_repair scores it exactly.
  *
- * Constant-Radius Row Certification Theorem:
+ * What the bound proves for a row:
  *   Let tau_tc be the topk-th largest S_tc(r, .). Then tau_tc - E_r <= tau_ref <= tau_tc + E_r.
  *   Any position with S_tc > tau_tc + 2*E_r is guaranteed in exact top-k; any with S_tc < tau_tc - 2*E_r
  *   is guaranteed out. Only positions in [bkt_lo - 2*E_r, bkt_hi + 2*E_r] (~15-50 of 32,768) are
@@ -1331,7 +1333,7 @@ __global__ void __launch_bounds__(kSelWarps * 32, 2) k_dsa_select_prefill(DsaP p
 constexpr uint32_t kTcSub = 128u;
 constexpr uint32_t kTcBuckets = 4096u, kTcCand = 2048u;
 constexpr uint32_t kTcMinVis = 4608u;
-constexpr float kCertAlpha = 256.0f * 5.9604644775390625e-8f; /* 256 * 2^-24 = 2^-16 (> worst-case 213.01u) */
+constexpr float kCertAlpha = 512.0f * 5.9604644775390625e-8f; /* 512 u = 2^-15 */
 constexpr float kFtzPad = 1.2037062e-35f;                     /* > 4 * 2^-118 */
 constexpr size_t kTcScanSmem = (size_t)kTcSub * 256u + (size_t)kTcSub * 4u;
 constexpr size_t kTcSelSmem = ((size_t)kTcBuckets + 2048u + 2u * kSelWarps + 4u + 256u + 264u) * 4u;
@@ -1350,6 +1352,11 @@ struct alignas(16) DsaTcRow {
   uint32_t pad;
 };
 static_assert(sizeof(DsaTcGlobal) == 16u && sizeof(DsaTcRow) == 16u, "DsaTc cert struct sizes");
+
+/* A query element or head weight the certificate does not cover: past 1e9, infinite or NaN. */
+__device__ __forceinline__ bool dsa_tc_wide(float v) { return !(fabsf(v) <= 1e9f); }
+/* And a query element so small that the tensor core may take it for 0 or that its square is not exact in ||q||. */
+__device__ __forceinline__ bool dsa_tc_odd(float v) { return dsa_tc_wide(v) || (v != 0.0f && fabsf(v) < 0x1p-60f); }
 
 __device__ __forceinline__ float okey_to_f32(uint32_t k) {
   if (k == 0u) return __uint_as_float(0x7FC00000u);
@@ -1467,16 +1474,16 @@ __global__ void __launch_bounds__(256, 2) k_dsa_scan_tc(DsaP p) {
         const float a0 = __uint_as_float(qf[ks][0] << 16), a1 = __uint_as_float(qf[ks][0] & 0xFFFF0000u);
         const float a2 = __uint_as_float(qf[ks][2] << 16), a3 = __uint_as_float(qf[ks][2] & 0xFFFF0000u);
         qn0 = __fmaf_rn(a0, a0, __fmaf_rn(a1, a1, __fmaf_rn(a2, a2, __fmaf_rn(a3, a3, qn0))));
-        if (!isfinite(a0) || fabsf(a0) > 1e9f || !isfinite(a1) || fabsf(a1) > 1e9f || !isfinite(a2) || fabsf(a2) > 1e9f || !isfinite(a3) || fabsf(a3) > 1e9f) sp0 = 1u;
+        if (dsa_tc_odd(a0) || dsa_tc_odd(a1) || dsa_tc_odd(a2) || dsa_tc_odd(a3)) sp0 = 1u;
         const float b0 = __uint_as_float(qf[ks][1] << 16), b1 = __uint_as_float(qf[ks][1] & 0xFFFF0000u);
         const float b2 = __uint_as_float(qf[ks][3] << 16), b3 = __uint_as_float(qf[ks][3] & 0xFFFF0000u);
         qn1 = __fmaf_rn(b0, b0, __fmaf_rn(b1, b1, __fmaf_rn(b2, b2, __fmaf_rn(b3, b3, qn1))));
-        if (!isfinite(b0) || fabsf(b0) > 1e9f || !isfinite(b1) || fabsf(b1) > 1e9f || !isfinite(b2) || fabsf(b2) > 1e9f || !isfinite(b3) || fabsf(b3) > 1e9f) sp1 = 1u;
+        if (dsa_tc_odd(b0) || dsa_tc_odd(b1) || dsa_tc_odd(b2) || dsa_tc_odd(b3)) sp1 = 1u;
       }
       hw0 = ok0 ? p.head_w[ra_lo * kTileHeads + g8] : 0.0f;
       hw1 = ok1 ? p.head_w[ra_lo * kTileHeads + g8 + 8u] : 0.0f;
-      if (!isfinite(hw0) || fabsf(hw0) > 1e9f) sp0 = 1u;
-      if (!isfinite(hw1) || fabsf(hw1) > 1e9f) sp1 = 1u;
+      if (dsa_tc_wide(hw0)) sp0 = 1u;
+      if (dsa_tc_wide(hw1)) sp1 = 1u;
       vis_lo = ok0 ? (base + (uint64_t)rlo + 1u) : 0u;
       vis_hi = ok1 ? (base + (uint64_t)rhi + 1u) : 0u;
       if (ch == 0u || !by_keys) {

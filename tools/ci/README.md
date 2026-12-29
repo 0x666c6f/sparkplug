@@ -85,7 +85,10 @@ where other builds ran, 7 s of it the tests `[MEASURED-CPU]`. It covers:
   crowded buckets, and calls through the launcher, `k_dsa_scan_step` and `k_dsa_select_step`, against the reference
   backend's selection. For prefill, the launcher selects positions over windows of 3, 33, 40 and 64 rows.
   The test compares the full selection with the reference, with and without forced ties. It checks neither
-  the bits of every prefill score nor which scan ran. The append and K12 remain outside this comparison.
+  the bits of every prefill score nor which scan ran. The append remains outside this comparison.
+- **The attention over the selected positions**, K12, for heads of 20 channels (`k_smqa`, `k_smqa_merge`): how much room for
+  partial sums a batch needs, and that an entry's rows have the bits they have alone. The model's heads of 256 channels take
+  `k_smqa_tc`, whose tensor core the emulator does not have.
 - **The emulated FP32 and FP16 instructions**, bit for bit: one rounding of a fused multiply-add on ties, subnormals and
   overflow, also on a machine that has no such instruction.
 - **Loads**: `__ldg` of anything but the call's weights stops the process, since another kernel may have written it
@@ -115,7 +118,7 @@ kernel compiled with a header of another emulator, and on a file of `hosttest` t
 The tests do not include four opt-in parts of `adapter`: `k06_fused_square.h`, `prefetch_l2.h`, `s2_shared.h`, and
 `sync_stream.h`, which `SPARKPLUG_EMU_SYNC_STREAM` turns on.
 
-Both workspaces share 53 tests across nine suites, including four K11 tests. The stages of `ci.sh` still use the emulator in this tree.
+Both workspaces share 58 tests across ten suites, including six K11 tests. The stages of `ci.sh` still use the emulator in this tree.
 
 ## Selecting a backend for DSA verification
 
