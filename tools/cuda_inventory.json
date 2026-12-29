@@ -3554,9 +3554,9 @@
       "a542a1a450abc8d247ae9626e79e94d90dbc11a758e9e527782757108dd0ca9b"
     ],
     "crates/sparkplug-core/src/state/demand_tests.rs": [
-      17,
+      19,
       0,
-      "ea54c66e24545d9adff4d3f452cc6b7798f3db9525c89ff40aa2d095371cf217"
+      "dbe72a205c2affc6ea96b86a35a29c78a663761fcb375b3399a27762140ee101"
     ],
     "crates/sparkplug-core/src/state/loss.rs": [
       0,
@@ -6504,8 +6504,8 @@
     "crates/sparkplug-core/src/sampler.rs": "18beda3afc99f5d8d7a094b00b52dbf1d57d402801bc118e3cba0cf850d9278d",
     "crates/sparkplug-core/src/speculation.rs": "d9326e6ea68b614e934c69b5d12f1341941d81d549a8f66f7e957deff90748e3",
     "crates/sparkplug-core/src/state.rs": "62de738ca25d48dcec76b4b2f2585d3032b3f73d5b81ef1babd2c018e01d4239",
-    "crates/sparkplug-core/src/state/arena.rs": "b16dfb92f73493db154d5536581bd25122faf5d72926237f12cd9b7017cbb594",
-    "crates/sparkplug-core/src/state/demand_tests.rs": "321133713f386306c72b8ce2d0892e066cf2f385f1d5d363bdcab16ddccdd80a",
+    "crates/sparkplug-core/src/state/arena.rs": "94b115837dc9b9ac8a666783b4eb800cac276b1e74ab8ac26c89b0f262424185",
+    "crates/sparkplug-core/src/state/demand_tests.rs": "5127b5d36f085468353039910954b81af1d113373a0ebad3f673402673a003b3",
     "crates/sparkplug-core/src/state/loss.rs": "a67bccc80155472ec816af73abbabd8f46981bef01ba6cbf30772e0df1f5f7ed",
     "crates/sparkplug-core/src/state/loss/tests.rs": "29e90adfa442abd53956efd1f92bc43eab2a85ea024e945cf08612716d48fc68",
     "crates/sparkplug-core/src/state/oracle.rs": "8cdc08f23cd5f4a235d75ea8908a706aaaec2480525923e22ec77e118d9893c0",
