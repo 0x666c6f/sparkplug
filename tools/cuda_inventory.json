@@ -2679,7 +2679,7 @@
     "crates/sparkplug-cuda/kernels/spk_l2hint.cuh": "83345a549bab3eba8504ac17b3407387706464a002c02622847949abed1c9f34",
     "crates/sparkplug-cuda/kernels/step_graph_ffi.cu": "3222669c440a9bba3baffb6df9f1a927da1224e1d3a3544678fd39ab8884b710",
     "crates/sparkplug-cuda/kernels/stream.cu": "7ed235605233ef8a76151959e96df4576880303d2514cb4580259120d5c4533c",
-    "crates/sparkplug-cuda/kernels/vision.cu": "dae35897bc2b46d9ac0b9c7ff9f6cffb16d2dae5546da86dddac4666c876feb6",
+    "crates/sparkplug-cuda/kernels/vision.cu": "23722e2922b3570b894608bb5775ae8fe88e4f84311269c8c8c799f2f08ac8c9",
     "crates/sparkplug-cuda/shim/rt.cpp": "05515e91dabeef26d33595bf80530360b8aab35226334f3ffe1838cfcf276df2",
     "crates/sparkplug-cuda/shim/rt_internal.h": "d345f9fab35e46c1424df35985668f0f6b401b3bf48f771b693a06540524772f",
     "crates/sparkplug-cuda/shim/vmm.h": "876ef638427b1dd0d2db2c16bd66217b874531b081a74e4238f6fcece89b4e01"
@@ -6554,7 +6554,7 @@
     "crates/sparkplug-cuda/kernels/spk_l2hint.cuh": "4a27605c20cb81b43ee5a03ca976e5394c8f9d37631fd6d00c53e0de7b038e35",
     "crates/sparkplug-cuda/kernels/step_graph_ffi.cu": "dc9de6901417dd44092c774c5e7f6ef1480b9a307823a0992e51408c1f5f0a2d",
     "crates/sparkplug-cuda/kernels/stream.cu": "9362884020a707897baa56ff5a2c31584d659baa5a4f6f328ec5e2a7e70a2e7e",
-    "crates/sparkplug-cuda/kernels/vision.cu": "ec2ee74dc129c488348d184e8b7d2fdf7cf738c8b1cb70d2d1e0f0bd10f9407d",
+    "crates/sparkplug-cuda/kernels/vision.cu": "fe88b2b5d32d1eec229adcef6790cb43bc593707fc9578966de88faa7fc1b362",
     "crates/sparkplug-cuda/prototypes/bench/bench.cu": "61adaa8223c592a71f3dcbfece156f8617971c8d6b7e3ad347b32f252680f552",
     "crates/sparkplug-cuda/prototypes/bench/mxf8.cuh": "851c49a310c91fb4143a56596f3acd193002b737083fb07b7e77454f8e67d010",
     "crates/sparkplug-cuda/prototypes/bench/splug_slice.py": "33126a0b851ab53d2d1237c17019c1e548d740b46fd88e53accc4cd5d0f17932",
