@@ -150,7 +150,7 @@ def strict(pairs):
 
 BUDGET = "tools/kernel_lab/budget.json"
 PATCHES = "tools/p4_p5_proto/patches/"
-BASELINE_SHA256 = "b450ab2ec78e0dde58ebbbe20c3a6ea3aec15608be63b808fe45f0e006c5935c"
+BASELINE_SHA256 = "8cea79d61de59971113a6eba86ee7340ec09fccb957a25dd2be36065c6415a35"
 
 
 def selected(rel):

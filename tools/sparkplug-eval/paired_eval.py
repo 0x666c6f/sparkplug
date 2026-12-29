@@ -140,6 +140,7 @@ class Questions:
         efforts = settings.reasoning["efforts"]
         if self.effort not in efforts:
             raise kit.UsageError(f"--effort {self.effort}: {settings.title} knows {join(efforts)}")
+        self.limit, self.tells, self.pools = settings.context, False, False
         self.config = {
             "profile": settings.name, "suites": args.suites, "items": args.items, "seed": args.seed,
             "document_tokens": args.document_tokens, "streams": args.streams, "sampling": self.sampling,
@@ -151,6 +152,13 @@ class Questions:
             clean(args.extra_body, DOWN)
         except (RecursionError, ValueError) as e:
             raise kit.UsageError(f"--extra-body or the sampling has a value that no request can carry: {e}") from None
+
+    def meet(self, target: kit.Target) -> None:
+        """Takes from the server what it takes to know whether a reply was whole: its context, whether it says
+        ``length`` of a cut reply with calls if that is held to its tools (docs/M3_SERVER_NOTES.md, item 10), and
+        whether it is one that can have a KV pool."""
+        self.limit = target.max_model_len or self.settings.context
+        self.tells = self.pools = target.is_sparkplug
 
     def of(self, arm: Arm) -> list[suites.Item]:
         """What an arm asks. A constraint applies to some of the suites only."""
@@ -325,12 +333,16 @@ def ask(target: kit.Target, questions: Questions, arm: Arm, item: suites.Item) -
             reply, refusals = target.client.post_patiently(kit.CHAT, {**body, "max_tokens": 1})
             if reply.status != 200:
                 return failed(complaint(reply))
+        # Of its own, because over a whole arm a pool that was full once would leave every reply in doubt.
+        watched = questions.pools and item.suite == "tools" and not (arm.held and questions.tells)
+        before = target.metrics() if watched else None
         reply, more = target.client.post_patiently(kit.CHAT, body)
+        ended = kit.pool_ended(before, target.metrics()) if watched else None
         refusals += more
         if reply.status != 200:
             return failed(complaint(reply))
         parts = parts_of(reply)
-        return score(questions, arm, item, parts, round(reply.seconds, 3), refusals), parts[0]
+        return score(questions, arm, item, parts, round(reply.seconds, 3), refusals, ended), parts[0]
     except Malformed as e:
         return failed(str(e), malformed=True)
     except kit.RunFailed as e:
@@ -341,18 +353,48 @@ def ask(target: kit.Target, questions: Questions, arm: Arm, item: suites.Item) -
 
 def score(
     questions: Questions, arm: Arm, item: suites.Item, parts: tuple[dict, str | None, dict], seconds: float,
-    refusals: int,
+    refusals: int, pool_ended: int | None = None,
 ) -> dict:
-    """The row of a question that was answered."""
+    """The row of a question that was answered. ``pool_ended`` is how many replies a full KV pool ended meanwhile."""
     message, finish, usage = parts
-    verdict = suites.judge(item, message, finish, questions.settings.markers)
+    settings, tokens = questions.settings, usage["completion_tokens"]
+    verdict = suites.judge(item, message, finish, settings.markers, tokens, settings.suites[item.suite])
     row = {
         **blank(item), "right": verdict.right, "reason": verdict.reason, "detail": verdict.detail,
         "finish_reason": finish, **usage, "text": text_of(message), "seconds": seconds, "refusals": refusals,
     }
+    if pool_ended is not None:
+        row["pool_ended"] = pool_ended
     if arm.held and finish != "length":
         row["broken"] = suites.nonconforming(item, message)
-    return row
+    return settle(row, settings.suites[item.suite], questions.limit, arm.held and questions.tells, questions.pools)
+
+
+def settle(row: dict, max_tokens: int, limit: int, tells: bool = False, pools: bool = False) -> dict:
+    """A row whose answer is right, looked at for how its reply ended. One that was cut off is not right. Of one that
+    may have been, nobody can say: it is ``undecided``, and neither right nor lost. ``tells`` is for a server whose
+    ``tool_calls`` says that every call is there, ``pools`` for one that ends replies too when its KV pool is full."""
+    finish, prompt, tokens = (row.get(name) for name in ("finish_reason", "prompt_tokens", "completion_tokens"))
+    if not row["right"]:
+        return row
+    if cut := kit.cut_off(finish, tokens, max_tokens):
+        return {**row, "right": False, "reason": "cut off", "detail": cut}
+    if finish != "tool_calls" or tells:
+        return row
+    if tokens is None or prompt is None:
+        why = "the reply does not say how many tokens the prompt and it have"
+    elif tokens >= max_tokens:
+        why = f"it has all {max_tokens:,} tokens of max_tokens"
+    elif prompt + tokens >= limit:
+        why = f"the prompt's {prompt:,} tokens and its {tokens:,} fill the context of {limit:,}"
+    elif pools and (ended := kit.count_of(row, "pool_ended")) is None:
+        why = "the server's counters do not show that no full KV pool ended it"
+    elif pools and ended:
+        why = f"a full KV pool ended {ended:,} of the server's replies while it was made, and this may be one"
+    else:
+        return row
+    why = f"{why}, and `tool_calls` does not say whether another call was cut off"
+    return {**row, "right": False, "undecided": True, "reason": "not judged", "detail": why}
 
 
 def reread(questions: Questions, arm: Arm, item: suites.Item, line: dict) -> tuple[dict, dict]:
@@ -368,7 +410,8 @@ def reread(questions: Questions, arm: Arm, item: suites.Item, line: dict) -> tup
     usage["prompt_tokens_details"] = {"cached_tokens": line.get("cached_tokens")}
     choice = {"message": line["message"], "finish_reason": line["finish_reason"]}
     parts = unpack({"choices": [choice], "usage": usage})
-    return score(questions, arm, item, parts, round(line["seconds"], 3), refusals), parts[0]
+    ended = kit.count_of(line, "pool_ended")
+    return score(questions, arm, item, parts, round(line["seconds"], 3), refusals, ended), parts[0]
 
 
 def cache_evidence(rows: list[dict]) -> dict:
@@ -884,10 +927,12 @@ def suite_of(row: dict) -> str:
 def pair(plain: list[dict], changed: list[dict], alpha: float) -> dict:
     """The questions that both ways were asked, one by one.
 
-    One that failed the plain way says nothing and is left out. One that failed the changed way is wrong.
+    One that failed the plain way says nothing and is left out. One that failed the changed way is wrong. One that is
+    undecided either way is left out too, but for its text, and named.
     """
     there = {row["id"]: row for row in plain if "error" not in row}
-    both = [(there[row["id"]], row) for row in changed if row["id"] in there]
+    asked = [(there[row["id"]], row) for row in changed if row["id"] in there]
+    both = [(a, b) for a, b in asked if not (a.get("undecided") or b.get("undecided"))]
     lost = [b["id"] for a, b in both if a["right"] and not b["right"]]
     gained = [b["id"] for a, b in both if b["right"] and not a["right"]]
     p = kit.mcnemar_exact(len(lost), len(gained))
@@ -899,8 +944,9 @@ def pair(plain: list[dict], changed: list[dict], alpha: float) -> dict:
         "changed_right": sum(b["right"] for _, b in both), "lost": lost, "gained": gained, "p": p, "alpha": alpha,
         "worse": worse, "better": better,
         "visible_loss": None if worse or better or not both else kit.detectable_loss(len(both), churn, alpha),
-        "texts": sum("error" not in b for _, b in both),
-        "changed_text": [b["id"] for a, b in both if "error" not in b and a["text"] != b["text"]],
+        "undecided": [b["id"] for a, b in asked if a.get("undecided") or b.get("undecided")],
+        "texts": sum("error" not in b for _, b in asked),
+        "changed_text": [b["id"] for a, b in asked if "error" not in b and a["text"] != b["text"]],
     }
 
 
@@ -947,6 +993,13 @@ def load_before(path: str, questions: Questions, gsm8k: Gsm8k | None, dry: bool)
         if not all(map(comparable, served["rows"])):
             raise ValueError("a row lacks something")
         config, why = report["config"], unlike(report, questions, gsm8k, dry)
+        # It may be from when a reply that was cut off could be right. GSM8K has a rule of its own.
+        budgets, limit = questions.settings.suites, kit.count_of(report["target"], "max_model_len")
+        pools = report["target"].get("server") == "sparkplug"
+        served["rows"] = [
+            settle(row, budgets[suite_of(row)], limit or questions.settings.context, pools=pools)
+            if suite_of(row) in suites.SUITES and "error" not in row else row for row in served["rows"]
+        ]
         asked_gsm8k = config.get("gsm8k") and config["gsm8k"]["sha256"]
         before = {**served, "about": {
             "label": report["label"], "started_unix": int(report["started_unix"]), "target": report["target"],
@@ -1023,6 +1076,9 @@ def judge(axis: Axis, found: dict, must_see: float, off: str | None) -> kit.Gate
         return verdict(kit.FAIL, f"answers were lost in {join(where)}")
     if found["spoiled"]:
         return verdict(kit.UNJUDGED, found["spoiled"])
+    if unsure := whole["undecided"]:
+        return verdict(kit.UNJUDGED, f"nobody can say whether {len(unsure)} replies were whole, the first of them "
+                                     f"that to {unsure[0]}")
     if whole["better"]:
         return verdict(kit.PASS)
     if share is None or 100 * share > must_see:
@@ -1068,6 +1124,12 @@ def judge_all(
         gates.append(kit.Gate(
             "conforms@constraint", "every held reply that was not cut off conforms to its schema",
             f"{len(whole) - len(broken)} of {len(whole)} do", verdict, off or reason,
+        ))
+    if unsure := [(name, row) for name, arm in arms.items() for row in arm["rows"] if row.get("undecided")]:
+        name, row = unsure[0]
+        gates.append(kit.Gate(
+            "whole-replies", "of every reply that looks right it is known whether it was cut off",
+            f"{len(unsure)} may have been", kit.UNJUDGED, off or f"{name} {row['id']}: {row['detail']}",
         ))
     failed = {name: arm["facts"]["failed"] for name, arm in arms.items() if arm["facts"]["failed"]}
     asked = sum(arm["facts"]["requests"] for arm in arms.values())
@@ -1459,6 +1521,7 @@ def run(args: argparse.Namespace, report: kit.Report) -> int:
     target = reached(args)
     settings = model_settings.of(target) if args.profile == "auto" else model_settings.named(args.profile)
     questions = Questions(args, settings)
+    questions.meet(target)
     off = check_server(target, args, settings)
     gsm8k = Gsm8k(args, settings.suites["gsm8k"], report.out_dir) if args.gsm8k else None
     before = load_before(args.before, questions, gsm8k, off == DRY_RUN) if args.before else None

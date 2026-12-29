@@ -257,6 +257,9 @@ class MockServer(ThreadingHTTPServer):
         """Questions of ``suites.py`` whose answers the toy model knows."""
         self.wrong = wrong
         """How many of those it gets wrong all the same, in percent."""
+        self.kv_pool_pages = 0
+        """The pages of the KV pool that the requests share; 0 without one. Whoever tests a full one counts
+        ``pool_ended`` too."""
         self.histories: list[list[int]] = []
         """The prompts whose state is kept, the one used last at the end. Only a server with ``items`` keeps any."""
         self.lock = threading.RLock()
@@ -430,7 +433,8 @@ class MockServer(ThreadingHTTPServer):
             tokens += [("call", number, name), *(("arguments", number, piece) for piece in pieces(arguments))]
         if len(tokens) >= request.budget and "ignores_budget" not in self.faults:
             tokens = tokens[:request.budget]
-            if not any(kind == "call" for kind, _, _ in tokens):
+            # Of a reply that is held to its tools, `tool_calls` says that every call is there.
+            if request.strict or not any(kind == "call" for kind, _, _ in tokens):
                 finish = "stop" if "budget_says_stop" in self.faults else "length"
         return Choice(tokens, [name for name, _ in calls], finish)
 
@@ -480,6 +484,8 @@ class MockServer(ThreadingHTTPServer):
             f'sparkplug_requests_by_mode_total{{mode="speculative"}} {c["finished"]}',
             f'sparkplug_requests_by_mode_total{{mode="lossless_k0"}} {c["finished_k0"]}',
             'sparkplug_requests_by_mode_total{mode="lossy"} 0',
+            f"sparkplug_kv_pool_pages {self.kv_pool_pages}",
+            f"sparkplug_kv_pool_ended_total {c['pool_ended']}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -668,7 +674,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def fit(self, count: int, param: str) -> None:
         limit = self.server.max_model_len
-        if count > limit and not self.bad("context_unchecked"):
+        if count >= limit and not self.bad("context_unchecked"):  # One token of an answer has to fit too.
             message = f"prompt is {count} tokens; the context limit is {limit}"
             raise ApiError(400, "context_length_exceeded", message, param)
 
@@ -708,6 +714,8 @@ class Handler(BaseHTTPRequestHandler):
         prompt = self.render(messages, tools)
         prompt_ids = self.server.tokenize(prompt)
         self.fit(len(prompt_ids), param)
+        # As sparkplug does: an answer gets what the context has left, and nobody is told that it is less.
+        budget = min(budget, max(1, self.server.max_model_len - len(prompt_ids)))
         temperature = self.number(body, "temperature", 0, 2, 0.0, whole=False)
         return Request(
             messages=messages,

@@ -63,7 +63,7 @@ pub fn run(t: &Target, cfg: &LongConfig, log: &mut dyn FnMut(String)) -> Value {
             "depth": prompts::NEEDLE_DEPTHS[i], "project": project, "code": prompts::NEEDLE_CODES[i], "prompt_blake3_16": prompts::fingerprint(&s.prompts[0].text),
             "prompt_tokens": usage.prompt_tokens, "cached_tokens": usage.cached_tokens, "completion_tokens": usage.completion_tokens,
             "ttft_s": answered.ttft_ms().map(|ms| ms / 1e3), "finish_reason": answered.finish_reason, "answer": answered.content,
-            "reasoning_chars": answered.reasoning.chars().count(), "passed": error.is_none() && needle::passes(&answered.content, prompts::NEEDLE_CODES[i]),
+            "reasoning_chars": answered.reasoning.chars().count(), "passed": error.is_none() && needle::passes(&answered.content, prompts::NEEDLE_CODES[i], answered.finish_reason.as_deref()),
             "error": error,
         });
         log(format!(

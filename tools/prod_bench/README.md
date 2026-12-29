@@ -449,7 +449,8 @@ The study's construction, rebuilt byte for byte:
 - **Message.** "Read these delivery archives." then the rows, then "Return only the archival
   identifier for project Willow."
 - **Requests.** Temperature 0, seed 42, `max_tokens 256`.
-- **Pass.** The stripped content equals the code.
+- **Pass.** The stripped content equals the code, and the reply ended by itself (`finish_reason` `stop`). One that
+  `max_tokens` or the context cut off right after the code fails: nobody knows how it would have gone on.
 
 The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
 
@@ -467,7 +468,8 @@ complete 256-token decode on the pinned archive.
 - **Archives.** 9,610 delivery rows (2,387 for 131,072 tokens, 19,075 for 1,048,576) with
   the identifiers of projects Willow, Aspen and Linden after 10 %, 50 % and 90 % of them.
 - **Questions.** "Return only the archival identifier for project …", once for each project:
-  streamed, temperature 0, `max_tokens 1024`. The stripped content must equal the code.
+  streamed, temperature 0, `max_tokens 1024`. The stripped content must equal the code, and
+  the reply must end with `stop`.
 - **Decode.** Then 3 passes of 256 tokens on the same archives, with the bench prompt's task as the
   last line. Decode tok/s, acceptance and TTFT are measured as in the decode protocol.
 - **Prefix reuse.** All questions use the same archives. The report gives the first question's TTFT
