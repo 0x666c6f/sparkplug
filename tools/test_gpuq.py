@@ -191,6 +191,29 @@ class LocalQueue(unittest.TestCase):
         self.until(lambda: bench in self.d.active)
         self.assertEqual(self.q.job(jid)["exit_code"], 0)
 
+    def test_reap_orphans_without_consuming_another_jobs_exit(self):
+        def wait_for_exit(pid):
+            end = time.monotonic() + 5
+            while not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                self.assertLess(time.monotonic(), end, "worker did not exit")
+                time.sleep(0.01)
+
+        # Keep both leaders waitable until their workers have exited.
+        script = 'sleep 0.1 & echo $!; exit "$1"'
+        jobs = [self.submit(cmd=["sh", "-c", script, "sh", code]) for code in ("23", "42")]
+        self.d.tick()
+        bench = self.submit("bench", ["true"])
+        for jid in jobs:
+            leader = self.d.active[jid].process.pid
+            wait_for_exit(leader)
+            worker = int((self.root / str(jid) / "output.log").read_text())
+            wait_for_exit(worker)
+        self.d.tick()
+        self.assertEqual([self.q.job(j)["exit_code"] for j in jobs], [23, 42])
+        self.assertEqual(list(self.d.active), [bench])
+        self.until(lambda: not self.d.active)
+        self.assertFalse(self.busy())
+
     def test_submit_status_logs_wait_and_metrics(self):
         command = "import sys; print(sys.argv[1], flush=True); print('err', file=sys.stderr); sys.exit(23)"
         jid = self.cli("submit", "--class", "dev", "--name", "named job", "--owner", "test",

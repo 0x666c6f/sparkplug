@@ -41,7 +41,7 @@ from it.
 | Kernel | Work | How |
 |---|---|---|
 | `k_vis_linear` | every product with a weight, with what follows it: the residual add, RoPE, the gate `silu(h·w1ᵀ) · (h·w3ᵀ)`, GELU | 128 rows by 128 weight rows a block, 8 by 8 to a thread; sums stay in registers over the whole width; two shared buffers of 32 inputs take turns |
-| `k_vis_attend` | attention of every patch over every patch, one head a block | 128 queries, 64 keys at a time; the softmax runs with the largest score so far, so no score outlives its tile |
+| `k_vis_attend` | attention of every patch over every patch, one head a block | 128 queries stay in shared memory as the block visits 64 keys at a time. Groups of eight lanes track the running softmax in registers and share weights by warp shuffle |
 | `k_vis_norm` | RMSNorm | a block a row |
 | `k_vis_unfold` | the gathers before the convolution and the merger | |
 

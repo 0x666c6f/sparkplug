@@ -173,29 +173,23 @@ __global__ void __launch_bounds__(kNormThreads) k_vis_norm(SpkVisNormArgs a) {
 
 /* ---- attention ------------------------------------------------------------------------------ */
 
-/* A block is kQ queries of one head over all keys, kC keys at a time, 256 threads. A tile of the scores takes the
- * dimensions kD at a time, 8 queries by 8 keys to a thread of the first four warps, one for each quarter of the SM; the
- * sums take the values of kR keys at a time, 8 queries by 8 dimensions to every thread, and stay in registers from the
- * first key to the last. The six steps of a tile go through two buffers in turn: one arrives while the other is used.
- *
- * The softmax runs with the largest score so far: where a tile has a larger one, the sums made before are scaled down to
- * it. The total of a tile's exponentials is made in pairs, then added to the total so far.
- *
- * As in the products, what a warp reads with one instruction lies side by side. */
-constexpr uint32_t kQ = 128, kC = 64, kH = 128, kD = 32, kR = 32, kAttendThreads = 256;
-constexpr uint32_t kScoreSteps = kH / kD, kSteps = kScoreSteps + kC / kR;
-constexpr uint32_t kQTiles = kQ / 8u, kCTiles = kC / 8u, kHTiles = kH / 8u;
+/* A block is kQ queries of one head over all keys, kC keys at a time, 256 threads (32 query groups of 4 queries by 8
+ * lanes). The block's queries stay resident in shared memory from the first key tile to the last so Q is read once
+ * instead of once per key tile. Every thread scores 4 queries by 8 keys across kD dimensions at a time, runs the online
+ * softmax in registers across its 8-lane warp group, broadcasts the tile's exponentials with warp shuffles (no P buffer
+ * in shared memory), and accumulates 4 queries by 16 value dimensions over kR keys at a time in the exact baseline
+ * reduction order. */
+constexpr uint32_t kQ = 128, kC = 64, kH = 128, kD = 32, kR = 16, kAttendThreads = 256;
+constexpr uint32_t kScoreSteps = kH / kD, kVSteps = kC / kR;
+constexpr uint32_t kCTiles = kC / 8u, kQGroups = kAttendThreads / kCTiles, kThreadQ = kQ / kQGroups;
 struct AttendStage {
+  float q[kH / 4u][kThreadQ][kQGroups][4];
   union Buffer {
-    struct {
-      float q[kD / 4u][8][kQTiles][4], k[kD / 4u][8][kCTiles][4];
-    } score;
-    float v[kR][2][kHTiles][4];
+    float k[kD / 4u][8][kCTiles][4];
+    float v[kR][4][8][4];
   } buffer[2];
-  float p[kC][kQ];              /* exp(score - top) */
-  float top[kQ], total[kQ], fade[kQ];
 };
-static_assert(sizeof(AttendStage) == 83456, "the shared memory of an attention block");
+static_assert(sizeof(AttendStage) == 81920, "the shared memory of an attention block");
 
 __global__ void __launch_bounds__(kAttendThreads, 1) k_vis_attend(SpkVisAttendArgs a) {
   spk_pdl_entry();
@@ -208,159 +202,188 @@ __global__ void __launch_bounds__(kAttendThreads, 1) k_vis_attend(SpkVisAttendAr
     const bool in = r < a.rows && c < a.head_dim;
     cp_async16z(to, in ? from + (uint64_t)r * d + h0 + c : from, in ? 16u : 0u);
   };
-  auto load = [&](uint32_t step, uint32_t k0) {
+  auto load_q = [&]() {
+    for (uint32_t i = tid; i < kQ * (kH / 4u); i += kAttendThreads) {
+      const uint32_t r = i / (kH / 4u), c = i % (kH / 4u);
+      copy(s.q[c][r % kThreadQ][r / kThreadQ], a.q, q0 + r, c * 4u);
+    }
+    cp_commit();
+  };
+  auto load_k = [&](uint32_t step, uint32_t k0) {
     AttendStage::Buffer& b = s.buffer[step & 1u];
-    if (step < kScoreSteps) {
-      for (uint32_t i = tid; i < (kQ + kC) * (kD / 4u); i += kAttendThreads) {
-        const uint32_t r = i / (kD / 4u), c = i % (kD / 4u), k = r - kQ;
-        if (r < kQ) {
-          copy(b.score.q[c][r % 8u][r / 8u], a.q, q0 + r, step * kD + c * 4u);
-        } else {
-          copy(b.score.k[c][k % 8u][k / 8u], a.k, k0 + k, step * kD + c * 4u);
-        }
-      }
-    } else {
-      for (uint32_t i = tid; i < kR * (kH / 4u); i += kAttendThreads) {
-        const uint32_t r = i / (kH / 4u), c = i % (kH / 4u);
-        copy(b.v[r][c % 2u][c / 2u], a.v, k0 + (step - kScoreSteps) * kR + r, c * 4u);
-      }
+    for (uint32_t i = tid; i < kC * (kD / 4u); i += kAttendThreads) {
+      const uint32_t r = i / (kD / 4u), c = i % (kD / 4u);
+      copy(b.k[c][r % 8u][r / 8u], a.k, k0 + r, step * kD + c * 4u);
+    }
+    cp_commit();
+  };
+  auto load_v = [&](uint32_t vstep, uint32_t k0) {
+    AttendStage::Buffer& b = s.buffer[vstep & 1u];
+    for (uint32_t i = tid; i < kR * (kH / 4u); i += kAttendThreads) {
+      const uint32_t r = i / (kH / 4u), c = i % (kH / 4u);
+      copy(b.v[r][c % 4u][c / 4u], a.v, k0 + vstep * kR + r, c * 4u);
     }
     cp_commit();
   };
 
-  const uint32_t score_q = tid / kCTiles, score_k = tid % kCTiles; /* threads below kQTiles · kCTiles */
-  const uint32_t out_q = tid / kHTiles, out_h = tid % kHTiles;
-  float out[8][8];
+  const uint32_t score_q = tid / kCTiles, score_k = tid % kCTiles;
+  const uint32_t lane_base = (tid & 31u) & ~7u;
+  float out[kThreadQ][16];
+  float top_reg[kThreadQ];
+  float total_reg[kThreadQ];
 #pragma unroll
-  for (uint32_t i = 0; i < 8u; i++)
+  for (uint32_t i = 0; i < kThreadQ; i++) {
+    top_reg[i] = -INFINITY;
+    total_reg[i] = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0; j < 8u; j++) out[i][j] = 0.0f;
-  if (tid < kQ) {
-    s.top[tid] = -INFINITY;
-    s.total[tid] = 0.0f;
+    for (uint32_t j = 0; j < 16u; j++) out[i][j] = 0.0f;
   }
 
-  load(0, 0);
+  load_q();
+  load_k(0, 0);
+  cp_wait<1>();
+  __syncthreads();
+
   for (uint32_t k0 = 0; k0 < a.rows; k0 += kC) {
-    float dot[8][8];
+    float dot[kThreadQ][8];
 #pragma unroll
-    for (uint32_t i = 0; i < 8u; i++)
+    for (uint32_t i = 0; i < kThreadQ; i++)
 #pragma unroll
       for (uint32_t j = 0; j < 8u; j++) dot[i][j] = 0.0f;
+
 #pragma unroll 1
     for (uint32_t step = 0; step < kScoreSteps; step++) {
-      load(step + 1u, k0);
+      if (step + 1u < kScoreSteps) {
+        load_k(step + 1u, k0);
+      } else {
+        load_v(0, k0);
+      }
       cp_wait<1>();
       __syncthreads();
-      if (tid < kQTiles * kCTiles) {
-        const AttendStage::Buffer& b = s.buffer[step & 1u];
+      const AttendStage::Buffer& b = s.buffer[step & 1u];
+      const uint32_t c_base = step * (kD / 4u);
 #pragma unroll 1
-        for (uint32_t c = 0; c < kD / 4u; c++) {
-          float4 q[8], k[8];
+      for (uint32_t c = 0; c < kD / 4u; c++) {
+        float4 q[kThreadQ];
 #pragma unroll
-          for (uint32_t i = 0; i < 8u; i++) {
-            q[i] = *(const float4*)b.score.q[c][i][score_q];
-            k[i] = *(const float4*)b.score.k[c][i][score_k];
-          }
+        for (uint32_t i = 0; i < kThreadQ; i++) q[i] = *(const float4*)s.q[c_base + c][i][score_q];
 #pragma unroll
-          for (uint32_t i = 0; i < 8u; i++)
+        for (uint32_t kh = 0; kh < 2u; kh++) {
+          float4 k[4];
 #pragma unroll
-            for (uint32_t j = 0; j < 8u; j++) {
-              float t = dot[i][j];
+          for (uint32_t j = 0; j < 4u; j++) k[j] = *(const float4*)b.k[c][kh * 4u + j][score_k];
+#pragma unroll
+          for (uint32_t i = 0; i < kThreadQ; i++)
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; j++) {
+              float t = dot[i][kh * 4u + j];
               t = __fmaf_rn(q[i].x, k[j].x, t);
               t = __fmaf_rn(q[i].y, k[j].y, t);
               t = __fmaf_rn(q[i].z, k[j].z, t);
-              dot[i][j] = __fmaf_rn(q[i].w, k[j].w, t);
+              dot[i][kh * 4u + j] = __fmaf_rn(q[i].w, k[j].w, t);
             }
         }
       }
       __syncthreads();
     }
 
-    /* The eight threads that share eight queries are neighbours in a warp. */
-    if (tid < kQTiles * kCTiles) {
+    /* The eight threads that share four queries are neighbours in a warp. */
 #pragma unroll
-      for (uint32_t i = 0; i < 8u; i++) {
-        const uint32_t row = score_q * 8u + i;
-        float top = -INFINITY;
+    for (uint32_t i = 0; i < kThreadQ; i++) {
+      float top = -INFINITY;
 #pragma unroll
-        for (uint32_t j = 0; j < 8u; j++) {
-          dot[i][j] = k0 + score_k * 8u + j < a.rows ? dot[i][j] * a.scale : -INFINITY;
-          top = fmaxf(top, dot[i][j]);
-        }
-#pragma unroll
-        for (uint32_t x = 1; x < kCTiles; x *= 2u) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFu, top, x));
-        const float before = s.top[row];
-        top = fmaxf(top, before);
-        float sum = 0.0f;
-#pragma unroll
-        for (uint32_t j = 0; j < 8u; j++) {
-          dot[i][j] = expf(dot[i][j] - top);
-          sum += dot[i][j];
-        }
-#pragma unroll
-        for (uint32_t x = 1; x < kCTiles; x *= 2u) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, x);
-        if (score_k == 0u) {
-          const float fade = expf(before - top);
-          s.fade[row] = fade;
-          s.total[row] = s.total[row] * fade + sum;
-        } else if (score_k == 1u) {
-          s.top[row] = top;
-        }
+      for (uint32_t j = 0; j < 8u; j++) {
+        dot[i][j] = k0 + score_k * 8u + j < a.rows ? dot[i][j] * a.scale : -INFINITY;
+        top = fmaxf(top, dot[i][j]);
       }
 #pragma unroll
-      for (uint32_t j = 0; j < 8u; j++)
+      for (uint32_t x = 1; x < kCTiles; x *= 2u) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFu, top, x));
+      const float before = top_reg[i];
+      top = fmaxf(top, before);
+      float sum = 0.0f;
 #pragma unroll
-        for (uint32_t i = 0; i < 8u; i += 4u)
-          *(float4*)&s.p[score_k * 8u + j][score_q * 8u + i] = make_float4(dot[i][j], dot[i + 1u][j], dot[i + 2u][j], dot[i + 3u][j]);
+      for (uint32_t j = 0; j < 8u; j++) {
+        dot[i][j] = expf(dot[i][j] - top);
+        sum += dot[i][j];
+      }
+#pragma unroll
+      for (uint32_t x = 1; x < kCTiles; x *= 2u) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, x);
+      const float fade = expf(before - top);
+      total_reg[i] = total_reg[i] * fade + sum;
+      top_reg[i] = top;
+#pragma unroll
+      for (uint32_t j = 0; j < 16u; j++) out[i][j] *= fade;
     }
 
 #pragma unroll 1
-    for (uint32_t step = kScoreSteps; step < kSteps; step++) {
-      if (step + 1u < kSteps) {
-        load(step + 1u, k0);
+    for (uint32_t vstep = 0; vstep < kVSteps; vstep++) {
+      if (vstep + 1u < kVSteps) {
+        load_v(vstep + 1u, k0);
         cp_wait<1>();
       } else if (k0 + kC < a.rows) {
-        load(0, k0 + kC);
+        load_k(0, k0 + kC);
         cp_wait<1>();
       } else {
         cp_wait<0>();
       }
       __syncthreads();
-      if (step == kScoreSteps) {
-#pragma unroll
-        for (uint32_t i = 0; i < 8u; i++) {
-          const float fade = s.fade[out_q * 8u + i];
-#pragma unroll
-          for (uint32_t j = 0; j < 8u; j++) out[i][j] *= fade;
-        }
-      }
-      const AttendStage::Buffer& b = s.buffer[step & 1u];
-      const uint32_t first = (step - kScoreSteps) * kR;
+      const AttendStage::Buffer& b = s.buffer[vstep & 1u];
+      constexpr uint32_t kLanesPerV = kR / 8u;
+      const uint32_t base_lane = vstep * kLanesPerV;
 #pragma unroll 1
-      for (uint32_t r = 0; r < kR; r++) {
-        const float4 pa = *(const float4*)&s.p[first + r][out_q * 8u], pb = *(const float4*)&s.p[first + r][out_q * 8u + 4u];
-        const float4 va = *(const float4*)b.v[r][0][out_h], vb = *(const float4*)b.v[r][1][out_h];
-        const float pr[8] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w};
-        const float vr[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
+      for (uint32_t dl = 0; dl < kLanesPerV; dl++) {
+        const uint32_t src_lane = lane_base + base_lane + dl;
 #pragma unroll
-        for (uint32_t i = 0; i < 8u; i++)
+        for (uint32_t j = 0; j < 8u; j++) {
+          const uint32_t r = dl * 8u + j;
+          float pr[kThreadQ];
 #pragma unroll
-          for (uint32_t j = 0; j < 8u; j++) out[i][j] = __fmaf_rn(pr[i], vr[j], out[i][j]);
+          for (uint32_t i = 0; i < kThreadQ; i++) pr[i] = __shfl_sync(0xFFFFFFFFu, dot[i][j], src_lane);
+          const float4 v0 = *(const float4*)b.v[r][0][score_k];
+          const float4 v1 = *(const float4*)b.v[r][1][score_k];
+          const float4 v2 = *(const float4*)b.v[r][2][score_k];
+          const float4 v3 = *(const float4*)b.v[r][3][score_k];
+#pragma unroll
+          for (uint32_t i = 0; i < kThreadQ; i++) {
+            out[i][0] = __fmaf_rn(pr[i], v0.x, out[i][0]);
+            out[i][1] = __fmaf_rn(pr[i], v0.y, out[i][1]);
+            out[i][2] = __fmaf_rn(pr[i], v0.z, out[i][2]);
+            out[i][3] = __fmaf_rn(pr[i], v0.w, out[i][3]);
+            out[i][4] = __fmaf_rn(pr[i], v1.x, out[i][4]);
+            out[i][5] = __fmaf_rn(pr[i], v1.y, out[i][5]);
+            out[i][6] = __fmaf_rn(pr[i], v1.z, out[i][6]);
+            out[i][7] = __fmaf_rn(pr[i], v1.w, out[i][7]);
+            out[i][8] = __fmaf_rn(pr[i], v2.x, out[i][8]);
+            out[i][9] = __fmaf_rn(pr[i], v2.y, out[i][9]);
+            out[i][10] = __fmaf_rn(pr[i], v2.z, out[i][10]);
+            out[i][11] = __fmaf_rn(pr[i], v2.w, out[i][11]);
+            out[i][12] = __fmaf_rn(pr[i], v3.x, out[i][12]);
+            out[i][13] = __fmaf_rn(pr[i], v3.y, out[i][13]);
+            out[i][14] = __fmaf_rn(pr[i], v3.z, out[i][14]);
+            out[i][15] = __fmaf_rn(pr[i], v3.w, out[i][15]);
+          }
+        }
       }
       __syncthreads();
     }
   }
 
-  if (out_h * 8u >= a.head_dim) return;
+  const uint32_t h_base = score_k * 16u;
+  if (h_base >= a.head_dim) return;
+  const bool full16 = (a.head_dim - h_base) >= 16u;
 #pragma unroll
-  for (uint32_t i = 0; i < 8u; i++) {
-    const uint32_t row = q0 + out_q * 8u + i;
+  for (uint32_t i = 0; i < kThreadQ; i++) {
+    const uint32_t row = q0 + score_q * kThreadQ + i;
     if (row >= a.rows) break;
-    const float total = s.total[out_q * 8u + i];
-    float* const y = a.out + (uint64_t)row * d + h0 + out_h * 8u;
+    const float total = total_reg[i];
+    float* const y = a.out + (uint64_t)row * d + h0 + h_base;
+    if (full16) {
 #pragma unroll
-    for (uint32_t j = 0; j < 8u; j++) y[j] = out[i][j] / total;
+      for (uint32_t j = 0; j < 16u; j++) y[j] = out[i][j] / total;
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) y[j] = out[i][j] / total;
+    }
   }
 }
 

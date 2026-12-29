@@ -480,6 +480,8 @@ All notable changes to this project are documented in this file. The format is b
   unchanged. Kernel Lab now accounts for the draft gate and the single-row gate separately from the trunk decode gate.
 - `--layered-prefill-rows` also cuts passes over text with `--vision`, as long as no picture is encoded or waited for. A
   picture that arrives during such a pass waits for its last part.
+- The CUDA image encoder loads each block of queries once and shares attention weights across lanes. This speeds up
+  large images while keeping the same order of FP32 operations.
 
 ### Fixed
 

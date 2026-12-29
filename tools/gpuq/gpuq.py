@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Single-host GPU queue. Only the dispatcher starts processes."""
 import argparse
+import ctypes
 import fcntl
 import json
 import os
@@ -18,6 +19,7 @@ CLASSES = ("gate", "bench", "frontier", "dev")
 LOCK = Path("/tmp/sp-gpu.lock")
 POLL = 0.1
 GRACE = 5
+PR_SET_CHILD_SUBREAPER = 36  # linux/prctl.h
 
 
 def choose(pending, active, limit, aging, now):
@@ -156,6 +158,15 @@ class Child:
     def poll(self, stop):
         # Wait for the process group too. A shell can exit before its workers.
         code = self.process.poll()
+        if code is not None:
+            # Only after Popen has collected the leader's status. A zombie
+            # still answers killpg(0), so collect adopted workers in this
+            # group without taking another job's exit status.
+            try:
+                while os.waitpid(-self.process.pid, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
         sig = 0
         if stop:
             if self.deadline is None:
@@ -173,6 +184,11 @@ class Child:
 
 class Dispatcher:
     def __init__(self, queue, lock=LOCK, limit=2, aging=300):
+        # Adopt orphaned workers instead of relying on PID 1 to reap them.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
         self.queue = queue
         self.path = lock
         self.limit = limit
