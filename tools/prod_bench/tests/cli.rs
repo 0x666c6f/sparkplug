@@ -1141,6 +1141,16 @@ fn needle_passes_on_the_bare_identifier_only() {
     for b in m.bodies() {
         assert_eq!((b["temperature"].as_f64(), b["seed"].as_u64(), b["max_tokens"].as_u64()), (Some(0.0), Some(42), Some(256)));
     }
+    // The mock's answer has four words. With room for just these, nobody knows whether it was complete.
+    for (room, passed) in [("5", true), ("4", false)] {
+        let o = run(&["needle", "--url", &m.url(), "--out", path(&out), "--max-tokens", room]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        for (c, code) in read_json(&out)["results"]["cases"].as_array().unwrap().iter().zip(prompts::NEEDLE_CODES) {
+            let finish = if passed { "stop" } else { "length" };
+            assert_eq!((c["answer"].as_str().map(str::trim), c["finish_reason"].as_str()), (Some(code), Some(finish)), "{c}");
+            assert_eq!(c["passed"], passed, "{c}");
+        }
+    }
     let chatty = MockServer::start(MockConfig { chatty_needle: true, ..quick() }, 0).unwrap();
     let o = run(&["needle", "--url", &chatty.url(), "--gate"]);
     assert_eq!(code(&o), 8, "{}", stderr(&o));

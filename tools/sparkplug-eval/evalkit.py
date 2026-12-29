@@ -49,6 +49,7 @@ MAX_REFUSALS = 120
 """How often one request is sent again after a 429 before it counts as failed."""
 GAVE_UP = ("abort", "error")
 """A ``finish_reason`` that is the server's doing, and not that of the model or of its budget."""
+BUDGET_ENDED = "max_tokens ended the reply"
 DEEPEST = 256
 """How many levels JSON may have, as sparkplug has it (docs/API_AND_CLI.md §6.4). A model that repeats a bracket writes
 more, and Python runs out of stack where it reads that or walks through it."""
@@ -209,6 +210,16 @@ def failure(answer, what: str = "the reply") -> str | None:
     ends = [one.get("finish_reason") for one in choices if isinstance(one, dict)] if isinstance(choices, list) else []
     given_up = next((end for end in ends if end in GAVE_UP), None)
     return given_up and f"the server gave the request up (finish_reason `{given_up}`)"
+
+
+def cut_off(finish_reason: str | None, tokens: int | None, max_tokens: int | None) -> str | None:
+    """What a server that says ``length`` tells of the end of a reply; ``None`` if it does not. After fewer tokens than
+    were asked for it was not ``max_tokens``. It may have been the context or what else the server has too little of."""
+    if finish_reason != "length":
+        return None
+    if tokens is not None and max_tokens is not None and tokens < max_tokens:
+        return f"the server ended the reply after {tokens:,} of {max_tokens:,} tokens"
+    return BUDGET_ENDED
 
 
 class TidyResponse(HTTPResponse):

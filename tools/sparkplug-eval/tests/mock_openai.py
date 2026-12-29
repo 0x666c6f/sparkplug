@@ -430,7 +430,8 @@ class MockServer(ThreadingHTTPServer):
             tokens += [("call", number, name), *(("arguments", number, piece) for piece in pieces(arguments))]
         if len(tokens) >= request.budget and "ignores_budget" not in self.faults:
             tokens = tokens[:request.budget]
-            if not any(kind == "call" for kind, _, _ in tokens):
+            # Of a reply that is held to its tools, `tool_calls` says that every call is there.
+            if request.strict or not any(kind == "call" for kind, _, _ in tokens):
                 finish = "stop" if "budget_says_stop" in self.faults else "length"
         return Choice(tokens, [name for name, _ in calls], finish)
 
@@ -668,7 +669,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def fit(self, count: int, param: str) -> None:
         limit = self.server.max_model_len
-        if count > limit and not self.bad("context_unchecked"):
+        if count >= limit and not self.bad("context_unchecked"):  # One token of an answer has to fit too.
             message = f"prompt is {count} tokens; the context limit is {limit}"
             raise ApiError(400, "context_length_exceeded", message, param)
 
@@ -708,6 +709,8 @@ class Handler(BaseHTTPRequestHandler):
         prompt = self.render(messages, tools)
         prompt_ids = self.server.tokenize(prompt)
         self.fit(len(prompt_ids), param)
+        # As sparkplug does: an answer gets what the context has left, and nobody is told that it is less.
+        budget = min(budget, max(1, self.server.max_model_len - len(prompt_ids)))
         temperature = self.number(body, "temperature", 0, 2, 0.0, whole=False)
         return Request(
             messages=messages,

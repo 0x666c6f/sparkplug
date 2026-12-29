@@ -27,9 +27,10 @@ impl NeedleConfig {
     }
 }
 
-/// Whether a reply's content is the code, as the study judged it (`answer.strip() == code`).
-pub fn passes(content: &str, code: &str) -> bool {
-    content.trim() == code
+/// Whether a reply is the code and nothing else, as the study judged it (`answer.strip() == code`), and the model ended
+/// it. What `max_tokens` or the context cut off right after the code may have been the beginning of another answer.
+pub fn passes(content: &str, code: &str, finish_reason: Option<&str>) -> bool {
+    finish_reason == Some("stop") && content.trim() == code
 }
 
 /// The three cases, in order of depth; a failed request is a failed case.
@@ -46,7 +47,7 @@ pub fn run(t: &Target, cfg: &NeedleConfig, log: &mut dyn FnMut(String)) -> Vec<V
                     "depth": case.depth, "code": case.code, "position": case.position, "prompt_blake3_16": prompts::fingerprint(&case.text),
                     "prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens, "finish_reason": reply.finish_reason,
                     "answer": reply.content, "reasoning_len": reply.reasoning.chars().count(), "latency_s": reply.latency_s,
-                    "passed": passes(&reply.content, case.code), "error": null,
+                    "passed": passes(&reply.content, case.code, reply.finish_reason.as_deref()), "error": null,
                 }),
                 Err(e) => json!({
                     "depth": case.depth, "code": case.code, "position": case.position, "prompt_blake3_16": prompts::fingerprint(&case.text),
@@ -71,10 +72,18 @@ mod tests {
 
     #[test]
     fn a_case_passes_on_the_bare_code_only() {
-        assert!(passes("b124f029ac77", "b124f029ac77"));
-        assert!(passes("  b124f029ac77\n", "b124f029ac77"), "the study stripped the answer");
-        assert!(!passes("The identifier is b124f029ac77.", "b124f029ac77"));
-        assert!(!passes("`b124f029ac77`", "b124f029ac77"));
-        assert!(!passes("", "b124f029ac77"));
+        let passes = |content| passes(content, "b124f029ac77", Some("stop"));
+        assert!(passes("b124f029ac77"));
+        assert!(passes("  b124f029ac77\n"), "the study stripped the answer");
+        assert!(!passes("The identifier is b124f029ac77."));
+        assert!(!passes("`b124f029ac77`"));
+        assert!(!passes(""));
+    }
+
+    #[test]
+    fn a_code_that_a_cut_follows_passes_nothing() {
+        for finish in [Some("length"), Some("abort"), None] {
+            assert!(!passes("b124f029ac77", "b124f029ac77", finish), "{finish:?}");
+        }
     }
 }
