@@ -241,6 +241,8 @@ those has none of them.
   tests. `features` repeats each opt-in crate on its own. The rest split the integration tests by target
   name from `cargo metadata`. Each uses `--workspace` so dependency features stay the same. A name shared
   by several crates runs in all of them on the same runner. The group names describe the main work in each.
+- Shards default to `CARGO_PROFILE_TEST_DEBUG=line-tables-only` for faster builds with source locations
+  in backtraces. Set it to `full` for variable and type information. The unsharded suite keeps Cargo’s defaults.
 - To repeat one job, run e.g. `tools/ci/ci.sh --no-model-files test --shard=server`. Without `--shard`,
   `test` still runs the whole workspace together and then the opt-in crates.
 - On a Spark, where the model's files are, set the three variables above and run it without that option.
