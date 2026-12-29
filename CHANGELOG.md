@@ -879,6 +879,8 @@ All notable changes to this project are documented in this file. The format is b
   A clock sampler that outlives a killed run no longer keeps the lock.
 - At extremely low positive temperatures, CPU residual sampling now chooses the best token when scaling the top logit overflows.
   This matches the GPU and prevents an incorrect token 0 after a sampled draft.
+- With `--on-demand-kv`, a slot that found no memory for all its layers kept up to 2 MiB in each buffer that had already
+  grown. No other conversation could use that memory, so a request that fitted could be refused. All of it now goes back.
 - `paired_eval.py`, `needle_suite.py`, `prod-bench needle` and `prod-bench long` no longer count a reply as right that
   `max_tokens` or the context cut off, though what there is of it would be. `needle_suite.py` does not judge an answer
   that the server ended before `max_tokens`. A reply that ends by itself is whole, also with less room than was asked for.
