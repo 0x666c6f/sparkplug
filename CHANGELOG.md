@@ -310,6 +310,7 @@ All notable changes to this project are documented in this file. The format is b
   records to check token parity and match memory samples to warm passes against a frozen baseline.
 - [DSA verification](tools/ci/README.md#selecting-a-backend-for-dsa-verification) reports tests that still need
   a GPU when the device is busy. The K11 scan test now also runs on the CPU in the kernel checks.
+- [gpuq](tools/gpuq/README.md) queues local GPU commands by priority and runs benchmarks alone under the shared GPU lock.
 - Python clients can opt into `require_complete_batch=True` to prevent `run_tools` and `arun_tools` from
   running the first tool of an unfinished Chat choice, Response or completion read with `prompt.read`.
 
@@ -883,6 +884,8 @@ All notable changes to this project are documented in this file. The format is b
   This matches the GPU and prevents an incorrect token 0 after a sampled draft.
 - With `--on-demand-kv`, a slot that found no memory for all its layers kept up to 2 MiB in each buffer that had already
   grown. No other conversation could use that memory, so a request that fitted could be refused. All of it now goes back.
+- With `--on-demand-kv`, a device that does not take memory back after a slot failed to grow is now reported as a device
+  fault, which stops the engine. The request heard "retry later", and idle conversations could lose their cached text.
 
 ## [0.1.0] - 2026-12-22
 
