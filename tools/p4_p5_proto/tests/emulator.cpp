@@ -30,6 +30,32 @@ static void who_is_who() {
   ok("the %u threads of a grid of 3 × 4 × 2 blocks run once each, as threads of blocks of one dimension", blocks * threads);
 }
 
+static void prefill_instructions() {
+  const float mag[] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+  auto value = [&](uint32_t x) { return x & 8 ? -mag[x & 7] : mag[x & 7]; };
+  for (uint32_t b = 0; b < 256; b++)
+    CHECK(emu::e2m1x2(0x123400u | b) == emu::f16x2(value(b >> 4), value(b)), "E2M1 pair %u", b);
+
+  emu::launch(dim3(1), dim3(32), 256, [] {
+    const uint32_t l = threadIdx.x;
+    uint32_t* s = (uint32_t*)emu::smem();
+    s[l] = l;
+    s[l + 32] = l + 32;
+    __syncthreads();
+    uint32_t a, b;
+    emu::ldmatrix_x2(a, b, l < 16 ? (l ^ 5u) * 16 : ~0u);
+    CHECK(a == (l ^ 20u) && b == (l ^ 20u) + 32, "ldmatrix lane %u: %u, %u", l, a, b);
+  });
+  for (uint32_t offset : {4u, 256u})
+    stops(70, "invalid row", "ldmatrix row", [=] {
+      emu::launch(dim3(1), dim3(32), 256, [=] {
+        uint32_t a, b;
+        emu::ldmatrix_x2(a, b, threadIdx.x == 15 ? offset : 0);
+      });
+    });
+  ok("all E2M1 pairs and both matrices of ldmatrix.x2, including rejected row addresses");
+}
+
 /* A block of 256 threads that reads what its neighbours wrote. */
 static uint32_t neighbours(uint32_t seed, bool with_barrier) {
   emu::cfg.seed = seed;
@@ -292,6 +318,7 @@ static void alone_and_in_a_batch(uint32_t rows, int rounding) {
 int main(int argc, char** argv) {
   options(argc, argv, {"--quick"}); /* it is quick as it is */
   who_is_who();
+  prefill_instructions();
   broken_kernels();
   broken_accesses();
   broken_launches();
