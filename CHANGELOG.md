@@ -888,6 +888,9 @@ All notable changes to this project are documented in this file. The format is b
   answer spends its token budget. This applies to both the complete response and the final `message_delta`.
 - Chat with `x-sparkplug-require-complete-batch: true` now reports `length` if a limit cuts a second automatic
   call before its arguments begin in Mistral, Qwen4 or Muse-Glimmer. The incomplete name stays out of the reply.
+- In the Python SDK, `prompt.read` no longer returns an echoed question or tool definition as assistant text.
+  It also keeps text hidden by a stop string out of the answer and refuses tool calls cut this way.
+  The original completion and its scores stay intact.
 
 ## [0.1.0] - 2026-12-22
 
