@@ -216,6 +216,7 @@ class _Settings:
                      request then has a connection of its own. A request that finds a kept one closed by the
                      server goes over a new one; one that generates is never sent a second time once the
                      server may have it
+    batch_prompt_parts  tokenize the separate texts of a rendered prompt together. Off by default.
     deadline         seconds that a whole request may take: connecting, every time it is sent again and the
                      waiting in between, and reading the answer, of a stream up to its last piece. Then it ends
                      with a `DeadlineExceeded`. None, the default, sets no limit
@@ -238,10 +239,13 @@ class _Settings:
         ssl_context: Optional[ssl.SSLContext] = None,
         keep_alive: int = 0,
         deadline: Optional[float] = None,
+        batch_prompt_parts: bool = False,
     ) -> None:
         base_url = base_url or os.environ.get("SPARKPLUG_BASE_URL") or "http://127.0.0.1:8000"
         api_key = api_key or os.environ.get("SPARKPLUG_API_KEY") or None
-        self._core = Core(self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context, keep_alive, deadline)
+        self._core = Core(
+            self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context, keep_alive, deadline, batch_prompt_parts
+        )
 
     def close(self) -> None:
         """Closes the connections that are kept, and keeps none from now on: what is asked afterwards is answered over

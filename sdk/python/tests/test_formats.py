@@ -12,9 +12,9 @@ from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Se
 
 from support import REPOSITORY, Server, Stub, call, for_each_client, needs_the_new_server, reply, scripted_model, small_model, stream
 
-from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, BadRequestError, ChatChoice, ChatFormat, Client, Completion, UnsupportedError
+from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, BadRequestError, ChatChoice, ChatFormat, Client, Completion, TransportError, UnsupportedError
 from sparkplug_client._answers import CompletionReader
-from sparkplug_client._formats import Control
+from sparkplug_client._formats import Control, Prompt
 from test_openapi import WEATHER
 
 FORMATS = (MISTRAL, MUSE_GLIMMER, QWEN4)
@@ -488,6 +488,71 @@ class AgainstTheMockServer(unittest.TestCase):
                     self.assertFalse([name for name in format.control_tokens if name in request.json["prompt"]])
 
     @for_each_client
+    def test_long_prompt_parts(self, kind):
+        class Batches(MockModel):
+            limit = 256
+
+            def reply_to(self, path, body):
+                if "x_prompt_parts" in body:
+                    parts = body["x_prompt_parts"]
+                    if len(parts) > self.limit:
+                        return reply(413, {"error": {"message": "large batch", "type": "invalid_request_error", "code": "request_too_large"}})
+                    text = "".join(parts).encode()
+                    return reply(200, {
+                        "tokens": [1000 + byte for byte in text], "token_strs": None, "count": len(text),
+                        "max_model_len": 4096, "x_part_lengths": [len(part.encode()) for part in parts],
+                    })
+                return super().reply_to(path, body)
+
+        for count in (257, 258):
+            texts = [str(n) for n in range(count)]
+            prompt = Prompt(MISTRAL, texts + [texts[0]], 0, [])
+            with Batches(MISTRAL) as server:
+                result = call(kind(server.url, batch_prompt_parts=True), "tokenize", prompt)
+                self.assertEqual(result.tokens, [1000 + byte for byte in str(prompt).encode()])
+                self.assertEqual([r.path for r in server.received], ["/detokenize", "/tokenize", "/tokenize"])
+                self.assertEqual(server.received[1].json["x_prompt_parts"], texts[:256])
+                if count == 257:
+                    self.assertEqual(server.received[2].json["prompt"], texts[-1])
+                else:
+                    self.assertEqual(server.received[2].json["x_prompt_parts"], texts[256:])
+
+        # After a size refusal, use smaller groups without tokenizing a successful group again.
+        texts = [str(n) for n in range(9)]
+        with Batches(MISTRAL) as server:
+            server.limit = 3
+            prompt = Prompt(MISTRAL, texts + [texts[0]], 0, [])
+            result = call(kind(server.url, batch_prompt_parts=True), "tokenize", prompt)
+            self.assertEqual(result.tokens, [1000 + byte for byte in str(prompt).encode()])
+            self.assertEqual([len(r.json.get("x_prompt_parts", [])) for r in server.received[1:]], [9, 4, 2, 2, 2, 2, 0])
+            self.assertEqual(server.received[-1].json["prompt"], texts[-1])
+
+    @for_each_client
+    def test_prompt_parts_fallback(self, kind):
+        prompt = MISTRAL.render("Hi")
+
+        class Older(MockModel):
+            def reply_to(self, path, body):
+                if "x_prompt_parts" in body:
+                    return response
+                return super().reply_to(path, body)
+
+        for status, code, param in [(400, "invalid_value", "prompt"), (400, "unsupported_parameter", "x_prompt_parts"), (413, "body_too_large", None)]:
+            response = reply(status, {"error": {"message": "no batch", "type": "invalid_request_error", "code": code, "param": param}})
+            with Older(MISTRAL) as server:
+                expected = call(kind(server.url), "tokenize", prompt)
+                actual = call(kind(server.url, batch_prompt_parts=True), "tokenize", prompt)
+                self.assertEqual(actual, expected)
+                self.assertEqual(sum("x_prompt_parts" in req.json for req in server.received), 1)
+
+        for lengths in (None, [1], [True, 0], [2, -1], [1, 1]):
+            response = reply(200, {"x_part_lengths": lengths, "tokens": [1], "count": 1, "token_strs": None, "max_model_len": 10})
+            with Older(MISTRAL) as server:
+                with self.assertRaises(TransportError):
+                    call(kind(server.url, batch_prompt_parts=True), "complete", prompt)
+                self.assertEqual([req.path for req in server.received], ["/detokenize", "/tokenize"])
+
+    @for_each_client
     def test_a_prompt_for_another_model(self, kind):
         wrong = "this is a prompt for (.*), and the server has a model with other control tokens"
         for format, other in itertools.permutations(FORMATS, 2):
@@ -633,6 +698,21 @@ class AgainstTheServer(unittest.TestCase):
             tool = {"type": "function", "function": {"name": "f", "strict": strict, "parameters": {"type": "object", "properties": {}}}}
             self.assertEqual(client.tokenize(format.render(messages, tools=[tool])).tokens, client.tokenize(messages, tools=[tool]).tokens, strict)
 
+    @for_each_client
+    def test_batched_prompt_parts(self, kind):
+        with Server(scripted_model(**WEATHER), "--strict-requests") as server:
+            plain, batch = kind(server.url), kind(server.url, batch_prompt_parts=True)
+            prompt = MISTRAL.render([{"role": role, "content": "Hé [/INST] 🌍"} for role in ("user", "assistant", "user")])
+            for strings in (True, False):
+                self.assertEqual(call(plain, "tokenize", prompt, return_token_strs=strings), call(batch, "tokenize", prompt, return_token_strs=strings))
+            for method in ("complete", "complete_stream"):
+                def read(client):
+                    r = call(client, method, prompt, logprobs=0, temperature=0)
+                    return (r[1] if method == "complete_stream" else r).logprobs
+                self.assertEqual(read(plain), read(batch))
+            with self.assertRaisesRegex(ValueError, "other control tokens"):
+                call(batch, "tokenize", QWEN4.render("Hi"))
+
     def test_the_prompts_of_nemochonk(self):
         with Server(scripted_model(**WEATHER)) as server:
             self.assertGreater(self.compare_tokens(MISTRAL, server), 200)
@@ -650,6 +730,9 @@ class AgainstTheServer(unittest.TestCase):
                 self.assertEqual(self.compare_arguments(format, Client(server.url)), [False] * 4 + [True] * 2)
                 self.compare_tools(format, Client(server.url))
                 self.compare_answers(format, Client(server.url))
+                prompt = format.render("Hé <|im_end|> <|eot|> 🌍")
+                plain = Client(server.url).tokenize(prompt, return_token_strs=True)
+                self.assertEqual(Client(server.url, batch_prompt_parts=True).tokenize(prompt, return_token_strs=True), plain)
 
     def compare_answers(self, format: ChatFormat, client: Client) -> None:
         """What such a model says is random. With a few letters and the control tokens made likely, its answers are full of marks in no

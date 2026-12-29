@@ -16,7 +16,7 @@ use crate::template::pyjson::Value;
 use crate::AppState;
 
 /// What `/tokenize` has of its own. A chat request may bring all it has.
-const TOKENIZE_FIELDS: &[&str] = &["prompt", "add_special_tokens", "return_token_strs", "add_generation_prompt"];
+const TOKENIZE_FIELDS: &[&str] = &["prompt", "x_prompt_parts", "add_special_tokens", "return_token_strs", "add_generation_prompt"];
 
 async fn answer(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Json, ApiError>) -> Response {
     unless_left(conn.as_ref(), async { Ok(json_response(&read(&s, body, || Ok(()), ask).await?)) }).await
@@ -28,12 +28,38 @@ pub(crate) async fn tokenize(received: Received) -> Response {
         body.model(&s.limits())?;
         body.only(&s.limits(), &[TOKENIZE_FIELDS, COMMON_FIELDS, CHAT_FIELDS, NATIVE_FIELDS])?;
         let with_strings = body.boolean("return_token_strs")?.unwrap_or(false);
-        let ids = tokens(s, &mut body)?;
+        let mut lengths = Vec::new();
+        let ids = if let Some(parts) = body.get("x_prompt_parts") {
+            if body.get("prompt").is_some() || body.get("messages").is_some() || body.boolean("add_special_tokens")? == Some(true) {
+                return Err(ApiError::invalid_value("x_prompt_parts", "parts take no prompt, messages or added special tokens"));
+            }
+            let Some(parts) = parts.as_array().filter(|v| (1..=256).contains(&v.len())) else {
+                return Err(ApiError::invalid_value("x_prompt_parts", "expected 1 to 256 strings"));
+            };
+            // Each part has its own token boundaries, just as in separate text requests.
+            let mut ids = Vec::new();
+            for part in parts {
+                let Value::Str(text) = part else {
+                    return Err(ApiError::invalid_value("x_prompt_parts", "each part must be a string"));
+                };
+                let part = s.renderer().text(s.tokenizer().as_ref(), text, false, u32::MAX)?;
+                lengths.push(part.len());
+                ids.extend(part);
+            }
+            ids
+        } else {
+            tokens(s, &mut body)?
+        };
         let info = s.engine().info();
         let t = s.tokenizer().as_ref();
         let strings = with_strings.then(|| list(ids.iter().map(|&id| token_text(t, id))));
         let tokens = list(ids.iter().copied());
-        Ok(Json::object([("count", ids.len().into()), ("max_model_len", info.max_context.into()), ("tokens", tokens), ("token_strs", strings.into())]))
+        let mut reply =
+            Json::object([("count", ids.len().into()), ("max_model_len", info.max_context.into()), ("tokens", tokens), ("token_strs", strings.into())]);
+        if !lengths.is_empty() {
+            reply.insert("x_part_lengths", list(lengths.into_iter()));
+        }
+        Ok(reply)
     })
     .await
 }
