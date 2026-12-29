@@ -1477,6 +1477,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa(SmqaP p) {
       const float f = m0 == -INFINITY ? 0.0f : expf(__fsub_rn(m0, m1));
       for (uint32_t g = 0; g < ng; g++)
         wv[(g * kChunk + lane) * kSmqaHeads + hh] = e > 0.0f ? __fmul_rn(e, __uint_as_float(rowsm[lane * wpr + hd / 2u + ng + g])) : 0.0f;
+      __syncwarp();   /* every lane has read the head's old maximum */
       if (lane == 0) {
         run[hh] = m1;
         run[kSmqaHeads + hh] = __fmaf_rn(z0, f, z);
@@ -1810,6 +1811,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
           pa[((g * 2u + 0u) * kSmqaHeads + hh) * kPaStride + lane] = whi;
           pa[((g * 2u + 1u) * kSmqaHeads + hh) * kPaStride + lane] = wlo;
         }
+        __syncwarp();   /* every lane has read the head's old maximum */
         if (lane == 0) {
           run[hh] = m1;
           run[kSmqaHeads + hh] = __fmaf_rn(z0, f, z);

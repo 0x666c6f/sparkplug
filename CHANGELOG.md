@@ -895,6 +895,8 @@ All notable changes to this project are documented in this file. The format is b
 - In the Python SDK, `prompt.read` no longer returns an echoed question or tool definition as assistant text.
   It also keeps text hidden by a stop string out of the answer and refuses tool calls cut this way.
   The original completion and its scores stay intact.
+- Kernels of INT4, MXFP8 and FP8 matrices and of the attention let every lane of a warp finish storing a line of scales or zero
+  points before another lane reads it. CUDA orders lanes only there. No wrong value was seen on a GB10.
 
 ## [0.1.0] - 2026-12-22
 

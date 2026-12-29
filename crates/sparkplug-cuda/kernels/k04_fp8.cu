@@ -178,9 +178,11 @@ struct Fp8Tile<F_MX8> {
   /* `sa`: thread 0 of a quad gives the scale of its row, thread 1 that of the row 8 below. */
   __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, uint32_t* scr, const uint4*, uint32_t a[4], uint32_t& sa, float&, float&) {
     if ((g & 7u) == 0u) {
+      __syncwarp();
       scr[lane] = nsc;
       if (g + 8u < G) nsc = __ldg(scales(G, lane, g / 8u + 1u));
     }
+    if ((g & 7u) == 0u) __syncwarp();
     const unsigned long long w0 = q0, w1 = q1;
     if (g + 1u < G) {
       q0 = __ldg(tw + (2u * g + 2u) * 32u);
@@ -217,6 +219,7 @@ struct Fp8Tile<F_I4> {
   __device__ __forceinline__ void group(uint32_t g, uint32_t G, uint32_t lane, uint32_t* scr, const uint4* lut, uint32_t a[4], uint32_t& sa, float& sl, float& sh) {
     const uint32_t r = lane >> 2;
     if ((g & 3u) == 0u) {
+      __syncwarp();
       scr[lane] = nsc;
       const uint32_t nl = (g >> 2) + 1u;
       if (nl * 32u + lane < G * 8u) nsc = __ldg(tw + G * 64u + nl * 32u);
@@ -226,6 +229,7 @@ struct Fp8Tile<F_I4> {
       const uint32_t nl = (g >> 4) + 1u;
       if (nl * 32u + lane < G * 2u) nzp = __ldg(tw + G * 72u + nl * 32u);
     }
+    if ((g & 3u) == 0u) __syncwarp();
     const uint32_t w0 = n0, w1 = n1;
     if (g + 1u < G) {
       n0 = __ldg(tw + (2u * g + 2u) * 32u);
