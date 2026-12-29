@@ -775,9 +775,12 @@ SCAN_ROWS_SMEM = 4 * (16 * 257 * 4 + SCAN_ROWS * 4 * 65 + 256)  # keys, queries 
 
 SEL_TOP, SEL_WARPS = 13, 16  # k_dsa_select_step: the bits its first read counts by, and its threads by 32
 SEL_PF_TOP, SEL_PF_MIN_VIS = 12, 4608  # k_dsa_select_prefill: 2-read prefill select above 4,608 visible tokens
+TC_SUB, TC_MIN_VIS, TC_BUCKETS = 128, 4608, 4096
+TC_SCAN_SMEM = TC_SUB * 256 + TC_SUB * 4
+TC_SEL_SMEM = 4 * (TC_BUCKETS + 2048 + 2 * SEL_WARPS + 4 + 256 + 264)
 
 
-def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True, step=True):
+def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True, step=True, max_context=MAX_CONTEXT):
     """`start`: the position of row 0 where the launcher knows it (prefill); None in a step. `pairs`: False for the
     builds before 6562d82, whose scan had no copy for two rows, nor the head weights beside the queries. `tiles`: False
     for the builds that had no k_dsa_scan_rows, the scan of 32 rows or more of a prefill pass. `step`: False for the
@@ -790,7 +793,18 @@ def k11_topk(g, rows, start=None, entry_rows=0, pairs=True, tiles=True, step=Tru
     span = 256 if 256 * (g.idx_dim + 4) <= 40 * 1024 else 128
     keys, q = span * (g.idx_dim + 4), g.idx_heads * (g.idx_dim + pairs) * 4
     out, first = [], 0
+    scan_rows_fit = tiles and start is not None and not entry_rows and (g.idx_heads, g.idx_dim) == SCAN_SHAPE and span == 256
     for group in split_rows(rows, SCORE_ROWS):
+        chunk_vis = (start + first + group) if start is not None else 0
+        tc_eligible = scan_rows_fit and 64 <= group <= 256 and g.idx_topk == 2048 and chunk_vis > TC_MIN_VIS
+        cert_off = (chunk_vis + 3) & ~3
+        use_tc = tc_eligible and chunk_vis <= max_context and max_context >= cert_off + 8 and (max_context & 3) == 0
+        if use_tc:
+            out.append(launch("k_dsa_scan_tc", g.sm_count * 2, 256, TC_SCAN_SMEM))
+            out.append(launch("k_dsa_select_tc", group, 32 * SEL_WARPS, TC_SEL_SMEM))
+            out.append(launch("k_dsa_tc_repair", group, 256))
+            first += group
+            continue
         if start is None or start + first + group > g.idx_topk:
             own = entry_rows or group  # the rows that see the same keys; a copy of the keys serves `share` of them
             if pairs:
@@ -1065,7 +1079,7 @@ def most_dynamic(g=NANO):
     out = {}
     for kind, plan in launchers().values():
         # 2,049 and 2,052: K11 scans one and four rows on their own, behind the whole groups that see no more than it selects.
-        for rows in range(1, MOST_ROWS[kind] + 1) if kind != "pass" else [1, 4, 8, 2049, 2052, *PASS_ROWS]:
+        for rows in range(1, MOST_ROWS[kind] + 1) if kind != "pass" else [1, 4, 8, 2049, 2052, 4609, *PASS_ROWS]:
             try:
                 launches = plan(g, rows)
             except DoesNotFit:

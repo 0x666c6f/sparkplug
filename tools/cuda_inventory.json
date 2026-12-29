@@ -1316,6 +1316,12 @@
     ],
     [
       "crates/sparkplug-cuda/tests/dsa.rs",
+      "certified_tc_scan_and_gvr_select_are_bit_exact_on_long_and_adversarial_contexts",
+      false,
+      680
+    ],
+    [
+      "crates/sparkplug-cuda/tests/dsa.rs",
       "the_rows_of_a_window_have_the_scores_they_have_alone",
       false,
       476
@@ -1576,19 +1582,19 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_kv_layer_that_a_slot_does_not_have_is_refused",
       false,
-      820
+      822
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_reused_selection_is_a_call_of_its_own",
       false,
-      722
+      724
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_row_of_sparse_w2_has_at_most_32_routes",
       false,
-      873
+      875
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
@@ -1600,13 +1606,13 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "a_window_of_another_geometry_goes_through_the_records",
       false,
-      741
+      743
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "an_indexer_whose_size_wraps_is_refused",
       false,
-      832
+      834
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
@@ -1618,7 +1624,7 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "every_kernel_of_a_window_is_handed_the_layout_of_full_records",
       false,
-      761
+      763
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
@@ -1648,7 +1654,7 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "k11_long_prefill_and_step_keep_their_own_fallbacks",
       false,
-      704
+      706
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
@@ -1672,43 +1678,43 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "q2_parameters_off_a_16_byte_boundary_are_refused",
       false,
-      864
+      866
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "records_off_a_16_byte_boundary_take_the_plain_scan",
       false,
-      750
+      752
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "rows_of_the_attention_off_their_boundary_are_refused",
       false,
-      807
+      809
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_fp8_path_takes_the_calls_of_its_rule_and_no_others",
       false,
-      883
+      885
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_fp8_path_without_room_for_its_operands_is_refused",
       false,
-      956
+      958
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_fp8_rule_is_the_one_the_documents_state",
       false,
-      936
+      938
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
       "the_single_row_router_gate_is_isolated_and_checked",
       false,
-      839
+      841
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
@@ -1720,7 +1726,7 @@
       "crates/sparkplug-cuda/tests/launchers.rs",
       "vision_calls_that_the_kernels_do_not_take_are_refused",
       false,
-      983
+      985
     ],
     [
       "crates/sparkplug-cuda/tests/launchers.rs",
@@ -2614,9 +2620,12 @@
     "k11_dsa.cu::k_dsa_scan<4>",
     "k11_dsa.cu::k_dsa_scan_rows",
     "k11_dsa.cu::k_dsa_scan_step",
+    "k11_dsa.cu::k_dsa_scan_tc",
     "k11_dsa.cu::k_dsa_select",
     "k11_dsa.cu::k_dsa_select_prefill",
     "k11_dsa.cu::k_dsa_select_step",
+    "k11_dsa.cu::k_dsa_select_tc",
+    "k11_dsa.cu::k_dsa_tc_repair",
     "k11_dsa.cu::k_smqa",
     "k11_dsa.cu::k_smqa_merge",
     "k11_dsa.cu::k_smqa_tc",
@@ -2693,7 +2702,7 @@
     "crates/sparkplug-cuda/kernels/k09_decode.cu": "aaa6c1854ccea7c005e63bbd816f140b56a201f65998ba79ed464b3754582ab5",
     "crates/sparkplug-cuda/kernels/k09_gdp.cuh": "d31408b82765c026e1835de1ed73091c912fde7ec2a789bb697bb94c2661b937",
     "crates/sparkplug-cuda/kernels/k10_prefill.cu": "9e740844f52b7a327634903e85bb91f6f673d72d6e7f900d3ac77459bca27e9b",
-    "crates/sparkplug-cuda/kernels/k11_dsa.cu": "adca9283add52320ca808c15514cd642141c4a1a18fc5388ee5fdee31f92a098",
+    "crates/sparkplug-cuda/kernels/k11_dsa.cu": "5ae49e0dd9ea1dbbad43f7238bace05be4b2503ac163d2b7663fb61c0c666015",
     "crates/sparkplug-cuda/kernels/k13_head.cu": "633635ad087beee84b9299875bbfe55a21f7ca2c6d4d372182dda405c0a2360f",
     "crates/sparkplug-cuda/kernels/k13_screen.cu": "23afffd76a7e3ffb848f638d2cf52c1b5fe224af7b44ef319aebd84cc6989335",
     "crates/sparkplug-cuda/kernels/k14_sample.cu": "c4366319e303deac67e8462af571895c834babe7b8d1f111ea309590c28bd64b",
@@ -2769,7 +2778,7 @@
     "crates/sparkplug-cuda/tests/capture/vmm.rs": "4c8243a676cc16ed090ca8d38c75595392b1af9983a914292885cbc6f84fd883",
     "crates/sparkplug-cuda/tests/columns.rs": "367d0bf3a614b3f4e9685013d52dfe3fc1b8cda9a6eeb17a8faa9c1dbb968383",
     "crates/sparkplug-cuda/tests/common/rows.rs": "47cc3f8c4313946521f7f336467782aff49ec71343985446a5d0e6162ea7cecb",
-    "crates/sparkplug-cuda/tests/dsa.rs": "54d0d3eb13eb0ef77055fff2089f643781607bea2281b69fa7dd8918c934654c",
+    "crates/sparkplug-cuda/tests/dsa.rs": "8db22e1607f3af9135c062e6e800cb6f26d9f8962e7dcc33a87648103109b7a3",
     "crates/sparkplug-cuda/tests/eagle3.rs": "ec98c67634aacaaa295861cc53c402f7c6b716435c17cd5b47843177be23d30a",
     "crates/sparkplug-cuda/tests/expert_ring.rs": "a12eeef1139223331d60ea087f1b990aaaad2e4f5d26234078723937f597f9e2",
     "crates/sparkplug-cuda/tests/experts.rs": "17c07860f27d625c4903a1c56c4cc0c9cb11a0668e192d89ff4da917803a9de2",
@@ -3882,7 +3891,7 @@
       0
     ],
     "crates/sparkplug-cuda/tests/dsa.rs": [
-      7,
+      8,
       0
     ],
     "crates/sparkplug-cuda/tests/e2e.rs": [
@@ -6568,7 +6577,7 @@
     "crates/sparkplug-cuda/kernels/k09_decode.cu": "5d771f407941fcb61c3053a308b34925d9bff6c7ba911654a9448ec1fed7019a",
     "crates/sparkplug-cuda/kernels/k09_gdp.cuh": "205a380f2b6d955268df9871a74360b50c4cf2b835ee794fa5feb014f1ad3387",
     "crates/sparkplug-cuda/kernels/k10_prefill.cu": "309c7095d09d9fa7af924f97b4d44d3280d429ac2d1943831dd0e74bf0221526",
-    "crates/sparkplug-cuda/kernels/k11_dsa.cu": "0c85bcd9cabba371e0ad6954e08f5ad115dc03c1d48089ed37807e4589fbca54",
+    "crates/sparkplug-cuda/kernels/k11_dsa.cu": "02563cee9e976765634b94d659e84b2392eb1a742119d0663293d57838454cce",
     "crates/sparkplug-cuda/kernels/k13_head.cu": "d6021ed55c42f3321c19192053510aa88009645278ea68eb01e00abe48ffcdb5",
     "crates/sparkplug-cuda/kernels/k13_screen.cu": "17bb93ca61ec2149691b82428ebf91e4ec80dd18158c68dd36ae19ddefb737d5",
     "crates/sparkplug-cuda/kernels/k14_sample.cu": "ba718152ecc5c668fb4168a30264bb9f95c86fb86a2ff36efb1708f1679e8f24",
@@ -6672,7 +6681,7 @@
     "crates/sparkplug-cuda/tests/common/mod.rs": "efbdaa84010b98d8d836fd369035553bb6bd4c9b2e3d7ad6717ed2c5662c1938",
     "crates/sparkplug-cuda/tests/common/rows.rs": "39a0564a7b44935ced9317bde7ef5174ba195fea699dd4d170b943fcea094540",
     "crates/sparkplug-cuda/tests/common/scan_scores.rs": "10fd8019de705220a10d06fda7cfcf01d0e618619a83025f911d3169b439a9a6",
-    "crates/sparkplug-cuda/tests/dsa.rs": "725f392ecfe3f49f4c846133e7f61827fe233cd7e52ef3e4ceee2ab05bd4691b",
+    "crates/sparkplug-cuda/tests/dsa.rs": "cd3174143c1acd528f794b7de43b9e9bcf118414bd0feddcbafe6125e6f42b9b",
     "crates/sparkplug-cuda/tests/e2e.rs": "51b4f549316b8dc9fe38319d8909aabad4bce6ec4c41e5004672d71441036c4b",
     "crates/sparkplug-cuda/tests/eagle3.rs": "1e357239901bd61207e89dd038beba927ebf10799a35edec2e5c71f0aadf95e5",
     "crates/sparkplug-cuda/tests/expert_ring.rs": "3780787ee5dbedb9b81989e68cfc3612493bd00d9013a7dcea0f67f9bc6fc6bd",
@@ -6681,7 +6690,7 @@
     "crates/sparkplug-cuda/tests/gdp.rs": "6031f24a815d8c420c84bf111b93c3ae5764bfe4bce456533df6656014aee3cb",
     "crates/sparkplug-cuda/tests/gdp_factor.rs": "d156e79fb86be642247258e2fa1ed97c65777e6b7e1e3dc02375306ea15d68b6",
     "crates/sparkplug-cuda/tests/head_screen.rs": "6224c8d95ecd7d50fd9c2aa20ec5738e0e57bae437da587f4d9564ffc8633ce9",
-    "crates/sparkplug-cuda/tests/launchers.rs": "2ec1b27a7a0125f76271af8955e78bc087bf9ff178464ce9304cf3f15abb8fea",
+    "crates/sparkplug-cuda/tests/launchers.rs": "58cd590250a9aec2a1da25b8e305b0d82484c6b05e6de1668133fca3317934c1",
     "crates/sparkplug-cuda/tests/launchers/cuda.h": "0531438b8fb0df91181fabdbd33d219580637c084a4b8a5199bf04749b72772b",
     "crates/sparkplug-cuda/tests/launchers/cuda_fp16.h": "45e963379eeca0fcff13b4b36332d9d437bff75aec7006c4c57275c37d6335fa",
     "crates/sparkplug-cuda/tests/launchers/cuda_runtime.h": "e3d69e148565680b0d1a156a95c3d1d92d8a9671e87601669d5b2f45aeb009a1",
@@ -7203,13 +7212,13 @@
     "tools/eagle3_hass_train/train_hass.py": "57eb2bf9a5094505ccf08b18a337b246e6d4097600751a542184206a9b3b50fe",
     "tools/gpuq/gpuq.py": "febaab7a0cdf03b6a9c4a27096ed7318348c806b73c969eca4196c0376869813",
     "tools/kernel_lab/anatomy.py": "2cdc7c214520ba8d525f1b76cc9907cd8227eaa622cab0db6492532a3e93e1fa",
-    "tools/kernel_lab/budget.json": "8fd253f1258da19d3e37e3c4bc26553f3f99a4b1a2e322bed874767a387bdd45",
+    "tools/kernel_lab/budget.json": "e2118dd176c59ee2d7a6fbee58584f2f44443bc1dfc0f2d40b6a19e2e5cab93b",
     "tools/kernel_lab/certified_select.py": "a45eaa12f86e93f427bbe646d833227978213ba284c57a348bd736cb212834c7",
     "tools/kernel_lab/exports.py": "354b43be50fb86b5002c3ac7f6cbbd716d3af073cd24653d3be2a966823beb31",
     "tools/kernel_lab/fake_export.py": "62d5b01e7cdd695c2ba8a4743e7d9cfe912e16de399d6cd67ad8e615f1f1db41",
     "tools/kernel_lab/k06_order.py": "be8c616bb3724d5ba285ed26aa6acbac80b0785d2f190f3c81fe2a19237aa0fe",
     "tools/kernel_lab/lab.py": "c800d2789b5ac69e023931f06ee1466ea57e73f2af93bfae9cae0b42cd1a8193",
-    "tools/kernel_lab/limits.py": "84a35c1dd2909fe5ba724da63c6236d1ad7dfe798262878a75ab2d8f7fecbc14",
+    "tools/kernel_lab/limits.py": "bbb1b362cb7e062c9af0489891d2ae49a878cd8636eafeb9fad951982bf29aef",
     "tools/kernel_lab/plan.py": "3f17d583ff45002f8b45291d72aec49617b2b5d24a913c9f4911e8452ab5d22e",
     "tools/kernel_lab/report.py": "75241fb243d9a9d87add73bc98a176a531d5ae4570b56a89e53621ecf27f428c",
     "tools/kernel_lab/scan_order.py": "09313b7dcef383f9787b74a7deb17c07753af755176cde2ec04f94d42ba09e50",
@@ -7220,8 +7229,8 @@
     "tools/kernel_lab/test_k06_order.py": "10ed2de0acde58951024009b2e3b24d378e994195c6883d57ed416d78ab8e9dd",
     "tools/kernel_lab/test_l2_hints.py": "76e413a907703b61dedf042e23c80c281334bde8c7372bbb26275897cd3ebf72",
     "tools/kernel_lab/test_lab.py": "f42cdf84dc27185cd71c5c9449f5f97ebaab047dc0e0e2c5435c4ad94a381f4d",
-    "tools/kernel_lab/test_limits.py": "e42b96cce6d0eace32b645b2e6eff7a54173cc5c05fd4f17c56cf728361e264b",
-    "tools/kernel_lab/test_plan.py": "11235e33931b9893234c3e37d07a0d6c1c7158777c9a472d855fd9ac47a2cd81",
+    "tools/kernel_lab/test_limits.py": "9b17fd5c726e3c65f12cb2d7d48ac333095b0ff1312877c55fc30ef76eb49dd5",
+    "tools/kernel_lab/test_plan.py": "45a24f19b9b3dfed50b527b9ea98480b8af91a11194f2b6002897963d185652d",
     "tools/kernel_lab/test_report.py": "fea57a6062d68af5bdce42a969038cf9d8f543a625c712377d497141c7a59b9b",
     "tools/kernel_lab/test_scan_order.py": "abe38b89e1323c53028b9aa0e72edb648bd687f6950be2e9e13cc4cf4916a2b5",
     "tools/p4_p5_proto/emu/cuda_emu.h": "66753227fa0d11adf7f74c9c12a92f361f0bc443c2aa8e7f2e97cebd29d2d3c8",
