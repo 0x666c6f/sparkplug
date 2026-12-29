@@ -112,10 +112,11 @@ are read, and these are "not judged", with the reason:
 | `streams` | fewer than half as many requests ran at once as were sent, or the arm of one had company |
 | `cache` | the served arm has incomplete cache usage or less than 90 % of its prompt tokens came from the cache, or the cold arm lacks proof of bypass |
 | `constraint` | the server refuses `response_format`, or takes it and does not hold the reply to it. Two requests find that out first: "Say hello" with a schema that wants a number, and a call for blue where only red and green are allowed |
-| any | too few questions, or fewer right answers to begin with than the loss that would show |
+| any | too few questions, or fewer right answers to begin with than the loss that would show; or a reply that may have been cut off, unless the others show a loss |
 
 A gate that has nothing to look at is not judged either: `same-text@…` if no question was answered both ways,
-`conforms@constraint` if no held reply came whole, and `requests` if nothing was asked.
+`conforms@constraint` if no held reply came whole, and `requests` if nothing was asked. `whole-replies` is there only if
+a reply that looks right may have been cut off, and is never judged.
 
 With `--gate` one of these gives exit code 4.
 
@@ -176,6 +177,15 @@ Three suites of 240 questions, made from a seed (`suites.py`). Every answer is c
   the cache a document is read once up to its last checkpoint.
 - **A wrong answer has a reason**, one of 19 names such as "wrong arguments", "breaks the schema", "misquoted", "cut
   off" or "control token". The report counts them for each arm, and the JSON Lines file has every reply in full.
+- **A reply that was cut off is not right**, also if what there is of it would be: the rest could have been a second
+  call or another answer. Its detail says whether `max_tokens` ended it, or the server earlier than that. GSM8K keeps the
+  rule of the baseline's harness, which reads the answer from what there is and counts the cut ones beside it.
+- **A reply with calls may have been cut off without a word**: sparkplug says `tool_calls` then too
+  ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md), item 10), unless the reply is held to its tools. One that would be right is
+  "not judged" if it has as many tokens as `max_tokens`, if prompt and reply fill the context, or if the server does not
+  say how many they have. A whole reply can be that long as well, since its end token counts. With tokens to spare it
+  is taken for whole. No count shows that a full `--kv-pool` ended it: that takes a server without one, or whose
+  `kv_pool_ended_total` did not grow. `/v1/responses` does tell: the `status` of a cut reply is `incomplete`.
 
 **None of these questions has met a model yet.** Nobody knows how many NemoChonk gets right. If hardly any are, there is
 nothing to lose, and the run says so and is not judged.
@@ -394,7 +404,9 @@ question are the study's too.
   needs another `--seed`.
 - **Prefill tok/s** is the prompt's uncached tokens ÷ TTFT. The TTFT has the first decode steps in it, so this is a
   lower bound.
-- **What does not fit is not judged**, and never shortened.
+- **What does not fit is not judged**, and never shortened. That goes for the answer too: a server gives it what the
+  context has left and says `length`, after fewer tokens than `--max-tokens`. An answer that ended by itself is whole,
+  however little room there was. One that `--max-tokens` cut off is a miss, also if it is the identifier so far.
 
 With the stock tokenizer the prompts have 63,420–63,424 tokens `[MEASURED-CPU]`. For another tokenizer, set
 `--tokens-per-row` (default 55).
